@@ -50,8 +50,6 @@ from .wire import (
 )
 
 
-from ..core.selective_maintenance import MaintenanceRefused, get_controller
-
 logger = logging.getLogger("live_mem.mesh.router")
 
 MAX_REQUEST_HEADERS: Final = 64
@@ -179,15 +177,9 @@ class MeshNamespaceRouter:
             await self._send_unsigned(send, 503)
             return
         try:
-            # #1420: every peer request may apply replay/pairing state, so it is
-            # mutation work. A closed barrier answers an explicit retryable 503;
-            # the peer's all-ACK retry keeps the event, nothing is dropped.
-            with get_controller().operation("mutation", "*"):
-                await self._handle(scope, receive, send)
+            await self._handle(scope, receive, send)
         except _EdgeRefusal as refusal:
             await self._send_unsigned(send, refusal.status)
-        except MaintenanceRefused:
-            await self._send_unsigned(send, 503)
         except Exception:
             # Never serialize or log exception text: lower layers may carry an
             # endpoint, corrupt stored bytes, or another sensitive value.
@@ -226,6 +218,11 @@ class MeshNamespaceRouter:
         except (MeshWireError, TypeError, ValueError):
             raise _EdgeRefusal(401) from None
 
+        from hivemind_inference.selective_maintenance import operation
+        async with operation('core', envelope.space_id, 'mutation'):
+            return await self._handle_authenticated(envelope, body, send, now_ms)
+
+    async def _handle_authenticated(self, envelope, body, send, now_ms):
         if envelope.op is not MeshHttpOperation.EVENTS:
             # P10-3 durable pair routes: delegate to the pairing service. Without
             # a service configured this preserves the P10-2 authenticated-skeleton

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Outils MCP — Catégorie Graph (7 outils).
+Outils MCP — Graph / LONG.
 
 Pont entre Live Memory et Graph Memory : connecter un space à une
 instance de graphe de connaissances et y pousser la memory bank.
@@ -9,12 +9,14 @@ Permissions :
     - graph_connect     ✏️ (write) — Connecte un space à Graph Memory
     - graph_push        ✏️ (write) — Pousse la bank dans Graph Memory
     - graph_status      🔑 (read)  — Statut de la connexion + stats graphe
+    - long_pending_list 🔑 (read)  — Fichiers capturés en attente, métadonnées seulement
     - graph_disconnect  ✏️ (write) — Déconnecte le space de Graph Memory ; le
                                      mode use_embedded nécessite manage
     - long_query        🔑 (read)  — Interroge le graphe (P4-7, net-new long_*)
     - long_ingest       ✏️ (plan)  — Planifie l'ingestion canonique (P4-7,
                                      net-new long_*, source_path-keyed, PLAN-ONLY)
-    - long_reindex      🛠️ (manage) — Reconstruit explicitement la projection
+    - long_reindex      🛠️ (manage) — Reconstruit explicitement la projection documentaire
+    - long_archive_reindex 🛠️ (manage) — Reconstruit la projection des archives MID
                                       d'embeddings du runtime embarqué
 
 P4-7 : ``long_query`` / ``long_ingest`` sont DEUX outils long_* net-new,
@@ -30,6 +32,7 @@ Le push utilise une synchronisation intelligente :
 
 Voir core/graph_bridge.py pour la logique métier et le client MCP Streamable HTTP.
 """
+from live_mem.auth.context import read_authority
 
 import os
 import json
@@ -129,6 +132,26 @@ def _emit_long_ingest_volatile_optin_audit(
         pass
 
 
+def _ontology_access(space_id: str):
+    """Shared models need current space-read or precreation operator authority."""
+    from ..auth.context import (check_access, check_manage_permission,
+                                get_effective_token_info, is_browser, ACCESS_DENIED)
+    if space_id:
+        return check_access(space_id)
+    info = get_effective_token_info()
+    if not is_browser(info):
+        return check_manage_permission()
+    from ..core.auth_runtime import get_auth_runtime
+    runtime = get_auth_runtime()
+    try:
+        if runtime is not None and runtime.browser_operator(dict(info)):
+            return None
+    except Exception:
+        pass
+    return {'status': 'error', 'code': ACCESS_DENIED,
+            'message': 'Precreation models require deployment operator access'}
+
+
 def register(mcp: MCPServer) -> int:
     """
     Enregistre les 7 outils graph sur l'instance MCP.
@@ -169,6 +192,7 @@ def register(mcp: MCPServer) -> int:
                 description="Extraction ontology: general|legal|cloud|managed-services|presales",
             ),
         ] = "general",
+        secret_ref: Annotated[Optional[str], Field(description="Opaque private Graph binding reference; pass token empty")] = None,
     ) -> dict:
         """
         Bind a Hivemind space to an explicit Graph Memory instance.
@@ -183,7 +207,8 @@ def register(mcp: MCPServer) -> int:
         Args:
             space_id: Space to bind.
             url: Graph Memory MCP endpoint.
-            token: Bearer token for the remote service.
+            token: Legacy bearer, or empty when using secret_ref.
+            secret_ref: Operator-configured private binding ID.
             memory_id: Target memory identifier.
             ontology: Extraction ontology.
 
@@ -195,13 +220,21 @@ def register(mcp: MCPServer) -> int:
 
         try:
             # Vérifier accès au space + permission write
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
             write_err = check_write_permission()
             if write_err:
                 return write_err
+
+            if secret_ref is not None:
+                from ..core.graph_secret_refs import GraphSecretRefError, REF_ERROR, resolve_graph_secret
+                try:
+                    resolve_graph_secret(space_id, {"url": url, "memory_id": memory_id,
+                        "token": token, "binding": "explicit", "secret_ref": secret_ref})
+                except GraphSecretRefError:
+                    return {"status": "error", "message": REF_ERROR}
 
             # LM2-02 fix : valider l'URL pour bloquer le SSRF (IP privées,
             # metadata cloud, schemes non HTTP). Doit être fait AVANT toute
@@ -222,6 +255,7 @@ def register(mcp: MCPServer) -> int:
                 token=token,
                 memory_id=memory_id,
                 ontology=ontology,
+                **({"secret_ref": secret_ref} if secret_ref is not None else {}),
             )
         except Exception as e:
             from ..auth.context import safe_error
@@ -283,11 +317,12 @@ def register(mcp: MCPServer) -> int:
         from ..core.engines import get_engine_registry
 
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
-            write_err = check_write_permission()
+            from ..auth.long_session import permitted
+            write_err = permitted(space_id, "write")
             if write_err:
                 return write_err
 
@@ -296,7 +331,7 @@ def register(mcp: MCPServer) -> int:
             # refus n'audite jamais). Le tool layer porte la permission + l'audit
             # (ADR-0010 : engine/bridge restent pass-through).
             if include_volatile:
-                manage_err = check_manage_permission()
+                manage_err = permitted(space_id, "manage")
                 if manage_err:
                     return manage_err
 
@@ -324,6 +359,7 @@ def register(mcp: MCPServer) -> int:
                 description="Include a bounded, sanitized graph view for the admin console"
             ),
         ] = False,
+        archive: Annotated[bool, Field(description="Read the existing MID capture archive instead of space documents; never creates it")] = False,
     ) -> dict:
         """
         Read a space's long-memory connection and projection status.
@@ -335,6 +371,7 @@ def register(mcp: MCPServer) -> int:
         Args:
             space_id: Space to inspect.
             include_graph: Include a bounded sanitized graph view.
+            archive: Inspect the existing MID capture archive without provisioning.
 
         Returns:
             Binding, connectivity, graph statistics, and projection status.
@@ -343,15 +380,20 @@ def register(mcp: MCPServer) -> int:
         from ..core.engines import get_engine_registry
 
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
             # P3-7: read-only delegation to LongEngine.status (bridge read);
             # not a WriteSink path.
-            return await get_engine_registry().long_engine().status(
-                space_id, include_graph=include_graph
+            result = await get_engine_registry().long_engine().status(
+                space_id, include_graph=include_graph, **({"archive": True} if archive else {})
             )
+            from ..auth.long_session import ARCHIVE_REINDEX, capabilities
+            actions = await capabilities(space_id, result)
+            if archive and actions is not None:
+                actions = {ARCHIVE_REINDEX: actions[ARCHIVE_REINDEX]}
+            return dict(result, portal_actions=actions) if actions is not None else result
         except Exception as e:
             from ..auth.context import safe_error
 
@@ -398,7 +440,7 @@ def register(mcp: MCPServer) -> int:
         from ..core.engines import get_engine_registry
 
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
@@ -438,8 +480,7 @@ def register(mcp: MCPServer) -> int:
             str,
             Field(
                 description=(
-                    "Semantic graph query using the configured embedding endpoint; "
-                    "no generative chat completion is performed"
+                    "Semantic graph query using the configured embedding endpoint"
                 )
             ),
         ],
@@ -447,19 +488,34 @@ def register(mcp: MCPServer) -> int:
             int,
             Field(default=10, description="Maximum number of results to return"),
         ] = 10,
+        scope: Annotated[str, Field(description="Corpus: all (default), document, or mid_archive")] = "all",
+        answer_scopes: Annotated[
+            list[str] | None,
+            Field(description="Explicit answer mode: one or both of document and mid_archive"),
+        ] = None,
     ) -> dict:
         """
         Query a space's long-term knowledge graph (read-only).
 
         Embeds the query through the configured embedding endpoint, then
-        searches the graph and vector projection. It performs no generative
-        chat completion. Long-term memory is a derived index and is never an
-        authority for Hivemind commit state.
+        searches the graph and vector projection. Retrieval performs
+        no generative chat completion: only the explicit answer mode
+        (``answer_scopes``) calls the configured chat provider to synthesize
+        the retrieved excerpts, once, or twice when Memory found no answer in
+        the latest capture of each bank file and searches its full history.
+        Long-term memory is a derived index and is never an authority for
+        Hivemind commit state.
 
         Args:
             space_id: Space to query.
             query: Semantic search query.
             limit: Maximum number of results.
+            scope: all (default), document, or mid_archive. Explicit single
+                scopes are bounded to 4000 query characters and 1–20 results.
+            answer_scopes: Opt into one cited answer from the listed corpora.
+                Uses fixed retrieval limits and the existing space-read guard.
+                The mid_archive corpus entry's ``captures`` (latest or
+                history) names the search that produced its sources.
 
         Returns:
             Graph and ontology query results.
@@ -468,14 +524,28 @@ def register(mcp: MCPServer) -> int:
         from ..core.engines import get_engine_registry
 
         try:
-            access_err = check_access(space_id)
+            # One space-read guard for every mode: answer mode repeats this same
+            # check around inference, it never has a gate of its own.
+            async def authorize():
+                return await read_authority(check_access, space_id)
+
+            access_err = await authorize()
             if access_err:
                 return access_err
 
+            engine = get_engine_registry().long_engine()
+            if answer_scopes is not None:
+                from ..core.graph_answer import answer_question
+
+                if scope != "all" or limit != 10:
+                    return {"status": "error", "message": "Answer mode uses its own scope and limit"}
+
+                return await answer_question(engine, space_id, query, answer_scopes, authorize)
+
             # READ-ONLY : delegation à LongEngine.query (bridge read) ; jamais un
             # WriteSink, jamais une source de commit (ADR-0010).
-            return await get_engine_registry().long_engine().query(
-                space_id, query, limit=limit
+            return await engine.query(
+                space_id, query, limit=limit, **({"scope": scope} if scope != "all" else {})
             )
         except Exception as e:
             from ..auth.context import safe_error
@@ -555,15 +625,22 @@ def register(mcp: MCPServer) -> int:
         from ..auth.context import (
             check_access,
             check_manage_permission,
+            check_write_permission,
             safe_error,
         )
+        from ..core.auth_policy import long_ingest_permission
         from ..config import get_settings
         from ..core.engines import get_engine_registry
 
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
+
+            permission = long_ingest_permission(include_volatile)
+            permission_err = (check_manage_permission() if permission == 'manage' else check_write_permission())
+            if permission_err:
+                return permission_err
 
             # Garde volatile (tool layer, ADR-0010) : match sur le BASENAME du
             # source_path. Rejetée par défaut sur TOUS les modes (y compris
@@ -591,10 +668,6 @@ def register(mcp: MCPServer) -> int:
                     }
                 # Opt-in : la permission 'manage' est requise. La garde précède
                 # l'audit (un refus n'audite JAMAIS).
-                manage_err = check_manage_permission()
-                if manage_err:
-                    return manage_err
-
                 _emit_long_ingest_volatile_optin_audit(space_id, offending)
 
             # Délégation PLAN-ONLY : l'engine/bridge porte le dispatch de mode et
@@ -637,11 +710,12 @@ def register(mcp: MCPServer) -> int:
         # bridge lookup resolves persisted binding state and may construct a
         # network client, so neither may happen for an unauthorized caller.
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
-            manage_err = check_manage_permission()
+            from ..auth.long_session import permitted
+            manage_err = permitted(space_id, "manage")
             if manage_err:
                 return manage_err
         except Exception as e:
@@ -656,11 +730,35 @@ def register(mcp: MCPServer) -> int:
 
             return _reindex_error("reindex_failed")
 
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, idempotentHint=False))
+    async def long_archive_reindex(
+        space_id: Annotated[str, Field(description="Space with a pinned embedded MID archive memory")],
+    ) -> dict:
+        """Rebuild the space's pinned MID archive index in explicit maintenance mode."""
+        from ..auth.context import check_access, safe_error
+        from ..auth.long_session import ARCHIVE_REINDEX, permitted
+        from ..core.engines import get_engine_registry
+        from ..core.graph_bridge import _reindex_error
+
+        try:
+            access_err = await read_authority(check_access, space_id)
+            if access_err:
+                return access_err
+            manage_err = permitted(space_id, "manage", operation=ARCHIVE_REINDEX)
+            if manage_err:
+                return manage_err
+        except Exception as error:
+            return safe_error(error, "graph")
+        try:
+            return await get_engine_registry().long_engine().reindex_archive(space_id)
+        except Exception:
+            return _reindex_error("reindex_failed")
+
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True))
     async def ontology_list(
         space_id: Annotated[
             str,
-            Field(description="Space identifier"),
+            Field(description="Space identifier; empty string reads the precreation model library (manage permission required)"),
         ],
     ) -> dict:
         """List ontologies available in Graph Memory for a space.
@@ -671,11 +769,11 @@ def register(mcp: MCPServer) -> int:
         Returns:
             Dictionary containing the list of available ontologies.
         """
-        from ..auth.context import check_access, safe_error
+        from ..auth.context import safe_error
         from ..core.engines import get_engine_registry
 
         try:
-            access_err = check_access(space_id)
+            access_err = _ontology_access(space_id)
             if access_err:
                 return access_err
             return await get_engine_registry().long_engine().list_ontologies(space_id)
@@ -686,38 +784,84 @@ def register(mcp: MCPServer) -> int:
     async def ontology_get(
         space_id: Annotated[
             str,
-            Field(description="Space identifier"),
+            Field(description="Space identifier; empty string reads the precreation model library (manage permission required)"),
         ],
         name: Annotated[
-            str,
-            Field(description="Ontology name"),
-        ],
+            Optional[str],
+            Field(description="Ontology name; omit when scope is given"),
+        ] = None,
+        scope: Annotated[
+            Optional[str],
+            Field(description="Read the default ontology applied to this space's 'document' or 'mid_archive' memory instead of a name"),
+        ] = None,
     ) -> dict:
-        """Get an ontology definition by name.
+        """Get an ontology definition by name, or the one a space applies.
 
         Args:
             space_id: Target space identifier.
             name: Name of the ontology to retrieve.
+            scope: ``document`` or ``mid_archive`` to read the effective
+                default catalogue of that server-resolved namespace,
+                including automatic ``auto_...`` catalogues.
 
         Returns:
             Dictionary containing the ontology definition and YAML content.
         """
-        from ..auth.context import check_access, safe_error
+        from ..auth.context import safe_error
         from ..core.engines import get_engine_registry
 
         try:
-            access_err = check_access(space_id)
+            access_err = _ontology_access(space_id)
             if access_err:
                 return access_err
+            if (name is None) == (scope is None):
+                return {
+                    "status": "error",
+                    "message": "Provide exactly one of 'name' or 'scope'",
+                }
+            if scope is not None:
+                if not space_id:
+                    return {"status": "error", "message": "A space is required for its applied ontology"}
+                if scope not in ("document", "mid_archive"):
+                    return {
+                        "status": "error",
+                        "message": "scope must be 'document' or 'mid_archive'",
+                    }
+                return await get_engine_registry().long_engine().get_effective_ontology(space_id, scope)
             return await get_engine_registry().long_engine().get_ontology(space_id, name)
         except Exception as e:
             return safe_error(e, "graph")
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False))
+    async def long_ontology_set(
+        space_id: Annotated[str, Field(description="Space identifier")],
+        scope: Annotated[str, Field(description="Corpus to configure: document or mid_archive")],
+        ontology: Annotated[str, Field(description="Use auto for Automatic, or provide a library model name")],
+        expected_selection: Annotated[str, Field(description="Opaque selection value from the current ontology response")],
+    ) -> dict:
+        """Choose Automatic or a library model for this space's unused corpus."""
+        from ..auth.long_session import permitted
+        from ..auth.context import safe_error
+        from ..core.engines import get_engine_registry
+        error = await read_authority(_ontology_access, space_id)
+        if error:
+            return error
+        error = permitted(space_id, 'manage', operation='long_ontology_set')
+        if error:
+            return error
+        if scope not in ('document', 'mid_archive'):
+            return {'status': 'error', 'message': "scope must be 'document' or 'mid_archive'"}
+        try:
+            return await get_engine_registry().long_engine().set_ontology(
+                space_id, scope, ontology, expected_selection)
+        except Exception as error:
+            return safe_error(error, 'graph')
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True))
     async def ontology_validate(
         space_id: Annotated[
             str,
-            Field(description="Space identifier"),
+            Field(description="Space identifier; empty string reads the precreation model library (manage permission required)"),
         ],
         content_yaml: Annotated[
             str,
@@ -733,11 +877,11 @@ def register(mcp: MCPServer) -> int:
         Returns:
             Validation result with status, validity flag and errors if any.
         """
-        from ..auth.context import check_access, safe_error
+        from ..auth.context import safe_error
         from ..core.engines import get_engine_registry
 
         try:
-            access_err = check_access(space_id)
+            access_err = _ontology_access(space_id)
             if access_err:
                 return access_err
 
@@ -843,11 +987,19 @@ def register(mcp: MCPServer) -> int:
         from ..core.engines import get_engine_registry
 
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
-            manage_err = check_manage_permission()
+            from ..auth.context import graph_caller
+            # Managed Ingest carries its write-level admission from Core's gate;
+            # the ingestion marker binds the operation, not a credential flag.
+            # Legacy callers keep their existing manage requirement.
+            caller = graph_caller()
+            from ..auth.context import is_browser, get_effective_token_info
+            from ..auth.long_session import permitted
+            manage_err = (permitted(space_id, "write") if is_browser(get_effective_token_info())
+                          else None if caller is not None and caller["ingest"] else check_manage_permission())
             if manage_err:
                 return manage_err
 
@@ -877,7 +1029,7 @@ def register(mcp: MCPServer) -> int:
                         ),
                         "rejected_volatile": offending,
                     }
-                manage_err = check_manage_permission()
+                manage_err = permitted(space_id, "manage")
                 if manage_err:
                     return manage_err
 
@@ -920,7 +1072,7 @@ def register(mcp: MCPServer) -> int:
         from ..core.engines import get_engine_registry
 
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
@@ -986,7 +1138,7 @@ def register(mcp: MCPServer) -> int:
         from ..core.engines import get_engine_registry
 
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
@@ -1007,6 +1159,32 @@ def register(mcp: MCPServer) -> int:
             return await get_engine_registry().long_engine().ingest_list(**arguments)
         except Exception as e:
             return safe_error(e, "graph")
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True))
+    async def long_pending_list(
+        space_id: Annotated[str, Field(description="Space identifier")],
+        limit: Annotated[int, Field(description="Maximum retained files per page (1-50)")] = 25,
+        offset: Annotated[int, Field(description="File offset in the bounded capture inventory")] = 0,
+    ) -> dict:
+        """List retained MID file versions awaiting LONG ingestion, without starting work.
+
+        Reads at most 100 capture records and a 100-job observation window per
+        destination. Partial inventory has unknown totals; missing job history
+        never removes a retained file. No source content is returned.
+        """
+        from ..auth.context import check_access, safe_error
+        from ..core.engines import get_engine_registry
+        from ..core.mid_archive import pending_files
+        from ..core.storage import get_storage
+        try:
+            access_err = (await read_authority(check_access, space_id))
+            if access_err:
+                return access_err
+            if type(limit) is not int or not 1 <= limit <= 50 or type(offset) is not int or offset < 0:
+                return {"status": "error", "message": "limit must be 1-50 and offset a non-negative integer"}
+            return await pending_files(get_storage(), get_engine_registry().long_engine(), space_id, limit=limit, offset=offset)
+        except Exception as error:
+            return safe_error(error, "graph")
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, idempotentHint=True))
     async def long_ingest_cancel(
@@ -1032,11 +1210,12 @@ def register(mcp: MCPServer) -> int:
         from ..core.engines import get_engine_registry
 
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
-            write_err = check_write_permission()
+            from ..auth.long_session import permitted
+            write_err = permitted(space_id, "write")
             if write_err:
                 return write_err
 
@@ -1075,6 +1254,10 @@ def register(mcp: MCPServer) -> int:
             Optional[str],
             Field(description="Optional search filter on filename or source_path"),
         ] = None,
+        origin: Annotated[
+            Optional[str],
+            Field(description="Optional origin filter: 'document' or 'mid_archive'"),
+        ] = None,
     ) -> dict:
         """List indexed documents in long memory for a space with pagination and filters.
 
@@ -1084,15 +1267,20 @@ def register(mcp: MCPServer) -> int:
             offset: Items offset.
             status: Optional filter by status.
             query: Optional search filter.
+            origin: Optional ``document`` or ``mid_archive`` filter; each row
+                always reports its ``origin``.
 
         Returns:
-            Dictionary with total_count, pagination, and documents list.
+            Dictionary with total_count, pagination, and documents list, or
+            status='not_configured', code='long_not_bound' without documents
+            or counts when no embedded binding is active. This read does not
+            initialize LONG or inspect a remote catalogue.
         """
         from ..auth.context import check_access, safe_error
         from ..core.engines import get_engine_registry
 
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
@@ -1107,13 +1295,22 @@ def register(mcp: MCPServer) -> int:
                     "message": "offset must be a non-negative integer",
                 }
 
-            return await get_engine_registry().long_engine().list_documents(
-                space_id=space_id,
-                limit=limit,
-                offset=offset,
-                status=status,
-                query=query,
-            )
+            if origin is not None and origin not in ("document", "mid_archive"):
+                return {
+                    "status": "error",
+                    "message": "origin must be 'document' or 'mid_archive'",
+                }
+
+            arguments: dict = {
+                "space_id": space_id,
+                "limit": limit,
+                "offset": offset,
+                "status": status,
+                "query": query,
+            }
+            if origin is not None:
+                arguments["origin"] = origin
+            return await get_engine_registry().long_engine().list_documents(**arguments)
         except Exception as e:
             return safe_error(e, "graph")
 
@@ -1133,8 +1330,16 @@ def register(mcp: MCPServer) -> int:
         ] = None,
         include_content: Annotated[
             bool,
-            Field(description="Download and include S3 content; default False"),
+            Field(description="Download and include original document content; default False"),
         ] = False,
+        content_format: Annotated[
+            str,
+            Field(description="'text' (default) or 'raw' for the original bytes as base64"),
+        ] = "text",
+        origin: Annotated[
+            Optional[str],
+            Field(description="Restrict the read to 'document' or 'mid_archive'"),
+        ] = None,
     ) -> dict:
         """Get indexed document metadata and optional content by document_id or source_path.
 
@@ -1143,6 +1348,8 @@ def register(mcp: MCPServer) -> int:
             document_id: Optional internal document UUID.
             source_path: Optional canonical source path.
             include_content: Download content if True.
+            content_format: ``text`` (default) or ``raw`` for original bytes in base64.
+            origin: Restrict the read to the documentary or pinned archive corpus.
 
         Returns:
             Document metadata dictionary and content if requested.
@@ -1151,7 +1358,7 @@ def register(mcp: MCPServer) -> int:
         from ..core.engines import get_engine_registry
 
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
@@ -1160,6 +1367,11 @@ def register(mcp: MCPServer) -> int:
                     "status": "error",
                     "message": f"'include_content' must be a boolean (True/False), got {type(include_content).__name__}: {include_content!r}",
                 }
+
+            if type(content_format) is not str or content_format not in ("text", "raw"):
+                return {"status": "error", "message": "content_format must be 'text' or 'raw'"}
+            if origin is not None and origin not in ("document", "mid_archive"):
+                return {"status": "error", "message": "origin must be 'document' or 'mid_archive'"}
 
             if not document_id and not source_path:
                 return {
@@ -1178,13 +1390,16 @@ def register(mcp: MCPServer) -> int:
                     "message": "'source_path' must be a non-empty string when provided",
                 }
 
-            return await get_engine_registry().long_engine().get_document(
-                space_id=space_id,
-                document_id=document_id.strip() if isinstance(document_id, str) else None,
-                source_path=source_path.strip() if isinstance(source_path, str) else None,
-                include_content=include_content,
-            )
+            options = dict(space_id=space_id,
+                           document_id=document_id.strip() if isinstance(document_id, str) else None,
+                           source_path=source_path.strip() if isinstance(source_path, str) else None,
+                           include_content=include_content)
+            if content_format == "raw":
+                options["content_format"] = "raw"
+            if origin is not None:
+                options["origin"] = origin
+            return await get_engine_registry().long_engine().get_document(**options)
         except Exception as e:
             return safe_error(e, "graph")
 
-    return 16  # 4 historiques + long_query / long_ingest / long_reindex + 3 ontology_* + 4 long_ingest_* + 2 long_document_*
+    return 19

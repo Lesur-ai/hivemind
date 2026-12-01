@@ -14,9 +14,10 @@ Permissions :
 Les backups sont des snapshots complets stockés dans _backups/ sur S3.
 Voir S3_DATA_MODEL.md pour l'arborescence.
 """
+from live_mem.auth.context import read_authority
 
-import re
 from typing import Annotated
+from hivemind_inference.space_archive import ArchiveError
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
@@ -26,68 +27,7 @@ from pydantic import Field
 # LM2-09 fix : validation stricte du format backup_id avant tout accès S3.
 # Le space_id doit matcher SPACE_ID_REGEX (déjà validé par check_access),
 # et le timestamp doit matcher le format ISO produit par BackupService.create.
-_SPACE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
-_TIMESTAMP_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-[0-9a-f]{32})?$"
-)
-
-
-def _parse_backup_id(backup_id: str) -> tuple[str | None, str | None, dict | None]:
-    """
-    LM2-09 fix : parse et valide un backup_id au format ``"space_id/timestamp"``.
-
-    Returns:
-        Tuple ``(space_id, timestamp, error)`` :
-
-        - Si OK : ``(space_id, timestamp, None)``
-        - Si invalide : ``(None, None, {"status": "error", ...})``
-
-    Sécurité : la validation regex est appliquée AVANT tout accès S3
-    pour empêcher path traversal (ex: ``"../_system/foo"``) ou injection
-    de préfixes système.
-    """
-    if not backup_id or not isinstance(backup_id, str):
-        return (
-            None,
-            None,
-            {"status": "error", "message": "backup_id is required"},
-        )
-
-    parts = backup_id.split("/", 1)
-    if len(parts) != 2:
-        return (
-            None,
-            None,
-            {
-                "status": "error",
-                "message": "Invalid backup_id (expected format: space_id/timestamp)",
-            },
-        )
-
-    sid, ts = parts
-    if not _SPACE_ID_RE.match(sid):
-        return (
-            None,
-            None,
-            {
-                "status": "error",
-                "message": f"Invalid space_id in backup_id: '{sid[:64]}'",
-            },
-        )
-    if not _TIMESTAMP_RE.match(ts):
-        return (
-            None,
-            None,
-            {
-                "status": "error",
-                "message": (
-                    f"Invalid timestamp in backup_id: '{ts[:32]}' "
-                    "(expected: YYYY-MM-DDTHH-MM-SS or a suffixed operation id)"
-                ),
-            },
-        )
-
-    return sid, ts, None
+from ..core.backup_ids import parse_backup_id as _parse_backup_id
 
 
 def register(mcp: MCPServer) -> int:
@@ -119,6 +59,7 @@ def register(mcp: MCPServer) -> int:
                 description="Optional backup description (for example, 'before migration')",
             ),
         ] = "",
+        complete: Annotated[bool, Field(description="Complete consistent SHORT/MID/LONG archive (installed operator profile)")] = False,
     ) -> dict:
         """
         Crée un snapshot complet d'un espace sur S3.
@@ -145,6 +86,60 @@ def register(mcp: MCPServer) -> int:
         from ..core.backup import get_backup_service
 
         try:
+            from ..auth.context import get_effective_token_info, is_managed
+            info = get_effective_token_info()
+            if type(complete) is not bool:
+                return dict(status='error', code='invalid_request', message='complete must be a boolean')
+            from ..auth.context import is_browser
+            from ..auth.backup_authority import refusal, storage_for
+            if is_browser(info):
+                from ..core.auth_runtime import get_auth_runtime
+                runtime = get_auth_runtime()
+                store_mode = getattr(runtime, 'authority', None) is not None
+                denied = refusal(space_id, 'write', operator=complete, _identity=info,
+                                 store_mode=store_mode)
+                if denied:
+                    return denied
+                if complete and store_mode:
+                    from ..core.store_space_backup import create
+                    return await create(runtime, info, space_id, description)
+                if not complete:
+                    from ..core.auth_personal_backup import browser_personal_space, create_personal_backup
+                    owner = await read_authority(browser_personal_space, runtime, info, space_id, action='write')
+                    if owner is not None:
+                        return await create_personal_backup(runtime, info, space_id, description, owner=owner)
+                    return await get_backup_service().create(space_id, description,
+                        storage=storage_for(space_id, 'write', store_mode=store_mode))
+            if complete:
+                from ..core.store_space_backup import local_backup_runtime
+                if (local := local_backup_runtime()) is not None:
+                    # #2914: profile L on one active common space of a store-bound
+                    # ``off`` deployment, audited as the local actor; never admin.
+                    if not space_id:
+                        return dict(status='error', code='backup_profile_unavailable',
+                                    message='A complete archive covers exactly one common space.')
+                    access_err = await read_authority(check_access, space_id)
+                    if access_err:
+                        return access_err
+                    # Same level as a single-space backup: creating one writes.
+                    write_err = check_write_permission()
+                    if write_err:
+                        return write_err
+                    from ..core.store_space_backup import create, local_actor
+                    return await create(local, await read_authority(local_actor, local), space_id, description)
+                if is_managed(info) or not space_id:
+                    return dict(status='error', code='backup_profile_unavailable', message='Complete archives require a qualified operator space.')
+                from ..core.complete_backup import create
+                return await create(space_id, description)
+            if is_managed(info):
+                from ..core.auth_runtime import get_auth_runtime
+                from ..core.auth_personal_backup import create_personal_backup
+                runtime = get_auth_runtime()
+                if getattr(runtime, 'authority', None) is None:
+                    from .exposure import ManagedAccess
+                    return dict(status='error', code=ManagedAccess.COMMIT_UNQUALIFIED.value,
+                        message="'backup_create' has no qualified managed commit on this deployment")
+                return await create_personal_backup(runtime, info, space_id, description)
             if not space_id:
                 # Backup ALL spaces — admin only
                 admin_err = check_admin_permission()
@@ -153,7 +148,7 @@ def register(mcp: MCPServer) -> int:
                 return await get_backup_service().create_all(description)
             else:
                 # Backup single space — write permission
-                access_err = check_access(space_id)
+                access_err = (await read_authority(check_access, space_id))
                 if access_err:
                     return access_err
 
@@ -162,6 +157,8 @@ def register(mcp: MCPServer) -> int:
                     return write_err
 
                 return await get_backup_service().create(space_id, description)
+        except ArchiveError as e:
+            return dict(status='error', code=str(e), message='Backup operation refused: '+str(e))
         except Exception as e:
             from ..auth.context import safe_error
 
@@ -206,20 +203,69 @@ def register(mcp: MCPServer) -> int:
             if token_info is None:
                 return {"status": "error", "message": "Authentication required"}
 
-            # Si un espace est spécifié, vérifier l'accès
-            if space_id:
-                access_err = check_access(space_id)
+            # Native import status is also readable by the operator/creator
+            # while its reserved target is deliberately still preparing.
+            from ..auth.context import is_browser, is_native
+            from ..core.store_space_backup import local_backup_runtime, local_spaces, visible_incarnation
+            local_runtime = local_backup_runtime()
+            local_scope = (await read_authority(local_spaces, local_runtime, space_id, restoring=True)
+                           if local_runtime is not None else None)
+            # #2950 round 1 F2: a local import's reserved target is not an active
+            # space yet; its attempt stays listable. ``local_spaces`` admits only a
+            # common, non-Mesh ``preparing`` row bound to an audited local restore
+            # preparation, so sealed and every other non-active space stay refused.
+            restoring = (local_scope is not None and space_id in local_scope
+                         and local_scope[space_id]['status'] == 'preparing')
+            if space_id and not is_native(token_info) and not restoring:
+                access_err = (await read_authority(check_access, space_id))
                 if access_err:
                     return access_err
 
+            native_runtime = None
+            if is_native(token_info):
+                from ..core.auth_runtime import get_auth_runtime
+                from ..core.store_space_backup import common_space
+                native_runtime = get_auth_runtime()
+                if not space_id:
+                    from ..core.store_space_backup import list_visible
+                    return await list_visible(native_runtime, token_info)
+                if is_browser(token_info):
+                    from ..core.auth_personal_backup import browser_personal_space, list_personal_backups
+                    owner = await read_authority(browser_personal_space, native_runtime, token_info, space_id)
+                    if owner is not None:
+                        return await list_personal_backups(native_runtime, token_info, owner)
+                space = await read_authority(common_space, native_runtime, token_info, space_id)
             result = await get_backup_service().list_backups(space_id)
+
+            if result.get('status') == 'ok':
+                from ..core.complete_backup import enrich
+                result['backups'] = await enrich(result['backups'])
+                result['total'] = len(result['backups'])
+
+            if local_scope is not None:
+                if result.get('status') == 'ok':
+                    rows = await visible_incarnation(local_runtime, result['backups'], local_scope)
+                    current = await read_authority(local_spaces, local_runtime, space_id, restoring=True)
+                    current_ids = {sid for sid, row in current.items() if row == local_scope.get(sid)}
+                    rows = [row for row in rows if row['backup_id'].split('/', 1)[0] in current_ids]
+                    result.update(backups=rows, total=len(rows))
+                return result
 
             # Filtrage par space_ids du token (alignement Graph Memory v0.7.0)
             # Un client ne doit voir que les backups des spaces autorisés.
             # Admin bypass. Non-admin + allowed=[] → aucun backup (v1.5.0).
-            permissions = token_info.get("permissions", [])
-            allowed = token_info.get("allowed_resources", [])
-            if "admin" not in permissions and result.get("status") == "ok" and not space_id:
+            from ..auth.context import listable_space_ids
+
+            allowed = (await read_authority(listable_space_ids, token_info))
+            from ..core.local_mode import space_visible
+            if result.get("status") == "ok" and not all(
+                    space_visible(b.get("space_id", b.get("backup_id", "").split("/")[0]))
+                    for b in result.get("backups", [])):
+                # LOCAL-2 (§5): backups of a sealed space are never listed.
+                visible = [b for b in result.get("backups", [])
+                           if space_visible(b.get("space_id", b.get("backup_id", "").split("/")[0]))]
+                result.update(backups=visible, total=len(visible))
+            if allowed is not None and result.get("status") == "ok" and not space_id:
                 filtered = [
                     b
                     for b in result.get("backups", [])
@@ -230,7 +276,18 @@ def register(mcp: MCPServer) -> int:
                 result["total"] = len(filtered)
                 result["filtered_by_token"] = True
 
+            if native_runtime is not None:
+                from ..core.store_space_backup import prove_incarnation
+                if result.get('status') == 'ok':
+                    visible = await visible_incarnation(native_runtime, result['backups'], {space_id: space})
+                    result.update(backups=visible, total=len(visible))
+                await read_authority(prove_incarnation, native_runtime, token_info, space)
+                if is_browser(token_info) and result.get('status') == 'ok':
+                    from ..core.store_space_backup import annotate_scoped
+                    await read_authority(annotate_scoped, native_runtime, token_info, space_id, result)
             return result
+        except ArchiveError as e:
+            return dict(status='error', code=str(e), message='Backup operation refused: '+str(e))
         except Exception as e:
             from ..auth.context import safe_error
 
@@ -265,6 +322,7 @@ def register(mcp: MCPServer) -> int:
                 ),
             ),
         ] = False,
+        archive_base64: Annotated[str, Field(description="Complete archive imported on an empty recovery instance")] = "",
     ) -> dict:
         """
         Restore a space from a backup.
@@ -300,26 +358,74 @@ def register(mcp: MCPServer) -> int:
             if parse_err:
                 return parse_err
 
-            # LM2-29 fix : vérifier l'accès à l'espace en plus de la permission
-            # manage. Sans cela, un opérateur manage restreint à `["project-a"]`
-            # pouvait restaurer un backup de `project-b` (cross-tenant leak).
-            access_err = check_access(space_id)
-            if access_err:
-                return access_err
-
-            manage_err = check_manage_permission()
-            if manage_err:
-                return manage_err
-
-            if not confirm:
+            from ..auth.context import get_effective_token_info, is_browser
+            from ..core.complete_backup import TRANSFER
+            transfer = TRANSFER.get()
+            importing = bool(archive_base64) or transfer is not None and (
+                transfer.get('upload') is not None or transfer.get('upload_16') is not None)
+            from ..core.store_space_backup import local_backup_runtime
+            if importing and local_backup_runtime() is not None:
+                # #2914: the import target does not exist yet. Admission proves the
+                # local window, a never-used identifier and an empty destination.
+                authority_err = None
+            elif is_browser(get_effective_token_info()) and importing:
+                from ..auth.backup_authority import restore_refusal
+                authority_err = await read_authority(restore_refusal, space_id)
+            else:
+                from ..auth.backup_authority import refusal
+                authority_err = (await read_authority(check_access, space_id)) or (
+                    refusal(space_id, 'manage', operator=True) if is_browser(get_effective_token_info())
+                    else check_manage_permission())
+            if authority_err:
+                return authority_err
+            if confirm is not True:
                 return {
                     "status": "error",
                     "message": "Restore refused: confirm=True is required.",
                 }
 
+            if is_browser(get_effective_token_info()) and unsafe_recovery:
+                return dict(status='error', code='backup_profile_unavailable',
+                            message='Shared-space recovery requires the existing dedicated operator recovery procedure.')
+            from ..core.complete_backup import TRANSFER, import_archive
+            transfer = TRANSFER.get()
+            if transfer is not None and transfer.get('upload') is not None:
+                from hivemind_inference.space_archive import require
+                require(not unsafe_recovery, 'backup_authority_refused')
+                return await import_archive(transfer['upload'], space_id)
+            if transfer is not None and transfer.get('upload_16') is not None:
+                # 1.6 archive import was browser-only and the store refuses every
+                # browser archive restore (restore_refusal); its adapter is retired (#1731).
+                return dict(status='error', code='backup_authority_refused',
+                            message='Backup operation refused: backup_authority_refused')
+            if archive_base64:
+                import base64
+                from hivemind_inference.space_archive import require, MAX_ARCHIVE
+                from ..core.complete_backup import import_archive
+                require(not unsafe_recovery and len(archive_base64) <= 4*((MAX_ARCHIVE+2)//3), 'backup_archive_capacity')
+                blob = base64.b64decode(archive_base64, validate=True)
+                return await import_archive(blob, space_id)
+            if _ts.startswith('full-'):
+                return dict(status='error', code='backup_import_required', message='Download this archive and import it into an eligible empty recovery destination.')
+
+            from ..auth.backup_authority import storage_for
+            from ..core.store_space_backup import local_backup_runtime, local_spaces, prove_incarnation
+            if (runtime := local_backup_runtime()) is not None:
+                from hivemind_inference.space_archive import require
+                space = (await read_authority(local_spaces, runtime, space_id)).get(space_id)
+                require(space is not None, 'backup_authority_refused')
+                info = get_effective_token_info()
+                def prove():
+                    prove_incarnation(runtime, info, space, action='manage')
+                return await get_backup_service().restore(backup_id, unsafe_recovery=unsafe_recovery,
+                    storage=storage_for(space_id, 'manage', prove=prove), space=space)
             return await get_backup_service().restore(
-                backup_id, unsafe_recovery=unsafe_recovery
+                backup_id, unsafe_recovery=unsafe_recovery,
+                **({'storage': storage_for(space_id, 'manage', operator=True)}
+                   if is_browser(get_effective_token_info()) else {})
             )
+        except ArchiveError as e:
+            return dict(status='error', code=str(e), message='Backup operation refused: '+str(e))
         except Exception as e:
             from ..auth.context import safe_error
 
@@ -358,11 +464,46 @@ def register(mcp: MCPServer) -> int:
             if parse_err:
                 return parse_err
 
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
-            return await get_backup_service().download(backup_id)
+            from ..auth.context import is_browser, is_native
+            from ..core.store_space_backup import common_space, local_backup_runtime, local_spaces, prove_incarnation
+            runtime = local_backup_runtime()
+            space = None
+            if is_native(token_info):
+                from ..core.auth_runtime import get_auth_runtime
+                runtime = get_auth_runtime()
+                if is_browser(token_info):
+                    from ..core.auth_personal_backup import browser_personal_space, download_personal_backup
+                    owner = await read_authority(browser_personal_space, runtime, token_info, space_id)
+                    if owner is not None:
+                        return await download_personal_backup(runtime, token_info, owner, backup_id)
+                space = await read_authority(common_space, runtime, token_info, space_id)
+            elif runtime is not None:
+                from hivemind_inference.space_archive import require
+                space = (await read_authority(local_spaces, runtime, space_id)).get(space_id)
+                require(space is not None, 'backup_authority_refused')
+            if _ts.startswith('full-'):
+                from ..core.complete_backup import download
+                result = await download(backup_id, **({'space': space} if space is not None else {}))
+            else:
+                from ..auth.backup_authority import storage_for
+                result = await get_backup_service().download(backup_id,
+                    storage=storage_for(space_id, 'read', store_mode=is_native(token_info)),
+                    **({'space': space} if space is not None else {}))
+            from ..auth.backup_authority import refusal
+            if space is not None:
+                from ..core.complete_backup import TRANSFER
+                def prove():
+                    prove_incarnation(runtime, token_info, space)
+                await read_authority(prove)
+                if (transfer := TRANSFER.get()) is not None:
+                    transfer['prove'] = prove
+            return refusal(space_id, store_mode=is_native(token_info)) or result
+        except ArchiveError as e:
+            return dict(status='error', code=str(e), message='Backup operation refused: '+str(e))
         except Exception as e:
             from ..auth.context import safe_error
 
@@ -406,21 +547,59 @@ def register(mcp: MCPServer) -> int:
 
             # LM2-29 fix : check_access en plus de check_manage_permission
             # (cf. backup_restore — même rationale anti cross-tenant).
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
-            manage_err = check_manage_permission()
-            if manage_err:
-                return manage_err
+            from ..auth.context import get_effective_token_info, is_browser
+            from ..auth.backup_authority import refusal
+            info = get_effective_token_info()
+            browser = is_browser(info)
+            from ..core.store_space_backup import local_backup_runtime, local_spaces, prove_incarnation
+            runtime = local_backup_runtime()
+            space = None
+            if browser:
+                # D1 (#1994): current source manage on an active common,
+                # non-Mesh space, through the store; operator status is
+                # neither required nor sufficient.
+                from ..core.auth_runtime import get_auth_runtime
+                from ..core.store_space_backup import common_space
+                runtime = get_auth_runtime()
+                store_mode = getattr(runtime, 'authority', None) is not None
+                manage_err = refusal(space_id, 'manage', _identity=info, store_mode=store_mode)
+                if manage_err:
+                    return manage_err
+                space = await read_authority(common_space, runtime, info, space_id, action='manage')
+            else:
+                manage_err = check_manage_permission()
+                if manage_err:
+                    return manage_err
+                if runtime is not None:
+                    from hivemind_inference.space_archive import require
+                    space = (await read_authority(local_spaces, runtime, space_id)).get(space_id)
+                    require(space is not None, 'backup_authority_refused')
 
-            if not confirm:
+            def prove():
+                prove_incarnation(runtime, info, space, action='manage')
+
+            if confirm is not True:
                 return {
                     "status": "error",
                     "message": "Deletion refused: confirm=True is required.",
                 }
 
-            return await get_backup_service().delete(backup_id)
+            if _ts.startswith('full-'):
+                from ..core.complete_backup import delete
+                if space is not None:
+                    return await delete(backup_id, runtime=runtime, prove=prove, space=space)
+                return await delete(backup_id)
+            from ..auth.backup_authority import storage_for
+            if space is not None:
+                return await get_backup_service().delete(backup_id,
+                    storage=storage_for(space_id, 'manage', store_mode=browser, prove=prove), space=space)
+            return await get_backup_service().delete(backup_id, storage=storage_for(space_id, 'manage'))
+        except ArchiveError as e:
+            return dict(status='error', code=str(e), message='Backup operation refused: '+str(e))
         except Exception as e:
             from ..auth.context import safe_error
 

@@ -32,6 +32,7 @@ from hivemind_inference import InferenceConfigError, InferenceRuntime
 from hivemind_inference.certification_budget import (
     protected_certification_graph_health_timeout_seconds,
 )
+from hivemind_inference.config import CHAT_REQUIRED_VARIABLES, InferenceConfig
 from hivemind_inference.holder import InferenceRuntimeHolder
 from hivemind_inference.records import ProbeResult
 from hivemind_inference.runtime import InferenceRuntimeClosed
@@ -75,10 +76,21 @@ def validate_inference_startup() -> None:
     terminal flag, the refusal to start over a previous window's unreleased
     transports, and the publish-on-success ordering.
     """
-    _holder.validate_startup()
+    _holder.validate_startup(check_requirements=_require_hourly_chat)
     from .inference_readiness import open_inference_self_test_window
 
     open_inference_self_test_window()
+
+
+def _require_hourly_chat(config: InferenceConfig) -> None:
+    if config.chat is not None:
+        return
+    settings = get_settings()
+    if settings.analytics_enabled and settings.hourly_summaries_enabled and settings.hivemind_auth == "on":
+        raise InferenceConfigError([
+            "Hourly space summaries require a chat profile. Set "
+            + ", ".join(CHAT_REQUIRED_VARIABLES) + ".",
+        ])
 
 
 async def close_inference_runtime_if_initialized() -> None:
@@ -188,7 +200,9 @@ async def _probe_role_safely(
     block, and vice versa.
     """
     try:
-        return await _probe_role(runtime, role)
+        return await asyncio.wait_for(
+            _probe_role(runtime, role), timeout=PROBE_TIMEOUT_SECONDS
+        )
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 - health is total by contract
@@ -201,36 +215,22 @@ async def _probe_role_safely(
         )
 
 
-async def build_llmaas_health_block(*, authenticated: bool) -> dict:
-    """Complete ``services.llmaas`` value for the calling health surface.
-
-    Historical top-level fields are preserved exactly:
-
-    - ``{"status": "ok", "latency_ms": ...}`` (public), plus ``model`` and
-      ``model_available`` (authenticated), when the CHAT role answers;
-    - ``{"status": "warning", "message": "LLMaaS is not configured"}`` when the
-      chat role is not configured;
-    - ``{"status": "error", "message": "LLMaaS unreachable"}`` on failure.
-
-    The additive ``chat``/``embedding`` children carry the anonymous ADR-0027
-    fields on every surface, and safe provider identity only when
-    ``authenticated``. Never raises.
-    """
+async def _probe_health_roles():
     try:
         runtime = get_inference_runtime()
     except (InferenceConfigError, InferenceRuntimeClosed) as exc:
-        # Startup would have refused an invalid environment, and a shutting-down
-        # service has no runtime to probe. Either way the HISTORICAL top-level
-        # error envelope is preserved byte-for-byte — health field compatibility
-        # is an acceptance criterion of this lot, and a new top-level message
-        # would break a consumer parsing the documented shape. The specific
-        # cause stays in the server log and, on the AUTHENTICATED surface only,
-        # in the additive role children.
-        logger.warning(
-            "health: inference runtime unavailable (%s): %s",
-            type(exc).__name__,
-            exc,
-        )
+        logger.warning("health: inference runtime unavailable (%s): %s", type(exc).__name__, exc)
+        return None, None, None, exc
+    chat, embedding = await asyncio.gather(
+        _probe_role_safely(runtime, "chat"),
+        _probe_role_safely(runtime, "embedding"),
+    )
+    return runtime, chat, embedding, None
+
+
+def _format_health_block(probed, *, authenticated: bool) -> dict:
+    runtime, chat_result, embedding_result, error = probed
+    if error is not None:
         block: dict = {"status": "error", "message": "LLMaaS unreachable"}
         for role in ("chat", "embedding"):
             child = dict(_NOT_CONFIGURED_CHILD)
@@ -238,16 +238,11 @@ async def build_llmaas_health_block(*, authenticated: bool) -> dict:
             if authenticated:
                 child["error_category"] = (
                     "invalid_request"
-                    if isinstance(exc, InferenceConfigError)
+                    if isinstance(error, InferenceConfigError)
                     else "unavailable"
                 )
             block[role] = child
         return block
-
-    chat_result, embedding_result = await asyncio.gather(
-        _probe_role_safely(runtime, "chat"),
-        _probe_role_safely(runtime, "embedding"),
-    )
 
     if chat_result is None:
         block: dict = {"status": "warning", "message": "LLMaaS is not configured"}
@@ -307,8 +302,9 @@ async def build_llmaas_health_block(*, authenticated: bool) -> dict:
                 child["evidence"] = "inference" if evidence.configured else "none"
                 if evidence.configured and evidence.readiness == "not_ready":
                     # A fresh paid probe is stronger than discovery-only
-                    # reachability. Only the additive role child is degraded;
-                    # historical/public top-level health remains unchanged.
+                    # reachability. The authenticated role is degraded and
+                    # contributes to its overall status; public discovery
+                    # health remains independent of this private evidence.
                     child["status"] = "error"
                 child["checked_at"] = cached.checked_at
                 child["expires_at"] = cached.expires_at
@@ -321,3 +317,30 @@ async def build_llmaas_health_block(*, authenticated: bool) -> dict:
     block["chat"] = chat_child
     block["embedding"] = embedding_child
     return block
+
+
+async def build_llmaas_health_block(*, authenticated: bool) -> dict:
+    """Complete ``services.llmaas`` value for the calling health surface.
+
+    Historical top-level fields are preserved exactly:
+
+    - ``{"status": "ok", "latency_ms": ...}`` (public), plus ``model`` and
+      ``model_available`` (authenticated), when the CHAT role answers;
+    - ``{"status": "warning", "message": "LLMaaS is not configured"}`` when the
+      chat role is not configured;
+    - ``{"status": "error", "message": "LLMaaS unreachable"}`` on failure.
+
+    The additive ``chat``/``embedding`` children carry the anonymous ADR-0027
+    fields on every surface, and safe provider identity only when
+    ``authenticated``. Never raises.
+    """
+    return _format_health_block(await _probe_health_roles(), authenticated=authenticated)
+
+
+async def build_llmaas_health_blocks() -> tuple[dict, dict]:
+    """One discovery pass, two independent public/authenticated projections."""
+    probed = await _probe_health_roles()
+    return (
+        _format_health_block(probed, authenticated=False),
+        _format_health_block(probed, authenticated=True),
+    )

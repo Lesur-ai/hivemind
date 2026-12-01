@@ -38,7 +38,7 @@ def _run(monkeypatch, args, replies):
 
 def test_consolidate_ack_is_not_a_completed_run(monkeypatch):
     result = _run(monkeypatch, ["bank", "consolidate", "alpha"], {
-        "bank_consolidate": {
+        "mid_consolidate": {
             "status": "queued", "job_id": "consol_1", "space_id": "alpha",
             "queue_position": 2, "agent": "alice", "requested_by": "alice",
         },
@@ -54,6 +54,7 @@ def test_terminal_job_renders_compaction_outcome_and_exit_status(monkeypatch):
     job = {
         "status": "succeeded", "job_id": "consol_1", "space_id": "alpha",
         "agent": "", "requested_by": "admin", "queue_position": 0,
+        "trigger": {"kind": "note_threshold", "threshold": 50, "source": "instance", "eligible_notes": 52},
         "result": {"notes_total": 3, "notes_processed": 3,
                    "auto_compaction": {"status": "not_needed", "files_over_limit": 0}},
     }
@@ -64,6 +65,7 @@ def test_terminal_job_renders_compaction_outcome_and_exit_status(monkeypatch):
     assert "succeeded" in result.output
     assert "No MID file exceeded" in result.output
     assert "no new LONG capture" in result.output
+    assert 'Automatic consolidation' in result.output and 'threshold 50' in result.output
 
     job["status"] = "failed"
     job["error"] = "Consolidation stopped safely."
@@ -113,6 +115,10 @@ def _space_replies(pending=0):
 
 def test_space_status_shows_archive_embedder_and_explicit_reindex_action(monkeypatch):
     replies = _space_replies()
+    replies["graph_status"]["mid_archive_projection"]["hold"] = {
+        "code": "archive_reindex_required", "reason": "static_profile_mismatch",
+        "action": "long_archive_reindex",
+    }
     replies["graph_status"]["mid_archive_index"] = {
         "status": "ok", "embedding_collection": {"state": "reindex_required", "reason": "static_profile_mismatch"},
         "embedding_identity": {
@@ -125,9 +131,19 @@ def test_space_status_shows_archive_embedder_and_explicit_reindex_action(monkeyp
     assert "qwen3-embedding:0.6b" in human.output and "1024" in human.output
     assert "replacement" in human.output
     assert "Explicit reindex required" in human.output
+    assert "Memory Vault index needs rebuilding (static_profile_mismatch)" in human.output
+    assert "graph archive-reindex SPACE" in human.output
     json_result = _run(monkeypatch, ["space", "status", "alpha", "--json"], replies)
     assert json_result.exit_code == 0
     assert json.loads(json_result.output)["long_status"]["mid_archive_index"] == replies["graph_status"]["mid_archive_index"]
+
+
+def test_cli_archive_reindex_routes_only_the_space_and_preserves_uncertainty(monkeypatch):
+    reply = {"status": "error", "phase": "activated", "activated": True, "active_state": "unavailable"}
+    result = _run(monkeypatch, ["graph", "archive-reindex", "alpha"], {"long_archive_reindex": reply})
+    assert result.exit_code == 1
+    assert "Rebuild outcome unconfirmed" in result.output
+    assert FakeClient.calls == [("long_archive_reindex", {"space_id": "alpha"})]
 
 
 @pytest.mark.parametrize("status", ["queued", "running", "succeeded", "failed", "cancelled", "skipped", "changed_skipped"])
@@ -179,7 +195,12 @@ def test_archive_job_api_rejection_does_not_invent_job_or_progress(monkeypatch, 
 
 
 def test_space_status_explains_three_tiers_without_claiming_index_completeness(monkeypatch):
-    result = _run(monkeypatch, ["space", "status", "alpha"], _space_replies())
+    replies = _space_replies()
+    replies['space_info']['automatic_consolidation'] = {
+        'threshold': 75, 'source': 'space', 'state': 'waiting', 'reason': 'below_threshold',
+        'last_check': {'checked_at': '2026-10-28T10:00:00Z', 'pending_notes': 49},
+    }
+    result = _run(monkeypatch, ["space", "status", "alpha"], replies)
     assert result.exit_code == 0
     assert "SHORT" in result.output and "MID" in result.output and "LONG" in result.output
     assert "3 notes" in result.output
@@ -187,6 +208,9 @@ def test_space_status_explains_three_tiers_without_claiming_index_completeness(m
     assert "0 captures pending" in result.output
     assert "not proof" in result.output
     assert "7 documents" not in result.output  # documentary graph ≠ archive receipts
+    assert '75 eligible notes (space override)' in result.output
+    rendered = ' '.join(result.output.replace('│', '').split())
+    assert 'Last check' in rendered and '49 pending notes (eligibility not evaluated)' in rendered
     assert FakeClient.calls == [
         ("space_info", {"space_id": "alpha"}),
         ("graph_status", {"space_id": "alpha"}),
@@ -224,6 +248,11 @@ def test_space_status_reports_disabled_transfer_and_projection_error(monkeypatch
     assert result.exit_code == 0
     assert "MID compaction disabled" in result.output
     assert "Transfer disabled" in result.output
+    # #1993: allowlist exclusion reads differently from the global pause.
+    replies["graph_status"]["mid_automation"]["archive_eligibility"] = "not_allowlisted"
+    result = _run(monkeypatch, ["space", "status", "alpha"], replies)
+    assert "Transfer not enabled for this space" in result.output
+    assert "Transfer disabled" not in result.output
     assert "2 captures pending" in result.output
     assert "Indexing problem: invalid_record" in result.output
 
@@ -533,15 +562,18 @@ def test_embedded_unbound_message_and_shell_error_follow_server_state(monkeypatc
 
 
 @pytest.mark.parametrize("command", [["space", "status", "alpha"], ["graph", "status", "alpha"]])
-@pytest.mark.parametrize("category", ["invalid_output", "inference_timeout"])
+@pytest.mark.parametrize("category", ["invalid_output", "inference_timeout", "unresolved_relation_endpoints"])
 def test_archive_pause_is_visible_and_retry_schedules_once(monkeypatch, command, category):
     replies = _space_replies(pending=1)
     replies['graph_status']['mid_archive_projection'].update(
-        blocked=1, error=category, rejection_reason='malformed_json' if category == 'invalid_output' else None, next_attempt_at=None)
+        blocked=1, error='invalid_output' if category == 'unresolved_relation_endpoints' else category,
+        rejection_reason=category if category == 'unresolved_relation_endpoints' else 'malformed_json' if category == 'invalid_output' else None, next_attempt_at=None)
     shown = _run(monkeypatch, command, replies)
     assert shown.exit_code == 0 and 'PAUSED' in shown.output  # Derived indexing is not MID recovery.
     assert category in shown.output and 'bank archive-retry' in shown.output
-    if category == 'invalid_output':
+    if category == 'unresolved_relation_endpoints':
+        assert 'Unresolved relation endpoints' in shown.output
+    elif category == 'invalid_output':
         assert 'malformed_json' in shown.output
     else:
         assert 'after repeated failures' in shown.output

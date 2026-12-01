@@ -130,6 +130,16 @@ async def test_normal_initial_and_correction_are_constrained_but_merge_is_plain(
 @pytest.mark.parametrize("name", ["_NORMAL_RESPONSE_SCHEMA_JSON", "_ANTHROPIC_NORMAL_RESPONSE_SCHEMA_JSON"])
 def test_schema_preserves_supported_operation_variants_and_rejects_extras(name):
     schema = json.loads(getattr(core, name))
+    # OpenAI strict output requires explicit types even on constant schemas.
+    pending = [schema]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            if "const" in node:
+                assert node.get("type") == "string"
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
     validator = jsonschema.Draft202012Validator(schema)
     assert set(schema["properties"]["discarded_notes"]["items"]["properties"]["reason"]["enum"]) == core._NORMAL_DISCARD_REASONS
     operations = [

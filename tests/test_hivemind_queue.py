@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import inspect
+import re
 
 import pytest
 
@@ -974,7 +975,12 @@ def test_queue_runtime_does_not_import_consolidation() -> None:
     from live_mem.core import consolidation_queue
 
     cq_source = inspect.getsource(consolidation_queue)
-    assert "queue_runtime" not in cq_source
+    # Match the module as a complete identifier: an unrelated error code such
+    # as consolidation_queue_runtime_changed is not a dependency.
+    module_reference = re.compile(r"\bqueue_runtime\b")
+    assert not module_reference.search(cq_source)
+    for mutant in ("from .queue_runtime import QueueRuntime", "importlib.import_module('queue_runtime')"):
+        assert module_reference.search(mutant)
 
 
 # =============================================================================

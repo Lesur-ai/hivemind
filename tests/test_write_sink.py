@@ -41,6 +41,7 @@ from live_mem.core.write_sink import (
     StagedWriteNotImplemented,
     WriteSink,
 )
+from live_mem.core.storage import StorageService
 from tests.test_hivemind_state import FakeStorage
 
 
@@ -134,6 +135,13 @@ class WriteSinkFakeStorage(FakeStorage):
     the deletes that did not raise; empty list returns 0.
     """
 
+    async def put_create_once(self, key: str, content: str) -> bool:
+        """Atomic absent-only storage condition used by the journal (#1363)."""
+        if key in self.objects:
+            return False
+        await self.put(key, content, "application/json")
+        return True
+
     async def delete_many(self, keys: list[str]) -> int:
         if not keys:
             return 0
@@ -153,6 +161,43 @@ class WriteSinkFakeStorage(FakeStorage):
         if content is None:
             raise FileNotFoundError(source_key)
         await self.put(dest_key, content)
+
+
+class LifecycleStorage(WriteSinkFakeStorage, StorageService):
+    """Typed S3 double for Core lifecycle tests, with the original fake surface."""
+
+    def __getattribute__(self, name):
+        # Do not expose StorageService-only methods to capability probes: those
+        # methods expect a real client and the original fake did not have them.
+        if name in dir(StorageService) and name not in dir(WriteSinkFakeStorage):
+            raise AttributeError(name)
+        return super().__getattribute__(name)
+
+
+class ProcessLifecycleStorage(LifecycleStorage):
+    """Storage double that can occupy and be closed by Core's process slot."""
+
+    def __init__(self):
+        super().__init__()
+        self.close_calls = []
+
+    def __getattribute__(self, name):
+        if name in {"close_exact_io", "close_legacy_io"}:
+            return object.__getattribute__(self, name)
+        return super().__getattribute__(name)
+
+    async def close_exact_io(self):
+        self.close_calls.append("exact")
+
+    async def close_legacy_io(self):
+        self.close_calls.append("legacy")
+
+
+def test_lifecycle_storage_preserves_fake_capabilities():
+    storage = LifecycleStorage()
+    assert isinstance(storage, StorageService)
+    for name in set(dir(StorageService)) - set(dir(WriteSinkFakeStorage)):
+        assert not hasattr(storage, name), name
 
 
 class RecordingFakeStorage(WriteSinkFakeStorage):
@@ -234,6 +279,20 @@ async def test_direct_local_put_passes_default_content_type() -> None:
 
     assert storage.put_args[0] == ("k1", "c1", "text/plain; charset=utf-8")
     assert storage.put_args[1] == ("k2", "c2", "application/json")
+
+
+@pytest.mark.asyncio
+async def test_conditional_sink_propagates_cancelled_finished_handle() -> None:
+    import asyncio
+
+    class CancelledHandle:
+        local_done = True
+
+        async def wait_local(self):
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(DirectLocalWriteSink._finish_conditional(CancelledHandle()), 1)
 
 
 @pytest.mark.asyncio

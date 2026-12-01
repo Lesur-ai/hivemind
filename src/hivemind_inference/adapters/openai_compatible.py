@@ -46,7 +46,7 @@ from types import MappingProxyType
 from typing import Mapping
 
 from ..egress import build_owned_async_http_client, close_owned_client_from_sync
-from ..errors import InferenceError
+from ..errors import ERROR_DIAGNOSTICS, InferenceError
 from ..certification_budget import (
     CertificationBudgetError,
     certification_retry_policy,
@@ -530,6 +530,8 @@ class _OpenAICompatibleBase:
             adapter_id=self._profile.adapter_id,
             retryable=False,
             correlation_id=correlation_id,
+            diagnostic=diagnostic if (role == "chat" and category == "invalid_response"
+                and isinstance(diagnostic, str) and diagnostic in ERROR_DIAGNOSTICS) else None,
         )
 
 
@@ -820,6 +822,24 @@ class OpenAICompatibleEmbeddingProvider(_OpenAICompatibleBase):
 
     async def embed(self, request: EmbeddingRequest) -> EmbeddingResult:
         profile: ResolvedEmbeddingProfile = self._profile  # type: ignore[assignment]
+        # Validate the complete batch before egress, including Gemini fanout.
+        # No truncation, implicit query splitting, or retry can fix admission.
+        ceiling = profile.input_max_bytes
+        try:
+            serviceable = ceiling is not None and all(
+                text and len(text.encode("utf-8")) <= ceiling for text in request.inputs
+            )
+        except UnicodeEncodeError:
+            serviceable = False
+        if not serviceable:
+            _logger.warning(
+                "embedding input admission refused: category=%s correlation_id=%s",
+                "capacity_unconfigured" if ceiling is None else "input_too_large",
+                request.correlation_id,
+            )
+            raise self._direct_error(
+                "invalid_request", role="embedding", correlation_id=request.correlation_id
+            )
         # Exactly the documented wire body MINUS encoding_format (see class
         # docstring). No dimensions field: expected_dimensions is validation
         # metadata, never an implicit request parameter (ADR-0027).

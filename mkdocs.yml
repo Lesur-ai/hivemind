@@ -1,0 +1,147 @@
+# Hivemind product documentation site (EPIC #1156).
+# Source pages live in docs/product; the rendered site is served at the root of
+# https://docs.hivemind.lesur.ai/ once the separately authorised publication
+# path (#1688) is in place. Authors follow docs/product/STYLE.md, which is kept
+# out of the built site. Build locally with the pinned toolchain in
+# docs/product/requirements.txt:
+#   uv run --isolated --no-project --with-requirements docs/product/requirements.txt \
+#     mkdocs build --strict
+site_name: Hivemind
+site_description: A second brain for you, a meta-brain for your teams.
+site_url: https://docs.hivemind.lesur.ai/
+repo_url: https://github.com/Lesur-ai/hivemind
+repo_name: Lesur-ai/hivemind
+edit_uri: ""
+docs_dir: docs/product
+site_dir: site
+copyright: Apache License 2.0 · Hivemind and its original memory engines were created by Christophe Lesur.
+strict: true
+use_directory_urls: true
+exclude_docs: |
+  requirements.lock
+  requirements.txt
+  STYLE.md
+
+theme:
+  name: material
+  language: en
+  logo: assets/hivemind-mark-32.svg
+  favicon: assets/hivemind-favicon.svg
+  # The design system's families are served from docs/product/assets/fonts and
+  # declared in stylesheets/brand.css. The theme's own loader would fetch them
+  # from a third-party host, with weights 300, 400 and 700 only.
+  font: false
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: white
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: black
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.highlight
+    - search.suggest
+    - content.code.copy
+    - toc.follow
+
+extra_css:
+  - stylesheets/brand.css
+
+extra:
+  product_version: 1.7.0
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/Lesur-ai/hivemind
+      name: Hivemind on GitHub
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+
+plugins:
+  - search:
+      # The end-user guide also ships in French under fr/.
+      lang:
+        - en
+        - fr
+
+nav:
+  - Home: index.md
+  - Start:
+      - Choose a path: start/index.md
+      - Why Hivemind: why/index.md
+      - Quickstart on one machine: start/quickstart-local.md
+      - "Tutorial: share a decision": tutorials/share-a-decision.md
+      - Concepts: concepts/index.md
+  - Install:
+      - Install locally: install/local.md
+      - Deploy a test server: install/test-server.md
+      - Install in production: install/production.md
+      - Choose inference providers: install/inference-providers.md
+      - Production checklist: install/production-checklist.md
+      - Sign-in with OIDC: install/oidc.md
+      - OAuth MCP connector: install/oauth-connector.md
+  - Connect:
+      - Connect an assistant: connect/index.md
+      - Claude Code: connect/claude-code.md
+      - Codex: connect/codex.md
+      - Claude.ai: connect/claude-ai.md
+      - A Claude organization: connect/claude-organization.md
+      - ChatGPT: connect/chatgpt.md
+  - Use:
+      - User guide: use/index.md
+      - Sign in: use/sign-in.md
+      - Connect your assistant: use/connect-your-assistant.md
+      - Your personal space: use/personal-space.md
+      - Shared spaces: use/shared-spaces.md
+      - Import your assistant's memory: use/import-memory.md
+      - Frequently asked questions: use/faq.md
+      - Everyday memory tasks: guides/index.md
+      - Reuse this guide for your users: use/reuse-this-guide.md
+      - En français:
+          - Guide utilisateur: fr/use/index.md
+          - Se connecter: fr/use/sign-in.md
+          - Connecter votre assistant: fr/use/connect-your-assistant.md
+          - Votre espace personnel: fr/use/personal-space.md
+          - Espaces partagés: fr/use/shared-spaces.md
+          - Importer la mémoire de votre assistant: fr/use/import-memory.md
+          - Questions fréquentes: fr/use/faq.md
+  - Administer:
+      - Identity and access: administer/identity-access.md
+      - Manage spaces: administer/spaces.md
+      - Memory operations: administer/memory-operations.md
+  - Operate:
+      - Operate an instance: operate/index.md
+      - Upgrade: operate/upgrade.md
+      - Back up and restore: operate/backup-restore.md
+      - Troubleshooting: operate/troubleshooting.md
+      - Security and privacy: operate/security-privacy.md
+  - Reference:
+      - Reference sources: reference/index.md
+      - MCP tools: reference/tools.md
+      - Configuration: reference/configuration.md
+      - Permissions: reference/permissions.md
+      - Glossary: reference/glossary.md
+  - Releases:
+      - Release notes: releases/index.md
+      - Hivemind 1.7: releases/1.7.md

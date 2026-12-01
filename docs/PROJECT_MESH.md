@@ -3,6 +3,19 @@
 > **Scope:** public positioning, protocol docs, release docs, landing-page copy.
 > **Related:** [`POSITIONING.md`](POSITIONING.md).
 
+## Delivery scope
+
+The [consolidation journal](CONSOLIDATION_JOURNAL.md) is local evidence, never
+Mesh protocol truth or a replicated global history. Its readers report partial
+historical coverage. The current shared-space consolidation refusal remains.
+
+The current two-instance pairing flow remains available. The planned extension
+to MID, LONG and ontology support targets **V2**, with no committed delivery
+date. The re-established 1.8.0 roadmap (SCIM, standalone upgrades and external
+Plakar backup integration) does not include this Mesh extension or change the
+existing full-mesh all-ACK contract or enable compaction of shared spaces.
+The 1.7 Portal enrollment guidance is a separate operator improvement.
+
 ## Definition
 
 **Project Mesh** is Hivemind's project-level synchronization feature.
@@ -92,7 +105,7 @@ never cancels a post-membership/import tail and never merges populated data.
 Any other incomplete pairing remains fenced and follows its reported resume,
 resync, or eviction recovery path.
 
-Use `/admin#/mesh` and `/admin#/mesh/<space-id>` for this workflow. Project
+Use `/#/mesh` and `/#/mesh/<space-id>` for this workflow. Project
 Mesh is not an MCP tool family: regular agent discovery remains capped at 24
 canonical tools and exposes no `mesh_*` name. If a post-mutation step fails,
 the session reports `blocked_recovery`; use its explicit resume, resync, or

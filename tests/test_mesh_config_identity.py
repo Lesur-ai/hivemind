@@ -384,15 +384,16 @@ def test_compose_and_build_context_isolate_mesh_private_key() -> None:
     )
 
 
-def test_mutation_red_compose_mesh_private_key_override_removed() -> None:
+@pytest.mark.parametrize("service", ["hivemind-worker", "graph-memory"])
+def test_mutation_red_compose_mesh_private_key_override_removed(service: str) -> None:
     repository = Path(__file__).resolve().parents[1]
     compose = (repository / "docker-compose.yml").read_text(encoding="utf-8")
     override = "      - HIVEMIND_MESH_PRIVATE_KEY=\n"
-    assert compose.count(override) == 1
+    block = _compose_service_blocks(compose)[service]
+    assert block.count(override) == 1
+    mutant = compose.replace(block, block.replace(override, "", 1), 1)
     with pytest.raises(AssertionError):
-        _assert_mesh_private_key_compose_source_isolated(
-            compose.replace(override, "", 1)
-        )
+        _assert_mesh_private_key_compose_source_isolated(mutant)
 
 
 @pytest.mark.parametrize(

@@ -20,7 +20,9 @@ function harness(permissions = ['write']) {
         showToast: (...args) => toasts.push(args),
         currentSessionGeneration: () => generation,
         sessionGenerationIsCurrent: value => value === generation,
-        AdminRouter: { epoch: 1 },
+        AdminRouter: { epoch: 1, current: () => ({ view: 'consolidation', params: {} }) },
+        // The native modal path: no React owner presents this launcher.
+        HivemindLegacyHost: { dashboardView: { launcher: () => null }, consolidationView: { launcher: () => null } },
         document: { getElementById: id => elements[id] || null },
         showModal(title, body, label, confirm) {
             modal.style.display = 'flex';
@@ -111,3 +113,45 @@ for (const status of ['error', 'rate_limited', 'read_only', 'truncated']) {
     assert.equal(h.calls.length, 1, 'old form cannot enqueue a duplicate after uncertain outcome');
 }
 console.log('admin consolidation launcher runtime: ok');
+
+// #1460 extraction: existing launcher proof above remains intact. New oracles
+// target the shared engine's process-wide lock, input bounds and stale stop.
+const batchCode = source.slice(source.indexOf('let _portalBatchRunning ='), source.indexOf('const TOOL_TITLES ='));
+assert.ok(batchCode.includes('async function runConsolidationBatch'));
+{
+    const calls = [], gate = deferred(), outcomes = [];
+    let live = true;
+    const ctx = { callTool: async (name, args) => {
+        calls.push({ name, args });
+        if (name === 'bank_consolidation_queues') return { status: 'ok', lanes: args.space_ids.split(',').map(space_id => ({ space_id, queued_count: 0 })), denied_spaces: [] };
+        return gate.promise;
+    } };
+    vm.createContext(ctx); vm.runInContext(batchCode, ctx);
+    const run = ids => ctx.runConsolidationBatch({ ids, agent: '', current: () => live, result: (...args) => outcomes.push(args) });
+    for (const ids of [[], ['alpha', 'alpha'], Array.from({ length: 51 }, (_, i) => `s-${i}`), ['bad/space']]) {
+        assert.ok((await run(ids)).error, 'invalid selection must fail before any endpoint');
+    }
+    assert.equal(calls.length, 0);
+    const first = run(['alpha', 'beta']);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.filter(call => call.name === 'bank_consolidate').length, 1);
+    assert.ok((await run(['alpha', 'beta'])).error, 'a second client cannot submit the same active batch');
+    live = false; gate.resolve({ status: 'queued', job_id: 'j-alpha' }); await first;
+    assert.equal(calls.filter(call => call.name === 'bank_consolidate').length, 1, 'revocation/route change stops all further targets');
+    assert.equal(outcomes.length, 0, 'late accepted work cannot paint another session');
+}
+console.log('shared consolidation batch runtime: ok');
+
+// R1-F6: carry the server's cause-specific denial through the shared handoff.
+{
+    const outcomes = [], calls = [];
+    const ctx = { callTool: async name => {
+        calls.push(name);
+        return { status: 'ok', lanes: [], denied_spaces: [{ space_id: 'alpha', message: 'Manage grant expired for alpha' }] };
+    } };
+    vm.createContext(ctx); vm.runInContext(batchCode, ctx);
+    await ctx.runConsolidationBatch({ ids: ['alpha'], agent: '', current: () => true,
+        result: (...args) => outcomes.push(args) });
+    assert.deepEqual(calls, ['bank_consolidation_queues']);
+    assert.deepEqual(outcomes, [['alpha', 'refused', 'Manage grant expired for alpha']]);
+}

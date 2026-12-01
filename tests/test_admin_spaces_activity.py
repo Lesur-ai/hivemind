@@ -27,7 +27,7 @@ def test_spaces_activity_runtime() -> None:
     ("AdminRouter.epoch === epoch && sessionGenerationIsCurrent(generation)", "sessionGenerationIsCurrent(generation)", "route exit must stop polling"),
     ("AdminRouter.epoch === epoch && sessionGenerationIsCurrent(generation)", "AdminRouter.epoch === epoch", "session ownership must stop late reads"),
     ("            if (document.hidden) { _scheduleLive(epoch); return; }", "", "hidden tabs must not read"),
-    ("{ space_ids: ids.join(',') }", "{ space_ids: '' }", "live refresh must use explicit painted IDs"),
+    ("resp.spaces.filter(space => ids.includes(space.space_id))", "resp.spaces", "live refresh must update only painted IDs"),
     ("if (_pending || !_current(epochAtCall) || document.hidden) return;", "if (!_current(epochAtCall) || document.hidden) return;", "live requests must not overlap"),
     ("        if (_liveStopped) { _clearLive(); return; }", "", "typed unavailable responses must stop automatic refresh"),
     ("? _queueDenied.filter(d => !requestedIds.includes(d.space_id)) : [];", "? [] : [];", "a scoped read must retain warnings for unrequested spaces"),
@@ -41,3 +41,25 @@ def test_spaces_activity_guards_are_mutation_proven(tmp_path: Path, old: str, ne
     mutant.write_text(source.replace(old, new), encoding="utf-8")
     result = _run(mutant)
     assert result.returncode != 0, reason
+
+
+def test_space_v2_activity_selector_and_action_guards() -> None:
+    """#1513: new dormant module, beyond the inventory timer harness above."""
+    node = shutil.which("node") or shutil.which("nodejs")
+    if node is None:
+        pytest.skip("Node.js runtime unavailable")
+    result = subprocess.run([node, str(ROOT / "tests/js/space_activity_1513.mjs")],
+                            cwd=ROOT, text=True, capture_output=True, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "SV-ACTIVITY selector/action guards passed" in result.stdout
+
+
+def test_space_v2_overview_source_and_action_guards() -> None:
+    """#1514: cross-tab conditions, source honesty and scoped local dismissal."""
+    node = shutil.which("node") or shutil.which("nodejs")
+    if node is None:
+        pytest.skip("Node.js runtime unavailable")
+    result = subprocess.run([node, str(ROOT / "tests/js/space_overview_1514.mjs")],
+                            cwd=ROOT, text=True, capture_output=True, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "SV-OVERVIEW source, permission, receipt, dismissal and scoped controller guards passed" in result.stdout

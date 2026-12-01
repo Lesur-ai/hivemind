@@ -202,6 +202,27 @@ class TokenService:
             return {"status": "not_found", "message": "Token not found"}
         return None
 
+    async def _canonical_space_ids(self) -> list[str]:
+        """Canonical IAM snapshot, never an authorized product/catalog view.
+
+        An unreadable inventory must abort the caller before persistence; an
+        empty successful inventory is the only way to grant an empty snapshot.
+        """
+        from .local_mode import space_visible
+        storage = get_storage()
+        ids = []
+        for prefix in await storage.list_prefixes(''):
+            sid = prefix.rstrip('/')
+            if prefix.startswith('_') or not space_visible(sid):
+                continue
+            metadata = await storage.get_json(f'{sid}/_meta.json')
+            if metadata is None:
+                continue
+            if not isinstance(metadata, dict):
+                raise RuntimeError('IAM space metadata invalid')
+            ids.append(sid)
+        return ids
+
     async def _resolve_space_ids(self, space_ids: str) -> tuple[list[str], bool]:
         """
         Résout l'argument ``space_ids`` en liste matérialisée.
@@ -223,15 +244,7 @@ class TokenService:
         """
         space_ids_stripped = (space_ids or "").strip()
         if space_ids_stripped.lower() in ("*", "all"):
-            from .space import get_space_service  # import local pour éviter cycles
-
-            spaces_result = await get_space_service().list_spaces()
-            if spaces_result.get("status") == "ok":
-                return (
-                    [s["space_id"] for s in spaces_result.get("spaces", [])],
-                    True,
-                )
-            return ([], True)
+            return await self._canonical_space_ids(), True
         return ([s.strip() for s in space_ids.split(",") if s.strip()], False)
 
     @staticmethod
@@ -848,6 +861,15 @@ class TokenService:
                     f"(P7-8, least privilege); received: {sorted(set(perms))}"
                 ),
             }
+
+        from .auth_runtime import get_auth_runtime, read_store
+        runtime = get_auth_runtime()
+        raw = await read_store(get_storage())
+        if raw is not None and raw['version'] == 3:
+            if runtime is None or (permissions is not None and set(permissions) != {'read', 'write'}):
+                raise RuntimeError('auth_runtime_authority')
+            await runtime.authenticate(raw_token, internal=True)
+            return {'status':'ok', 'current_active':True, 'registered':False, 'rotated_out':0}
 
         token_hash = "sha256:" + hashlib.sha256(raw_token.encode()).hexdigest()
         async with get_lock_manager().tokens:
@@ -1787,6 +1809,15 @@ class TokenService:
         except Exception:
             pass
 
+    async def restore_authorizer(self, token_hash: str) -> dict:
+        """Read current v2 attribution; never return the authenticating hash."""
+        from hivemind_inference.space_archive import require
+        store = await self._load_store()
+        token = self._find_exact_token(store, token_hash)
+        require(self._is_active(token, datetime.now(timezone.utc)), 'backup_authorizer_unavailable')
+        return dict(kind='credential', name=token.name, owner_email=token.email or None,
+            reference='credential:v1:'+hashlib.sha256(('restore-authorizer:v1:'+token.hash).encode()).hexdigest())
+
     async def validate_token(self, raw_token: str) -> Optional[dict]:
         """
         Valide un token brut et retourne ses infos.
@@ -1805,6 +1836,13 @@ class TokenService:
             Dict avec client_name, permissions, allowed_resources
             ou None si le token est invalide/révoqué/expiré
         """
+        from .auth_runtime import get_auth_runtime
+        runtime = get_auth_runtime()
+        if runtime is not None:
+            try:
+                return await runtime.token_info(raw_token)
+            except RuntimeError:
+                return None
         # Calculer le hash
         token_hash = "sha256:" + hashlib.sha256(raw_token.encode()).hexdigest()
 
@@ -1847,7 +1885,7 @@ class TokenService:
 
         return None  # Token inconnu
 
-    async def migrate_empty_space_ids(self, all_space_ids: list[str]) -> dict:
+    async def migrate_empty_space_ids(self, all_space_ids: list[str] | None) -> dict:
         """
         Migration versionnée one-shot v1 -> v2 des ``space_ids=[]``.
 
@@ -1863,14 +1901,24 @@ class TokenService:
         réactiver silencieusement.
 
         Args:
-            all_space_ids: Liste de tous les space_ids existants
+            all_space_ids: Existing IDs, or None for a canonical startup-only
+                inventory after checking that the registry still needs v1 migration.
 
         Returns:
             {"status": "ok", "migrated": N, "skipped": M}
         """
         async with get_lock_manager().tokens:
             storage = get_storage()
-            raw = await storage.get_json(TOKENS_KEY)
+            from .auth_runtime import get_auth_runtime, read_store
+            raw = await read_store(storage)
+            if raw is not None and raw['version'] == 3:
+                runtime = get_auth_runtime()
+                if runtime is None or runtime.state != 'ready':
+                    raise RuntimeError('auth_runtime_state')
+                from .auth_runtime import decode_root
+                if raw != decode_root(runtime.journal.verified_state()[0]):
+                    raise RuntimeError('auth_runtime_document')
+                return {'status':'ok', 'migrated':0, 'already_migrated':True}
             store = self._store_from_data(raw, allow_legacy_v1=True)
 
             # v2 prouve durablement que [] signifie déjà "aucun accès". Ne
@@ -1880,10 +1928,15 @@ class TokenService:
                     "status": "ok",
                     "migrated": 0,
                     "skipped": len(store.tokens),
-                    "total_spaces": len(all_space_ids),
+                    "total_spaces": len(all_space_ids or []),
                     "already_migrated": True,
                     "admin_scopes_cleared": 0,
                 }
+
+            if all_space_ids is None:
+                # Startup conversion and wildcard grants share canonical IAM
+                # inventory, without depending on catalog readiness or scope.
+                all_space_ids = await self._canonical_space_ids()
 
             migrated = 0
             skipped = 0
@@ -2057,11 +2110,16 @@ class TokenService:
     async def _load_store(self) -> TokensStore:
         """Charge le registre courant depuis S3, fail-closed sur v1/inconnu."""
         storage = get_storage()
-        data = await storage.get_json(TOKENS_KEY)
+        from .auth_runtime import read_store
+        data = await read_store(storage)
         return self._store_from_data(data)
 
     async def _save_store(self, store: TokensStore) -> None:
         """Valide puis sauvegarde toujours au schéma courant."""
+        from .auth_runtime import read_store
+        raw = await read_store(get_storage())
+        if raw is not None and raw['version'] == 3:
+            raise RuntimeError('auth_runtime_native_route')
         store.version = CURRENT_TOKENS_VERSION
         data = store.model_dump()
         # Une mutation interne/admin ne doit jamais produire un v2 que le

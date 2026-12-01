@@ -32,6 +32,10 @@ is in [Configure agents for unified Hivemind memory](docs/AGENT_MEMORY_SETUP.md)
 
 ## 🔑 Step 1 — Obtain a Hivemind Token
 
+> **Local mode without authentication?** If you run the opt-in loopback profile
+> of [Local mode](docs/LOCAL_MODE.md) (`HIVEMIND_AUTH=off`), skip Steps 1 and
+> 2.1–2.7: no token exists or is accepted. Go to [2.8](#28-local-mode-without-authentication).
+
 Codex needs a **new Bearer Token dedicated to this agent identity**, with at
 minimum `read,write` permissions. Never reuse a legacy Live Memory or Graph
 Memory token, an administrator token, or one token shared by several agents.
@@ -54,16 +58,16 @@ Token created successfully!
   Token  : lm_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V2
   Perms  : read, write
 
-⚠️  This token will NEVER be displayed again. Copy it now!
+Save this token now; it will not be shown again.
 ```
 
-> **⚠️ IMPORTANT**: Copy this token immediately! It will never be shown again (only the SHA-256 hash is stored).
+> Copy this token now: it is shown once, and only its SHA-256 hash is stored.
 > Also retain the exact `token_hash` printed by the command. The token starts
 > with no space access; a manager must invite that full hash in Step 3.
 
 ### Option B — Via the Admin Console
 
-1. Open `https://<your-hivemind-instance>/admin` in your browser
+1. Open `https://<your-hivemind-instance>/` in your browser
 2. Log in with a manage or admin credential
 3. Navigate to **Access**
 4. Click **Create Token**, fill in the name (`codex-agent`), set permissions to `read,write`
@@ -77,7 +81,7 @@ If you are using a hosted Hivemind instance, your token has already been provisi
 lm_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 ```
 
-> ⚠️ Your token is confidential. Never include it in documentation or commit it to a repository.
+> Keep your token out of documentation and repositories.
 
 ---
 
@@ -189,6 +193,46 @@ curl -i -H 'Authorization: Bearer invalid' \
 # Expected: HTTP 401
 ```
 
+### 2.7 Sign in with OAuth instead of a token
+
+When the operator enabled native OAuth (see
+[docs/AUTH17_OAUTH_MCP.md](docs/AUTH17_OAUTH_MCP.md)), add the URL without a token:
+
+```bash
+codex mcp add hivemind --url https://hivemind.example.org/mcp   # starts the sign-in
+codex mcp login hivemind     # sign in again later (add --no-browser on a remote shell)
+```
+
+Codex identifies itself with its published client metadata; Hivemind never
+receives your OpenAI account. `codex mcp logout` only removes the local
+credentials (Codex 0.162.1); ask your operator to revoke a connection
+server-side. With `codex exec` and `approval_policy = "never"`, allow each tool
+explicitly: `mcp_servers.hivemind.tools.short_note.approval_mode = "approve"`.
+
+### 2.8 Local mode without authentication
+
+Use this only for the opt-in local profile on your own computer
+([Local mode](docs/LOCAL_MODE.md), qualified combinations and limits included).
+Every program on that computer shares the same access; the header is a label you
+choose, not an identity. In `~/.codex/config.toml`, with no
+`bearer_token_env_var`:
+
+```toml
+[mcp_servers.hivemind]
+url = "http://localhost:8080/mcp"
+http_headers = { "X-Hivemind-Agent" = "codex" }
+```
+
+Use `localhost` or `127.0.0.1` and exactly the published port; any other host or
+port is refused (`421 local_host_rejected`), and so is any credential
+(`400 local_mode_rejects_credentials`). Check with `codex mcp get hivemind`, then
+ask Codex to call `system_whoami`: it must report `authenticated: false`,
+`scope: local-common` and `declared_agent: codex`. Interactive Codex asks before
+write tools as usual; for `codex exec` set
+`default_tools_approval_mode = "approve"` on this server (a client-side decision).
+A header shared with Claude Code means shared attribution; a client without
+header is the shared actor `local`.
+
 ---
 
 ## 📁 Step 3 — Create a Memory Space
@@ -280,7 +324,7 @@ My persistent memory is managed by the **Hivemind** MCP server (`my-hivemind`).
 4. Read the content carefully before starting
 5. Identify the current focus in `activeContext.md`
 
-> ⚠️ NEVER start working without reading the bank first.
+> Read the bank before you start working.
 > If any startup call fails, times out, returns non-OK, or is unavailable, stop
 > before mutation. Do not substitute local memory or a legacy memory endpoint.
 
@@ -317,7 +361,7 @@ must pass `agent=""` explicitly to consolidate all agents' notes.
 
 ## Mandatory Rules
 
-1. **NEVER write directly to the bank** — only the LLM consolidation does that
+1. **Do not write directly to the bank** — only the LLM consolidation does that
 2. **Always pass `space_id="{SPACE}"`** in every call
 3. **Write atomic notes after each significant step** — 1 note = 1 fact, 1 decision, or 1 task
 4. **Consolidate only meaningful work** — after user validation unless active instructions explicitly require it, call `mid_consolidate` at most once and return without polling or re-reading the bank

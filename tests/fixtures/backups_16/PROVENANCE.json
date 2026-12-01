@@ -1,0 +1,66 @@
+{
+  "generator": "tests/fixtures/backups_16/generate.py",
+  "note": "Produced by the actual 1.6 code at each source_commit over in-process doubles; see generate.py. Real Neo4j/Qdrant/S3 qualification is #1424.",
+  "runs": [
+    {
+      "archives": {
+        "core-backup-1.6.0.tar.gz": {
+          "sha256": "2f06a42dcadc2352b57f5d500ed0281c09e5c4774c9d577c459ff844eadb8e6a",
+          "size": 4556
+        },
+        "core-export-1.6.0.tar.gz": {
+          "sha256": "8f1488a2552da342374a0e5a74818814b52d57f5d3576d20d3ac13bc92c18e66",
+          "size": 4542
+        },
+        "long-full-1.6.0.tar.gz": {
+          "sha256": "d7f73a9fdab90fcc083a959b48e33a6b11e7251463833363ad563298cbd00761",
+          "size": 1423
+        },
+        "long-light-1.6.0.tar.gz": {
+          "sha256": "156dafbc682b71e2b924357dc9dbeee52b077db8c907fc53ec5140e5603d4b5b",
+          "size": 1397
+        }
+      },
+      "bucket": "hivemind-16-fixture",
+      "embedded_url": "http://graph-memory:8002",
+      "generator_sha256": "40cb4735bc75f8a6685bdac0a8d7e72ee40cfb6e3b7f8dc8325659b49d27a7e9",
+      "label": "1.6.0",
+      "long_format_version": "1.0",
+      "memory_id": "hm-alpha-team-a118f28c17e6b863",
+      "python": "3.14.6",
+      "source_commit": "c616c417225563d09a562589a52d67f14f5d2997",
+      "source_version": "1.6.0",
+      "space_id": "alpha-team"
+    },
+    {
+      "archives": {
+        "core-backup-1.6.5.tar.gz": {
+          "sha256": "1bc77ce07ef491104555ab0cc4d560fd7b73f1b11e08fbc612f6693b0fb62146",
+          "size": 4825
+        },
+        "core-export-1.6.5.tar.gz": {
+          "sha256": "26fea57e242afacaea97248807f9c0d00de8bbfee8ac658cc6b901489b899f84",
+          "size": 4814
+        },
+        "long-full-1.6.5.tar.gz": {
+          "sha256": "20b1e5041bc00cd0ed85c55efb2092e26caa5e28d3a653c0966247ee5392ca79",
+          "size": 2112
+        },
+        "long-light-1.6.5.tar.gz": {
+          "sha256": "4c96cbf021905ed474952398e33b5bd87f22d874a34ca2e63332e3d8875110f8",
+          "size": 2035
+        }
+      },
+      "bucket": "hivemind-16-fixture",
+      "embedded_url": "http://graph-memory:8002",
+      "generator_sha256": "40cb4735bc75f8a6685bdac0a8d7e72ee40cfb6e3b7f8dc8325659b49d27a7e9",
+      "label": "1.6.5",
+      "long_format_version": "1.1",
+      "memory_id": "hm-alpha-team-a118f28c17e6b863",
+      "python": "3.14.6",
+      "source_commit": "2f8275b10db87a4f63c9687d920432f9a9543d9e",
+      "source_version": "1.6.5",
+      "space_id": "alpha-team"
+    }
+  ]
+}

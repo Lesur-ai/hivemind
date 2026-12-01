@@ -28,6 +28,15 @@ function node(value = '') {
     };
 }
 
+// #2163: since #804 the shared scheduler reads a view only once its Date.now()
+// deadline is reached, so firing a fake timer advances this clock by the
+// timer's delay, as elapsed browser time would.
+let clockOffset = 0;
+class HarnessDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [Date.now() + clockOffset])); }
+    static now() { return Date.now() + clockOffset; }
+}
+
 const elements = {
     sdTierPanel: node(),
     sdAuxiliary: node(),
@@ -41,7 +50,7 @@ const elements = {
     sdShortAgent: node(''),
     sdShortSince: node(''),
 };
-for (const id of ['sdShortBody', 'sdShortFreshness', 'sdShortCount', 'sdShortFilterError', 'sdShortBound', 'sdFileTabs', 'sdBankPreview', 'sdBankMarkdown', 'sdBankFileMeta', 'sdMidListFreshness', 'sdMidFileFreshness', 'sdMidMetadataFreshness', 'sdLastConsolidation', 'sdMidCount', 'sdMidEmpty', 'sdMidCompactionActions', 'sdMidGraphPushActions', 'sdMidCompactionReport']) elements[id] = node();
+for (const id of ['sdShortBody', 'sdShortFreshness', 'sdShortCount', 'sdShortFilterError', 'sdShortBound', 'sdShortFacets', 'sdShortFilterCount', 'sdMemoryGrid', 'sdFrameCounts', 'sdFrameStatus', 'sdFrameAlert', 'sdFrameDetails', 'sdFileTabs', 'sdBankPreview', 'sdBankMarkdown', 'sdBankFileMeta', 'sdMidListFreshness', 'sdMidFileFreshness', 'sdMidMetadataFreshness', 'sdLastConsolidation', 'sdMidCount', 'sdMidEmpty', 'sdMidCompactionActions', 'sdMidGraphPushActions', 'sdMidCompactionReport']) elements[id] = node();
 let sessionGeneration = 1;
 const listeners = {}, timers = [];
 const calls = [];
@@ -110,6 +119,7 @@ const context = {
     currentSessionGeneration: () => sessionGeneration,
     sessionGenerationIsCurrent: value => value === sessionGeneration,
     localStorage: { getItem: () => null, setItem() {} },
+    Date: HarnessDate,
     setTimeout(fn, ms) { const timer = { fn, ms }; timers.push(timer); return timer; },
     clearTimeout(timer) { if (timer) timer.cancelled = true; },
     openConsolidationLauncher(options) { launchers.push(options); },
@@ -163,7 +173,9 @@ context.__spaceDetail.render(content, { spaceId: 'demo-space', tier: 'short' }, 
 await settle();
 
 const preloadTools = calls.map(call => call.tool);
-assert.deepEqual(preloadTools, ['space_info', 'live_read'], 'SHORT reads only its displayed surface');
+// #781 joint Memory: entry reads both panels of the section, reusing the
+// entry space_info; no other section is preloaded.
+assert.deepEqual(preloadTools, ['space_info', 'live_read', 'bank_list', 'bank_read'], 'Memory reads its joint SHORT/MID surface once');
 assert.equal(context.__refresh.state().available, true, 'Memory registers the actual shared controller');
 assert.equal(preloadTools.includes('bank_consolidate'), false, 'preload must not consolidate');
 assert.equal(preloadTools.includes('graph_push'), false, 'preload must not project into long');
@@ -172,20 +184,14 @@ assert.equal(elements.sdTierPanel.innerHTML.includes('Load recent notes'), false
 
 const view = context.__spaceDetail.currentView();
 assert.ok(view, 'render must retain the live view');
-let finishMid;
-delayedMid = new Promise(resolve => { finishMid = resolve; });
+assert.ok(view.shortData && view.midFileData, 'both panels are painted from the entry cycle');
+const beforeSwitch = calls.length;
 actions['sd-select-tier']({ tier: 'mid' });
 actions['sd-select-tier']({ tier: 'short' });
 actions['sd-select-tier']({ tier: 'mid' });
 await settle();
-assert.equal(calls.filter(call => call.tool === 'bank_list').length, 1, 'switches do not overlap the first MID load');
-assert.equal(calls.filter(call => call.tool === 'live_read').length, 1, 'return to loaded SHORT uses its view data');
-finishMid({ status: 'ok', file_count: 1, files: [{ filename: 'activeContext.md', size: 32 }] });
-await settle(); delayedMid = null;
-assert.equal(calls.filter(call => call.tool === 'bank_read').length, 1, 'first MID file opens on first MID activation');
-actions['sd-select-tier']({ tier: 'short' }); actions['sd-select-tier']({ tier: 'mid' });
-await settle();
-assert.equal(calls.filter(call => call.tool === 'bank_list').length, 2, 'returning to MID re-reads the same selected file without invisible SHORT work');
+assert.equal(calls.length, beforeSwitch, 'the narrow SHORT/MID switch performs no read');
+assert.equal(view.tier, 'mid', 'the switch records the focused panel for the route');
 assert.ok(elements.sdTierPanel.innerHTML.includes('data-action="sd-confirm-graph-push"'));
 assert.equal(elements.sdTierPanel.innerHTML.includes('Load bank files'), false);
 const beforeConsolidation = calls.map(call => call.tool);
@@ -228,12 +234,14 @@ assert.ok(toasts.some(toast => toast.kind === 'ok' && toast.message.includes('Cu
 // to their existing renderers, whose reads and job semantics have separate tests.
 longConnected = true;
 for (const [params, permissions, expected] of [
-    [{ tab: 'memory', tier: 'short' }, ['admin'], ['space_info', 'live_read']],
-    [{ tab: 'memory', tier: 'mid' }, ['admin'], ['space_info', 'bank_list', 'bank_read']],
+    [{ tab: 'memory', tier: 'short' }, ['admin'], ['space_info', 'live_read', 'bank_list', 'bank_read']],
+    [{ tab: 'memory', tier: 'mid' }, ['admin'], ['space_info', 'live_read', 'bank_list', 'bank_read']],
     [{ tab: 'long', tier: 'long', panel: 'overview' }, ['admin'], ['space_info', 'graph_status']],
     [{ tab: 'long', tier: 'long', panel: 'graph' }, ['admin'], ['space_info', 'graph_status']],
     [{ tab: 'rules' }, ['admin'], ['space_info', 'space_rules']],
-    [{ tab: 'access' }, ['admin'], ['space_info', 'admin_list_tokens']],
+    // #1874: these routes open React Settings (and, since #2122, `access` opens the React Access tab);
+    // the retired renderer reads and mounts nothing for them.
+    [{ tab: 'access' }, ['admin'], ['space_info']],
     [{ tab: 'backups' }, ['admin'], ['space_info']],
     [{ tab: 'consolidation' }, ['admin'], ['space_info']],
     [{ tab: 'maintenance' }, ['admin'], ['space_info']],
@@ -255,18 +263,9 @@ for (const [params, permissions, expected] of [
     if (params.tab === 'long') {
         assert.equal(actual[1].args.include_graph, params.panel === 'graph', 'only the visible Graph panel requests its projection');
     }
-    if (params.tab === 'backups') {
-        const permitted = permissions[0] !== 'read';
-        assert.equal(operatorMounts.length - mounts, permitted ? 1 : 0, 'backups mounting respects write floor');
-        if (permitted) {
-            const mount = operatorMounts.at(-1), selected = context.__spaceDetail.currentView();
-            assert.equal(mount.target, elements.sdAuxiliary);
-            assert.equal(mount.params.tab, 'backups');
-            assert.equal(mount.params.spaceId, 'demo-space');
-            assert.equal(mount.ctx, selected.ctx);
-            context.__spaceDetail.renderAuxiliary(selected);
-            assert.equal(operatorMounts.length - mounts, 1, 'late reads do not remount backups');
-        }
+    if (['access', 'backups', 'maintenance'].includes(params.tab)) {
+        assert.equal(operatorMounts.length - mounts, 0, `${params.tab} no longer mounts the operator view`);
+        assert.equal(elements.sdAuxiliary.innerHTML, '<unavailable>', 'only the unavailable state is painted');
     }
     if (params.tab === 'consolidation') {
         const mount = consolidationMounts.at(-1), selected = context.__spaceDetail.currentView();
@@ -299,25 +298,22 @@ for (const [params, permissions, expected] of [
         assert.equal(elements.sdConsolidationJobs.innerHTML, 'current job progress');
         assert.match(elements.sdConsolidationCompaction.innerHTML, /Compaction|compaction/);
     }
-    if (params.tab === 'maintenance') assert.equal(operatorMounts.length - mounts, permissions[0] === 'admin' ? 1 : 0);
 }
 // An unavailable scope does not even open the shared launcher.
 const beforeDenied = launchers.length;
 context.__spaceDetail.confirmConsolidate({ ...context.__spaceDetail.currentView(), ctx: { identity: { permissions: ['read'] } } });
 assert.equal(launchers.length, beforeDenied);
 
-// Starting on MID must not preload SHORT; the actual tier action loads it once.
+// Starting on MID reads the same joint surface; switching never reads.
 context.AdminRouter.epoch += 1;
 const beforeMid = calls.length;
 context.__spaceDetail.render(node(), { spaceId: 'demo-space', tab: 'memory', tier: 'mid' }, {
     epoch: context.AdminRouter.epoch, identity: { permissions: ['admin'] },
 });
 await settle();
-assert.deepEqual(calls.slice(beforeMid).map(call => call.tool), ['space_info', 'bank_list', 'bank_read']);
-actions['sd-select-tier']({ tier: 'short' }); await settle();
-assert.equal(calls.slice(beforeMid).filter(call => call.tool === 'live_read').length, 1);
-actions['sd-select-tier']({ tier: 'mid' }); actions['sd-select-tier']({ tier: 'short' }); await settle();
-assert.equal(calls.slice(beforeMid).filter(call => call.tool === 'live_read').length, 2, 'returning to SHORT performs one current read');
+assert.deepEqual(calls.slice(beforeMid).map(call => call.tool), ['space_info', 'live_read', 'bank_list', 'bank_read']);
+actions['sd-select-tier']({ tier: 'short' }); actions['sd-select-tier']({ tier: 'mid' }); actions['sd-select-tier']({ tier: 'short' }); await settle();
+assert.equal(calls.length - beforeMid, 4, 'switching panels adds no read');
 
 // Memory's real shared controller owns all refreshes. Mutable, local responses
 // exercise changed content, partial failures and races without any production IO.
@@ -347,7 +343,7 @@ async function openMemory(tier, permissions = ['read']) {
 async function tick() {
     const timer = timers.findLast(item => !item.cancelled);
     assert.ok(timer, 'one actual controller timer is armed');
-    timer.cancelled = true; timer.fn(); await settle();
+    timer.cancelled = true; clockOffset += timer.ms; timer.fn(); await settle();
 }
 for (const tier of ['short', 'mid']) {
     context.document.hidden = true;
@@ -358,13 +354,13 @@ for (const tier of ['short', 'mid']) {
     context.document.hidden = false;
     context.document.dispatchEvent(new context.CustomEvent('visibilitychange'));
     await settle();
-    assert.deepEqual(calls.slice(beforeHidden).map(call => call.tool), tier === 'short'
-        ? ['space_info', 'live_read'] : ['space_info', 'bank_list', 'bank_read']);
-    assert.ok(tier === 'short' ? hiddenView.shortData : hiddenView.midFileData, 'visible return completes initial Memory read with auto off');
+    assert.deepEqual(calls.slice(beforeHidden).map(call => call.tool), ['space_info', 'live_read', 'bank_list', 'bank_read']);
+    assert.ok(hiddenView.shortData && hiddenView.midFileData, 'visible return completes initial Memory read with auto off');
 }
+const lastLiveRead = () => calls.filter(call => call.tool === 'live_read').at(-1);
 let selected = await openMemory('short');
 assert.equal(context.__refresh.state().enabled, false, 'Memory auto-refresh defaults off');
-assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1).args)), { space_id: 'demo-space', limit: 50, category: '', agent: '', since: '' });
+assert.deepEqual(JSON.parse(JSON.stringify(lastLiveRead().args)), { space_id: 'demo-space', limit: 50, category: '', agent: '', since: '' });
 assert.equal(selected.shortNewKeys.size, 0, 'first response does not invent new notes');
 const localDate = new Date(memoryNotes[0].timestamp);
 const localDay = `${localDate.getFullYear()}-${String(localDate.getMonth()+1).padStart(2,'0')}-${String(localDate.getDate()).padStart(2,'0')}`;
@@ -375,15 +371,48 @@ assert.doesNotMatch(firstRow.querySelector('.sd-note-content').innerHTML, /<img/
 assert.match(firstRow.querySelector('[data-part="meta"]').innerHTML, /&lt;agent&gt;/);
 assert.match(firstRow.querySelector('[data-part="tags"]').innerHTML, /&lt;tag&gt;/);
 assert.match(elements.sdShortBound.textContent, /more notes are available/);
+// #781 filter counters: computed over returned notes only, escaped, partial.
+assert.match(elements.sdShortFacets.innerHTML, /data-facet="agent" data-value="&lt;agent&gt;" aria-pressed="false"/);
+assert.match(elements.sdShortFacets.innerHTML, /Counts cover the 1 returned notes · partial: more notes match these filters\./);
+assert.doesNotMatch(elements.sdShortFacets.innerHTML, /<agent>/);
+let beforeFacet = calls.length;
+actions['sd-short-facet']({ facet: 'agent', value: 'never-returned' });
+actions['sd-short-facet']({ facet: 'category', value: 'not-a-category' });
+await settle(); assert.equal(calls.length, beforeFacet, 'facets accept only values present in the returned notes');
+actions['sd-short-facet']({ facet: 'agent', value: '<agent>' }); await settle();
+assert.deepEqual(calls.slice(beforeFacet).map(call => call.tool), ['live_read'], 'a facet applies a SHORT-only filter');
+assert.equal(lastLiveRead().args.agent, '<agent>');
+assert.equal(elements.sdShortAgent.value, '<agent>', 'the agent field shows the applied facet');
+assert.equal(elements.sdShortFilterCount.textContent, '1');
+assert.match(elements.sdShortFacets.innerHTML, /data-value="&lt;agent&gt;" aria-pressed="true"/);
+actions['sd-short-facet']({ facet: 'agent', value: '<agent>' }); await settle();
+assert.equal(lastLiveRead().args.agent, '', 'selecting the applied facet again clears it');
+assert.equal(elements.sdShortFilterCount.textContent, '');
+notesResult = { status: 'ok', notes: memoryNotes, has_more: false }; await context.__refresh.refresh(); notesResult = null;
+assert.doesNotMatch(elements.sdShortFacets.innerHTML, /partial/, 'complete results make no partial claim');
+await context.__refresh.refresh();
+// The compact frame repaints its data regions from the metadata read; a
+// fail-closed state stays visible outside the details disclosure.
+metadataResult = { ...spaceInfo, hive_status_label: 'resync_required', live: { notes_count: 77 } };
+await context.__refresh.refresh(); metadataResult = null;
+assert.match(elements.sdFrameAlert.innerHTML, /role="alert"/);
+assert.match(elements.sdFrameAlert.innerHTML, /RESYNC REQUIRED/);
+assert.match(elements.sdFrameCounts.innerHTML, />77<\/span> notes/);
+const frameAlertWrites = elements.sdFrameAlert.htmlWrites;
+metadataResult = { ...spaceInfo, hive_status_label: 'resync_required', live: { notes_count: 77 } };
+await context.__refresh.refresh(); metadataResult = null;
+assert.equal(elements.sdFrameAlert.htmlWrites, frameAlertWrites, 'unchanged frame regions are not rewritten');
+await context.__refresh.refresh();
+assert.equal(elements.sdFrameAlert.innerHTML, '', 'a recovered state clears the banner');
 const contentNode = firstRow.querySelector('.sd-note-content');
 contentNode.innerHTML = contentNode.innerHTML.replaceAll('&#39;', "'").replaceAll('&quot;', '"');
 const bodyWrites = contentNode.htmlWrites, frameWrites = elements.sdTierPanel.htmlWrites;
 elements.sdShortCategory.value = 'decision'; elements.sdShortAgent.value = 'unapplied';
 context.__refresh.configure({ enabled: true, intervalSeconds: 15 });
 let beforeCycle = calls.length; await tick();
-assert.deepEqual(calls.slice(beforeCycle).map(call => call.tool), ['live_read'], 'SHORT tick never rereads space metadata');
-assert.equal(calls.at(-1).args.category, '', 'typing is not applying filters');
-assert.equal(calls.at(-1).args.agent, '');
+assert.deepEqual(calls.slice(beforeCycle).map(call => call.tool), ['live_read', 'bank_list', 'space_info', 'bank_read'], 'an opt-in tick reads the joint composition and its metadata once');
+assert.equal(lastLiveRead().args.category, '', 'typing is not applying filters');
+assert.equal(lastLiveRead().args.agent, '');
 assert.equal(elements.sdShortAgent.value, 'unapplied');
 assert.equal(elements.sdTierPanel.htmlWrites, frameWrites, 'the Memory frame is not remounted');
 assert.equal(contentNode.htmlWrites, bodyWrites, 'browser-normalized quotes cannot replace unchanged note content');
@@ -394,7 +423,9 @@ await tick();
 assert.deepEqual([...selected.shortNewKeys], ['note-new.md']);
 assert.ok(selected.shortGroups.has('unknown'), 'no invented timestamp for undated notes');
 elements.sdShortLimit.value = '999'; elements.sdShortSince.value = '2026-09-29T10:00';
+beforeCycle = calls.length;
 actions['sd-apply-short-filters'](); await settle();
+assert.deepEqual(calls.slice(beforeCycle).map(call => call.tool), ['live_read'], 'applying SHORT filters reads only SHORT');
 assert.equal(calls.at(-1).args.limit, 500);
 assert.equal(calls.at(-1).args.category, 'decision');
 assert.equal(calls.at(-1).args.agent, 'unapplied');
@@ -448,30 +479,60 @@ assert.equal(await modal.onConfirm(), false); assert.equal(pushCalls, 1, 'duplic
 resolvePush({ status: 'ok', files_pushed: 1 }); await pushFlight; await settle();
 assert.doesNotMatch(elements.sdMidGraphPushActions.innerHTML, /disabled/);
 context.callTool = readMemoryTools;
-// If one MID region fails, then the tier changes while its sibling still waits,
-// the old rejected cycle must not become a new controller failure.
-let resolveOldMetadata, resolveTierNotes;
-metadataResult = new Promise(resolve => { resolveOldMetadata = resolve; });
-fileResult = { status: 'error', message: 'superseded MID file failure' };
-const oldMidFlight = context.__refresh.refresh(); await settle();
-notesResult = new Promise(resolve => { resolveTierNotes = resolve; });
-actions['sd-select-tier']({ tier: 'short' }); await settle();
-metadataResult = null; fileResult = null; resolveOldMetadata(spaceInfo);
+// #781 per-tier revisions: a SHORT filter applied while a full cycle's MID
+// list still waits must not drop that MID result; only SHORT is read again.
+let resolveSlowList; listResult = new Promise(resolve => { resolveSlowList = resolve; });
+beforeCycle = calls.length;
+const fullFlight = context.__refresh.refresh(); await settle();
+elements.sdShortCategory.value = 'decision'; actions['sd-apply-short-filters'](); await settle();
+memoryContents['activeContext.md'] = '# Active 2';
+listResult = null; resolveSlowList({ status: 'ok', file_count: memoryFiles.length, files: memoryFiles });
+assert.equal((await fullFlight).skipped, true, 'a cycle with a superseded SHORT read stays neutral');
+await settle();
+assert.equal(selected.midFileData.content, '# Active 2', 'a SHORT invalidation keeps the same cycle MID result');
+const afterFilter = calls.slice(beforeCycle).map(call => call.tool);
+assert.equal(afterFilter.filter(tool => tool === 'live_read').length, 2, 'SHORT is read again once');
+assert.equal(afterFilter.filter(tool => tool === 'bank_list').length, 1, 'MID is not re-read for a SHORT change');
+assert.equal(lastLiveRead().args.category, 'decision');
+// A region that failed before its tier was superseded is neutral: it cannot
+// become a controller failure once a newer read of that tier is pending.
+notesResult = { status: 'error', message: 'superseded SHORT failure' };
+let resolveLateList; listResult = new Promise(resolve => { resolveLateList = resolve; });
+const supersededFailure = context.__refresh.refresh(); await settle();
+notesResult = null;
+elements.sdShortCategory.value = 'progress'; actions['sd-apply-short-filters'](); await settle();
+listResult = null; resolveLateList({ status: 'ok', file_count: memoryFiles.length, files: memoryFiles });
 await assert.doesNotReject(async () => {
-    assert.equal((await oldMidFlight).skipped, true, 'already rejected MID region is neutral when its whole cycle was superseded');
+    assert.equal((await supersededFailure).skipped, true, 'a superseded failed region is neutral');
 });
-await settle(); assert.equal(context.__refresh.state().error, null);
-notesResult = null; resolveTierNotes({ status: 'ok', notes: memoryNotes }); await settle();
-actions['sd-select-tier']({ tier: 'mid' }); await settle();
+await settle();
+assert.equal(lastLiveRead().args.category, 'progress');
+// An interaction that its in-flight full cycle already covers adds no cycle.
+beforeCycle = calls.length;
+const coveringFlight = context.__refresh.refresh();
+actions['sd-retry-mid'](); actions['sd-retry-short']();
+await coveringFlight; await settle();
+assert.equal(calls.length - beforeCycle, 4, 'targets consumed by the running full cycle are not read twice');
+// A still-current region's failure remains a failure when another tier was superseded.
+fileResult = { status: 'error', message: '<current-file-failure>' };
+let resolveSlowNotes; notesResult = new Promise(resolve => { resolveSlowNotes = resolve; });
+const mixedFlight = context.__refresh.refresh(); await settle();
+elements.sdShortCategory.value = ''; actions['sd-apply-short-filters'](); await settle();
+notesResult = null; resolveSlowNotes({ status: 'ok', notes: memoryNotes });
+await assert.rejects(mixedFlight, /current-file-failure/);
+fileResult = null; await settle();
+assert.equal(lastLiveRead().args.category, '', 'the pending SHORT target is still read after a failed cycle');
 let resolveList; listResult = new Promise(resolve => { resolveList = resolve; });
 const compactionControlWrites = elements.sdMidCompactionActions.htmlWrites;
 const slowListFlight = context.__refresh.refresh(); await settle();
 assert.equal(elements.sdMidCompactionActions.htmlWrites, compactionControlWrites, 'fast metadata must not disable/remount a compaction control while the list is still refreshing');
 listResult = null; resolveList({ status: 'ok', files: memoryFiles }); await slowListFlight;
+beforeCycle = calls.length;
 actions['sd-read-bank']({ filename: 'progress.md' });
 assert.doesNotMatch(elements.sdMidFileFreshness.innerHTML, /state-degraded/, 'ordinary file loading is not an error');
 assert.match(elements.sdMidFileFreshness.innerHTML, /Loading selected file/);
 await settle();
+assert.deepEqual(calls.slice(beforeCycle).map(call => call.tool), ['bank_list', 'bank_read'], 'selecting a MID file reads only MID');
 assert.equal(selected.midSelectedFilename, 'progress.md');
 assert.equal(selected.midFileData.content, '# Progress 1');
 const selectedTab = selected.midTabs.get('progress.md'), reader = elements.sdBankPreview;
@@ -479,7 +540,7 @@ reader.scrollTop = 120; reader.scrollLeft = 15;
 memoryFiles = [memoryFiles[1], memoryFiles[0]];
 memoryContents['progress.md'] = '# Progress 2';
 beforeCycle = calls.length; await context.__refresh.refresh();
-assert.deepEqual(calls.slice(beforeCycle).map(call => call.tool).sort(), ['bank_list', 'bank_read', 'space_info']);
+assert.deepEqual(calls.slice(beforeCycle).map(call => call.tool).sort(), ['bank_list', 'bank_read', 'live_read', 'space_info']);
 assert.equal(calls.at(-1).args.filename, 'progress.md', 'list reorder never changes the selected filename');
 assert.equal(selected.midFileData.content, '# Progress 2', 'unchanged name must still reread changed content');
 assert.equal(selected.midTabs.get('progress.md'), selectedTab, 'filename tabs keep their identity');

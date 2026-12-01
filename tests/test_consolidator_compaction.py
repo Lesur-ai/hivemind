@@ -7,6 +7,7 @@ import dataclasses
 import hashlib
 import json
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -717,7 +718,9 @@ async def test_apply_rechecks_input_hash_immediately_before_mutation() -> None:
     assert "put:space-a/bank/facts.md" not in storage.events
 
 
-async def test_apply_preserves_a_later_unknown_value_during_bounded_rollback() -> None:
+async def test_apply_preserves_a_later_unknown_value_during_bounded_rollback(monkeypatch) -> None:
+    seen = _usage_meter(monkeypatch)
+
     class PersistThenFailSecondPutStorage(CompactionStorage):
         async def put(
             self, key: str, content: str, content_type: str = "text/plain"
@@ -765,6 +768,46 @@ async def test_apply_preserves_a_later_unknown_value_during_bounded_rollback() -
     }
     assert storage.objects["space-a/bank/a.md"] == "a" * 120
     assert storage.objects["space-a/bank/b.md"] == "operator-owned"
+    # #2170: a.md written then restored; the failed b.md PUT changed storage: unknown.
+    assert seen == [("space-a", (0, 0, 0, 1, 0)), ("space-a", (0, 0, 0, 0, 1)),
+                    ("space-a", (0, 0, 0, 1, 0))]
+
+
+async def test_apply_rollback_write_that_raises_leaves_its_file_count_unknown(monkeypatch) -> None:
+    seen = _usage_meter(monkeypatch)
+
+    class FailSecondPutAndRestoreStorage(CompactionStorage):
+        async def put(
+            self, key: str, content: str, content_type: str = "text/plain"
+        ) -> None:
+            if key == "space-a/bank/b.md" and content == "b" * 60:
+                raise RuntimeError("injected second put failure")
+            await super().put(key, content, content_type)
+            if key == "space-a/bank/a.md" and content == "a" * 120:
+                raise RuntimeError("restore persisted, then raised")
+
+    storage = FailSecondPutAndRestoreStorage()
+    storage.objects = {
+        "space-a/bank/a.md": "a" * 120,
+        "space-a/bank/b.md": "b" * 120,
+    }
+    service = make_service(max_size=100)
+
+    async def planner(filename, content, max_size, rules):
+        return filename[0] * 60, _prepared_plan_details()
+
+    service._plan_single_file_compaction = planner
+    batch, failures = await service._prepare_compaction_batch(
+        "space-a", await storage.list_and_get("space-a/bank/"), "# Rules"
+    )
+    assert failures == () and batch is not None
+    applied = await service._apply_prepared_compaction_batch(
+        "space-a", batch, DirectLocalWriteSink(storage)
+    )
+
+    assert {"filename": "a.md", "error": "compaction_rollback_write_failed"} in applied["failures"]
+    assert seen == [("space-a", (0, 0, 0, 1, 0)), ("space-a", (0, 0, 0, 0, 1)),
+                    ("space-a", (0, 0, 0, 0, 1))]
 
 
 async def test_apply_restores_an_owned_first_result_after_second_write_failure() -> None:
@@ -1057,7 +1100,9 @@ async def test_apply_input_drift_creates_no_preimage_or_bank_mutation() -> None:
     assert storage.events == []
 
 
-async def test_apply_cancellation_restores_an_ambiguously_persisted_result() -> None:
+async def test_apply_cancellation_restores_an_ambiguously_persisted_result(monkeypatch) -> None:
+    seen = _usage_meter(monkeypatch)
+
     class PersistThenCancelStorage(CompactionStorage):
         async def put(
             self, key: str, content: str, content_type: str = "text/plain"
@@ -1085,6 +1130,8 @@ async def test_apply_cancellation_restores_an_ambiguously_persisted_result() -> 
     assert getattr(cancelled.value, "compaction_rollback_failures") == ()
     assert getattr(cancelled.value, "compaction_preimage_id").startswith("space-a/")
     assert storage.objects["space-a/bank/facts.md"] == "f" * 120
+    # #2170: the cancelled PUT may have persisted (unknown), the restore is written.
+    assert seen == [("space-a", (0, 0, 0, 0, 1)), ("space-a", (0, 0, 0, 1, 0))]
 
 
 async def test_apply_cancellation_attaches_unverified_rollback_diagnostics() -> None:
@@ -2031,9 +2078,12 @@ async def test_invalid_source_structure_refuses_before_provider_egress() -> None
     assert completions_for(service).calls == []
 
 
+@pytest.mark.parametrize('override', [None, 120])
 async def test_manual_compaction_dry_run_reports_utf8_limits_without_writing(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, override,
 ) -> None:
+    from live_mem.core import mid_policy
+
     storage = CompactionStorage()
     await storage.put_json("space-a/_meta.json", {"space_id": "space-a", "created_at": "2026-01-01T00:00:00+00:00"})
     await storage.put("space-a/_rules.md", "# Rules")
@@ -2043,6 +2093,8 @@ async def test_manual_compaction_dry_run_reports_utf8_limits_without_writing(
     before = dict(storage.objects)
     service = make_service(max_size=100)
     monkeypatch.setattr(consolidator_module, "get_storage", lambda: storage)
+    if override is not None:
+        monkeypatch.setattr(mid_policy, 'mid_overrides', AsyncMock(return_value=(override, None)))
 
     result = await service.compact_bank("space-a", dry_run=True)
 
@@ -2054,10 +2106,10 @@ async def test_manual_compaction_dry_run_reports_utf8_limits_without_writing(
     assert result["files"][0] == {
         "filename": "activeContext.md",
         "size": 259,
-        "max_size": 100,
+        "max_size": override or 100,
         "source_sha256": hashlib.sha256(oversized.encode("utf-8")).hexdigest(),
         "over_limit": True,
-        "ratio": 2.59,
+        "ratio": round(259 / (override or 100), 2),
     }
     assert completions_for(service).calls == []
     assert storage.objects == before
@@ -2446,3 +2498,107 @@ async def test_compaction_correction_reaches_real_chatrequest_boundary(monkeypat
     assert details["status"] == "ok"
     assert len(requests) == 2
     assert all(r.retry_policy == "none" and r.max_output_tokens == 200_000 and r.timeout_seconds == 1 for r in requests)
+
+
+
+# ---------------------------------------------------------------------------
+# #2170: model tokens and MID files written, counted for the space at work.
+# ---------------------------------------------------------------------------
+
+
+def _usage_meter(monkeypatch):
+    from types import SimpleNamespace
+
+    from live_mem.core import analytics
+
+    seen = []
+    meter = SimpleNamespace(add=lambda space, counts: seen.append((space, counts)))
+    monkeypatch.setattr(analytics, "get_writer", lambda: SimpleNamespace(usage=meter))
+    return seen
+
+
+@pytest.mark.parametrize("outcome", ["measured", "no_usage", "raised"])
+async def test_complete_chat_reports_tokens_to_the_space_at_work(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from live_mem.core import inference_runtime
+    from live_mem.core.analytics.activity import usage_space
+
+    seen = _usage_meter(monkeypatch)
+    service = make_service()
+    usage = {"input_tokens": 70, "output_tokens": 11} if outcome == "measured" else {}
+
+    class Provider:
+        profile = SimpleNamespace(provider_id="p", adapter_id="openai-compatible")
+
+        async def complete(self, request):
+            if outcome == "raised":
+                raise RuntimeError("provider down")
+            return ChatResult(text="{}", configured_model="test-model",
+                              model_evidence="configured_only", finish_reason="stop", **usage)
+
+    monkeypatch.setattr(inference_runtime, "get_inference_runtime",
+                        lambda: SimpleNamespace(chat_provider=lambda: Provider()))
+    messages = [{"role": "user", "content": "test"}]
+    await ConsolidatorService._complete_chat(service, messages, 200) if outcome != "raised" else None
+    assert seen == []  # no space at work: nothing is claimed
+    with usage_space("space-a"):
+        try:
+            await ConsolidatorService._complete_chat(service, messages, 200)
+        except RuntimeError:
+            assert outcome == "raised"
+    assert seen == [("space-a", (70, 11, 0, 0, 0) if outcome == "measured" else (0, 0, 1, 0, 0))]
+
+
+async def test_manual_compaction_counts_its_space_tokens_and_each_file_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from live_mem.core.analytics.activity import observe_usage
+
+    seen = _usage_meter(monkeypatch)
+    storage = CompactionStorage()
+    await storage.put_json("space-a/_meta.json", {"space_id": "space-a", "created_at": "2026-01-01T00:00:00+00:00"})
+    await storage.put("space-a/_rules.md", "# Rules")
+    await storage.put("space-a/bank/facts.md", "f" * 120)
+    await storage.put("space-a/bank/small.md", "s" * 10)
+    service = make_service(max_size=100)
+
+    async def planner(filename, content, max_size, rules):
+        # compact_bank binds its space: a model call made here counts for it.
+        observe_usage(ChatResult(text="{}", configured_model="test-model", model_evidence="configured_only",
+                                 finish_reason="stop", input_tokens=9, output_tokens=1))
+        return "c" * 60, _prepared_plan_details()
+
+    service._plan_single_file_compaction = planner
+    monkeypatch.setattr(consolidator_module, "get_storage", lambda: storage)
+    monkeypatch.setattr(consolidator_module, "assert_space_not_reserved", AsyncMock())
+    with consolidator_module._direct_local_compaction_authority(
+        consolidator_module._issue_direct_local_compaction_authority(
+            "space-a", DirectLocalWriteSink(storage)
+        )
+    ):
+        result = await service.compact_bank("space-a", dry_run=False)
+
+    assert result["total_size_after"] == 70 and storage.objects["space-a/bank/facts.md"] == "c" * 60
+    assert seen == [("space-a", (9, 1, 0, 0, 0)), ("space-a", (0, 0, 0, 1, 0))]
+
+
+async def test_consolidate_binds_its_space_for_the_model_calls_it_makes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from live_mem.core import engines
+    from live_mem.core.analytics.activity import observe_usage
+
+    seen = _usage_meter(monkeypatch)
+    service = make_service(max_size=100)
+
+    class Registry:
+        async def resolve_sink(self, space_id: str):
+            observe_usage(failed=True)  # a call made while consolidating this space
+            raise RuntimeError("stop here")
+
+    monkeypatch.setattr(engines, "get_engine_registry", lambda: Registry())
+    with pytest.raises(RuntimeError, match="stop here"):
+        await service.consolidate("space-a", enforce_cooldown=False)
+    observe_usage(failed=True)  # the binding ends with the call
+    assert seen == [("space-a", (0, 0, 1, 0, 0))]

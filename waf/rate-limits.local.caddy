@@ -1,0 +1,9 @@
+# Rate-limit selector of the local no-authentication profile (#2883).
+# Mounted at /etc/caddy/rate-limits.caddy by docker-compose.local.yml only; it
+# loads no rate-limit zone. In that profile every local client reaches the WAF
+# through one bridge or VM gateway address, so per-address zones only made
+# local programs and the Portal refuse one another. The rule engine, headers,
+# request size limits and loopback publication are unchanged, and Core keeps
+# its Host, Origin, credential, method and content-type refusals.
+# scripts/check_local_compose.py accepts this selector only together with the
+# rest of the local profile.

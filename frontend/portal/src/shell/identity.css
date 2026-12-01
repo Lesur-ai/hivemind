@@ -1,0 +1,95 @@
+/* Account, Identity & Groups and Tenants (#1682, #1740). Layout only: the DS owns typography, surfaces, controls
+   and semantic colors. The screens reuse the Configuration composition (ConfigHeader, ConfigSection) and
+   take the Dashboard's island surface (see PortalShell DS_SCREENS). */
+.hm-identity-access { max-width: 1600px; margin-inline: auto; width: 100%; padding-block: var(--hm-space-100) var(--hm-space-400); gap: var(--hm-space-300); color: var(--hm-color-text-default); font-family: var(--hm-font-body-family); font-size: var(--hm-font-body-large-size); line-height: var(--hm-font-body-large-line-height); }
+.hm-identity-access :is(h1, h2, h3, p, dl, dd) { margin: 0; }
+.hm-identity-access :is(section, article, header, div) { min-width: 0; }
+/* Spacing is the grid's, never a margin: headings keep zero margins (admin_identity_access_713). */
+.hm-identity-access .hm-config-header h1 { margin-block: 0; }
+.hm-identity-access h3 { font: var(--hm-font-heading-medium-weight) var(--hm-font-heading-medium-size)/var(--hm-font-heading-medium-line-height) var(--hm-font-heading-medium-family); }
+.hm-identity-access [role="tabpanel"]:not([hidden]) { display: grid; gap: var(--hm-space-200); align-content: start; }
+.hm-identity-summary, .hm-identity-security, .hm-identity-stack, .hm-identity-dialog-form { display: grid; gap: var(--hm-space-150); min-width: 0; }
+.hm-identity-actions, .hm-identity-inline { display: flex; flex-wrap: wrap; gap: var(--hm-space-100); align-items: center; }
+.hm-identity-list { display: grid; gap: var(--hm-space-050); }
+.hm-identity-switch { display: flex; flex-wrap: wrap; gap: var(--hm-space-150); align-items: end; }
+.hm-identity-switch-field { flex: 1 1 16rem; min-width: 0; }
+.hm-identity-list small, .hm-identity-muted, .hm-identity-id { color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); overflow-wrap: anywhere; }
+.hm-agent-space-list { margin: 0; padding-inline-start: var(--hm-space-200); overflow-wrap: anywhere; }
+.hm-agent-space-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--hm-space-100); align-items: end; overflow-wrap: anywhere; }
+.hm-identity-id { display: block; font-family: var(--hm-font-code-family, monospace); }
+/* Secondary rights and technical IDs of one row, in the detail drawer. */
+.hm-identity-details { display: grid; gap: var(--hm-space-200); margin: 0; }
+.hm-identity-details dt { color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); }
+.hm-identity-details dd { margin: 0; overflow-wrap: anywhere; }
+.hm-identity-content-item summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; font-weight: var(--hm-font-weight-medium); }
+/* The paint stays the catalogue's; only the transparent pointer region reaches 44px. */
+.hm-identity-access :where(button, summary, [role="tab"], [data-slot="input-control"]) { position: relative; }
+.hm-identity-access :where(button, summary, [role="tab"], [data-slot="input-control"])::after { content: ""; position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%); width: 100%; height: 100%; min-width: 44px; min-height: 44px; }
+.hm-identity-access [data-slot="input-control"] { isolation: isolate; }
+.hm-identity-access [data-slot="input-control"]::after { z-index: -1; }
+.hm-claude-settings [data-code-block-copy] { min-block-size: 44px; }
+.hm-identity-access button { margin-block: var(--hm-space-025); }
+/* Dialogs render outside the Account tree. Extend the same hit targets there. */
+[data-slot="dialog-popup"]:has([data-agent-flow]) :where(button, [data-slot="input-control"], [data-slot="combobox-input-group"]) { position: relative; }
+[data-slot="dialog-popup"]:has([data-agent-flow]) :where(button, [data-slot="input-control"], [data-slot="combobox-input-group"])::after {
+  content: ""; position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%);
+  width: 100%; height: 100%; min-width: 44px; min-height: 44px;
+}
+[data-agent-flow] :where([data-slot="input-control"], [data-slot="combobox-input-group"]) { isolation: isolate; }
+[data-agent-flow] :where([data-slot="input-control"], [data-slot="combobox-input-group"])::after { z-index: -1; }
+[data-agent-flow] [data-slot="radio-group"] > [data-orientation="vertical"] { row-gap: 0; }
+[data-agent-flow] label:has(> [data-slot="radio"]) { min-height: 44px; align-items: center; }
+[data-agent-flow] label > [data-slot="radio"] { margin-block-start: 0; }
+/* The DS tab indicator is decorative: it must not take the 44px pointer region under the active tab. */
+.hm-identity-access [data-slot="tab-indicator"] { pointer-events: none; }
+/* A group's row opens its drawer, so it is a 44px pointer target (#2263, design gate step 2.2). A table row's height
+   is its minimum; restacked phone rows (below) are taller already and keep their own height. */
+@media (min-width: 701px) { .hm-identity-groups [data-slot="table-body"] > [data-slot="table-row"] { height: 44px; } }
+/* Phones: table rows restack as wrapped blocks (key value first, the row menu at the end) instead of a
+   horizontal page scroll, and a section header puts its action under the title. */
+@media (max-width: 700px) {
+  .hm-identity-table [data-slot="table-header"] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .hm-identity-table :is([data-slot="table"], [data-slot="table-body"]) { display: block; width: 100%; }
+  .hm-identity-table [data-slot="table-row"] { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-100) var(--hm-space-150); padding-block: var(--hm-space-150); border-block-end: 1px solid var(--hm-color-border-default); }
+  .hm-identity-table [data-slot="table-cell"] { display: block; flex: 0 1 auto; min-width: 0; padding: 0; border: 0; height: auto; }
+  .hm-identity-table [data-slot="table-cell"]:first-child { flex-basis: 100%; }
+  .hm-identity-table [data-slot="table-cell"]:last-child:not(:first-child) { margin-inline-start: auto; }
+}
+@media (max-width: 600px) {
+  .hm-identity-access .hm-config-header { align-items: stretch; }
+  :is(.hm-identity-access, .hm-space-access) [data-slot="card-header"] { grid-template-columns: minmax(0, 1fr); }
+  :is(.hm-identity-access, .hm-space-access) [data-slot="card-action"] { grid-column: 1; grid-row: auto; justify-self: start; }
+}
+/* Account (#1741): a compact identity card, then DS card sections per tab, as on the Dashboard and Configuration. */
+.hm-account-summary-body { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: var(--hm-space-150) var(--hm-space-300); }
+.hm-account-identity { display: grid; gap: var(--hm-space-050); min-width: 0; flex: 1 1 18rem; overflow-wrap: anywhere; }
+.hm-account-email { font-weight: var(--hm-font-weight-medium); }
+.hm-account-summary [data-slot="banner"] { margin-block-start: var(--hm-space-150); }
+.hm-account-section, .hm-account-security { display: grid; gap: var(--hm-space-150); min-width: 0; }
+.hm-account-security { gap: var(--hm-space-200); }
+.hm-account-personal-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-100) var(--hm-space-150); overflow-wrap: anywhere; }
+.hm-account-agent-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--hm-space-100); }
+.hm-account-agent-toolbar > div, .hm-agent-owner { min-width: 0; max-width: 100%; }
+.hm-agent-owner-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hm-account-agent-drawer { grid-template-columns: minmax(0, 1fr); gap: var(--hm-space-300); }
+.hm-account-agent-id, .hm-agent-identifier { display: flex; align-items: center; gap: var(--hm-space-075); min-width: 0; }
+.hm-account-agent-id > .hm-identity-muted, .hm-agent-identifier button { flex: none; }
+.hm-agent-identifier code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hm-account-agent-drawer .hm-identity-table button { white-space: nowrap; }
+.hm-account-agent-drawer section + section { border-block-start: 1px solid var(--hm-color-border-default); padding-block-start: var(--hm-space-200); }
+.hm-account-agent-space-name { overflow-wrap: anywhere; }
+.hm-account-agent-space-name a { display: inline-flex; align-items: center; min-height: 44px; }
+/* Label and value pairs; they stack on narrow screens. */
+.hm-account-facts { display: grid; gap: var(--hm-space-100); margin: 0; }
+.hm-account-facts > div { display: grid; grid-template-columns: minmax(8rem, 12rem) minmax(0, 1fr); gap: var(--hm-space-150); }
+.hm-account-facts dt { color: var(--hm-color-text-subtle); }
+.hm-account-facts dd { margin: 0; overflow-wrap: anywhere; }
+@media (max-width: 600px) { .hm-account-facts > div { grid-template-columns: 1fr; gap: var(--hm-space-025); } }
+/* User drawer (#2228): layout only, no colour or type of its own. A row pairs a fact with its action and wraps on narrow
+   screens; headings and notes take their spacing from the stack gap, as on the screen. */
+.hm-user-drawer-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--hm-space-100); }
+.hm-user-drawer-row > div { min-width: 0; }
+.hm-user-drawer-fields { display: grid; gap: var(--hm-space-150); }
+/* Small buttons that wrap under each other keep 12px between them: the 44px pointer regions of two stacked 32px buttons must not overlap. */
+.hm-user-drawer .hm-identity-actions { row-gap: var(--hm-space-150); }
+.hm-user-drawer :is(h3, p) { margin: 0; }

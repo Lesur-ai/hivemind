@@ -400,6 +400,8 @@ async def test_ontology_validate_large_explicit_collection_rejected():
 @pytest.mark.asyncio
 async def test_legacy_load_ontology_yaml_minimal_schema(monkeypatch):
     """Vérifie que _load_ontology_yaml accepte les schémas minimaux legacy sans version ni description."""
+    monkeypatch.setenv("S3_ENDPOINT_URL", "http://s3.test.invalid:9000")
+    monkeypatch.setenv("S3_BUCKET_NAME", "test-bucket")
     monkeypatch.setenv("S3_ACCESS_KEY_ID", "mock-s3-key")
     monkeypatch.setenv("S3_SECRET_ACCESS_KEY", "mock-s3-secret")
     monkeypatch.setenv("NEO4J_PASSWORD", "mock-neo4j-pass")
@@ -530,6 +532,7 @@ async def test_ontology_validate_packaged_ontologies():
 @pytest.mark.parametrize("tool_name,args", [
     ("ontology_list", {"space_id": "test-space"}),
     ("ontology_get", {"space_id": "test-space", "name": "general"}),
+    ("long_ontology_set", {"space_id": "test-space", "scope": "document", "ontology": "auto", "expected_selection": "a" * 64}),
     ("ontology_validate", {"space_id": "test-space", "content_yaml": VALID_ONTOLOGY_YAML}),
     ("ontology_validate", {"space_id": "test-space", "content_yaml": "x" * (MAX_ONTOLOGY_BYTES + 10)}),
 ])
@@ -556,6 +559,7 @@ async def test_ontology_tools_unauthenticated_rejected_matrix(mcp_server, tool_n
 @pytest.mark.parametrize("tool_name,args", [
     ("ontology_list", {"space_id": "forbidden-space"}),
     ("ontology_get", {"space_id": "forbidden-space", "name": "general"}),
+    ("long_ontology_set", {"space_id": "forbidden-space", "scope": "document", "ontology": "auto", "expected_selection": "a" * 64}),
     ("ontology_validate", {"space_id": "forbidden-space", "content_yaml": VALID_ONTOLOGY_YAML}),
 ])
 @pytest.mark.asyncio
@@ -633,7 +637,10 @@ async def test_graph_bridge_resolve_read_client_unlinked_fallback():
             mock_load.assert_called_once_with("test-space")
             mock_storage.get_json.assert_called_once_with("test-space/_meta.json")
             mock_tok.assert_called_once_with(mock_settings, generate=False)
-            mock_client_cls.assert_called_once_with("http://127.0.0.1:8765/mcp", "test-bearer-token")
+            mock_client_cls.assert_called_once_with(
+                "http://127.0.0.1:8765/mcp", "test-bearer-token",
+                http_client_provider=bridge._pooled_http_client,
+            )
 
 
 @pytest.mark.asyncio

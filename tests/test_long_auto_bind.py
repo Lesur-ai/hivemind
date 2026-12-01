@@ -68,6 +68,15 @@ class FakeStorage:
     async def get(self, key: str):
         return self.objects.get(key)
 
+    async def read_exact_bytes(self, key, *, max_bytes):
+        raw = await self.get(key)
+        if raw is None:
+            return None
+        data = raw.encode("utf8")
+        if len(data) > max_bytes:
+            raise ValueError("bounded read")
+        return data
+
     async def get_json(self, key: str):
         raw = await self.get(key)
         return None if raw is None else json.loads(raw)
@@ -113,6 +122,14 @@ def _patches(storage: FakeStorage, settings: Settings):
 
 def _space_meta() -> dict:
     return {"space_id": _SPACE, "version": 1}
+
+
+def _record_long_notices(monkeypatch) -> list:
+    """OP3: confirmed binding outcomes tell the operational observer (restored by monkeypatch)."""
+    seen: list = []
+    monkeypatch.setattr("live_mem.core.graph_bridge._long_listener",
+                        lambda space, delay: seen.append((space, delay)))
+    return seen
 
 
 def _clear_certification_environment(monkeypatch) -> None:
@@ -185,8 +202,18 @@ async def test_explicit_binding_to_embedded_prefix_has_same_ownership_guard():
     assert factory.instances == []
 
 
-@pytest.mark.parametrize("operation", ["document", "documents", "jobs", "job"])
-async def test_unbound_memory_scoped_reads_never_use_raw_space_id(operation):
+_UNBOUND_EMBEDDED_MESSAGE = (
+    f"Space '{_SPACE}' is not connected to Graph Memory. The embedded long runtime "
+    "is configured; the first long_push or ingestion creates the binding automatically."
+)
+_UNBOUND_WITHOUT_RUNTIME_MESSAGE = (
+    f"Space '{_SPACE}' is not connected to Graph Memory. Use graph_connect first."
+)
+
+
+@pytest.mark.parametrize("embedded", [True, False], ids=["embedded", "no-runtime"])
+@pytest.mark.parametrize("operation", ["document", "documents", "jobs", "job", "query"])
+async def test_unbound_memory_scoped_reads_never_use_raw_space_id(operation, embedded):
     storage = FakeStorage()
     storage.objects[_META] = json.dumps(_space_meta())
     bridge, factory = _bridge()
@@ -195,11 +222,29 @@ async def test_unbound_memory_scoped_reads_never_use_raw_space_id(operation):
         "documents": lambda: bridge.list_documents(_SPACE),
         "jobs": lambda: bridge.ingest_list(_SPACE),
         "job": lambda: bridge.ingest_status(_SPACE, "j"),
+        "query": lambda: bridge.query(_SPACE, "test"),
     }
-    result = await _run(calls[operation], storage, _settings())
-    assert result["status"] == "error"
-    assert "not connected" in result["message"]
+    settings = _settings() if embedded else _settings(long_embedded_url="")
+    before = storage.snapshot()
+    result = await _run(calls[operation], storage, settings)
+    if not embedded:
+        # #3096: without an embedded runtime the historical answer is unchanged.
+        assert result == {"status": "error", "message": _UNBOUND_WITHOUT_RUNTIME_MESSAGE}
+    elif operation == 'documents':
+        assert result['status'] == 'not_configured'
+        assert result['code'] == 'long_not_bound'
+        assert not {'documents', 'count', 'total_count'} & result.keys()
+        assert 'graph_connect' not in result['message']
+    else:
+        # #3096: every read sharing the resolver gives the same actionable
+        # message, which keeps the words _resolve_read_client matches on.
+        assert result["status"] == "error"
+        assert result['code'] == 'long_not_bound'
+        assert "not connected" in result["message"]
+        assert 'graph_connect' not in result['message']
+        assert result['message'] == _UNBOUND_EMBEDDED_MESSAGE
     assert factory.instances == []
+    assert storage.snapshot() == before
 
 
 async def test_unbound_global_ontology_catalog_still_works_without_memory_scope():
@@ -238,14 +283,16 @@ async def test_status_unbound_reports_embedded_without_write_or_network() -> Non
 # ─────────────────────────────────────────────────────────────
 
 
-async def test_first_push_provisions_embedded_bind() -> None:
+async def test_first_push_provisions_embedded_bind(monkeypatch) -> None:
     storage = FakeStorage(bank={"projectbrief.md": "hello"})
     storage.objects[_META] = json.dumps(_space_meta())
     settings = _settings()
     bridge, factory = _bridge()
+    notices = _record_long_notices(monkeypatch)
 
     res = await _run(lambda: bridge.push(_SPACE), storage, settings)
     assert res["status"] == "ok"
+    assert notices and {space for space, _ in notices} == {_SPACE}  # auto-bind and push, once confirmed
 
     block = storage.raw_meta()["graph_memory"]
     assert block["binding"] == _BINDING_EMBEDDED
@@ -393,7 +440,7 @@ async def test_push_then_status_reports_connected() -> None:
 # ─────────────────────────────────────────────────────────────
 
 
-async def test_use_embedded_replaces_legacy_override_without_ingestion_or_delete() -> None:
+async def test_use_embedded_replaces_legacy_override_without_ingestion_or_delete(monkeypatch) -> None:
     storage = FakeStorage()
     meta = _space_meta()
     meta["description"] = "preserve me"
@@ -408,12 +455,14 @@ async def test_use_embedded_replaces_legacy_override_without_ingestion_or_delete
     storage.objects[_META] = json.dumps(meta)
     settings = _settings()
     bridge, factory = _bridge()
+    notices = _record_long_notices(monkeypatch)
 
     res = await _run(
         lambda: bridge.disconnect(_SPACE, use_embedded=True), storage, settings
     )
 
     assert res["status"] == "connected"
+    assert notices == [(_SPACE, 0.0)]  # the replaced binding is told once, after its persistence
     assert res["binding"] == _BINDING_EMBEDDED
     assert res["previous_graph_memory"] == {
         "binding": _BINDING_EXPLICIT,
@@ -441,7 +490,7 @@ async def test_use_embedded_replaces_legacy_override_without_ingestion_or_delete
     assert "memory_delete" not in names
 
 
-async def test_use_embedded_failure_preserves_legacy_binding_byte_for_byte() -> None:
+async def test_use_embedded_failure_preserves_legacy_binding_byte_for_byte(monkeypatch) -> None:
     storage = FakeStorage()
     meta = _space_meta()
     meta["graph_memory"] = {
@@ -458,12 +507,14 @@ async def test_use_embedded_failure_preserves_legacy_binding_byte_for_byte() -> 
     bridge, factory = _bridge(
         responses={"system_health": {"status": "error", "message": "down"}}
     )
+    notices = _record_long_notices(monkeypatch)
 
     res = await _run(
         lambda: bridge.disconnect(_SPACE, use_embedded=True), storage, settings
     )
 
     assert res["status"] == "error"
+    assert notices == []  # an unconfirmed outcome is never announced
     assert res["previous_binding_preserved"] is True
     assert storage.objects[_META] == before
     assert "legacy-secret" not in json.dumps(res)
@@ -541,7 +592,8 @@ async def test_malformed_health_fail_closed() -> None:
     assert "graph_memory" not in storage.raw_meta()
 
 
-async def test_empty_env_token_read_path_fail_closed() -> None:
+@pytest.mark.parametrize('journey', ['read', 'browser_bound', 'browser_unbound'])
+async def test_empty_env_token_read_path_fail_closed(journey, monkeypatch) -> None:
     # Bloc embedded restauré, mais aucun secret résolvable (env vide + fichier
     # inexistant) sur le chemin LECTURE (status) → fail-closed, aucun client.
     storage = FakeStorage()
@@ -554,10 +606,26 @@ async def test_empty_env_token_read_path_fail_closed() -> None:
         "ontology": "general",
     }
     storage.objects[_META] = json.dumps(meta)
+    if journey == 'browser_unbound':
+        storage.objects[_META] = json.dumps(_space_meta())
     settings = _settings(long_embedded_token="")  # pas de secret résolvable
     bridge, factory = _bridge()
 
-    res = await _run(lambda: bridge.status(_SPACE), storage, settings)
+    def unavailable_secret(settings, *, generate=True):
+        assert generate is False, 'Browser authority must never generate a transport secret'
+        return None
+
+    monkeypatch.setattr('live_mem.core.graph_bridge.resolve_embedded_token', unavailable_secret)
+    from live_mem.auth.context import graph_session_caller_scope
+    caller = None if journey == 'read' else {
+        'operation': 'long_ingest_async', 'space_id': _SPACE, 'level': 'write',
+    }
+    from contextlib import nullcontext
+    with graph_session_caller_scope(caller) if caller else nullcontext():
+        if journey == 'read':
+            res = await _run(lambda: bridge.status(_SPACE), storage, settings)
+        else:
+            _, _, res = await _run(lambda: bridge._resolve_or_embedded(_SPACE, provision=True), storage, settings)
     assert res.get("connected") is False
     assert factory.instances == []  # jamais de client avec token=""
 
@@ -699,11 +767,12 @@ async def test_status_does_not_register_token() -> None:
 # ─────────────────────────────────────────────────────────────
 
 
-async def test_explicit_connect_marks_explicit_and_overrides_embedded() -> None:
+async def test_explicit_connect_marks_explicit_and_overrides_embedded(monkeypatch) -> None:
     storage = FakeStorage()
     storage.objects[_META] = json.dumps(_space_meta())
     settings = _settings()
     bridge, _ = _bridge()
+    notices = _record_long_notices(monkeypatch)
 
     with patch(
         "live_mem.core.url_guard._resolve_bounded",
@@ -716,6 +785,7 @@ async def test_explicit_connect_marks_explicit_and_overrides_embedded() -> None:
             storage,
             settings,
         )
+        assert notices == [(_SPACE, 0.0)]
         block = storage.raw_meta()["graph_memory"]
         assert block["binding"] == _BINDING_EXPLICIT
         assert block["token"] == "op-token"  # token opérateur conservé (masqué à l'egress)
@@ -785,3 +855,22 @@ async def test_connect_explicit_loopback_ssrf_refused() -> None:
     )
     assert res["status"] == "error"
     assert factory.instances == []
+
+
+async def test_embedded_binding_is_observed_in_the_background_without_provisioning_or_writes() -> None:
+    """OP3 (#1489): the dominant production binding kind, read with the live embedded token."""
+    memory = derive_memory_id(_SPACE)
+    storage = FakeStorage()
+    storage.objects[_META] = json.dumps({**_space_meta(), "graph_memory": {
+        "url": _EMBEDDED_URL, "token": EMBEDDED_TOKEN_SENTINEL, "memory_id": memory, "binding": _BINDING_EMBEDDED}})
+    bridge, factory = _bridge(responses={
+        "memory_list": {"status": "ok", "memories": [{"id": memory}]},
+        "memory_stats": {"status": "ok", "document_count": 4}})
+    before = storage.snapshot()
+    readings = await _run(lambda: bridge.observe_long([_SPACE]), storage, _settings())
+    reading = readings[_SPACE]
+    assert (reading.state, reading.documents) == ("known", 4)
+    assert len(factory.instances) == 1 and factory.instances[0].token == _EMBEDDED_TOKEN   # the live token, resolved at read
+    assert factory.instances[0].tool_names() == ["memory_list", "memory_stats"]
+    assert storage.snapshot() == before                          # never provisions, never writes
+    assert _EMBEDDED_TOKEN not in repr(reading) and EMBEDDED_TOKEN_SENTINEL not in repr(reading)

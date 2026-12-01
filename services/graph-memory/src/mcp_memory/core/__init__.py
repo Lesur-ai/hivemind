@@ -11,7 +11,7 @@ Core Services pour MCP Memory.
 # heavy re-exports are made LAZY (PEP 562 __getattr__), mirroring the P7-4
 # treatment of `auth/__init__.py`, so importing the import-light submodule
 # `core.storage` (boto3 only) does NOT pull `core.graph` (-> neo4j) or
-# `core.extractor` (-> openai). The public attribute API
+# `core.extractor` (-> hivemind_inference). The public attribute API
 # (`from mcp_memory.core import StorageService`, etc.) is preserved and the
 # runtime (server.py) imports submodules directly, so this is
 # behaviour-preserving; it makes the storage signature-mode regression tests

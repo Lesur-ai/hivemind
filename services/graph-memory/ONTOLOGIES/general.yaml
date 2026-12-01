@@ -69,15 +69,15 @@ entity_types:
       - "Network equipment management: segmentation?"
       - "SNC qualification date (obtained or estimated)?"
       - "Which Fortinet model supports 100k sessions?"
-      - "What is the relationship between ATOS and Cloud Temple?"
+      - "Is ExampleCloud an independent company?"
 
   - name: Answer
     description: Structured answer to a question (including availability and coverage for an FAQ)
     priority: high
     examples:
-      - "Available: Yes, Full — VLAN segmentation through Shiva Console"
+      - "Available: Yes, Full — VLAN segmentation through Cloud Console"
       - "Not available — no native security groups; filtering through dedicated firewalls"
-      - "Cloud Temple is a NEURONES Group subsidiary, not an ATOS subsidiary"
+      - "ExampleCloud is an independent company"
 
   - name: Definition
     description: Formal explanation of a term, concept, or technology
@@ -99,8 +99,8 @@ entity_types:
   - name: Organization
     description: Company, agency, institution, or organization
     examples:
-      - "Cloud Temple"
-      - "NEURONES Group"
+      - "ExampleCloud"
+      - "Example Holdings"
       - "ANSSI"
       - "Bpifrance"
       - "ADEME"
@@ -332,14 +332,14 @@ relation_types:
   - name: PROVIDES
     description: An organization provides a product or service
     examples:
-      - "Cloud Temple → PROVIDES → IaaS VMware"
+      - "ExampleCloud → PROVIDES → IaaS VMware"
 
   - name: HAS_CERTIFICATION
     description: An entity holds a certification
     priority: high
     examples:
-      - "Secure Temple IaaS → HAS_CERTIFICATION → SecNumCloud v3.2"
-      - "Cloud Temple → HAS_CERTIFICATION → ISO 27001:2022"
+      - "ExampleCloud IaaS → HAS_CERTIFICATION → SecNumCloud v3.2"
+      - "ExampleCloud → HAS_CERTIFICATION → ISO 27001:2022"
 
   - name: COMPLIANT_WITH
     description: A service complies with a regulation
@@ -383,7 +383,7 @@ relation_types:
   - name: INTEGRATES_WITH
     description: A product integrates with another
     examples:
-      - "Shiva Console → INTEGRATES_WITH → Terraform"
+      - "Cloud Console → INTEGRATES_WITH → Terraform"
 
   # ---------------------------------------------------------------------------
   # REFERENCES AND ACTORS
@@ -397,7 +397,7 @@ relation_types:
   - name: PARTNERED_WITH
     description: An organization has a partnership with another
     examples:
-      - "Cloud Temple → PARTNERED_WITH → AlphaTech"
+      - "ExampleCloud → PARTNERED_WITH → AlphaTech"
 
   # ---------------------------------------------------------------------------
   # STRATEGY AND INDICATORS
@@ -613,7 +613,7 @@ examples:
   - context: "ANSSI RFI FAQ — Network section"
     input: |
       ## 2.1.1 Network — Anti-DDoS protection
-      **Cloud Temple answer:**
+      **ExampleCloud answer:**
       - **Available:** Yes
       - **Coverage:** Full
       - **Details:** Volumetric DDoS protection is included by default,
@@ -626,17 +626,17 @@ examples:
     expected_relations:
       - {from: "Yes, Full — Volumetric DDoS", to: "Anti-DDoS protection available?", type: "ANSWERS"}
       - {from: "Anti-DDoS protection available?", to: "Network (section 2.1.1)", type: "PART_OF"}
-      - {from: "Anti-DDoS", to: "Cloud Temple", type: "PROVIDES"}
+      - {from: "Anti-DDoS", to: "ExampleCloud", type: "PROVIDES"}
 
   - context: "Customer reference — AquaNova"
     input: |
       Customer: AquaNova Group
-      Infrastructure: SecNumCloud trusted cloud, CMP Shiva, NIS2.
+      Infrastructure: SecNumCloud trusted cloud, CMP Cloud Console, NIS2.
       More than 200 VMs, annual cost of EUR 2.5M, renewed trust for 10 years.
     expected_entities:
       - {name: "AquaNova (Environment, EUR 2.5M/year, 200+ VMs, 10 years, NIS2)", type: "ClientReference"}
       - {name: "SecNumCloud trusted cloud", type: "Product"}
-      - {name: "CMP Shiva Console", type: "Technology"}
+      - {name: "CMP Cloud Console", type: "Technology"}
       - {name: "NIS2 (EU Directive 2022/2555)", type: "Regulation"}
     expected_relations:
       - {from: "SecNumCloud trusted cloud", to: "AquaNova", type: "DEPLOYED_FOR"}

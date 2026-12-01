@@ -58,9 +58,17 @@ est actif par défaut : fournissez son identité, ou définissez
 Un refus arrête l'initialisation sans fermer votre shell appelant.
 
 ```bash
-docker compose up --build -d --wait
+docker compose build
+# Fresh installation or first upgrade from pre-OP1 only; retain this volume.
+docker compose run --rm --no-deps hivemind-operational-init
+docker compose up -d --wait
 docker compose ps
 ```
+
+Operational storage: provision once on a fresh install or the first pre-OP1
+upgrade, with the same Compose configuration as Core. Ordinary restarts retain
+and validate it. Never use initialization to recover a lost/corrupt volume; see
+[the persistence contract](OPERATIONAL_STORE.md).
 
 Créez ensuite un premier admin avec la clé bootstrap. N'utilisez jamais cette
 clé ou un token admin comme credential courant d'un agent.
@@ -122,7 +130,7 @@ puis refaites l'inventaire et le backup finaux.
 Choisissez un seul chemin :
 
 - **In-place** : Hivemind utilise le bucket existant, conserve exactement le
-  `space_id`, et **ne rappelle pas `space_create`**. Le `_meta.json`, les rules,
+  `space_id`, et ne rappelle pas `space_create`. Le `_meta.json`, les rules,
   notes et fichiers bank existants deviennent short/mid.
 - **Nouveau backend** : copiez le préfixe `_backups/<space-id>/` vers le bucket
   Hivemind, vérifiez que le target n'existe pas, ne lancez pas `space_create`,

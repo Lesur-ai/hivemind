@@ -86,10 +86,18 @@ for an intentional non-Mesh deployment. A refusal stops setup without closing
 your calling shell.
 
 ```bash
-docker compose up --build -d --wait
+docker compose build
+# Fresh installation or first upgrade from pre-OP1 only; retain this volume.
+docker compose run --rm --no-deps hivemind-operational-init
+docker compose up -d --wait
 docker compose ps
 curl -sS https://hivemind.example.com/health
 ```
+
+Operational storage: provision once on a fresh install or the first pre-OP1
+upgrade, with the same Compose configuration as Core. Ordinary restarts retain
+and validate it. Never use initialization to recover a lost/corrupt volume; see
+[the persistence contract](OPERATIONAL_STORE.md).
 
 Then mint a dedicated administrator credential with the bootstrap key and use
 that administrator, or a deliberately delegated `read,write,manage` identity,
@@ -250,7 +258,7 @@ Live Memory space.
 
 1. Configure Hivemind with the existing bucket name and endpoint.
 2. Reuse the source `space_id` exactly.
-3. **Do not call `space_create`** for that id. Its `_meta.json`, rules, live
+3. Do not call `space_create` for that id. Its `_meta.json`, rules, live
    notes, bank files, and synthesis already exist and become the unified
    space's short and mid tiers.
 4. Start Hivemind and perform the read-only verification in phase 4 before
@@ -266,7 +274,7 @@ Use this path when Hivemind uses a different bucket or storage endpoint.
 1. Transfer the source `_backups/<space-id>/` prefix into the configured
    Hivemind bucket using the operator's reviewed S3 copy procedure.
 2. Confirm that the target has no `<space-id>/_meta.json` and has not been
-   created. **Do not call `space_create` first.**
+   created. Do not call `space_create` first.
 3. Authenticate the restore with the bootstrap identity, a global admin, or a
    `manage` token that a global admin explicitly pre-scoped to this target
    `space_id`. A newly manager-created token starts with no space access and
@@ -515,8 +523,16 @@ coordinates. Literal and stripped-prefix interpretations both participate in
 uniqueness checks. Chunk index, ingestion/capture times and a global date never
 prove position or temporal meaning. Containing Markdown headings and first
 introductory blocks supply structural context; unstructured text has only its
-document scope. At most 2,048 code points per introduction and 8,192 additional
-context code points per unit are returned. Truncation is explicitly partial.
+document scope. Introductions share 8,192 additional context code points per
+unit without a per-introduction cut. Truncation is explicitly partial.
+
+Historical annotated passages clipped by the former 2,048-character sublimit
+can complete context from their hash-verified retained extracted text, without
+reindexing or changing their stored proofs. Complete annotations need no read.
+This completion shares the request budgets and cache below with legacy
+reconstruction; missing, changed or over-budget retained sources keep the
+original partial evidence. It never reconverts a binary original to guess
+historical coordinates.
 
 Within each namespace request, source reads are grouped by memory/document/hash
 and failures are cached too: at most one original GET per group. All groups share
@@ -532,7 +548,8 @@ can issue another GET or HEAD. Timeout/cancellation discards late results and a 
 body without reading when its GET finishes after the deadline. A running worker
 can finish after caller cancellation; its result cannot publish a source proof.
 The existing normal source/maintenance clients keep their own retry policies.
-`legacy_context_cost` reports attempted source reads, observed body bytes,
+`legacy_context_cost` includes both legacy reconstruction and historical
+annotation completion. It reports attempted source reads, observed body bytes,
 decoded code points, elapsed milliseconds and limits. `source_bytes_complete`
 is false when a started GET fails without a complete byte observation, including
 on deadline. A graph-only timeout keeps the zero-GET byte count complete;
@@ -561,4 +578,4 @@ Any subsequent re-extraction/reingestion or migration is a separate exact-target
 operator action requiring authorization and its own validation/rollback plan.
 This compatibility reader neither schedules nor executes that repair. Existing
 annotated data/downgrade and backup-format rules still apply; use a preserved
-pre-upgrade copy for an unqualified old writer.
+pre-upgrade copy for an old writer.

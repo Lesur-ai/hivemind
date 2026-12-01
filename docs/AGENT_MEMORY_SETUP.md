@@ -19,7 +19,7 @@ all three memory tiers:
 | --- | --- | --- |
 | `short` | Recent append-only notes and inter-agent handoff | `short_note`, `short_read`, `short_search` |
 | `mid` | Consolidated Markdown project memory and session bootstrap | `mid_read`, `mid_read_all`, `mid_list`, `mid_consolidate` |
-| `long` | Ontology and knowledge-graph lookup | `long_query`, `long_status`; ingestion is explicit and non-routine |
+| `long` | Ontology and knowledge-graph lookup | `long_query`, `long_status`; document ingestion is explicit; retained MID captures are transferred automatically by default |
 
 Repository documents remain the final authority for detailed product,
 technical, operational, and protocol facts. The `mid` tier is the compact
@@ -85,6 +85,39 @@ refer to it consistently in the project's agent instructions. The URL and
 environment-variable reference belong in client configuration; the token value
 belongs in the protected environment or secret store. None belongs in project
 instruction files.
+
+Your own program can use the same endpoint with the Python MCP SDK. Hivemind
+serves Streamable HTTP at `/mcp` through the WAF on port `8080`; this example
+was in the README until #2656:
+
+```python
+import os
+
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+import httpx2
+
+
+async def use_hivemind():
+    headers = {"Authorization": f"Bearer {os.environ['HIVEMIND_TOKEN']}"}
+
+    async with httpx2.AsyncClient(headers=headers) as http_client, streamable_http_client(
+        "http://localhost:8080/mcp", http_client=http_client,
+    ) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+
+            await session.call_tool("short_note", {
+                "space_id": "my-project",
+                "category": "observation",
+                "content": "The release build passed",
+            })
+
+            result = await session.call_tool("long_query", {
+                "space_id": "my-project",
+                "query": "What do we know about the release?",
+            })
+```
 
 ## Recommended project instruction block
 

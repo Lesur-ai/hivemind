@@ -392,6 +392,9 @@ async def test_import_preserves_target_local_meta(storage: FakeStorage) -> None:
                 "space_id": TARGET,
                 "owner": "bob",
                 "created_at": "2026-06-01T00:00:00+00:00",
+                "catalog_restore_origin": {"source": "backup", "backup_ref": "previous-backup",
+                    "authorized_at": "2026-06-01T00:00:00Z",
+                    "authorized_by": {"kind": "credential", "name": "prior-authorizer"}},
                 "version": 1,
                 "graph_memory": {
                     "url": "http://target-graph.local/mcp",
@@ -413,6 +416,8 @@ async def test_import_preserves_target_local_meta(storage: FakeStorage) -> None:
     assert target_meta["space_id"] == TARGET
     assert target_meta["owner"] == "bob"
     assert target_meta["created_at"] == "2026-06-01T00:00:00+00:00"
+    assert target_meta['catalog_incarnation']
+    assert 'catalog_restore_origin' not in target_meta
     # graph_memory local préservé (et le secret source jamais introduit).
     assert target_meta["graph_memory"]["token"] == "targetlocalsecret"
     assert "supersecrettoken" not in json.dumps(target_meta)

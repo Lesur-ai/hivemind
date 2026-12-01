@@ -421,6 +421,7 @@ async def test_all_discarded_direct_path_deletes_key_by_key_and_logs_after_each_
     note_keys = _seed_notes(storage, 3)
     before_bank = storage.objects[f"{SPACE}/bank/facts.md"]
     before_synthesis = storage.objects[f"{SPACE}/_synthesis.md"]
+    originals = {key: storage.objects[key] for key in note_keys}
     monkeypatch.setattr(consolidator_module, "get_storage", lambda: storage)
     handler = _EventLogHandler(storage.events)
     logger = logging.getLogger("live_mem.consolidator")
@@ -452,8 +453,20 @@ async def test_all_discarded_direct_path_deletes_key_by_key_and_logs_after_each_
     assert result["synthesis_written"] is False
     # Nothing durable besides the deletions and the direct-path metadata update:
     # no bank put, no synthesis put.
-    puts = [event[1] for event in storage.events if event[0] == "put"]
+    puts = [event[1] for event in storage.events if event[0] == "put" and "/trash/" not in event[1]]
     assert puts == [f"{SPACE}/_meta.json"]
+    # #1211: every model-discarded source, including the one whose delete
+    # failed, was first retained byte-exact in the recoverable trash.
+    from live_mem.core import short_trash
+    trash_puts = [event[1] for event in storage.events if event[0] == "put" and "/trash/" in event[1]]
+    assert trash_puts == [
+        short_trash.entry_key(SPACE, short_trash.entry_id(key, originals[key])) for key in note_keys
+    ]
+    for key, trash in zip(note_keys, trash_puts):
+        document = json.loads(storage.objects[trash])
+        assert document["content"] == originals[key] and document["source_key"] == key
+        assert document["disposition"] == "discarded"
+    assert [json.loads(storage.objects[t])["reason"] for t in trash_puts] == ["already_in_bank", "obsolete", "obsolete"]
     assert storage.objects[f"{SPACE}/bank/facts.md"] == before_bank
     assert storage.objects[f"{SPACE}/_synthesis.md"] == before_synthesis
     # Each surviving deletion is logged right after its own delete, the failed
@@ -611,10 +624,10 @@ async def test_count_failure_in_a_later_all_discarded_batch_still_finalizes_all_
     armed = {"fail_listing": False}
     real_list_objects = storage.list_objects
 
-    async def flaky_list_objects(prefix: str):
+    async def flaky_list_objects(prefix: str, *args, **kwargs):
         if armed["fail_listing"] and prefix.endswith("/bank/"):
             raise RuntimeError("injected bank listing outage")
-        return await real_list_objects(prefix)
+        return await real_list_objects(prefix, *args, **kwargs)
 
     storage.list_objects = flaky_list_objects  # type: ignore[method-assign]
 
@@ -1882,7 +1895,126 @@ async def test_environment_fault_after_a_form_fault_correction_stays_terminal(
     assert all(key in storage.objects for key in note_keys)
 
 
-# ── #1052 / hivemind#124 — an H1 alone never consumes notes ─────────────────
+# ── #1783 (main only) — isolation and the consolidation journal (#1363) ─────
+
+
+def _pending_journal_markers(storage: RecordingStorage) -> list[str]:
+    return sorted(key for key in storage.objects if key.startswith(f"{SPACE}/journal/pending/"))
+
+
+def _lose_the_preparation_record_once(storage: RecordingStorage) -> None:
+    """The journal creates the pending marker, then the preparation record:
+    refusing the second write once leaves a marker without its record."""
+    create = storage.put_create_once
+    armed = {"fail": True}
+
+    async def put_create_once(key: str, content: str) -> bool:
+        if armed["fail"] and key.endswith(".prepare.json"):
+            armed["fail"] = False
+            raise RuntimeError("injected preparation record failure")
+        return await create(key, content)
+
+    storage.put_create_once = put_create_once  # type: ignore[method-assign]
+
+
+async def test_batch_reserved_by_an_unfinished_journal_marker_is_never_isolated(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Only the reserved batch's own identity can retire its marker.  Replaying
+    its notes alone would consume them under other identities and leave the
+    marker holding absent sources, blocking every later selection: the batch
+    stays terminal and resolves once it prepares as a whole."""
+    storage = RecordingStorage()
+    _seed_bank(storage)
+    note_keys = _seed_notes(storage, 2)
+    _bind_direct_local(monkeypatch, storage)
+    caplog.set_level(logging.WARNING, logger="live_mem.consolidator")
+    service = _isolation_service(batch_size=2)
+
+    _lose_the_preparation_record_once(storage)
+    service._call_llm = AsyncMock(side_effect=[_ok(_plan([_edit([1, 2])]))])
+    first = await service.consolidate(space_id=SPACE, enforce_cooldown=False)
+    assert first["failure_reason"] == "journal_prepare_failed"
+    markers = _pending_journal_markers(storage)
+    assert len(markers) == 1
+    assert not [key for key in storage.objects if key.endswith(".prepare.json")]
+    assert all(key in storage.objects for key in note_keys)
+
+    bank_before = storage.objects[f"{SPACE}/bank/facts.md"]
+    service._call_llm = AsyncMock(side_effect=[_ok(_plan([_edit([1])]))] * 4)
+    second = await service.consolidate(space_id=SPACE, enforce_cooldown=False)
+
+    assert service._call_llm.await_count == 2
+    assert second["status"] == "error"
+    assert second["failure_reason"] == "batch_write_failed"
+    assert second["failure_stage"] == "plan_validation"
+    assert second["failed_batch"] == 1
+    assert "failed_note" not in second
+    assert second["isolated_batches"] == 0
+    assert {"reason": "normal_notes_unclassified", "missing_notes": [2]} in second[
+        "operation_failures"
+    ]
+    assert _pending_journal_markers(storage) == markers
+    assert all(key in storage.objects for key in note_keys)
+    assert storage.objects[f"{SPACE}/bank/facts.md"] == bank_before
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("reserved by an unfinished journal marker" in m for m in messages)
+    assert not any("isolating it into" in m for m in messages)
+
+    service._call_llm = AsyncMock(side_effect=[_ok(_plan([_edit([1, 2])]))])
+    third = await service.consolidate(space_id=SPACE, enforce_cooldown=False)
+    assert third["status"] == "ok"
+    assert all(key not in storage.objects for key in note_keys)
+    assert _pending_journal_markers(storage) == []
+
+
+async def test_failed_note_keeps_the_selection_index_behind_a_resumed_journal_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``journal.batches`` resumes unfinished work ahead of fresh notes, so the
+    run order differs from the selection order: ``failed_note`` stays in the
+    index space of ``notes_applied`` (selection positions)."""
+    storage = RecordingStorage()
+    _seed_bank(storage)
+
+    def seed(name: str, label: int) -> str:
+        key = f"{SPACE}/live/{name}_agent_fact_note{label}.md"
+        storage.objects[key] = f"---\nagent: test\ncategory: fact\n---\nNote {label} detail"
+        return key
+
+    late = [seed("20260901T120000", 3), seed("20260901T120001", 4)]
+    _bind_direct_local(monkeypatch, storage)
+    service = _isolation_service(batch_size=2)
+    calls: list[list[int]] = []
+
+    async def call_llm(messages: list[dict]) -> dict:
+        notes = _prompted_notes(messages)
+        calls.append(notes)
+        if notes == [1, 2]:
+            return _ok(_omits_last_note(2), total=10)
+        if notes == [2]:
+            return _ok(_plan(), total=3)
+        content = "- facts " + ",".join(str(n) for n in notes)
+        return _ok(_plan([_edit(list(range(1, len(notes) + 1)), content=content)]), total=5)
+
+    service._call_llm = call_llm
+    _lose_the_preparation_record_once(storage)
+    first = await service.consolidate(space_id=SPACE, enforce_cooldown=False)
+    assert first["failure_reason"] == "journal_prepare_failed"
+    # Earlier keys: selection positions 1 and 2, behind the pending group.
+    early = [seed("20260901T110000", 1), seed("20260901T110001", 2)]
+
+    result = await service.consolidate(space_id=SPACE, enforce_cooldown=False)
+
+    assert calls == [[3, 4], [3, 4], [1, 2], [1, 2], [1], [2], [2]]
+    assert result["status"] == "partial"
+    assert result["failed_batch"] == 2
+    assert result["failed_note"] == 2
+    assert result["isolated_batches"] == 1
+    assert result["notes_applied"] == [3, 4, 1]
+    assert [key in storage.objects for key in (*early, *late)] == [False, True, False, False]
+
 # A custom-rules space has no seeded bank.  The issue's model emitted, per
 # file, an H1-only create plus a duplicate edit carrying the text; the
 # correction dropped the edits and kept the creates, which were accepted, so

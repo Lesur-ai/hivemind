@@ -1,0 +1,60 @@
+.hm-space-access :where(p) { margin-block: 0; }
+.hm-space-access-rights { display: grid; gap: var(--hm-space-050); }
+.hm-space-access .hm-space-access-rights > span { display: flex; align-items: center; gap: var(--hm-space-075); }
+/* #2315: the grant detail under the privilege Badge is metadata (font.body.small, color.text.subtle); an identifier
+   telling two alike results apart is set in font.code. */
+.hm-space-access-detail {
+  font-family: var(--hm-font-body-small-family); font-size: var(--hm-font-body-small-size); font-weight: var(--hm-font-body-small-weight);
+  line-height: var(--hm-font-body-small-line-height); letter-spacing: var(--hm-font-body-small-letter-spacing);
+  color: var(--hm-color-text-subtle); overflow-wrap: anywhere;
+}
+.hm-space-access-id {
+  font-family: var(--hm-font-code-family); font-size: var(--hm-font-code-size); font-weight: var(--hm-font-code-weight);
+  line-height: var(--hm-font-code-line-height); letter-spacing: var(--hm-font-code-letter-spacing); color: var(--hm-color-text-subtle);
+}
+.hm-space-access :where(button) { position: relative; margin-block: var(--hm-space-025); }
+.hm-space-access :where(button)::after {
+  content: ""; position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%);
+  width: 100%; height: 100%; min-width: 44px; min-height: 44px;
+}
+.hm-space-access-agents { display: flex; flex-direction: column; gap: var(--hm-space-075); margin: 0; padding: 0; list-style: none; }
+/* "Add space access" recipient box (#2124, #2312): results as Space setup lists them, a plain list whose rows show the
+   name and its type Badge and end with the DS "Select" Button; each row is at least 44px tall, the Button's pointer
+   region 44px, as the other Portal dialogs' buttons. */
+.hm-space-access-results { display: flex; flex-direction: column; max-height: 16rem; overflow-y: auto; margin: 0; padding: 0 var(--hm-space-100);
+  list-style: none; border: 1px solid var(--hm-color-border-default); border-radius: var(--hm-radius-medium); }
+.hm-space-access-results > li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-050) var(--hm-space-100); min-height: 44px; padding-block: var(--hm-space-075); }
+.hm-space-access-results > li + li { border-top: 1px solid var(--hm-color-border-default); }
+.hm-space-access-results > li > button { position: relative; margin-inline-start: auto; }
+.hm-space-access-results > li > button::after { content: ""; position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%);
+  width: 100%; height: 100%; min-width: 44px; min-height: 44px; }
+.hm-space-access-search-state:empty { display: none; }
+.hm-space-access-picked { display: inline-flex; align-items: center; gap: var(--hm-space-050); }
+.hm-space-access-picked button { position: relative; }
+.hm-space-access-picked button::after { content: ""; position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%); width: 44px; height: 44px; }
+
+/* #2310: in the grants table, the recipient's type is a DS Badge beside the name, as in the Add dialog results. */
+.hm-space-access-recipient { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-075) var(--hm-space-100); }
+
+/* #2319: with a single level to grant, the privilege is stated, not offered as a one-radio group: the "Privilege"
+   label in the label typography (font.body, weight medium) beside the level's DS Badge, then the help as metadata. */
+.hm-space-access-fixed-field { display: grid; gap: var(--hm-space-050); }
+.hm-space-access-fixed {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-100); margin: 0;
+  font-family: var(--hm-font-body-family); font-size: var(--hm-font-body-size); font-weight: var(--hm-font-weight-medium);
+  line-height: var(--hm-font-body-line-height); letter-spacing: var(--hm-font-body-letter-spacing); color: var(--hm-color-text-default);
+}
+
+/* #3203: the grants list grouped by recipient type: one section per type, each titled by an h3 in the heading.medium
+   typography the accepted Dashboard uses for its subsections (dashboard.css .hm-dashboard-subsection h3). */
+.hm-space-access-groups { display: grid; gap: var(--hm-space-200); min-width: 0; }
+.hm-space-access-group { display: grid; gap: var(--hm-space-100); min-width: 0; }
+.hm-space-access-group > h3 {
+  margin: 0; color: var(--hm-color-text-default);
+  font-family: var(--hm-font-heading-medium-family); font-size: var(--hm-font-heading-medium-size); font-weight: var(--hm-font-heading-medium-weight);
+  line-height: var(--hm-font-heading-medium-line-height); letter-spacing: var(--hm-font-heading-medium-letter-spacing);
+}
+/* The three tables share one column grid, so Privilege and Actions line up from one section to the next. */
+.hm-space-access-group :where(table) { table-layout: fixed; width: 100%; }
+.hm-space-access-group :where(th:nth-child(1)) { width: 50%; }
+.hm-space-access-group :where(th:nth-child(2)) { width: 30%; }

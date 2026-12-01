@@ -200,10 +200,13 @@ def _generate_and_publish(
     *,
     after_temp_fsync: Callable[[], None] | None = None,
     after_publish: Callable[[], None] | None = None,
+    value: str | None = None,
 ) -> str:
     from .secret_fs import rename_noreplace, temp_prefix
 
-    generated = _TOKEN_PREFIX + secrets.token_urlsafe(32)
+    # #1796: adoption publishes an existing credential through the same
+    # single-link, no-replace path as generation.
+    generated = value if value is not None else _TOKEN_PREFIX + secrets.token_urlsafe(32)
     payload = generated.encode("utf-8")
     temp_name = temp_prefix(basename) + secrets.token_hex(16)
     flags = (
@@ -270,6 +273,7 @@ def _resolve_file_token(
     generate: bool,
     after_temp_fsync: Callable[[], None] | None = None,
     after_publish: Callable[[], None] | None = None,
+    value: str | None = None,
 ) -> str | None:
     from .secret_fs import (
         lock_name,
@@ -326,11 +330,29 @@ def _resolve_file_token(
                 directory_info.st_dev,
                 after_temp_fsync=after_temp_fsync,
                 after_publish=after_publish,
+                value=value,
             )
         finally:
             os.close(lock_fd)
     finally:
         os.close(directory_fd)
+
+
+def adopt_file_token(path: str, value: str, **hooks) -> str:
+    """Publish an existing credential at ``path`` once; return the one on file.
+
+    Interrupted attempts leave only temporaries that the next attempt cleans
+    under the credential lock. An existing different credential is returned
+    unchanged for the caller to refuse.
+    """
+    if (type(value) is not str or value != value.strip() or not value
+            or value == EMBEDDED_TOKEN_SENTINEL or len(value.encode("utf-8")) > _MAX_SECRET_BYTES
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+        raise RuntimeError("embedded credential to adopt is invalid")
+    adopted = _resolve_file_token(path, generate=True, value=value, **hooks)
+    if adopted is None:
+        raise RuntimeError("embedded credential adoption failed")
+    return adopted
 
 
 def resolve_embedded_token(settings=None, *, generate: bool = True) -> Optional[str]:

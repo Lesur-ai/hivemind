@@ -119,7 +119,7 @@ class S3TokenValidator:
 
     async def _load_store(self) -> Optional[dict]:
         """Read + parse the Hivemind tokens store; None on any failure."""
-        reader = self._read_tokens_json or self._read_tokens_json_from_s3
+        reader = self._read_tokens_json or self._read_tokens_json_default
         try:
             payload = await reader()
         except Exception:
@@ -195,6 +195,26 @@ class S3TokenValidator:
                 return None
         return data
 
+    async def _read_tokens_json_default(self) -> Optional[str]:
+        """Hivemind #1433: the local backend observes Core; ``s3`` is unchanged."""
+        from ..config import get_settings  # lazy
+        from .core_authority import selected
+
+        if not selected(get_settings()):
+            return await self._read_tokens_json_from_s3()
+        from .native_reader import get_native_reader
+        from .core_authority import AuthorityUnavailable
+
+        reader = get_native_reader()
+        if reader is None:
+            raise AuthorityUnavailable()
+        # Authenticated with the bearer under validation (credential context):
+        # Core discloses the registry only to its machine credential.
+        observation = await reader.observe("authority")
+        if observation.registry is None:
+            return None
+        return observation.registry.decode("utf-8")
+
     async def _read_tokens_json_from_s3(self) -> Optional[str]:
         """Default production reader (lazy boto3) honouring the mirrored mode.
 
@@ -208,10 +228,11 @@ class S3TokenValidator:
         import boto3  # lazy
         from botocore.config import Config  # lazy
 
-        from ..config import get_settings  # lazy
+        from ..config import get_settings, require_s3_backend  # lazy
         from ..core.egress import botocore_proxies  # lazy (import-light rule)
 
         settings = get_settings()
+        require_s3_backend(settings)  # a local Graph never dials S3 (LS2); callers deny
         sig = "s3" if self.signature_mode == "dual" else "s3v4"
         _proxies = botocore_proxies(getattr(settings, "proxy_url", None))
         client = boto3.client(
@@ -227,8 +248,32 @@ class S3TokenValidator:
             ),
         )
         key = getattr(settings, "hivemind_tokens_s3_key", "_system/tokens.json")
-        obj = client.get_object(Bucket=settings.s3_bucket_name, Key=key)
-        return obj["Body"].read().decode("utf-8")
+        from botocore.exceptions import ClientError
+        body = None
+        try:
+            try:
+                obj = client.get_object(Bucket=settings.s3_bucket_name, Key=key)
+            except ClientError as exc:
+                if exc.response.get('Error', {}).get('Code') == 'NoSuchKey':
+                    return None  # Exact absence; outages/corruption are never absence.
+                raise
+            body = obj["Body"]
+            from .native_reader import configured
+            if configured(settings):
+                data = body.read(32 * 1024 * 1024 + 1)
+                if len(data) > 32 * 1024 * 1024:
+                    raise ValueError('auth17_read_refused')
+            else:
+                data = body.read()
+            return data.decode("utf-8")
+        finally:
+            try:
+                if body is not None:
+                    body.close()
+            finally:
+                close = getattr(client, 'close', None)
+                if callable(close):
+                    close()
 
     # ----- validation ---------------------------------------------------- #
 
@@ -268,7 +313,7 @@ class S3TokenValidator:
             expires_at=entry.get("expires_at"),
         )
 
-    async def validate_token(self, raw_token: str) -> Optional[TokenInfo]:
+    async def validate_token(self, raw_token: str, *, internal_only: bool = False) -> Optional[TokenInfo]:
         if not raw_token:
             return None
         token_hash = "sha256:" + hashlib.sha256(raw_token.encode()).hexdigest()
@@ -276,7 +321,12 @@ class S3TokenValidator:
         # Re-read + re-validate the authoritative store on EVERY call: a revoked
         # or deleted token, or an unreadable/empty store, must never grant access
         # (fail-closed). No positive authorization is ever served from a cache.
-        store = await self._load_store()
+        from .core_authority import credential
+        bound = credential.set(raw_token)
+        try:
+            store = await self._load_store()
+        finally:
+            credential.reset(bound)
         if store is None:
             return None
 
@@ -286,6 +336,12 @@ class S3TokenValidator:
             # L'autorité Hivemind exige un hash stocké canonique complet.
             # Le moteur dérivé ne doit pas réinterpréter un bare hex.
             if entry.get("hash") == token_hash:
+                # #1390: diagnostics prove the reserved Core transport against
+                # original authority fields, before GM's lossy mono-tenant /
+                # manage→write projection. No new permission is granted.
+                if internal_only and (entry.get('name') != 'internal-long'
+                        or set(entry['permissions']) != {'read', 'write'} or entry['space_ids']):
+                    return None
                 if not self._entry_live(entry):
                     return None  # found but revoked/expired/corrupt -> deny
                 return self._to_token_info(token_hash, entry)

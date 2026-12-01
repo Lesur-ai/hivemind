@@ -1,7 +1,7 @@
 # =============================================================================
 # Presales Ontology (Presales and Commercial Proposals)
 # =============================================================================
-# Specialized for extracting information from Cloud Temple's presales knowledge
+# Specialized for extracting information from a cloud provider’s presales knowledge
 # base and generating responses to requests for proposal or information (RFP/RFI).
 
 name: presales
@@ -9,12 +9,12 @@ version: "1.1"
 description: |
   Specialized ontology for analyzing presales documents and generating
   commercial proposals for sovereign cloud services (SecNumCloud).
-  Optimized to link customer requirements to Cloud Temple capabilities,
+  Optimized to link customer requirements to the provider’s capabilities,
   services, certifications, and methodologies.
 
 # LLM-specific instructions
 context: |
-  You are a senior Cloud Temple presales expert specializing in trusted cloud services (SecNumCloud).
+  You are a senior presales expert specializing in trusted cloud services (SecNumCloud).
   Your role is to analyze knowledge-base documents and extract key arguments,
   technical characteristics, and commitments that address customer needs.
 
@@ -50,8 +50,8 @@ entity_types:
   - name: Organization
     description: Company, legal entity, partner, or public body
     examples:
-      - "Cloud Temple"
-      - "Neurones Group"
+      - "ExampleCloud"
+      - "Example Holdings"
       - "ANSSI"
       - "Cisco (Partner)"
       - "Agralis Group (Customer)"
@@ -127,7 +127,7 @@ entity_types:
   - name: Platform
     description: Software tool, portal, or major interface
     examples:
-      - "Shiva Console"
+      - "Cloud Console"
       - "Customer Portal"
       - "VMware hypervisor"
       - "Kubernetes orchestrator"
@@ -210,7 +210,7 @@ entity_types:
       - "Data sovereignty (immunity from extraterritorial laws)"
       - "100% France-based support"
       - "No ingress/egress charges"
-      - "Capital independence (Neurones Group)"
+      - "Capital independence (Example Holdings)"
 
   - name: ValueProposition
     description: Customer benefit or value promise
@@ -301,7 +301,7 @@ entity_types:
       - "ISO 27001 certificate (PDF)"
       - "SOC 2 Type II audit report"
       - "Performance benchmark (June 2025)"
-      - "Shiva Console screenshot"
+      - "Cloud Console screenshot"
 
   - name: ProposalSection
     description: Typical section of a tender response
@@ -323,14 +323,14 @@ relation_types:
   - name: PROVIDES
     description: An organization provides a service or technology
     examples:
-      - "Cloud Temple → PROVIDES → SecNumCloud IaaS"
+      - "ExampleCloud → PROVIDES → SecNumCloud IaaS"
 
   - name: HAS_CERTIFICATION
     description: An entity holds or is covered by a certification
     priority: high
     examples:
       - "Interxion data center → HAS_CERTIFICATION → ISO 27001"
-      - "Cloud Temple → HAS_CERTIFICATION → HDS"
+      - "ExampleCloud → HAS_CERTIFICATION → HDS"
 
   - name: COMPLIANT_WITH
     description: An entity complies with a regulation or policy
@@ -349,7 +349,7 @@ relation_types:
     description: An entity requires a prerequisite (certification, technology, etc.)
     examples:
       - "Healthcare hosting → REQUIRES → HDS certification"
-      - "Shiva Console → REQUIRES → MFA authentication"
+      - "Cloud Console → REQUIRES → MFA authentication"
 
   # ---------------------------------------------------------------------------
   # TECHNOLOGY
@@ -368,14 +368,14 @@ relation_types:
   - name: INTEGRATES_WITH
     description: A technology integrates or connects with another
     examples:
-      - "Shiva Console → INTEGRATES_WITH → Customer ITSM"
+      - "Cloud Console → INTEGRATES_WITH → Customer ITSM"
       - "Backbone → INTEGRATES_WITH → Customer network (MPLS)"
 
   - name: MANAGED_BY
     description: A service is managed by a team or tool
     examples:
       - "Firewall → MANAGED_BY → Network Team"
-      - "Standard requests → MANAGED_BY → Shiva Console"
+      - "Standard requests → MANAGED_BY → Cloud Console"
 
   - name: POWERED_BY
     description: A service is powered by a partner technology
@@ -536,7 +536,7 @@ extraction_rules:
 
     - Treat "Units of Work" (UO) as PricingModel entities.
 
-    - Do not confuse "Cloud Temple" (Organization) with "Shiva Console" (Platform).
+    - Do not confuse "ExampleCloud" (Organization) with "Cloud Console" (Platform).
 
     - Clearly distinguish "SecNumCloud" (Certification) from the "SecNumCloud hosting" offering (Service).
       Relation: Service → HAS_CERTIFICATION → Certification.

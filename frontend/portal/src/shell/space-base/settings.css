@@ -1,0 +1,57 @@
+/* SV-SETTINGS composition around unchanged public DS paint, source 935a33f0. */
+.hm-space-settings { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--hm-space-200); align-items:start; }
+.hm-space-settings > * { min-width:0; }
+.hm-space-settings-wide { grid-column:1/-1; }
+.hm-rules-excerpt { color:var(--hm-color-text-subtle); max-height:8em; overflow:hidden; }
+.hm-space-settings .hm-rules-excerpt :is(h1,h2,h3) { font-family:var(--hm-font-body-large-family); font-size:var(--hm-font-body-large-size); font-weight:var(--hm-font-weight-medium); }
+.hm-space-settings .hm-space-mid-tree-layout { margin:0; display:block; }
+.hm-space-settings :is(p,h2) { margin:0; }
+.hm-space-settings-stack { display:grid; gap:var(--hm-space-150); }
+.hm-space-settings-muted { color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); overflow-wrap:anywhere; }
+.hm-space-settings-yaml { max-height:360px; max-width:100%; overflow:auto; font-family:var(--hm-font-code-family); font-size:var(--hm-font-code-size); white-space:pre; }
+.hm-space-settings-perms,.hm-space-settings-actions { display:flex; align-items:center; flex-wrap:wrap; gap:var(--hm-space-100); }
+.hm-space-settings-actions { justify-content:flex-end; }
+.hm-space-settings-markdown { font-size:var(--hm-font-body-large-size); line-height:1.6; overflow-wrap:anywhere; }
+.hm-space-settings-markdown > :first-child { margin-top:0; }
+.hm-space-settings-markdown :is(h1,h2,h3) { margin-block:var(--hm-space-150) var(--hm-space-075); line-height:var(--hm-font-heading-medium-line-height); color:var(--hm-color-text-default); font-family:var(--hm-font-heading-medium-family); font-weight:var(--hm-font-heading-medium-weight); }
+.hm-space-settings-markdown h1 { font-size:var(--hm-font-heading-large-size); font-weight:var(--hm-font-heading-large-weight); }
+.hm-space-settings-markdown h2 { font-size:var(--hm-font-heading-medium-size); }
+.hm-space-settings-markdown h3 { font-size:var(--hm-font-body-large-size); font-weight:var(--hm-font-weight-medium); }
+.hm-space-settings-markdown p { margin:.4em 0; }
+.hm-space-settings-markdown :is(ul,ol) { padding-left:var(--hm-space-300); }
+.hm-space-settings-markdown table { border-collapse:collapse; }
+.hm-space-settings-markdown :is(th,td) { border:1px solid var(--hm-color-border-default); padding:var(--hm-space-050) var(--hm-space-100); }
+.hm-space-settings-markdown :is(pre,code) { background:var(--hm-elevation-surface-sunken); font-family:var(--hm-font-code-family); }
+.hm-space-settings-markdown pre { overflow:auto; padding:var(--hm-space-150); border-radius:var(--hm-radius-medium); }
+.hm-space-settings-markdown a { color:var(--hm-color-link-default); }
+.hm-space-settings .hm-rules-pane { max-height:420px; overflow:auto; }
+.hm-space-settings .hm-space-recovery { display:contents; }
+.hm-space-settings .hm-space-recovery-danger,.hm-space-settings-maintenance { grid-column:1/-1; }
+.hm-space-settings-maintenance { display:flex; flex-direction:column; border:1px solid var(--hm-color-border-default); border-radius:var(--hm-radius-large); padding:var(--hm-space-200); }
+.hm-space-settings-maintenance h2 { font:var(--hm-font-heading-medium-weight) var(--hm-font-heading-medium-size)/var(--hm-font-heading-medium-line-height) var(--hm-font-heading-medium-family); padding-bottom:var(--hm-space-100); }
+.hm-space-settings-row { display:flex; align-items:center; justify-content:space-between; gap:var(--hm-space-200); padding:var(--hm-space-150) 0; border-top:1px solid var(--hm-color-border-default); }
+.hm-space-settings-row strong { font-weight:var(--hm-font-weight-medium); }
+.hm-space-settings :is(button[data-slot="button"],button[data-slot="collapsible-trigger"],a[data-slot="link"],summary) { position:relative; }
+.hm-space-settings :is(button[data-slot="button"],button[data-slot="collapsible-trigger"],a[data-slot="link"],summary)::after { content:""; position:absolute; min-width:44px; min-height:44px; width:100%; height:100%; inset:50% auto auto 50%; transform:translate(-50%,-50%); }
+.hm-space-settings summary { cursor:pointer; min-height:44px; display:flex; align-items:center; }
+/* #1989: the DS trigger paints 33px; its 44px region reaches 5.5px into the panel, so content starts below it. */
+.hm-space-settings [data-slot="collapsible-panel"] > div > .hm-space-settings-stack { padding-top:var(--hm-space-050); }
+@media(max-width:900px) { .hm-space-settings { grid-template-columns:minmax(0,1fr); } }
+@media(max-width:600px) { .hm-space-settings-row { flex-direction:column; align-items:flex-start; } }
+
+/* #1612: a 44px pointer region per row action never overlaps the next row. */
+
+/* Retained-note actions keep the same 44px hit area clear of the following receipt. */
+.hm-maintenance-trash td { height:56px; }
+
+/* #1874: a historical route focuses its section; the focused container is a scroll target, not a control. */
+.hm-space-settings [data-settings-section] { min-width:0; scroll-margin-top:var(--hm-space-300); }
+.hm-space-settings [data-settings-section]:focus { outline:none; }
+.hm-space-settings .hm-space-recovery > [data-settings-section="backups"] { min-width:0; }
+.hm-space-settings-notice { grid-column:1/-1; }
+.hm-maintenance-age { justify-content:flex-start; align-items:flex-end; flex-wrap:wrap; }
+.hm-maintenance-keys { margin:0; padding-left:1.25rem; overflow-wrap:anywhere; }
+.hm-maintenance-details summary { min-height:44px; }
+.hm-maintenance-facts { display:grid; gap:var(--hm-space-100); margin:0; }
+.hm-maintenance-facts dd { margin:0; overflow-wrap:anywhere; }
+.hm-maintenance-facts code { overflow-wrap:anywhere; }

@@ -1,0 +1,52 @@
+/* Shared read-only ontology layout; all surface/control paint belongs to the DS. */
+.hm-ontology-summary,.hm-ontology-definition { display:grid; gap:var(--hm-space-200); min-width:0; overflow-wrap:anywhere; }
+.hm-ontology-summary p,.hm-ontology-definition p { margin:0; }
+.hm-ontology-identity { display:grid; gap:var(--hm-space-100); }
+.hm-ontology-badges { display:flex; flex-wrap:wrap; gap:var(--hm-space-075); }
+.hm-ontology-description { min-height:3em; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+.hm-ontology-facts { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:var(--hm-space-150); margin:0; }
+.hm-ontology-facts dt { line-height:1.5; }
+.hm-ontology-facts dt,.hm-ontology-examples,.hm-ontology-origin { color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); }
+.hm-ontology-facts dd { margin:0; font:var(--hm-font-heading-medium-weight) var(--hm-font-heading-medium-size)/var(--hm-font-heading-medium-line-height) var(--hm-font-heading-medium-family); }
+.hm-ontology-examples,.hm-ontology-origin { min-height:3em; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+.hm-ontology-definition [data-slot="table-container"] { max-width:100%; overflow:auto; }
+.hm-ontology-definition table { min-width:480px; }
+[data-slot="drawer-popup"] .hm-ontology-definition table { min-width:0; width:100%; table-layout:fixed; }
+[data-slot="drawer-popup"] .hm-ontology-definition :is(th,td) { white-space:normal; overflow-wrap:anywhere; }
+[data-slot="drawer-popup"] .hm-ontology-definition [aria-label="Entity types"] th:nth-child(1) { width:28%; }
+[data-slot="drawer-popup"] .hm-ontology-definition [aria-label="Entity types"] th:nth-child(2) { width:11%; }
+[data-slot="drawer-popup"] .hm-ontology-definition [aria-label="Entity types"] th:nth-child(3) { width:39%; }
+[data-slot="drawer-popup"] .hm-ontology-definition [aria-label="Entity types"] th:nth-child(4) { width:22%; }
+.hm-ontology-definition [data-slot="collapsible-panel"] > div { padding-top:var(--hm-space-075); }
+/* #1946 one-line summary (Documents destination): same reader, no card chrome. The button keeps its
+   DS paint; only its transparent pointer region reaches 44px. */
+.hm-ontology-line { display:flex; flex-wrap:wrap; align-items:center; gap:var(--hm-space-100) var(--hm-space-200); min-width:0; }
+/* #2031: the DS has no heading-small role. The compact title keeps its small subtle label type with the
+   heading-medium family and weight. */
+.hm-ontology-line-title { margin:0; font:var(--hm-font-heading-medium-weight) var(--hm-font-body-small-size)/var(--hm-font-body-small-line-height, 1.5) var(--hm-font-heading-medium-family); color:var(--hm-color-text-subtle); }
+.hm-ontology-line-body { display:flex; flex-wrap:wrap; align-items:center; gap:var(--hm-space-100) var(--hm-space-150); min-width:0; flex:1 1 auto; }
+.hm-ontology-line-name { overflow-wrap:anywhere; }
+.hm-ontology-line-note { color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); }
+.hm-ontology-line-actions { display:flex; flex-wrap:wrap; gap:var(--hm-space-100); margin-inline-start:auto; }
+.hm-ontology-line-actions > button { position:relative; }
+.hm-ontology-line-actions > button::after { content:""; position:absolute; inset:50% auto auto 50%; transform:translate(-50%,-50%); width:100%; height:100%; min-width:44px; min-height:44px; }
+.hm-ontology-line > [data-slot="banner"] { flex:1 1 100%; }
+
+@media(max-width:600px) {
+  .hm-ontology-facts dt { min-height:3em; }
+  /* Narrow drawer (#2698, delegated decision on PR #2713): the four fixed columns would break words letter by letter,
+     so "Entity types" keeps 480px and scrolls in its own container; "Relation types" is unchanged. */
+  [data-slot="drawer-popup"] .hm-ontology-definition [aria-label="Entity types"] { min-width:480px; table-layout:auto; }
+  [data-slot="drawer-popup"] .hm-ontology-definition [aria-label="Entity types"] :is(th,td) { overflow-wrap:normal; }
+  .hm-ontology-definition [data-slot="table-container"]:has(> [aria-label="Entity types"]:focus-visible) { outline:var(--hm-focus-ring-width, 2px) solid var(--hm-color-border-focused); outline-offset:-2px; }
+}
+/* Property header of the definition: label column, value column. */
+.hm-ontology-properties { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:var(--hm-space-100) var(--hm-space-300); margin:0; padding-bottom:var(--hm-space-200); border-bottom:1px solid var(--hm-color-border-default); }
+.hm-ontology-properties > div { display:contents; }
+.hm-ontology-properties dt { color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); line-height:24px; }
+.hm-ontology-properties dd { margin:0; font-size:var(--hm-font-body-size); display:flex; align-items:center; min-height:24px; min-width:0; overflow-wrap:anywhere; }
+.hm-ontology-id { font-family:var(--hm-font-code-family); font-size:var(--hm-font-code-size); }
+.hm-ontology-properties dd.hm-ontology-warnings { flex-direction:column; align-items:flex-start; color:var(--hm-color-text-warning-default); }
+.hm-ontology-types { display:grid; gap:var(--hm-space-100); min-width:0; }
+.hm-ontology-types-title { margin:0; font-size:var(--hm-font-body-size); font-weight:var(--hm-font-weight-medium); }
+.hm-ontology-types-title > span { margin-inline-start:var(--hm-space-050); color:var(--hm-color-text-subtle); font-weight:var(--hm-font-weight-regular); font-variant-numeric:tabular-nums; }

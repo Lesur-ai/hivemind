@@ -1,0 +1,71 @@
+/* Memory tab (SHORT table, #1515). Space V2 visual contract 935a33f0: one
+   toolbar band under the tabs, then a full-bleed table on the raised surface.
+   Layout around public DS components only; every color is a DS token. */
+.hm-space-base-body:has(.hm-space-memory) { padding: 0; gap: 0; grid-template-columns: minmax(0, 1fr); }
+.hm-space-base-body:has(.hm-space-memory) > [role="tabpanel"] { min-width: 0; }
+.hm-space-base-body:has(.hm-space-memory) > :not([role="tabpanel"]) { margin: var(--hm-space-300) var(--hm-space-gutter) 0; }
+.hm-space-memory, .hm-space-short { display: flex; flex-direction: column; min-width: 0; }
+.hm-space-short :is(p, dl) { margin: 0; }
+.hm-space-toolbar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: var(--hm-space-150) var(--hm-space-100);
+  min-height: 56px; padding: var(--hm-space-100) var(--hm-space-gutter);
+  border-block-end: 1px solid var(--hm-color-border-default);
+}
+.hm-space-toolbar-sep { width: 1px; height: 20px; align-self: center; margin-inline: var(--hm-space-050); background: var(--hm-color-border-default); }
+.hm-space-toolbar [data-slot="segmented-control-list"] { flex: none; }
+.hm-space-grow { flex: 1 1 auto; }
+/* Public controls keep their catalogue paint (32px); a transparent pointer
+   region gives the product's 44px minimum, as on the Dashboard and in Spaces. */
+:where(.hm-space-memory :is(button, a, [role="tab"]), .hm-space-short-drawer [data-slot="collapsible-trigger"]) { position: relative; }
+:where(.hm-space-memory :is(button, a, [role="tab"]), .hm-space-short-drawer [data-slot="collapsible-trigger"])::after {
+  content: ""; position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%);
+  width: 100%; height: 100%; min-width: 44px; min-height: 44px;
+}
+.hm-space-short-search { flex: 0 1 18rem; min-width: 12rem; }
+/* Status, Consolidate and Display options stay together at the end of their
+   line, also when the toolbar wraps (#1943 design review). */
+.hm-space-short-actions { display: flex; align-items: center; gap: var(--hm-space-100); margin-inline-start: auto; min-width: 0; }
+.hm-space-short-actions > [role="status"]:empty { display: none; }
+.hm-space-short-filterbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-100); min-width: 0; }
+.hm-space-short-menu { display: grid; gap: var(--hm-space-100); min-width: 14rem; }
+.hm-space-short-muted { color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); }
+.hm-space-short-state { display: flex; align-items: center; gap: var(--hm-space-100); padding: var(--hm-space-300); color: var(--hm-color-text-subtle); }
+/* Full-width DS blocks keep the page gutter without overflowing it. */
+.hm-space-short > :is([data-slot="banner"], [data-slot="empty-state"]) { margin: var(--hm-space-300); width: auto; min-width: 0; }
+.hm-space-short-sort {
+  display: inline-flex; align-items: center; gap: var(--hm-space-050); min-height: 24px; border: 0; border-radius: var(--hm-radius-small);
+  padding: 0; background: none; color: inherit; font: inherit; cursor: pointer;
+}
+.hm-space-short-sort:hover { color: var(--hm-color-text-default); }
+.hm-space-short-sort [data-sort-hint] { opacity: 0; transition: opacity .1s; }
+.hm-space-short-sort:is(:hover, :focus-visible) [data-sort-hint] { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .hm-space-short-sort [data-sort-hint] { transition: none; } }
+.hm-space-short > [data-slot="table-container"] { background: var(--hm-elevation-surface-raised-default); border-radius: 0; }
+.hm-space-short [data-slot="table"] { width: 100%; min-width: 44rem; border-collapse: separate; border-spacing: 0; }
+.hm-space-short :is([data-slot="table-head"], [data-slot="table-cell"]) { border-block-end: 1px solid var(--hm-color-border-default); background: var(--hm-elevation-surface-raised-default); }
+.hm-space-short [data-slot="table-head"] { height: 44px; }
+.hm-space-short [data-slot="table-cell"] { padding-block: var(--hm-space-150); vertical-align: top; }
+.hm-space-short [data-slot="table-row"] > :first-child { padding-inline-start: var(--hm-space-300); }
+.hm-space-short [data-slot="table-row"] > :last-child { padding-inline-end: var(--hm-space-300); }
+.hm-space-short [data-slot="table-row"]:hover > [data-slot="table-cell"] { background: var(--hm-elevation-surface-row-hovered); }
+.hm-space-short [data-short-end] > td { height: 56px; border-block-end: 0; vertical-align: middle; }
+.hm-space-short [data-short-end]:hover > td { background: var(--hm-elevation-surface-raised-default); }
+.hm-space-short-cell { min-width: 14rem; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; max-width: 64ch; line-height: 1.5; overflow-wrap: anywhere; }
+.hm-space-short-tags { display: flex; flex-wrap: wrap; gap: var(--hm-space-050); }
+.hm-space-short-tags [data-slot="badge"] { white-space: nowrap; }
+.hm-space-short [data-slot="table-cell"]:has(> .hm-space-short-tags) { min-width: 9rem; }
+.hm-space-short-footer { display: flex; align-items: center; min-height: 56px; padding-inline: var(--hm-space-300); }
+.hm-space-short-end { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--hm-space-100); }
+.hm-space-short-detail { display: flex; flex-direction: column; gap: var(--hm-space-200); min-width: 0; }
+.hm-space-short-full { padding: var(--hm-space-150); border-radius: var(--hm-radius-large); background: var(--hm-elevation-surface-sunken); white-space: pre-wrap; overflow-wrap: anywhere; }
+.hm-space-short-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--hm-space-075) var(--hm-space-200); }
+.hm-space-short-facts > div { display: contents; }
+.hm-space-short-facts dt { color: var(--hm-color-text-subtle); }
+.hm-space-short-facts dd { margin: 0; overflow-wrap: anywhere; }
+.hm-space-short-code dd { font-family: var(--hm-font-code-family); font-size: var(--hm-font-code-size); }
+.hm-space-short-scope { overflow-wrap: anywhere; color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); }
+@media (max-width: 600px) {
+  .hm-space-short-search { flex-basis: 100%; }
+  /* The tier switch sits alone on its line here: no dangling divider. */
+  .hm-space-short .hm-space-toolbar-sep { display: none; }
+}

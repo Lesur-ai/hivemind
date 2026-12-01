@@ -134,6 +134,33 @@ def _proxies_of(client):
 # GM Settings — PROXY_URL normalization/validation (core parity)              #
 # --------------------------------------------------------------------------- #
 
+class TestGmExternalS3Settings:
+    """#823: no bundled S3 server exists, so an empty S3 setting must refuse GM
+    startup with the fix, not crash-loop later on an opaque storage refusal."""
+
+    @pytest.mark.parametrize("missing", [
+        "S3_ENDPOINT_URL", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_BUCKET_NAME"])
+    def test_empty_s3_setting_refuses_startup_actionably(self, monkeypatch, missing):
+        _gm_settings(monkeypatch, None)  # Import the module with a complete env first.
+        monkeypatch.setenv(missing, "  ")
+        from mcp_memory.config import get_settings
+
+        get_settings.cache_clear()
+        try:
+            with pytest.raises(RuntimeError) as caught:
+                get_settings()
+        finally:
+            get_settings.cache_clear()
+        message = str(caught.value)
+        assert missing in message and "external S3" in message
+        assert "docs/DEPLOYMENT.md" in message
+        assert "test-secret-key" not in message
+
+    def test_complete_s3_settings_are_accepted(self, monkeypatch):
+        settings = _gm_settings(monkeypatch, None)
+        assert settings.s3_endpoint_url == "http://s3.test.invalid:9000"
+
+
 class TestGmProxyUrlSettings:
     def test_unset_is_none(self, monkeypatch):
         assert _gm_settings(monkeypatch, None).proxy_url is None
@@ -323,16 +350,23 @@ class TestTokenValidatorProxyMapping:
 
         captured = {}
 
-        class _FakeBody:
-            def read(self):
-                return b"{}"
+        from io import BytesIO
+        from botocore.response import StreamingBody
+
+        payload = b'{"version":2,"tokens":[]}'
+        stream = BytesIO(payload)
+        body = StreamingBody(stream, len(payload))
 
         def _capture_client(service, **kwargs):
             captured["service"] = service
             captured["kwargs"] = kwargs
             class _FakeClient:
                 def get_object(self, **_kw):
-                    return {"Body": _FakeBody()}
+                    return {"Body": body}
+
+                def close(self):
+                    assert stream.closed  # Body closes before its client.
+                    captured["client_closed"] = True
             return _FakeClient()
 
         monkeypatch.setattr(boto3, "client", _capture_client)
@@ -344,6 +378,8 @@ class TestTokenValidatorProxyMapping:
             asyncio.run(validator._read_tokens_json_from_s3())
         finally:
             get_settings.cache_clear()
+        assert stream.closed
+        assert captured["client_closed"] is True
         return captured
 
     def test_reader_config_gets_proxies(self, monkeypatch):

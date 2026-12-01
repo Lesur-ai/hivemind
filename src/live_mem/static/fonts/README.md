@@ -1,12 +1,31 @@
 # Fonts — vendored WOFF2 binaries
 
-These files are prebuilt, unmodified **latin subset** WOFF2 binaries as
-distributed by Google Fonts, committed once at vendoring time — no runtime
+These files are prebuilt, unmodified **latin subset** WOFF2 binaries. The
+legacy families below were downloaded from Google Fonts; Newsreader was reused
+from the existing Lesur.ai website bundle as documented in its own section.
+All are committed at vendoring time — no runtime
 CDN fetch (`docs/SECURITY.md` §3.5; CSP `default-src 'self'`), no
 self-subsetting, no renaming. Same rationale as `static/vendor/README.md`
 (reproducible, audit-able, CSP-strict self-hosting), applied to fonts
 instead of JS libraries. Full license/upstream-repository detail lives in
 `THIRD_PARTY_NOTICES.md`; this file pins the exact binaries.
+
+## Bundled licenses
+
+The complete licenses below are copied byte-for-byte from the Google Fonts
+repository, the distributor of these unmodified font binaries. Their copyright
+notices match the recorded font-family provenance. Original whitespace and line
+endings are preserved. These files accompany the fonts in the Core package and
+container; an upstream link alone is not the distributed license.
+
+| Local license | Upstream source | Upstream Git blob SHA-1 | SHA-256 |
+| --- | --- | --- | --- |
+| [OFL-space-grotesk.txt](OFL-space-grotesk.txt) | [Space Grotesk](https://github.com/google/fonts/blob/main/ofl/spacegrotesk/OFL.txt) | `cb512b9af44ff61e75e1aad387b7424cdfab36a3` | `564ce565c371c5e5bbf286006565a7c9aa55a9f56e7ca58d56e05d649dd61a72` |
+| [OFL-hanken-grotesk.txt](OFL-hanken-grotesk.txt) | [Hanken Grotesk](https://github.com/google/fonts/blob/main/ofl/hankengrotesk/OFL.txt) | `9c8185d846e13882e03bdd700743e717e67189dc` | `e02ccb89a86839b22feff7872ff5cc355cc0f58318d29eee20e2cf83a612f16d` |
+| [OFL-jetbrains-mono.txt](OFL-jetbrains-mono.txt) | [JetBrains Mono](https://github.com/google/fonts/blob/main/ofl/jetbrainsmono/OFL.txt) | `821a3dac22aff15a1f1c9689a1d79c45bb58ca39` | `b2fe5e8987594e9ffd1d2ca52a2f5d73eb8335243893c5d6254b5ad69269591d` |
+
+Newsreader's existing license is listed in its section below. When adding or
+updating a font, include its matching full license in the same change.
 
 ## Pinned files
 
@@ -47,3 +66,19 @@ Update this table and `THIRD_PARTY_NOTICES.md`'s "Vendored fonts" section
 together. Do not self-subset or modify the font binaries: always use the
 prebuilt Google Fonts artifact as-is so the recorded hashes and OFL provenance
 remain reviewable from the public repository alone.
+
+## Hivemind wordmark — Newsreader
+
+The React Portal wordmark uses Newsreader 500; DS controls and body text remain Instrument
+Sans. The unmodified normal Latin variable WOFF2 (400–600, optical-size axis)
+was reused on 2026-10-25 from the existing Lesur.ai website `fonts/` bundle,
+which retains the Google Fonts CSS declaration. It is not a locally subsetted
+or renamed font. No runtime CDN request is made.
+
+| File | Family | Weights | SHA-384 (base64) |
+| --- | --- | --- | --- |
+| `newsreader-latin.woff2` | Newsreader | 400–600 (wordmark 500) | `gfOhA7UR3aqFGTvTbiLDgc6ZbdeYGd9PietacSynGNOexTVy66xjL7NEWZLoWoiw` |
+
+Copyright 2020 The Newsreader Project Authors
+(https://github.com/productiontype/Newsreader).
+Full SIL Open Font License 1.1: [`OFL-newsreader.txt`](OFL-newsreader.txt).

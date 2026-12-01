@@ -33,10 +33,12 @@ et validez la consolidation suivante avant de vous fier à la bank mise à jour.
 | Fichier | Domaine | Objectif |
 | --- | --- | --- |
 | `live-mem.standard.memory.bank.md` | Général | Workspace logiciel/projet en six fichiers : `projectbrief.md`, `productContext.md`, `activeContext.md`, `systemPatterns.md`, `techContext.md` et `progress.md`. |
+| `personal.memory.bank.md` | Personnel | Mémoire du propriétaire en sept fichiers, entre activités et outils ; imports datés à la source, provenance, autorité et confirmation. Défaut des nouveaux spaces personnels via `PERSONAL_RULES_FILE`, indépendant de `DEFAULT_RULES_FILE`. |
 | `book.memory.bank.md` | Écriture | Planification éditoriale avec sources, architecture narrative, contexte actif et progression. |
 | `medical.memory.bank.md` | Démonstration non clinique | Organisation de notes de santé synthétiques ou correctement désidentifiées pour évaluer le classement et la vérification humaine. Ce modèle n'est ni un dossier clinique ni une aide à la décision et ne doit pas servir aux soins. |
 | `presales.memory.bank.md` | Avant-vente | Analyse de proposition, personas, contradictions, arguments réutilisables et suivi d'avancement. |
 | `product.management.memory.bank.md` | Product management | Vision, portfolio, recherche, design, contexte technique, discovery, communication parties prenantes, features et décisions roadmap. |
+| `inclusio.memory.bank.md` | Scolarisation des élèves à besoins éducatifs particuliers | INCLUSIO : coordination de la scolarisation d'élèves à besoins éducatifs particuliers sur plusieurs établissements. Socle indépendant de la juridiction et annexe d'instanciation française. Plus large qu'un modèle de consolidation : seules les sections 6, 16, 17 et 18 s'adressent au consolidateur, le reste encadre l'agent et le praticien. Exige un stockage et un traitement LLM approuvés avant toute donnée identifiante, un opérateur disposant de `manage` pour appliquer l'écriture des registres (les agents ne peuvent pas appeler `mid_write`), et une purge prouvée sur chaque emplacement ; sur Hivemind 1.6, pas de compaction ni de push LONG sur un space contenant des données identifiantes. **Operational use is blocked on the current Hivemind direct-bank-write path: synthetic qualification only until shared durable pending handoffs, atomic consolidation admission and concurrent-write protection are proved (§1.1).** |
 
 ## Créer un space
 
@@ -70,6 +72,12 @@ uv run python scripts/mcp_cli.py space update-rules mon-projet \
 Cette opération remplace `_rules.md` ; elle ne réécrit ni ne valide
 automatiquement les fichiers mid-memory existants. Relisez la bank après la
 consolidation.
+
+Les spaces personnels existants gardent leurs rules et fichiers. Leur propriétaire
+peut remplacer les rules via le profil personnel existant de `space_update_rules` ;
+ce remplacement ne crée ni ne migre les fichiers. Un `PERSONAL_RULES_FILE`
+personnalisé démarre avec une bank vide, sauf si ses octets correspondent au
+modèle personnel livré.
 
 ## Créer un modèle
 

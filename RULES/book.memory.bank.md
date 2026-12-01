@@ -172,3 +172,30 @@ work, not a mandate to consolidate on every occurrence:
     only when a cited manuscript command, report, or source note supplies the
     measurement. Otherwise retain the last sourced value as unverified or use
     `unknown`; never estimate or invent a count.
+
+## Temporal order and consolidation history
+
+- Distinguish the note's recording date from the effective/validity date of its
+  facts. For the same fact and scope, use explicit validity dates and the source
+  authority defined above; a late old fact must not replace a newer valid state.
+- Use literal discard codes: `already_in_bank` means the same information is
+  already present; `superseded` means an older different value of the same fact
+  has been replaced by an established newer valid value. An undated conflict
+  must remain visible for verification alongside the dated current value.
+- Preserve uncertainty when dates or authority are missing or conflicting; do
+  not reject an old or undated note wholesale. Discard as superseded only when
+  its entire useful content is superseded. Preserve other useful content.
+- Validity takes precedence over generic current-focus cleanup: newer recording
+  dates and present-tense wording do not establish when a fact became effective.
+  With no incoming validity date, retain the dated bank value verbatim as current
+  and add the contradictory claim only as UNDATED/UNVERIFIED pending verification;
+  do not replace it or move it to history on the strength of the note date.
+- For the same non-clinical administrative fact and authority, explicitly older
+  validity describes a former state, not an unresolved conflict. Discard wholly
+  superseded content as `superseded`. Domain source authority, clinical safety
+  and human-verification requirements remain in force.
+- Before contradicting or rewriting a bank fact, agents should use
+  `journal_query` with its exact file and section; use text search for notes
+  absent from the bank. The journal records model-declared decisions, not an
+  independent source of truth. Empty history never proves a fact never existed;
+  records start at activation and earlier consolidations are unavailable.

@@ -14,10 +14,28 @@ import json
 import re
 
 
+MAX_NOTE_BYTES = 1024 * 1024
+MAX_TAGS = 64
+MAX_TAG_CHARS = 256
+
+_TAG = re.compile(r"[^,]+")
 _LIVE_FRONT_MATTER_RE = re.compile(
     r"\A---[ \t]*\r?\n(?P<front>.*?)\r?\n---[ \t]*(?:\r?\n|\Z)",
     flags=re.DOTALL,
 )
+
+
+def normalize_note_tags(csv: str) -> list[str]:
+    """Normalize admission tags without allocating a list of raw CSV fields."""
+    tags = []
+    for match in _TAG.finditer(csv):
+        tag = match.group().strip()
+        if not tag:
+            continue
+        if len(tags) == MAX_TAGS or len(tag) > MAX_TAG_CHARS:
+            raise ValueError(f"Use at most {MAX_TAGS} tags of {MAX_TAG_CHARS} characters each")
+        tags.append(tag)
+    return tags
 
 
 def split_live_note_front_matter(raw_content: object) -> tuple[str, str] | None:

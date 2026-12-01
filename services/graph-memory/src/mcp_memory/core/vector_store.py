@@ -25,8 +25,11 @@ from hivemind_inference import (
     parse_embedding_collection_identity,
     validate_embedding_collection_identity,
 )
+import httpx
 from qdrant_client import QdrantClient
 from qdrant_client.http import models as qmodels
+from qdrant_client.http.api.points_api import jsonable_encoder as qdrant_json
+from qdrant_client.http.exceptions import UnexpectedResponse, ResponseHandlingException
 
 from .chunk_annotation import ANNOTATION_KEYS, check_fragment
 from .models import Chunk, ChunkResult
@@ -34,6 +37,9 @@ from .temporal import TemporalOutputError
 
 DEFAULT_LEGACY_COLLECTION_PREFIX = "memory_"
 MAX_QDRANT_COLLECTION_NAME_LENGTH = 255
+# Bundled Qdrant config/config.yaml: service.max_request_size_mb = 32.
+# Bound the actual pinned SDK JSON, including vectors/payload/envelope (#1090).
+MAX_QDRANT_UPSERT_BYTES = 32 * 1024 * 1024
 LEGACY_PREFIX_DIAGNOSTIC = (
     "QDRANT_COLLECTION_PREFIX is legacy-probe-only; non-default values do not "
     "scope canonical collections; shared Qdrant deployments are unsupported"
@@ -54,7 +60,9 @@ async def _run_blocking_maintenance_call(callable_, /, *args, **kwargs):
     retains its own finite transport timeout.
     """
 
-    worker = asyncio.create_task(asyncio.to_thread(callable_, *args, **kwargs))
+    from hivemind_inference.selective_maintenance import effect_context
+    context = effect_context('graph')
+    worker = asyncio.create_task(asyncio.to_thread(context.run, callable_, *args, **kwargs))
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError as cancelled:
@@ -135,6 +143,22 @@ class EmbeddingCollectionUnavailable(EmbeddingCollectionError):
     state = "unavailable"
 
 
+class QdrantWriteUnavailable(EmbeddingCollectionUnavailable):
+    """A failed or ambiguous write; never evidence of collection corruption."""
+
+    def __init__(self, reason: str, *, category: str, status_code: int | None = None):
+        # Only closed local categories and validated numeric HTTP statuses.
+        if category not in {"http_rejected", "transport_ambiguous", "unknown", "ack_ambiguous", "request_too_large", "invalid_payload"}:
+            raise ValueError("invalid Qdrant write diagnostic category")
+        if status_code is not None and (type(status_code) is not int or not 100 <= status_code <= 599):
+            status_code = None
+        self.diagnostic = {"category": category, "status_code": status_code,
+                           "correlation_id": uuid4().hex}
+        super().__init__(reason)
+        self.args = (f"{self.args[0]} category={category} status_code={status_code} "
+                     f"correlation_id={self.diagnostic['correlation_id']}",)
+
+
 class ReindexPostSwitchError(EmbeddingCollectionUnavailable):
     """The atomic alias batch may have committed; rollback is forbidden."""
 
@@ -190,24 +214,19 @@ class VectorStoreService:
         self._memory_locks: dict[str, threading.RLock] = {}
         self._memory_async_locks: dict[str, asyncio.Lock] = {}
 
-    def _write_call(self, memory_id: str, func, /, *args, **kwargs):
-        """Account for the actual SDK effect, including worker-thread effects."""
-        from .selective_maintenance import get_controller
-
-        def outcome_unknown(error):
-            from qdrant_client.http.exceptions import UnexpectedResponse
-            from qdrant_client.common.client_exceptions import ResourceExhaustedResponse
-
-            if isinstance(error, ResourceExhaustedResponse):
-                return False  # explicit 429/Retry-After rejection, not an ACK
-            return not (isinstance(error, UnexpectedResponse)
-                        and type(error.status_code) is int
-                        and 400 <= error.status_code < 500 and error.status_code != 408)
-
-        with get_controller().physical(memory_id, outcome_unknown=outcome_unknown):
-            result = func(*args, **kwargs)
-            self._require_completed_mutation(result)
+    @staticmethod
+    def _source_effect(call, *args, **kwargs):
+        import os
+        from hivemind_inference.maintenance import CONFIG_ENV
+        from hivemind_inference.selective_maintenance import CURRENT, run_effect
+        parent = CURRENT.get()
+        controlled = bool(os.getenv(CONFIG_ENV))
+        def submit():
+            result = call(*args, **kwargs)
+            if controlled:
+                VectorStoreService._require_completed_mutation(result)
             return result
+        return run_effect('graph', parent.scope if parent is not None else '*', submit)
 
     def _memory_lock(self, memory_id: str) -> threading.RLock:
         with self._locks_guard:
@@ -503,7 +522,7 @@ class VectorStoreService:
         except EmbeddingIdentityError as error:
             self._raise_identity_error(error)
         try:
-            self._write_call(memory_id, self._client.create_collection,
+            self._source_effect(self._client.create_collection,
                 collection_name=name,
                 vectors_config=qmodels.VectorParams(
                     size=identity.dimensions,
@@ -511,13 +530,13 @@ class VectorStoreService:
                 ),
                 metadata=identity.to_mapping(),
             )
-            self._write_call(memory_id, self._client.create_payload_index,
+            self._source_effect(self._client.create_payload_index,
                 collection_name=name,
                 field_name="doc_id",
                 field_schema=qmodels.PayloadSchemaType.KEYWORD,
                 wait=True,
             )
-            self._write_call(memory_id, self._client.create_payload_index,
+            self._source_effect(self._client.create_payload_index,
                 collection_name=name,
                 field_name="memory_id",
                 field_schema=qmodels.PayloadSchemaType.KEYWORD,
@@ -608,10 +627,57 @@ class VectorStoreService:
                 raise EmbeddingCollectionUnavailable("collection_race")
             self._validate_owner(resolved.name, memory_id, resolved.points_count)
             try:
-                self._write_call(memory_id, self._client.delete_collection, collection_name=resolved.name)
+                self._source_effect(self._client.delete_collection, collection_name=resolved.name)
             except Exception:
                 raise EmbeddingCollectionUnavailable("delete_failed") from None
         return True
+
+    @staticmethod
+    def _upsert_batches(points: list, *, reason: str) -> list[list]:
+        """Prevalidate every point, then partition exact SDK JSON bytes.
+
+        Keep preflight separate from dispatch: an oversized/invalid later point
+        must not leave an already-written prefix. No point/ID/payload is changed.
+        """
+        batches, batch = [], []
+        try:
+            envelope = len(qdrant_json(qmodels.PointsList(points=[])).encode("utf-8"))
+            size = envelope
+            for point in points:
+                point_size = len(qdrant_json(point).encode("utf-8"))
+                if envelope + point_size > MAX_QDRANT_UPSERT_BYTES:
+                    raise QdrantWriteUnavailable(reason, category="request_too_large")
+                addition = point_size + bool(batch)  # JSON comma between points
+                if batch and size + addition > MAX_QDRANT_UPSERT_BYTES:
+                    batches.append(batch)
+                    batch, size = [], envelope
+                batch.append(point)
+                size += point_size + (len(batch) > 1)
+        except QdrantWriteUnavailable:
+            raise
+        except Exception:
+            raise QdrantWriteUnavailable(reason, category="invalid_payload") from None
+        if batch:
+            batches.append(batch)
+        return batches
+
+    def _upsert_confirmed(self, *, collection_name: str, points: list, reason: str) -> None:
+        """One attempt per bounded batch; stop on the first unconfirmed ACK."""
+        batches = self._upsert_batches(points, reason=reason)
+        for batch in batches:
+            try:
+                result = self._source_effect(self._client.upsert,
+                                             collection_name=collection_name, points=batch, wait=True)
+            except Exception as error:
+                if isinstance(error, UnexpectedResponse):
+                    category, status = "http_rejected", error.status_code
+                else:
+                    source = error.source if isinstance(error, ResponseHandlingException) else error
+                    category = "transport_ambiguous" if isinstance(source, (httpx.TransportError, TimeoutError, ConnectionError)) else "unknown"
+                    status = None
+                raise QdrantWriteUnavailable(reason, category=category, status_code=status) from None
+            if not isinstance(result, qmodels.UpdateResult) or result.status != qmodels.UpdateStatus.COMPLETED:
+                raise QdrantWriteUnavailable(reason, category="ack_ambiguous")
 
     @_guard_namespace_mutation
     @_guard_memory_operation
@@ -657,14 +723,7 @@ class VectorStoreService:
             if resolved is None:  # pragma: no cover - create_identity forbids it
                 raise EmbeddingCollectionUnavailable("collection_race")
             self._validate_owner(resolved.name, memory_id, resolved.points_count)
-            try:
-                self._write_call(memory_id, self._client.upsert,
-                    collection_name=resolved.name,
-                    points=points,
-                    wait=True,
-                )
-            except Exception:
-                raise EmbeddingCollectionUnavailable("upsert_failed") from None
+            self._upsert_confirmed(collection_name=resolved.name, points=points, reason="upsert_failed")
         return len(points)
 
     @staticmethod
@@ -881,7 +940,7 @@ class VectorStoreService:
                 resolved.points_count,
             )
             try:
-                self._write_call(memory_id, self._client.delete,
+                self._source_effect(self._client.delete,
                     collection_name=resolved.name,
                     points_selector=qmodels.FilterSelector(filter=delete_filter),
                     wait=True,
@@ -1074,8 +1133,17 @@ class VectorStoreService:
             self._prepare_import(memory_id, identity, points)
 
     @_guard_memory_operation
-    async def export_collection(self, memory_id: str) -> dict:
+    async def export_collection(self, memory_id: str, *, max_points=None, max_bytes=None) -> dict:
+        """Keep reads and unrelated namespaces available during physical scroll."""
+        return await _run_blocking_maintenance_call(
+            self._export_collection, memory_id, max_points=max_points, max_bytes=max_bytes)
+
+    def _export_collection(self, memory_id: str, *, max_points=None, max_bytes=None) -> dict:
         """Export exact stored identity and owned points as one logical bundle."""
+        bounded = max_points is not None or max_bytes is not None
+        if bounded and (type(max_points) is not int or not 1 <= max_points <= 100_000
+                        or type(max_bytes) is not int or not 1 <= max_bytes <= 64 * 1024 * 1024):
+            raise EmbeddingCollectionUnavailable('backup_export_capacity')
         with self._memory_lock(memory_id):
             resolved = self._resolve_collection(memory_id)
             if resolved is None:
@@ -1088,6 +1156,17 @@ class VectorStoreService:
                     self._raise_identity_error(error)
                 return {"identity": identity.to_mapping(), "points": []}
 
+            if bounded and resolved.points_count > max_points:
+                raise EmbeddingCollectionUnavailable('backup_export_capacity')
+            size = 0
+            def append(point):
+                nonlocal size
+                if bounded:
+                    import json
+                    size += len(json.dumps(point, ensure_ascii=True, allow_nan=False).encode())
+                    if len(all_points) >= max_points or size > max_bytes:
+                        raise EmbeddingCollectionUnavailable('backup_export_capacity')
+                all_points.append(point)
             all_points: list[dict] = []
             offset = None
             while True:
@@ -1105,7 +1184,7 @@ class VectorStoreService:
                     payload = self._validate_returned_payload(
                         point.payload, memory_id
                     )
-                    all_points.append(
+                    append(
                         {
                             "id": self._validate_point_id(point.id),
                             "vector": self._validate_vector(
@@ -1126,6 +1205,27 @@ class VectorStoreService:
             "identity": resolved.identity.to_mapping(),
             "points": all_points,
         }
+
+    @_guard_memory_operation
+    async def export_snapshot_page(self, memory_id, offset=None):
+        """A physical scroll page under the caller's verified frozen capture."""
+        return await _run_blocking_maintenance_call(self._export_snapshot_page, memory_id, offset)
+
+    def _export_snapshot_page(self, memory_id, offset):
+        with self._memory_lock(memory_id):
+            resolved = self._resolve_collection(memory_id)
+            if resolved is None:
+                identity = build_configured_embedding_collection_identity(memory_id, self._embedding_profile())
+                return dict(identity=identity.to_mapping(), count=0, points=[], next=None)
+            try:
+                points, following = self._client.scroll(collection_name=resolved.name,
+                    limit=100, offset=offset, with_payload=True, with_vectors=True)
+            except Exception:
+                raise EmbeddingCollectionUnavailable('export_failed') from None
+            values = [dict(id=p.id, vector=p.vector, payload=p.payload) for p in points]
+            values = self._validate_backup_points(memory_id, values, resolved.identity.dimensions)
+            return dict(identity=resolved.identity.to_mapping(), count=resolved.points_count,
+                        points=values, next=following)
 
     @_guard_namespace_mutation
     @_guard_memory_operation
@@ -1175,16 +1275,44 @@ class VectorStoreService:
                     )
                     for point in batch
                 ]
-                try:
-                    self._write_call(memory_id, self._client.upsert,
-                        collection_name=resolved.name,
-                        points=structs,
-                        wait=True,
-                    )
-                except Exception:
-                    raise EmbeddingCollectionUnavailable("import_failed") from None
+                self._upsert_confirmed(collection_name=resolved.name, points=structs, reason="import_failed")
                 total += len(structs)
         return total
+
+    @_guard_namespace_mutation
+    @_guard_memory_operation
+    async def restore_snapshot_pages(self, memory_id, identity, pages):
+        """One empty-target restore, not repeated whole-collection imports.
+
+        The private backup consumer validated the complete staged input first.
+        Recheck identity at every batch and keep the physical owner through
+        cancellation; scan target ownership once after the completed import.
+        """
+        return await _run_blocking_maintenance_call(self._restore_snapshot_pages, memory_id, identity, pages)
+
+    def _restore_snapshot_pages(self, memory_id, identity, pages):
+        with self._memory_lock(memory_id):
+            parsed, _ = self._prepare_import(memory_id, identity, [], scan_target=False)
+            existing = self._resolve_collection(memory_id)
+            if existing is not None:
+                raise EmbeddingCollectionUnavailable('backup_restore_target')
+            total = 0
+            for batch in pages:
+                if type(batch) is not list or not 1 <= len(batch) <= 100:
+                    raise EmbeddingCollectionUnavailable('backup_export_capacity')
+                validated = self._validate_backup_points(memory_id, batch, parsed.dimensions)
+                resolved = self._resolve_collection(memory_id, create_identity=parsed if total == 0 else None)
+                if resolved is None or resolved.identity != parsed:
+                    raise EmbeddingCollectionReindexRequired('backup_identity_mismatch')
+                self._upsert_confirmed(collection_name=resolved.name,
+                    points=[qmodels.PointStruct(**point) for point in validated], reason='import_failed')
+                total += len(validated)
+            if total:
+                resolved = self._resolve_collection(memory_id)
+                if resolved is None or resolved.points_count != total or resolved.identity != parsed:
+                    raise EmbeddingCollectionUnavailable('import_failed')
+                self._validate_owner(resolved.name, memory_id, total)
+            return total
 
     def reindex_profile(self) -> ResolvedEmbeddingProfile:
         """Return the process-frozen profile object for an in-process race check."""
@@ -1276,7 +1404,7 @@ class VectorStoreService:
                 raise EmbeddingCollectionReindexRequired("shadow_collision")
             try:
                 self._require_completed_mutation(
-                    self._write_call(memory_id, self._client.create_collection,
+                    self._source_effect(self._client.create_collection,
                         collection_name=name,
                         vectors_config=qmodels.VectorParams(
                             size=identity.dimensions,
@@ -1291,7 +1419,7 @@ class VectorStoreService:
                     ("chunk_index", qmodels.PayloadSchemaType.INTEGER),
                 ):
                     self._require_completed_mutation(
-                        self._write_call(memory_id, self._client.create_payload_index,
+                        self._source_effect(self._client.create_payload_index,
                             collection_name=name,
                             field_name=field_name,
                             field_schema=field_schema,
@@ -1400,14 +1528,7 @@ class VectorStoreService:
             )
             if resolved.identity != identity:
                 raise EmbeddingCollectionReindexRequired("shadow_invalid")
-            try:
-                self._write_call(memory_id, self._client.upsert,
-                    collection_name=name,
-                    points=points,
-                    wait=True,
-                )
-            except Exception:
-                raise EmbeddingCollectionUnavailable("shadow_write_failed") from None
+            self._upsert_confirmed(collection_name=name, points=points, reason="shadow_write_failed")
         return len(points)
 
     def _validate_reindex_shadow(
@@ -1612,7 +1733,7 @@ class VectorStoreService:
             )
 
             try:
-                switched = self._write_call(memory_id, self._client.update_collection_aliases, operations)
+                switched = self._source_effect(self._client.update_collection_aliases, operations)
             except Exception:
                 raise ReindexPostSwitchError("activation_unverified") from None
             if switched is not True:

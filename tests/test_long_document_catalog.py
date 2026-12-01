@@ -31,6 +31,7 @@ Vérifie :
 """
 
 import base64
+import hashlib
 import json
 from io import BytesIO
 import sys
@@ -127,6 +128,7 @@ def fake_neo4j(monkeypatch, mock_gm_env):
 @pytest.fixture(autouse=True)
 def mock_gm_env(monkeypatch):
     monkeypatch.setenv("S3_ENDPOINT_URL", "http://127.0.0.1:9000")
+    monkeypatch.setenv("S3_BUCKET_NAME", "test-bucket")
     monkeypatch.setenv("S3_ACCESS_KEY_ID", "mock-s3-key")
     monkeypatch.setenv("S3_SECRET_ACCESS_KEY", "mock-s3-secret")
     monkeypatch.setenv("NEO4J_PASSWORD", "mock-neo4j-pass")
@@ -260,6 +262,23 @@ async def test_document_get_rejects_non_boolean_include_content():
         )
         assert res2["status"] == "error"
         assert "'include_content' must be a boolean" in res2["message"]
+    finally:
+        current_token_info.reset(tok)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [None, "RAW", "html", 1])
+async def test_document_get_refuses_invalid_content_format_before_engine(value, monkeypatch):
+    from live_mem.core import engines
+    lookup = MagicMock(side_effect=AssertionError("invalid format reached engine"))
+    monkeypatch.setattr(engines, "get_engine_registry", lookup)
+    tok = current_token_info.set(_token(spaces=["test-space"]))
+    try:
+        result = await call_tool_direct("long_document_get", {
+            "space_id": "test-space", "source_path": "/docs/test.md", "content_format": value,
+        })
+        assert result == {"status": "error", "message": "content_format must be 'text' or 'raw'"}
+        lookup.assert_not_called()
     finally:
         current_token_info.reset(tok)
 
@@ -403,6 +422,26 @@ async def test_graph_bridge_get_document_calls_mcp_and_projects_clean_schema():
                 "content_format": "text",
             },
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["document", "mid_archive"])
+async def test_scoped_document_read_never_checks_other_corpus(origin):
+    bridge = GraphBridgeService()
+    reply = {"status": "error", "message": "Document 'same-id' not found"}
+    client = MagicMock(call_tool=AsyncMock(return_value=reply))
+    primary = AsyncMock(return_value=(client, "documentary", None))
+    archive = AsyncMock(return_value=(client, "archive", None))
+    with patch.object(bridge, "_resolve_read_client_and_memory", primary), \
+         patch.object(bridge, "_optional_archive_reader", archive):
+        result = await bridge.get_document("test-space", document_id="same-id", origin=origin)
+    assert result == reply
+    expected = "archive" if origin == "mid_archive" else "documentary"
+    client.call_tool.assert_awaited_once_with("document_get", {
+        "memory_id": expected, "document_id": "same-id", "include_content": False, "content_format": "text",
+    })
+    (archive if origin == "mid_archive" else primary).assert_awaited_once_with("test-space")
+    (primary if origin == "mid_archive" else archive).assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -655,12 +694,13 @@ def document_read_runtime(monkeypatch, mcp_server):
                 space_id="test-space", **selector,
                 include_content=include_content, content_format=content_format,
             )
-        assert route == "public" and content_format == "text"
+        assert route == "public"
         tok = current_token_info.set(_token())
         try:
-            return await call_tool_direct("long_document_get", {
-                "space_id": "test-space", **selector, "include_content": include_content,
-            })
+            arguments = {"space_id": "test-space", **selector, "include_content": include_content}
+            if content_format != "text":
+                arguments["content_format"] = content_format
+            return await call_tool_direct("long_document_get", arguments)
         finally:
             current_token_info.reset(tok)
 
@@ -676,7 +716,7 @@ def document_read_runtime(monkeypatch, mcp_server):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["backend", "public"])
 @pytest.mark.parametrize("failure", [
-    "missing-object", "download-timeout", "body-read", "ownership", "extractor",
+    "missing-object", "download-timeout", "body-read", "ownership", "checksum", "extractor",
 ])
 async def test_document_read_failures_are_sanitized_errors(
     document_read_runtime, monkeypatch, route, failure,
@@ -698,6 +738,8 @@ async def test_document_read_failures_are_sanitized_errors(
         client.get_object.return_value = {"Body": SimpleNamespace(read=MagicMock(side_effect=OSError(detail)))}
     elif failure == "ownership":
         runtime.document["uri"] = "s3://test-bucket/another-space/documents/private-key"
+    elif failure == "checksum":
+        runtime.document["sha256"] = hashlib.sha256(b"different stored bytes").hexdigest()
     else:
         runtime.document.update(filename="guide.pdf", content_type="pdf")
         monkeypatch.setattr(runtime.server, "_extract_text", MagicMock(side_effect=RuntimeError(detail)))
@@ -710,6 +752,14 @@ async def test_document_read_failures_are_sanitized_errors(
         client.get_object.assert_not_called()
     else:
         client.get_object.assert_called_once()
+
+
+async def test_document_read_returns_bytes_matching_recorded_hash(document_read_runtime):
+    runtime = document_read_runtime
+    runtime.document["sha256"] = hashlib.sha256(b"Readable text").hexdigest()
+    result = await runtime.read(content_format="raw")
+    assert result["status"] == "ok"
+    assert base64.b64decode(result["content_base64"]) == b"Readable text"
 
 
 @pytest.mark.asyncio
@@ -807,7 +857,7 @@ async def test_document_read_malformed_pdf_preserves_raw_fallback(document_read_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["backend", "bridge"])
+@pytest.mark.parametrize("route", ["backend", "bridge", "public"])
 async def test_document_read_binary_raw_bypasses_extraction(document_read_runtime, monkeypatch, route):
     runtime = document_read_runtime
     content = b"\x00\xfforiginal binary bytes"
@@ -820,6 +870,18 @@ async def test_document_read_binary_raw_bypasses_extraction(document_read_runtim
     assert base64.b64decode(result["content_base64"]) == content
     assert "content" not in result
     extractor.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_public_raw_read_preserves_original_non_utf8_text_bytes(document_read_runtime):
+    runtime = document_read_runtime
+    content = b"\x00\xfforiginal bytes"
+    runtime.document.update(filename="guide.txt", content_type="txt")
+    runtime.storage._client.get_object.return_value = {"Body": BytesIO(content)}
+    result = await runtime.read("public", content_format="raw")
+    assert result["status"] == "ok" and result["content_format"] == "raw"
+    assert base64.b64decode(result["content_base64"]) == content
+    assert "content" not in result
 
 
 @pytest.mark.asyncio
@@ -909,6 +971,13 @@ async def test_archive_provenance_reads_existing_metadata_without_exporting_arbi
         context.return_value.__aenter__.return_value = session
         bulk = (await service.get_documents_meta("mem-1", ["archive-doc"]))["archive-doc"]
         entity_doc = (await service.get_entity_context("mem-1", "Atlas")).documents[0]
+        session.run.side_effect = [
+            SimpleNamespace(single=AsyncMock(return_value={"total_count": 1})),
+            result,
+            SimpleNamespace(single=AsyncMock(return_value=doc)),
+        ]
+        catalogue = (await service.list_documents_catalog("mem-1"))["documents"][0]
+        detail = await service.get_document_details("mem-1", doc_id="archive-doc")
     cypher, = session.run.await_args_list[0].args
     assert "d.metadata_json" in cypher
     assert session.run.await_args_list[0].kwargs == {"memory_id": "mem-1", "doc_ids": ["archive-doc"]}
@@ -917,6 +986,120 @@ async def test_archive_provenance_reads_existing_metadata_without_exporting_arbi
         assert "metadata_json" not in projected and "secret" not in projected
         assert projected["sha256"] == "a" * 64
     assert bulk["ingested_at"] == "2026-10-05T17:31:49Z"
+    for projected in (catalogue, detail):
+        assert projected.get("captured_at") == expected.get("captured_at")
+        assert not {"metadata_json", "preimage_id", "bank_path", "secret"}.intersection(projected)
+
+
+def _capture_document(doc_id, bank_path, captured_at, *, status="succeeded", memory_id="mem-1", **metadata):
+    """One stored Document row as the archive projection writes it (#3022)."""
+    stored = {"provenance": "mid_archive", "preimage_id": f"capture-{doc_id}",
+              "bank_path": bank_path, "captured_at": captured_at, **metadata}
+    return {"id": doc_id, "memory_id": memory_id, "ingestion_status": status,
+            "metadata_json": json.dumps({k: v for k, v in stored.items() if v is not None})}
+
+
+def _graph_serving(documents):
+    """A GraphService whose session honours the scope the Cypher text declares.
+
+    The status clause is applied only when the query states it, so removing the
+    ``succeeded`` guard from the Cypher is observable without a live Neo4j.
+    """
+    from mcp_memory.core.graph import GraphService
+
+    service = GraphService()
+    session = AsyncMock()
+
+    async def run(cypher, **params):
+        scoped = [d for d in documents if d["memory_id"] == params["memory_id"]
+                  and ("ingestion_status: 'succeeded'" not in cypher or d["ingestion_status"] == "succeeded")]
+        result = MagicMock()
+        result.data = AsyncMock(return_value=[{"id": d["id"], "metadata_json": d["metadata_json"]} for d in scoped])
+        return result
+
+    session.run = AsyncMock(side_effect=run)
+    return service, session
+
+
+async def _latest_capture_ids(documents):
+    service, session = _graph_serving(documents)
+    with patch.object(service, "session") as context:
+        context.return_value.__aenter__.return_value = session
+        selected = await service.get_latest_capture_doc_ids("mem-1")
+    return selected, session
+
+
+async def test_latest_capture_selection_keeps_one_succeeded_capture_per_bank_file():
+    documents = [
+        _capture_document("active-1", "activeContext.md", "2026-11-20T10:00:00+00:00"),
+        _capture_document("active-3", "activeContext.md", "2026-11-22T10:00:00.500000+00:00"),
+        _capture_document("active-2", "activeContext.md", "2026-11-21T10:00:00+00:00"),
+        _capture_document("progress-1", "progress.md", "2026-11-21T09:00:00+00:00"),
+        _capture_document("progress-2", "progress.md", "2026-11-22T09:00:00+00:00"),
+        # A newer capture that is not searchable yet must not hide the older searchable one.
+        _capture_document("progress-3", "progress.md", "2026-11-23T09:00:00+00:00", status="running"),
+        _capture_document("active-4", "activeContext.md", "2026-11-24T10:00:00+00:00", status="failed"),
+        _capture_document("active-5", "activeContext.md", "2026-11-25T10:00:00+00:00", status="deprecated"),
+        # Another memory never leaks in, however recent.
+        _capture_document("foreign-1", "activeContext.md", "2026-12-01T00:00:00+00:00", memory_id="mem-2"),
+    ]
+    selected, session = await _latest_capture_ids(documents)
+    assert selected == ["active-3", "progress-2"]  # one per bank_path, ordered by bank_path
+    cypher, = session.run.await_args.args
+    assert "ingestion_status: 'succeeded'" in cypher and "d.metadata_json" in cypher
+    assert session.run.await_args.kwargs == {"memory_id": "mem-1"}
+
+
+@pytest.mark.parametrize("legacy_metadata", [
+    "{}", "not-json", "[]", "null",
+    json.dumps({"provenance": "documentary", "bank_path": "progress.md", "captured_at": "2026-11-30T00:00:00Z"}),
+    json.dumps({"provenance": "mid_archive", "captured_at": "2026-11-30T00:00:00Z"}),
+    json.dumps({"provenance": "mid_archive", "bank_path": "progress.md"}),
+    json.dumps({"provenance": "mid_archive", "bank_path": "progress.md", "captured_at": ""}),
+    json.dumps({"provenance": "mid_archive", "bank_path": "progress.md", "captured_at": "not-a-date"}),
+    # No timezone: the instant is ambiguous, so it can never outrank a dated capture.
+    json.dumps({"provenance": "mid_archive", "bank_path": "progress.md", "captured_at": "2026-11-30T00:00:00"}),
+])
+async def test_latest_capture_selection_ignores_documents_without_usable_capture_metadata(legacy_metadata):
+    documents = [
+        _capture_document("progress-1", "progress.md", "2026-11-21T09:00:00+00:00"),
+        {"id": "legacy", "memory_id": "mem-1", "ingestion_status": "succeeded", "metadata_json": legacy_metadata},
+    ]
+    selected, _ = await _latest_capture_ids(documents)
+    assert selected == ["progress-1"]
+    only_legacy, _ = await _latest_capture_ids(documents[1:])
+    assert only_legacy == []
+
+
+@pytest.mark.parametrize(("older", "newer"), [
+    # Zero microseconds are omitted by isoformat(); "Z" sorts after "." as text.
+    ("2026-11-22T10:00:00Z", "2026-11-22T10:00:00.250000Z"),
+    ("2026-11-22T10:00:00+00:00", "2026-11-22T10:00:00.000001+00:00"),
+    # A later wall clock in a positive offset is an earlier instant.
+    ("2026-11-22T11:00:00+02:00", "2026-11-22T10:00:00Z"),
+])
+async def test_latest_capture_selection_orders_by_instant_not_by_text(older, newer):
+    for rows in ([("old", older), ("new", newer)], [("new", newer), ("old", older)]):
+        selected, _ = await _latest_capture_ids(
+            [_capture_document(doc_id, "progress.md", stamp) for doc_id, stamp in rows])
+        assert selected == ["new"]
+
+
+async def test_latest_capture_selection_breaks_equal_instants_by_greatest_document_id():
+    # The same instant spelled two ways: only the document id may decide.
+    spellings = [("doc-a", "2026-11-22T10:00:00Z"), ("doc-c", "2026-11-22T10:00:00+00:00"),
+                 ("doc-b", "2026-11-22T12:00:00+02:00")]
+    for rows in (spellings, spellings[::-1], spellings[1:] + spellings[:1]):
+        selected, _ = await _latest_capture_ids(
+            [_capture_document(doc_id, "progress.md", stamp) for doc_id, stamp in rows])
+        assert selected == ["doc-c"]
+
+
+@pytest.mark.parametrize("raw_metadata", [None, "{}"])
+async def test_latest_capture_selection_is_empty_for_a_memory_without_captures(raw_metadata):
+    documents = [{"id": "plain", "memory_id": "mem-1", "ingestion_status": "succeeded", "metadata_json": raw_metadata}]
+    selected, _ = await _latest_capture_ids(documents)
+    assert selected == []
 
 
 @pytest.mark.asyncio

@@ -6,6 +6,7 @@ Ces outils sont volontairement séparés des opérations ``admin_*`` : un token
 dans un espace qu'il gère. Il ne peut ni lister, révoquer, rescope négativement
 ou promouvoir un token admin.
 """
+from live_mem.auth.context import read_authority
 
 from typing import Annotated, Literal
 
@@ -99,7 +100,7 @@ def register(mcp: MCPServer) -> int:
         from ..core.tokens import get_token_service
 
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
             manage_err = check_manage_permission()

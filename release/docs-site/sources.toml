@@ -1,0 +1,111 @@
+# Docs-site source allowlist (#1688): the exact files allowed to enter the
+# published documentation site, and the facts the packager binds them to.
+#
+# Read by scripts/docs_site_package.py. Every entry is an exact repository-
+# relative path: no glob, no directory. A file under `docs_dir` that is neither
+# listed in `sources` nor in `build_excluded` makes the packager refuse, so a
+# new page reaches the site only through a reviewed change to this file.
+# `sources` is sorted by UTF-8 path.
+schema_version = 1
+allowlist_id = "hivemind-docs-site-sources-v1"
+
+# The site is served at the root of this host; the packager writes it to CNAME
+# and refuses a `site_url` that names another host or a path.
+site_host = "docs.hivemind.lesur.ai"
+
+config = "mkdocs.yml"
+docs_dir = "docs/product"
+version_file = "VERSION"
+toolchain_pins = "docs/product/requirements.txt"
+toolchain_lock = "docs/product/requirements.lock"
+
+# Present under `docs_dir` in the exported tree but never copied into a build.
+build_excluded = [
+  "docs/product/requirements.lock",
+  "docs/product/requirements.txt",
+]
+
+# Paths the pinned generator and theme write themselves. Any other built file
+# must be a rendered allowlisted page or a byte-identical allowlisted asset.
+# A trailing slash names a directory prefix. Review this list with every
+# toolchain bump. sitemap.xml.gz is absent on purpose: the packager drops it,
+# because its bytes depend on the zlib of the build host.
+generated_paths = [
+  "404.html",
+  "assets/images/",
+  "assets/javascripts/",
+  "assets/stylesheets/",
+  "search/search_index.json",
+  "sitemap.xml",
+]
+
+# Wording that states the documented product is not released. A release-bound
+# package refuses any allowlisted page that still carries one of these
+# (case-insensitive, whitespace-insensitive); a dry run reports them.
+unreleased_claim_markers = [
+  "release candidate",
+  "not yet a public release",
+  "not a published release",
+]
+
+sources = [
+  "docs/product/administer/identity-access.md",
+  "docs/product/administer/memory-operations.md",
+  "docs/product/administer/spaces.md",
+  "docs/product/assets/fonts/InstrumentSans-Italic.woff2",
+  "docs/product/assets/fonts/InstrumentSans.woff2",
+  "docs/product/assets/fonts/OFL-instrument-sans.txt",
+  "docs/product/assets/fonts/OFL-newsreader.txt",
+  "docs/product/assets/fonts/newsreader-latin.woff2",
+  "docs/product/assets/hivemind-favicon.svg",
+  "docs/product/assets/hivemind-mark-32-dark.svg",
+  "docs/product/assets/hivemind-mark-32.svg",
+  "docs/product/concepts/index.md",
+  "docs/product/connect/chatgpt.md",
+  "docs/product/connect/claude-ai.md",
+  "docs/product/connect/claude-code.md",
+  "docs/product/connect/claude-organization.md",
+  "docs/product/connect/codex.md",
+  "docs/product/connect/index.md",
+  "docs/product/fr/use/connect-your-assistant.md",
+  "docs/product/fr/use/faq.md",
+  "docs/product/fr/use/import-memory.md",
+  "docs/product/fr/use/index.md",
+  "docs/product/fr/use/personal-space.md",
+  "docs/product/fr/use/shared-spaces.md",
+  "docs/product/fr/use/sign-in.md",
+  "docs/product/guides/index.md",
+  "docs/product/index.md",
+  "docs/product/install/inference-providers.md",
+  "docs/product/install/local.md",
+  "docs/product/install/oauth-connector.md",
+  "docs/product/install/oidc.md",
+  "docs/product/install/production-checklist.md",
+  "docs/product/install/production.md",
+  "docs/product/install/test-server.md",
+  "docs/product/operate/backup-restore.md",
+  "docs/product/operate/index.md",
+  "docs/product/operate/security-privacy.md",
+  "docs/product/operate/troubleshooting.md",
+  "docs/product/operate/upgrade.md",
+  "docs/product/reference/configuration.md",
+  "docs/product/reference/glossary.md",
+  "docs/product/reference/index.md",
+  "docs/product/reference/permissions.md",
+  "docs/product/reference/tools.md",
+  "docs/product/releases/1.7.md",
+  "docs/product/releases/index.md",
+  "docs/product/start/index.md",
+  "docs/product/start/quickstart-local.md",
+  "docs/product/stylesheets/brand.css",
+  "docs/product/tutorials/share-a-decision.md",
+  "docs/product/use/connect-your-assistant.md",
+  "docs/product/use/faq.md",
+  "docs/product/use/import-memory.md",
+  "docs/product/use/index.md",
+  "docs/product/use/personal-space.md",
+  "docs/product/use/reuse-this-guide.md",
+  "docs/product/use/shared-spaces.md",
+  "docs/product/use/sign-in.md",
+  "docs/product/why/index.md",
+]

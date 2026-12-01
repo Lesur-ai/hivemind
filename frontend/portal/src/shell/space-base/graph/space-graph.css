@@ -1,0 +1,244 @@
+/* Space graph (#1512), reference 935a33f0: borderless 3D header preview and
+   2D explorer around public DS components and the DS mesh paint contract. */
+.hm-space-base-graph:has(> .hm-space-graph-source) { align-items: stretch; }
+.hm-space-graph-source { display: flex; flex-direction: column; gap: var(--hm-space-100); width: 100%; min-width: 0; }
+.hm-space-graph {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--hm-radius-xxlarge);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.hm-space-graph:focus-visible { outline: 2px solid var(--hm-color-border-focused); outline-offset: 2px; }
+.hm-space-graph:hover .hm-space-graph-cta, .hm-space-graph:focus-visible .hm-space-graph-cta { text-decoration: underline; }
+.hm-space-graph.is-message {
+  align-items: center;
+  justify-content: center;
+  gap: var(--hm-space-100);
+  padding: var(--hm-space-300);
+  color: var(--hm-color-text-subtle);
+  text-align: center;
+  cursor: default;
+}
+.hm-space-graph.is-message p { margin: 0; max-width: 36ch; }
+.hm-space-graph-stage { position: relative; flex: 1 1 0; min-height: 180px; }
+.hm-space-graph-stage > svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; overflow: visible; }
+.hm-space-graph-caption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--hm-space-100);
+  padding: var(--hm-space-100) var(--hm-space-150);
+  color: var(--hm-color-text-subtle);
+  font-size: var(--hm-font-body-small-size);
+}
+.hm-space-graph-cta { margin-left: auto; color: var(--hm-color-link-default); font-weight: var(--hm-font-weight-medium); }
+.hm-space-graph-warn { color: var(--hm-color-text-warning-default); }
+.hm-space-graph-muted { margin: 0; color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); }
+.hm-space-graph-edge { fill: none; stroke: var(--hm-color-text-subtlest); stroke-opacity: .28; stroke-width: .8; }
+.hm-space-graph-edge.is-mention { stroke-dasharray: 4 3; }
+.hm-space-graph-edge.is-active { stroke: var(--hm-color-chart-categorical-4); stroke-opacity: .9; stroke-width: 1.6; }
+.hm-space-graph-edge.is-dim, .hm-space-graph-node.is-dim { opacity: .15; }
+.hm-space-graph-mesh { stroke: var(--hm-elevation-surface-raised-default); stroke-width: 1; }
+.hm-space-graph-doc { fill: var(--hm-elevation-surface-raised-default); stroke: var(--hm-color-text-subtlest); stroke-width: 1.2; }
+.hm-space-graph-label {
+  fill: var(--hm-color-text-default);
+  font-family: var(--hm-font-body-family);
+  font-size: var(--hm-font-body-small-size);
+  paint-order: stroke;
+  stroke: var(--hm-elevation-surface-raised-default);
+  stroke-width: 3px;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .hm-space-graph-stage > svg { animation: hm-space-graph-in .6s ease-out; }
+  @keyframes hm-space-graph-in { from { opacity: 0; transform: scale(.98); } to { opacity: 1; transform: none; } }
+}
+
+/* One 3D space for the two LONG graphs (Product Designer decision, 2026-11-17): the front graph fills it; the
+   other one stands small, far back and turned in the top-right corner, and swings to the front when it is
+   hovered, clicked, or its tab opens. No box, no title. Motion stops when reduced. */
+.hm-space-graph-space { display: grid; perspective: 1100px; perspective-origin: 70% 20%; }
+.hm-space-graph-layer {
+  grid-area: 1 / 1; display: flex; flex-direction: column; min-width: 0;
+  transform-origin: 100% 0; transform-style: preserve-3d;
+}
+.hm-space-graph-layer[data-graph-depth="front"] { z-index: 1; }
+/* Each graph draws in the left 86% of the space: the front one starts at the leading edge, under its caption; the
+   background one slides that drawing against the trailing edge, then shrinks into the top-right corner. */
+.hm-space-graph-space .hm-space-graph-stage { width: 86%; align-self: flex-start; }
+.hm-space-graph-layer[data-graph-depth="back"] .hm-space-graph-stage { transform: translateX(16.3%); }
+.hm-space-graph-layer[data-graph-depth="back"] {
+  z-index: 2;
+  transform: rotateY(-20deg) scale(.24);
+}
+.hm-space-graph-layer[data-graph-depth="back"] > .hm-space-graph:focus-visible { outline-offset: -2px; }
+/* Shrunk to a quarter, thin strokes and depth fading would vanish: the background graph draws opaque, with strokes
+   thick enough to survive the scale. */
+.hm-space-graph-layer[data-graph-depth="back"] .hm-space-graph-stage svg :is(g, rect) { opacity: .85 !important; }
+.hm-space-graph-layer[data-graph-depth="back"] .hm-space-graph-edge { stroke-opacity: .4; stroke-width: 2; }
+.hm-space-graph-layer[data-graph-depth="back"] .hm-space-graph-doc { stroke-width: 2.5; }
+.hm-space-graph-layer[data-graph-depth="back"] .hm-space-graph-mesh { stroke-width: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .hm-space-graph-layer { transition: transform .8s cubic-bezier(.22, .8, .24, 1); }
+  .hm-space-graph-layer .hm-space-graph-stage { transition: transform .8s cubic-bezier(.22, .8, .24, 1); }
+}
+
+/* Explorer: the DS dialog widened to nearly the whole viewport. */
+[data-slot="dialog-popup"]:has(.hm-space-graph-explorer) { width: 96%; max-width: none; height: 92%; max-height: none; display: flex; flex-direction: column; }
+[data-slot="dialog-popup"]:has(.hm-space-graph-explorer) > [data-slot="dialog-panel"] { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; }
+.hm-space-graph-title { display: inline-flex; align-items: center; gap: var(--hm-space-075); }
+.hm-space-graph-explorer { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: var(--hm-space-200); height: 100%; min-height: 420px; box-sizing: border-box; padding-top: var(--hm-space-075); }
+.hm-space-graph-explorer-main { display: flex; flex-direction: column; gap: var(--hm-space-100); min-width: 0; min-height: 0; }
+.hm-space-graph-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-150); }
+.hm-space-graph-zoom { display: inline-flex; gap: var(--hm-space-150); }
+.hm-space-graph-legend { display: flex; flex: 1 0 100%; flex-wrap: wrap; align-items: center; gap: var(--hm-space-100) var(--hm-space-200); color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); }
+.hm-space-graph-legend > span { display: inline-flex; align-items: center; gap: var(--hm-space-075); }
+.hm-space-graph-key { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
+.hm-space-graph-key.is-document { background: var(--hm-color-text-subtlest); }
+.hm-space-graph-key-line { display: inline-block; width: 18px; border-top: 1.5px dashed var(--hm-color-text-subtlest); }
+.hm-space-graph-canvas {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: var(--hm-radius-xxlarge);
+  background: var(--hm-elevation-surface-sunken);
+  cursor: grab;
+  touch-action: none;
+}
+.hm-space-graph-canvas:active { cursor: grabbing; }
+.hm-space-graph-canvas:focus-visible { outline: 2px solid var(--hm-color-border-focused); outline-offset: 2px; }
+.hm-space-graph-canvas > svg { position: absolute; inset: 0; display: block; }
+.hm-space-graph-canvas > p { padding: var(--hm-space-300); }
+.hm-space-graph-canvas .hm-space-graph-label { stroke: var(--hm-elevation-surface-sunken); }
+.hm-space-graph-canvas .hm-space-graph-mesh, .hm-space-graph-canvas .hm-space-graph-doc { stroke: var(--hm-elevation-surface-sunken); }
+.hm-space-graph-canvas .hm-space-graph-doc { stroke: var(--hm-color-text-subtlest); }
+.hm-space-graph-node { cursor: pointer; }
+.hm-space-graph-target { fill: transparent; }
+.hm-space-graph-node:focus-visible .hm-space-graph-target { stroke: var(--hm-color-border-focused); stroke-width: 2; }
+.hm-space-graph-selected-caption { fill: var(--hm-elevation-surface-sunken); stroke: var(--hm-color-border-bold); }
+.hm-space-graph-caption-link { stroke: var(--hm-color-text-default); stroke-width: 1.5; }
+.hm-space-graph-node.is-selected :is(.hm-space-graph-mesh, .hm-space-graph-doc) { stroke: var(--hm-color-text-default); stroke-width: 2.5; }
+.hm-space-graph-side { display: flex; flex-direction: column; gap: var(--hm-space-200); min-width: 0; min-height: 0; overflow: auto; padding: 2px var(--hm-space-050) 2px 2px; }
+.hm-space-graph-side input[data-slot="input"]:focus-visible { outline: revert; outline-offset: revert; }
+.hm-space-graph-stack { display: flex; flex-direction: column; gap: var(--hm-space-100); min-width: 0; }
+.hm-space-graph-stack h4 { margin: 0; color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); font-weight: var(--hm-font-weight-medium); }
+.hm-space-graph-stack > p { margin: 0; overflow-wrap: anywhere; }
+.hm-space-graph-nav { display: flex; justify-content: space-between; gap: var(--hm-space-100); }
+.hm-space-graph-badges { display: flex; flex-wrap: wrap; gap: var(--hm-space-050); }
+.hm-space-graph-heading {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font: var(--hm-font-heading-medium-weight) var(--hm-font-heading-medium-size)/var(--hm-font-heading-medium-line-height) var(--hm-font-heading-medium-family);
+}
+.hm-space-graph-heading:focus { outline: none; }
+.hm-space-graph-heading:focus-visible { outline: 2px solid var(--hm-color-border-focused); outline-offset: 2px; }
+.hm-space-graph-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.hm-space-graph-list button {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--hm-space-100);
+  width: 100%;
+  min-height: 44px;
+  padding: var(--hm-space-075) var(--hm-space-100);
+  border: 0;
+  border-radius: var(--hm-radius-medium);
+  background: transparent;
+  color: var(--hm-color-text-default);
+  font: inherit;
+  font-size: var(--hm-font-body-small-size);
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.hm-space-graph-list button > :last-child { flex-shrink: 0; text-align: right; }
+.hm-space-graph-list button:hover { background: var(--hm-elevation-surface-row-hovered); }
+.hm-space-graph-list button:focus-visible { outline: 2px solid var(--hm-color-border-focused); outline-offset: -2px; }
+.hm-space-graph-list > li > span { display: block; padding: var(--hm-space-075) var(--hm-space-100); }
+.hm-space-graph-hit { position: relative; display: inline-flex; flex-shrink: 0; }
+.hm-space-graph-hit > button::after { content: ""; position: absolute; min-width: 44px; min-height: 44px; inset: 50% auto auto 50%; transform: translate(-50%, -50%); }
+@media (max-width: 900px) {
+  .hm-space-graph-stage { flex: none; height: 220px; }
+}
+@container (max-width: 900px) {
+  .hm-space-graph-explorer { grid-template-columns: minmax(0, 1fr); height: auto; }
+  .hm-space-graph-canvas { flex: none; height: 360px; }
+}
+
+/* The dialog footer keeps the composer reachable while the graph or its sheet scrolls. */
+.hm-space-graph-question { width: 100%; min-width: 0; overflow-wrap: anywhere; }
+.hm-space-graph-question form {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--hm-space-200);
+}
+.hm-space-graph-question h3 {
+  margin: 0; font-family: var(--hm-font-heading-medium-family); font-size: var(--hm-font-heading-medium-size);
+  font-weight: var(--hm-font-heading-medium-weight); line-height: var(--hm-font-heading-medium-line-height);
+}
+.hm-space-graph-question input { min-width: 0; }
+.hm-space-graph-response:not(:empty) {
+  position: relative; max-height: 26dvh; overflow: auto; overscroll-behavior: contain;
+  padding: var(--hm-space-050) var(--hm-space-600) var(--hm-space-200) 0;
+  margin-bottom: var(--hm-space-200); border-bottom: 1px solid var(--hm-color-border-default);
+  font-size: var(--hm-font-size-400); line-height: 1.5;
+}
+.hm-space-graph-response p { margin: 0; }
+.hm-space-graph-response .hm-space-graph-dismiss { position: absolute; inset-block-start: 0; inset-inline-end: 0; }
+.hm-space-graph-response .hm-knowledge-reply p, .hm-space-graph-response .hm-knowledge-passage { max-inline-size: 85ch; }
+@media (min-width: 901px) {
+  .hm-space-graph-response .hm-knowledge-answer:has(.hm-knowledge-sources) { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
+  .hm-space-graph-response .hm-knowledge-sources {
+    grid-column: 2; grid-row: 1 / span 2; padding: 0 0 0 var(--hm-space-200);
+    border-block-start: 0; border-inline-start: 1px solid var(--hm-color-border-default);
+  }
+}
+@media (max-width: 640px) {
+  .hm-space-graph-question form { grid-template-columns: minmax(0, 1fr) auto; gap: var(--hm-space-100); }
+  .hm-space-graph-question h3 { grid-column: 1 / -1; }
+}
+
+[data-slot="dialog-popup"]:has(.hm-space-graph-explorer.is-fullscreen) {
+  position: fixed; inset: 0; width: 100%; height: 100dvh; margin: 0; border: 0; border-radius: 0;
+}
+.hm-space-graph-explorer.is-fullscreen {
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  min-height: 0;
+}
+.is-fullscreen .hm-space-graph-side {
+  padding: 2px clamp(16px, 1.4vw, 36px);
+  border-inline-start: 1px solid var(--hm-color-border-default);
+  font-size: clamp(var(--hm-font-size-400), 1.05vw, var(--hm-font-heading-large-size));
+  line-height: 1.5;
+}
+.is-fullscreen .hm-space-graph-heading { font-size: clamp(var(--hm-font-heading-xlarge-size), 2vw, var(--hm-font-heading-xxlarge-size)); line-height: 1.16; }
+.is-fullscreen .hm-space-graph-side h4 { color: var(--hm-color-text-default); font-size: clamp(var(--hm-font-heading-medium-size), 1.25vw, var(--hm-font-heading-large-size)); font-weight: 600; }
+.is-fullscreen [data-graph-details] > section { padding-block-start: var(--hm-space-200); border-top: 1px solid var(--hm-color-border-default); }
+.is-fullscreen .hm-space-graph-facts p { white-space: pre-line; }
+.is-fullscreen .hm-space-graph-side :is(.hm-space-graph-muted, .hm-space-graph-list button, .hm-knowledge-reply p, .hm-knowledge-source p) { font-size: inherit; }
+.is-fullscreen .hm-space-graph-list button { align-items: baseline; }
+.is-fullscreen .hm-space-graph-list button > :last-child { min-width: 0; flex-shrink: 1; }
+.is-fullscreen .hm-space-graph-relations button {
+  display: grid; gap: 0; padding-block: var(--hm-space-100); border-bottom: 1px solid var(--hm-color-border-default);
+}
+.is-fullscreen .hm-space-graph-relations button > :last-child { padding-inline-start: 1.5em; font-weight: 600; text-align: start; }
+.is-fullscreen .hm-space-graph-relations b { color: var(--hm-color-link-default); }
+
+@container (max-width: 900px) {
+  .hm-space-graph-explorer.is-fullscreen { grid-template-columns: minmax(0, 1fr); height: auto; }
+  .is-fullscreen .hm-space-graph-side { border-inline-start: 0; border-top: 1px solid var(--hm-color-border-default); overflow: visible; padding: var(--hm-space-200) 2px; }
+}
+
+.hm-space-graph-question button::after {
+  content: ""; position: absolute; min-width: 44px; min-height: 44px; width: 100%;
+  inset: 50% auto auto 50%; transform: translate(-50%, -50%);
+}
+.hm-space-graph-question label { display: flex; align-items: center; min-height: 44px; }
+.hm-space-graph-response .hm-knowledge-sources li { min-height: 44px; }

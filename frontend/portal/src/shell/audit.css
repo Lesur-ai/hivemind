@@ -1,0 +1,38 @@
+/* Audit (#1482). Layout only, from the approved composition: the DS owns typography, surfaces, controls
+   and semantic colors. The screen takes the Access island surface (PortalShell DS_SCREENS). */
+.hm-audit, .hm-audit-body, .hm-audit-field { display: grid; gap: var(--hm-space-150); min-width: 0; }
+.hm-audit { max-width: 1600px; margin-inline: auto; width: 100%; padding-block: var(--hm-space-100) var(--hm-space-400); gap: var(--hm-space-300); color: var(--hm-color-text-default); font-family: var(--hm-font-body-family); font-size: var(--hm-font-body-large-size); line-height: var(--hm-font-body-large-line-height); }
+.hm-audit :is(p, h1) { margin-block: 0; }
+.hm-audit-body { gap: var(--hm-space-200); }
+.hm-audit-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--hm-space-200); }
+.hm-audit-heading h1 { font: var(--hm-font-heading-xlarge-weight) var(--hm-font-heading-xlarge-size)/var(--hm-font-heading-xlarge-line-height) var(--hm-font-heading-xlarge-family); letter-spacing: var(--hm-font-heading-xlarge-letter-spacing); margin-block: var(--hm-space-050); }
+.hm-audit-scope { display: grid; gap: var(--hm-space-050); }
+.hm-audit-filters { display: flex; flex-wrap: wrap; align-items: end; gap: var(--hm-space-200); }
+.hm-audit-field { flex: 1 1 200px; gap: var(--hm-space-075); }
+.hm-audit-field:first-child { flex: 0 1 220px; }
+.hm-audit-label { color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); font-weight: var(--hm-font-weight-medium); }
+.hm-audit-muted { color: var(--hm-color-text-subtle); }
+.hm-audit-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--hm-space-100); font-size: var(--hm-font-body-small-size); }
+.hm-audit-note { display: grid; gap: var(--hm-space-050); color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); }
+.hm-audit-note .hm-audit-label { font-size: inherit; }
+.hm-audit-code { font-family: var(--hm-font-code-family); font-size: var(--hm-font-code-size); overflow-wrap: anywhere; }
+/* Approved deviation (Product Designer, 2026-11-07): typed tool and client text is literal, so it uses the
+   DS code font. Only the type changes; the control keeps every other catalogue property. */
+.hm-audit [data-audit-literal] { font-family: var(--hm-font-code-family); font-size: var(--hm-font-code-size); }
+.hm-audit-time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* Identifiers never break mid-word; the table scrolls inline instead. Event lozenges keep the
+   catalogue paint: only their wrapper claims the lozenge's one-line width. */
+.hm-audit-table .hm-audit-code { white-space: nowrap; overflow-wrap: normal; }
+.hm-audit-event { display: inline-block; width: max-content; }
+.hm-audit-keys { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-050); min-width: 12rem; }
+.hm-audit-overflow { color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); padding-inline: var(--hm-space-050); }
+.hm-audit-loading { display: flex; align-items: center; gap: var(--hm-space-100); padding-block: var(--hm-space-200); }
+.hm-audit-table { min-width: 0; overflow-x: auto; }
+/* admin.css rings every :focus-visible; DS nodes keep the catalogue focus paint (as Spaces). */
+:where(.hm-audit) :focus-visible { outline: revert; outline-offset: revert; }
+/* The paint stays the catalogue's; only the transparent pointer region reaches 44px (as Access). */
+.hm-audit :where([data-slot="input-control"], [data-slot="select-trigger"]) { position: relative; isolation: isolate; }
+.hm-audit :where([data-slot="input-control"], [data-slot="select-trigger"])::after { content: ""; position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%); width: 100%; height: 100%; min-width: 44px; min-height: 44px; z-index: -1; }
+@container dashboard (max-width: 640px) {
+  .hm-audit-field, .hm-audit-field:first-child { flex: 1 1 100%; }
+}

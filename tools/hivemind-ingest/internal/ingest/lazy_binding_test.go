@@ -18,62 +18,65 @@ import (
 )
 
 const unboundCatalogError = `{"status":"error","message":"Space 'fresh' is not connected to Graph Memory. Use graph_connect first."}`
+const unboundCatalogState = `{"status":"not_configured","code":"long_not_bound","space_id":"fresh"}`
 const unboundEmbeddedStatus = `{"status":"ok","space_id":"fresh","connected":false,"bound":false,"embedded":true,"mid_archive_projection":{"pending":0,"error":null}}`
 
 func TestFreshEmbeddedSpaceReachesFirstIngest(t *testing.T) {
-	for _, ontology := range []string{"", "general", "auto"} {
-		t.Run("ontology="+ontology, func(t *testing.T) {
-			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "source.md"), []byte("A complete source."), 0600); err != nil {
-				t.Fatal(err)
-			}
-			var checked, uploaded atomic.Bool
-			srv := newMockServer(func(name string, args map[string]interface{}) (string, bool) {
-				switch name {
-				case "space_info":
-					return `{"status":"ok","space_id":"fresh"}`, false
-				case "long_ingest_list":
-					return `{"status":"ok","jobs":[]}`, false
-				case "long_document_list":
-					return unboundCatalogError, false
-				case "long_status":
-					checked.Store(true)
-					return unboundEmbeddedStatus, false
-				case "ontology_get":
-					return `{"status":"ok","content_yaml":"name: general"}`, false
-				case "ontology_validate":
-					return `{"status":"ok","valid":true}`, false
-				case "long_ingest_async":
-					if !checked.Load() {
-						t.Error("ingestion began without positive binding evidence")
+	for _, wire := range []struct{ name, body string }{{"legacy", unboundCatalogError}, {"structured", unboundCatalogState}} {
+		for _, ontology := range []string{"", "general", "auto"} {
+			t.Run(wire.name+"/ontology="+ontology, func(t *testing.T) {
+				dir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(dir, "source.md"), []byte("A complete source."), 0600); err != nil {
+					t.Fatal(err)
+				}
+				var checked, uploaded atomic.Bool
+				srv := newMockServer(func(name string, args map[string]interface{}) (string, bool) {
+					switch name {
+					case "space_info":
+						return `{"status":"ok","space_id":"fresh"}`, false
+					case "long_ingest_list":
+						return `{"status":"ok","jobs":[]}`, false
+					case "long_document_list":
+						return wire.body, false
+					case "long_status":
+						checked.Store(true)
+						return unboundEmbeddedStatus, false
+					case "ontology_get":
+						return `{"status":"ok","content_yaml":"name: general"}`, false
+					case "ontology_validate":
+						return `{"status":"ok","valid":true}`, false
+					case "long_ingest_async":
+						if !checked.Load() {
+							t.Error("ingestion began without positive binding evidence")
+						}
+						got := args["options"].(map[string]interface{})["ontology"]
+						if ontology == "auto" && got != "auto" {
+							t.Errorf("lost automatic bootstrap: %v", got)
+						}
+						if ontology == "general" && got != "name: general" {
+							t.Errorf("lost chosen ontology: %v", got)
+						}
+						uploaded.Store(true)
+						return `{"status":"ok","items":[{"source_path":"source.md","job_id":"first","status":"queued"}]}`, false
+					case "long_ingest_status":
+						return `{"status":"succeeded"}`, false
+					default:
+						t.Errorf("unexpected tool %s", name)
+						return `{"status":"error"}`, false
 					}
-					got := args["options"].(map[string]interface{})["ontology"]
-					if ontology == "auto" && got != "auto" {
-						t.Errorf("lost automatic bootstrap: %v", got)
-					}
-					if ontology == "general" && got != "name: general" {
-						t.Errorf("lost chosen ontology: %v", got)
-					}
-					uploaded.Store(true)
-					return `{"status":"ok","items":[{"source_path":"source.md","job_id":"first","status":"queued"}]}`, false
-				case "long_ingest_status":
-					return `{"status":"succeeded"}`, false
-				default:
-					t.Errorf("unexpected tool %s", name)
-					return `{"status":"error"}`, false
+				})
+				defer srv.Close()
+				e := NewEngine(mcpclient.NewClient(srv.URL, "token", time.Second))
+				e.PollInterval = time.Millisecond
+				result, err := e.Run(context.Background(), IngestOptions{Path: dir, SpaceID: "fresh", Ontology: ontology, WatchJobs: true, Timeout: time.Second}, nil)
+				if err != nil {
+					t.Fatalf("fresh embedded ingestion blocked: %v", err)
+				}
+				if !uploaded.Load() || !result.Success || result.TotalSucceeded != 1 {
+					t.Fatalf("first ingestion not completed: %+v", result)
 				}
 			})
-			defer srv.Close()
-			e := NewEngine(mcpclient.NewClient(srv.URL, "token", time.Second))
-			e.PollInterval = time.Millisecond
-			result, err := e.Run(context.Background(), IngestOptions{Path: dir, SpaceID: "fresh", Ontology: ontology, WatchJobs: true, Timeout: time.Second}, nil)
-			if err != nil {
-				t.Fatalf("fresh embedded ingestion blocked: %v", err)
-			}
-			if !uploaded.Load() || !result.Success || result.TotalSucceeded != 1 {
-				t.Fatalf("first ingestion not completed: %+v", result)
-			}
-		})
+		}
 	}
 }
 
@@ -91,36 +94,38 @@ func TestUnboundCatalogRequiresExactSafeStatus(t *testing.T) {
 		{"tool_error", "isError", true, false}, {"malformed_tool_error", "isError", "false", false},
 		{"error_marker", "error", "unavailable", false}, {"recovery_marker", "recovery_required", true, false}, {"recovery_code", "code", "recovery_required", false},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			status := map[string]interface{}{}
-			if err := json.Unmarshal([]byte(unboundEmbeddedStatus), &status); err != nil {
-				t.Fatal(err)
-			}
-			if tc.remove {
-				delete(status, tc.key)
-			} else {
-				status[tc.key] = tc.value
-			}
-			body, _ := json.Marshal(status)
-			var probes atomic.Int32
-			srv := newMockServer(func(name string, args map[string]interface{}) (string, bool) {
-				if name == "long_status" {
-					probes.Add(1)
-					return string(body), false
+	for _, wire := range []struct{ name, body string }{{"legacy", unboundCatalogError}, {"structured", unboundCatalogState}} {
+		for _, tc := range cases {
+			t.Run(wire.name+"/"+tc.name, func(t *testing.T) {
+				status := map[string]interface{}{}
+				if err := json.Unmarshal([]byte(unboundEmbeddedStatus), &status); err != nil {
+					t.Fatal(err)
 				}
-				return unboundCatalogError, false
+				if tc.remove {
+					delete(status, tc.key)
+				} else {
+					status[tc.key] = tc.value
+				}
+				body, _ := json.Marshal(status)
+				var probes atomic.Int32
+				srv := newMockServer(func(name string, args map[string]interface{}) (string, bool) {
+					if name == "long_status" {
+						probes.Add(1)
+						return string(body), false
+					}
+					return wire.body, false
+				})
+				defer srv.Close()
+				e := NewEngine(mcpclient.NewClient(srv.URL, "token", time.Second))
+				known, err := e.FetchKnownDocuments(context.Background(), "fresh")
+				if err == nil || known != nil {
+					t.Fatalf("unsafe status treated as empty catalog: %+v / %v", known, err)
+				}
+				if probes.Load() != 1 {
+					t.Fatalf("want one status check, got %d", probes.Load())
+				}
 			})
-			defer srv.Close()
-			e := NewEngine(mcpclient.NewClient(srv.URL, "token", time.Second))
-			known, err := e.FetchKnownDocuments(context.Background(), "fresh")
-			if err == nil || known != nil {
-				t.Fatalf("unsafe status treated as empty catalog: %+v / %v", known, err)
-			}
-			if probes.Load() != 1 {
-				t.Fatalf("want one status check, got %d", probes.Load())
-			}
-		})
+		}
 	}
 }
 
@@ -181,26 +186,28 @@ func TestCatalogTransportFailureCannotBecomeEmpty(t *testing.T) {
 }
 
 func TestPartialCatalogNeverFallsBackToUnbound(t *testing.T) {
-	var pages atomic.Int32
-	srv := newMockServer(func(name string, args map[string]interface{}) (string, bool) {
-		if name == "long_status" {
-			t.Error("partial catalog must not use empty fallback")
-			return unboundEmbeddedStatus, false
+	for _, wire := range []string{unboundCatalogError, unboundCatalogState} {
+		var pages atomic.Int32
+		srv := newMockServer(func(name string, args map[string]interface{}) (string, bool) {
+			if name == "long_status" {
+				t.Error("partial catalog must not use empty fallback")
+				return unboundEmbeddedStatus, false
+			}
+			if pages.Add(1) > 1 {
+				return wire, false
+			}
+			docs := make([]map[string]interface{}, 100)
+			for i := range docs {
+				docs[i] = map[string]interface{}{"source_path": fmt.Sprint(i), "sha256": strings.Repeat("a", 64), "ingestion_status": "succeeded"}
+			}
+			body, _ := json.Marshal(map[string]interface{}{"status": "ok", "documents": docs})
+			return string(body), false
+		})
+		defer srv.Close()
+		known, err := NewEngine(mcpclient.NewClient(srv.URL, "token", time.Second)).FetchKnownDocuments(context.Background(), "fresh")
+		if err == nil || known != nil || pages.Load() != 2 {
+			t.Fatalf("partial catalog accepted: known=%v err=%v pages=%d", known, err, pages.Load())
 		}
-		if pages.Add(1) > 1 {
-			return unboundCatalogError, false
-		}
-		docs := make([]map[string]interface{}, 100)
-		for i := range docs {
-			docs[i] = map[string]interface{}{"source_path": fmt.Sprint(i), "sha256": strings.Repeat("a", 64), "ingestion_status": "succeeded"}
-		}
-		body, _ := json.Marshal(map[string]interface{}{"status": "ok", "documents": docs})
-		return string(body), false
-	})
-	defer srv.Close()
-	known, err := NewEngine(mcpclient.NewClient(srv.URL, "token", time.Second)).FetchKnownDocuments(context.Background(), "fresh")
-	if err == nil || known != nil || pages.Load() != 2 {
-		t.Fatalf("partial catalog accepted: known=%v err=%v pages=%d", known, err, pages.Load())
 	}
 }
 
@@ -224,6 +231,36 @@ func TestUnboundCatalogStatusFailurePreservesOriginalError(t *testing.T) {
 			known, err := NewEngine(mcpclient.NewClient(srv.URL, "token", time.Second)).FetchKnownDocuments(context.Background(), "fresh")
 			if err == nil || known != nil || !strings.Contains(err.Error(), "Space 'fresh' is not connected") {
 				t.Fatalf("ambiguous status swallowed catalog error: %v %v", known, err)
+			}
+		})
+	}
+}
+
+func TestStructuredUnboundCatalogRequiresExactMarker(t *testing.T) {
+	for _, tc := range []struct {
+		name, key string
+		value     interface{}
+	}{
+		{"missing_code", "code", nil}, {"wrong_code", "code", "unavailable"},
+		{"missing_space", "space_id", nil}, {"wrong_space", "space_id", "other"},
+		{"wrong_status", "status", "error"}, {"tool_error", "isError", true}, {"malformed_tool_error", "isError", "false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var body map[string]interface{}
+			json.Unmarshal([]byte(unboundCatalogState), &body)
+			body[tc.key] = tc.value
+			srv := newMockServer(func(name string, args map[string]interface{}) (string, bool) {
+				if name == "long_status" {
+					t.Error("invalid marker triggered status fallback")
+					return unboundEmbeddedStatus, false
+				}
+				data, _ := json.Marshal(body)
+				return string(data), false
+			})
+			defer srv.Close()
+			known, err := NewEngine(mcpclient.NewClient(srv.URL, "token", time.Second)).FetchKnownDocuments(context.Background(), "fresh")
+			if err == nil || known != nil {
+				t.Fatalf("invalid marker accepted: %v %v", known, err)
 			}
 		})
 	}

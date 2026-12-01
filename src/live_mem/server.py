@@ -135,20 +135,28 @@ async def _lifespan(app: HivemindMCPServer) -> AsyncIterator[None]:
     # lifespan (pas dans main()) afin de couvrir uvicorn --factory, gunicorn et
     # tous les autres entrypoints ASGI. Toute erreur bloque le démarrage :
     # servir avec un store v1 réinterprété serait une élévation de privilège.
-    from .core.space import get_space_service
     from .core.tokens import get_token_service
     from .core.embedded_secret import resolve_embedded_token
 
-    spaces_result = await get_space_service().list_spaces()
-    if spaces_result.get("status") != "ok":
-        raise RuntimeError("Unable to list spaces for the v1 token migration")
-    all_ids = [s["space_id"] for s in spaces_result.get("spaces", [])]
+    from .core.auth_runtime import get_auth_runtime
+    runtime = get_auth_runtime()
+    if runtime is not None and getattr(runtime, '_store_only', False):
+        embedded_token = resolve_embedded_token(settings, generate=False)
+        if not embedded_token:
+            raise RuntimeError('Internal long-runtime token is unavailable')
+        await runtime.authenticate(embedded_token, internal=True)
+        _consumed_embedded['token'] = embedded_token
+        yield
+        return
+    # A derived catalog must never define the scope of an IAM migration, nor
+    # block startup while it rebuilds. The migration reads canonical IDs only
+    # when its current registry actually requires the v1 conversion.
     token_service = get_token_service()
-    migration = await token_service.migrate_empty_space_ids(all_ids)
+    migration = await token_service.migrate_empty_space_ids(None)
     logger.info(
         "Token store migration v1->v2: migrated=%d spaces=%d already=%s",
         migration.get("migrated", 0),
-        len(all_ids),
+        migration.get("total_spaces", 0),
         migration.get("already_migrated", False),
     )
 
@@ -169,6 +177,8 @@ async def _lifespan(app: HivemindMCPServer) -> AsyncIterator[None]:
         or registration.get("current_active") is not True
     ):
         raise RuntimeError("Internal long-runtime token is inactive or unregistered")
+    # D2b: the owner capture keeps exactly the bearer this startup registered.
+    _consumed_embedded["token"] = embedded_token
     logger.info(
         "Embedded long credential startup preflight: registered=%s rotated_out=%d",
         registration.get("registered", False),
@@ -178,26 +188,64 @@ async def _lifespan(app: HivemindMCPServer) -> AsyncIterator[None]:
     yield
 
 
+async def _assert_local_mode_admissible() -> None:
+    """Admit the configured mode against the audited authority store before serving."""
+    from .core.local_mode import admit_store_mode
+    from hivemind_authority.schema import open_configured
+    store = open_configured(settings)
+    try:
+        admit_store_mode(store, settings.hivemind_auth)
+    finally:
+        store.close()
+
+
+async def _after_core_lease(lease, *, operational, storage, mesh_pairing_service) -> None:
+    """First object-store effects of Core startup, all under the held Core lease.
+
+    OP7 (#1493): the operational binding gate runs first, so a foreign,
+    re-initialized or wrongly bound store is refused before anything writes
+    to it. Only then the #417 Mesh migration materializes O(1) target
+    provenance (a no-op with Mesh disabled; any ambiguous retained intent
+    inventory aborts startup rather than exposing an old #417 target to the
+    legacy ordinary-write path), before Mesh recovery and dispatch.
+    """
+    import asyncio
+    from .core.operational_backup import verify_binding
+
+    async def fence():
+        await asyncio.to_thread(lease.check)
+
+    await verify_binding(operational, storage, fence=fence)
+    if mesh_pairing_service is not None:
+        await fence()
+        await mesh_pairing_service.migrate_target_pairing_admission_anchors()
+
+
 async def _close_core_process_resources() -> None:
     """Release Core resources exactly once at process shutdown."""
 
     from .core.consolidator import close_consolidator_if_initialized
+    from .core.graph_bridge import get_graph_bridge
 
-    await close_consolidator_if_initialized()
-
-
-async def _start_selective_maintenance() -> None:
-    """Load the durable barrier before serving: a held pause survives restart
-    and a corrupt controller refuses startup instead of being recreated (#1420)."""
-    from .core.selective_maintenance import get_controller
-
-    get_controller()
+    try:
+        await close_consolidator_if_initialized()
+    finally:
+        await get_graph_bridge().close_http_client()
 
 
-async def _release_selective_maintenance() -> None:
-    from .core.selective_maintenance import release_if_initialized
+async def _close_auth_runtime() -> None:
+    from .core.auth_runtime import close_auth_runtime
 
-    release_if_initialized()
+    await close_auth_runtime()
+
+
+async def _start_auth_runtime(*, reconcile_mesh=None, after_lease=None) -> None:
+    from .core.auth_runtime import start_auth_runtime
+
+    options = {} if reconcile_mesh is None else dict(reconcile_mesh=reconcile_mesh)
+    if after_lease is not None:
+        options['after_lease'] = after_lease
+    await start_auth_runtime(**options)
 
 
 async def _start_mid_archive_projection() -> None:
@@ -210,6 +258,40 @@ async def _stop_mid_archive_projection() -> None:
     from .core.mid_archive_projection import stop_mid_archive_projector
 
     await stop_mid_archive_projector()
+
+
+async def _start_auto_consolidation() -> None:
+    from .core.mid_automation import start_auto_consolidation
+    await start_auto_consolidation()
+
+
+async def _stop_auto_consolidation() -> None:
+    from .core.mid_automation import stop_auto_consolidation
+    await stop_auto_consolidation()
+
+
+async def _start_service_health() -> None:
+    from .core.service_health import start_service_health
+
+    await start_service_health()
+
+
+async def _stop_service_health() -> None:
+    from .core.service_health import stop_service_health
+
+    await stop_service_health()
+
+
+async def _start_analytics() -> None:
+    from .core.analytics import start_analytics
+
+    await start_analytics()
+
+
+async def _stop_analytics() -> None:
+    from .core.analytics import stop_analytics
+
+    await stop_analytics()
 
 
 def _validate_inference_startup() -> None:
@@ -283,12 +365,63 @@ tools_count = register_all_tools(mcp)
 # =============================================================================
 
 
+_consumed_embedded = {}
+
+
+def _bind_bearer_latch(latch):
+    """Route startup registration to the latch of the window that now owns the process."""
+    global _consumed_embedded
+    _consumed_embedded = latch
+
+
+def _maintenance_private(settings, latch=None):
+    """File-backed Core configuration for the encrypted D2b owner capture.
+
+    The embedded bearer is the one startup registered; the file must still
+    resolve to it (resolved without generation), otherwise the capture refuses.
+    A configured rules file is captured by content: Settings holds its path.
+    """
+    from hivemind_inference.maintenance import MaintenanceError
+    from .core.embedded_secret import resolve_embedded_token
+    registered = (_consumed_embedded if latch is None else latch).get("token")
+    current = resolve_embedded_token(settings, generate=False)
+    if registered is not None and current != registered:
+        raise MaintenanceError("maintenance_configuration_changed")
+    # Before this window registered anything (claim, or a startup rollback), the
+    # existing credential is captured as resolved, never minted and never omitted.
+    consumed = registered if registered is not None else current
+    rules = None
+    if settings.default_rules_file:
+        with open(settings.default_rules_file, 'rb') as stream:
+            data = stream.read(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024:
+            raise ValueError('default rules file too large for capture')
+        rules = data.decode('utf-8')
+    return dict(long_embedded_token=consumed, default_rules=rules)
+
+
+def _maintenance_consumed(mesh_config):
+    """The Mesh identity this factory consumed; refuse if configuration now differs."""
+    from hivemind_inference.maintenance import MaintenanceError
+    if mesh_config is None:
+        return dict(mesh_fingerprint=None)
+    from .mesh.config import load_mesh_config, load_mesh_environment
+    try:
+        current = load_mesh_config(load_mesh_environment())
+    except Exception:
+        current = None
+    if current is None or current.fingerprint != mesh_config.fingerprint:
+        raise MaintenanceError("maintenance_configuration_changed")
+    return dict(mesh_fingerprint=mesh_config.fingerprint)
+
+
 def create_app():
     """
     Crée l'application ASGI complète avec les middlewares.
 
     Pile d'exécution (premier exécuté → dernier) :
-        RequestId → Auth → Metrics → Audit → Logging → MCPRequestLimit → ResponseLimit
+        RequestId → [LocalIngress, si HIVEMIND_AUTH=off] → Auth → Metrics → Audit
+        → Logging → MCPRequestLimit → ResponseLimit
         → [Mesh namespace, si activé] → StaticFiles → MCP Streamable HTTP
 
     Le RequestIdMiddleware génère un ID unique par requête (contextvars).
@@ -406,8 +539,10 @@ def create_app():
             # P10-2 SSRF/DNS-rebinding/redirect/bounded-body defences.
             return HttpPeerSender(HttpPeerTransport(MeshDestination.parse(endpoint)))
 
+        from .core.consolidation_queue import DeferredConsolidationQueue
         mesh_pairing_service = MeshPairingService(
             mesh_config,
+            consolidation_queue=DeferredConsolidationQueue(),
             clock_ms=lambda: int(time.time() * 1000),
             sender_factory=_mesh_sender_factory,
             storage_factory=get_storage,
@@ -474,7 +609,8 @@ def create_app():
     # passer via PUBLIC_PATHS).
     # Audit APRÈS Auth pour que current_token_info soit encore set dans le finally d'Audit.
     # Les 401 (rejets auth) sont audités directement par AuthMiddleware.
-    app = StaticFilesMiddleware(app)
+    static_files = StaticFilesMiddleware(app)
+    app = static_files
     if mesh_config is not None:
         # The peer router sits inside the existing observability/response guards
         # but ahead of Static/MCP dispatch, so malformed reserved paths cannot
@@ -492,25 +628,58 @@ def create_app():
         from .mesh.mesh_admin import MeshAdminMiddleware
 
         app = MeshAdminMiddleware(app, mesh_pairing_service, process_lock=mesh_process_lock)
-    app = ResponseLimitMiddleware(app, max_bytes=settings.response_max_bytes)
+    from .auth.graph_read import GraphReadRouter, PATH as graph_read_path, MAX_RESPONSE
+    app = GraphReadRouter(app)
+    from .auth.human import HumanRouter, protect_access_queries
+    protect_access_queries()
+    app = HumanRouter(app)
+    from .auth.browser import BrowserRouter
+    app = BrowserRouter(app)
+    from .auth.cli_login import CliLoginRouter
+    app = CliLoginRouter(app)
+    from .auth.native import NativeRouter
+    app = NativeRouter(app)
+    from .auth.oauth import OAuthRouter
+    app = OAuthRouter(app)
+    from .auth.publication_page import PublicationRouter
+    app = PublicationRouter(app)
+    app = ResponseLimitMiddleware(app, max_bytes=settings.response_max_bytes,
+                                  path_limits={graph_read_path:MAX_RESPONSE, **StaticFilesMiddleware.PORTAL_RESPONSE_LIMITS})
     app = MCPRequestLimitMiddleware(app, max_bytes=settings.mcp_request_max_bytes)
     app = LoggingMiddleware(app)
     app = AuditMiddleware(app)
     app = MetricsMiddleware(app)
     app = AuthMiddleware(app, peer_namespace=mesh_namespace)
+    if settings.hivemind_auth != "off":
+        from .auth.store_maintenance import MaintenanceRouter
+        app = MaintenanceRouter(app)
+    if settings.hivemind_auth == "off":
+        # LOCAL-1 (#755): the ingress boundary runs before Auth and every
+        # route; Settings already refused incompatible configurations. Under
+        # ``on`` nothing below is constructed.
+        from .auth.local_ingress import (
+            LocalIngressMiddleware,
+            assert_container_profile_marker,
+        )
+
+        if mesh_config is not None:  # Defensive: Settings refuses this pair.
+            raise RuntimeError("HIVEMIND_AUTH=off cannot mount Project Mesh")
+        assert_container_profile_marker(settings.hivemind_local_ingress)
+        app = LocalIngressMiddleware(
+            app,
+            profile=settings.hivemind_local_ingress,
+            port=int(settings.hivemind_local_port),
+        )
+
+    from .auth.mode_context import ModeContextMiddleware
+    app = ModeContextMiddleware(app)
     app = RequestIdMiddleware(app)
+    if settings.storage_backend == "sqlite":
+        # LS3 (#1433): Graph's authority observations, only on the unpublished
+        # machine socket bound by main(); the public stack never serves them.
+        from .auth.machine_observation import InternalListenerRouter, MachineObservationApp
+        app = InternalListenerRouter(app, MachineObservationApp(), settings.hivemind_internal_port)
 
-    async def _migrate_target_pairing_admission_anchors() -> None:
-        """Materialize O(1) #417 target provenance before any dispatch.
-
-        The mesh process identity lock is already held above.  In disabled mode
-        this is intentionally a no-op; in enabled mode any ambiguous retained
-        intent inventory aborts process startup rather than exposing an old
-        #417 target to the legacy ordinary-write path.
-        """
-
-        if mesh_pairing_service is not None:
-            await mesh_pairing_service.migrate_target_pairing_admission_anchors()
 
     # Outermost process owner. The consolidator transport and the shared
     # inference runtime are both lazy and process-scoped, so the guard also
@@ -524,6 +693,61 @@ def create_app():
     # failure, cancellation, inner death, or quarantine retains the slot and
     # requires process recycle.
     window = _process_window.new_window()
+    from .core import storage as storage_module, consolidation_queue
+    async def start_owned_auth():
+        async def reconcile_mesh():
+            from .core.auth_runtime import get_auth_runtime
+            from .mesh.authority_store import recover_pending
+            runtime = get_auth_runtime()
+            if runtime is not None and getattr(runtime, 'authority', None) is not None:
+                await recover_pending(runtime, mesh_pairing_service)
+        options = {} if mesh_pairing_service is None else dict(reconcile_mesh=reconcile_mesh)
+        # OP7 (#1493): the binding gate runs once the Core lease is held and
+        # before authority recovery, reconciliation, snapshots or exports start.
+        options['after_lease'] = after_core_lease
+        await _start_auth_runtime(**options)
+    async def bind_operator_configuration():
+        from .core.configuration import bind_mesh_config, bind_portal_config
+        bind_mesh_config(mesh_config)
+        bind_portal_config(static_files._portal_probe_enabled)
+    from .core.operational import OperationalRuntime
+    operational = OperationalRuntime(settings)
+    async def after_core_lease(lease):
+        # OP7 (#1493): the mesh process identity lock is already held above.
+        await _after_core_lease(lease, operational=operational, storage=storage_module.get_storage(),
+                                mesh_pairing_service=mesh_pairing_service)
+    from .core.core_catalog import CoreCatalog
+    catalog = None
+    # OP3: the LONG/lane producers ride the catalog's lifecycle (same store, one
+    # hook list): started after it so they can register with it, stopped before
+    # it closes so queue-drain notices still land.
+    from .core.operational_observers import OperationalObservers
+    observers = None
+    async def start_catalog():
+        nonlocal catalog, observers
+        catalog = CoreCatalog(operational, storage_module.get_storage())
+        await catalog.start()
+        observers = OperationalObservers(operational)
+        await observers.start()
+    async def stop_catalog():
+        try:
+            if observers is not None:
+                await observers.close()
+        finally:
+            if catalog is not None:
+                await catalog.close()
+    # Available to future OP consumers without a lazy second owner or IAM cache.
+    async def close_jobs():
+        if consolidation_queue._queue_service is not None:
+            await consolidation_queue._queue_service.close()
+            consolidation_queue._queue_service = None
+    async def close_storage():
+        if storage_module._storage is not None:
+            try:
+                await storage_module._storage.close_exact_io()
+            finally:
+                await storage_module._storage.close_legacy_io()
+            storage_module._storage = None
     app = LifespanGuard(
         app,
         name="hivemind-core",
@@ -533,16 +757,28 @@ def create_app():
                 release_reusable=window.release,
             ),
             on_startup=(
-                window.guard(_start_selective_maintenance),
-                window.guard(_migrate_target_pairing_admission_anchors),
+                window.guard(_assert_local_mode_admissible),
                 window.guard(_validate_inference_startup),
+                window.guard(bind_operator_configuration),
+                window.guard(operational.start),
+                window.guard(start_owned_auth),
+                window.guard(start_catalog),
+                window.guard(_start_service_health),
                 window.guard(_start_mid_archive_projection),
+                window.guard(_start_analytics),
+                window.guard(_start_auto_consolidation),
             ),
-            on_shutdown=(
+            on_shutdown=(window.guard(_stop_auto_consolidation),
+                window.guard(_stop_service_health),
+                window.guard(close_jobs),
                 window.guard(_stop_mid_archive_projection),
+                window.guard(_stop_analytics),
+                window.guard(stop_catalog),
+                window.guard(operational.close),
+                window.guard(_close_auth_runtime),
                 window.guard(_close_core_process_resources),
-                window.guard(_release_selective_maintenance),
                 window.guard(_close_inference_runtime),
+                window.guard(close_storage),
             ),
         ),
         redact=redact_proxy_secrets,
@@ -646,12 +882,30 @@ def main():
     # Créer l'app ASGI avec middlewares et démarrer Uvicorn
     app = create_app()
 
-    uvicorn.run(
-        app,
+    options = dict(
         host=settings.mcp_server_host,
         port=settings.mcp_server_port,
         log_level="warning",  # Uvicorn en mode silencieux (on log via middleware)
+        # Keep the socket peer and transport intact for the explicit browser
+        # proxy boundary and LOCAL-0 checks. Application code owns that trust.
+        proxy_headers=False,
     )
+    if settings.storage_backend != "sqlite":
+        uvicorn.run(app, **options)
+        return
+    # LS3 (#1433): one server, one lifespan, two sockets. The WAF and Compose
+    # publish only the first; the router keys on the accepting socket.
+    config = uvicorn.Config(app, **options)
+    internal = uvicorn.Config(app, **dict(options, port=settings.hivemind_internal_port))
+    server = uvicorn.Server(config)
+    try:
+        server.run(sockets=[config.bind_socket(), internal.bind_socket()])
+    except KeyboardInterrupt:
+        pass
+    # Same startup-failure exit as uvicorn.run for the single-process server.
+    if not server.started:
+        from uvicorn.main import STARTUP_FAILURE
+        sys.exit(STARTUP_FAILURE)
 
 
 if __name__ == "__main__":

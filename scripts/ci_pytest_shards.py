@@ -15,6 +15,7 @@ import os
 from pathlib import Path, PurePosixPath
 import platform
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -77,6 +78,14 @@ def pytest_unconfigure(config):
 
 class ShardError(ValueError):
     """Incomplete, stale or invalid evidence cannot produce a green check."""
+
+
+class ImpactBudgetError(ShardError):
+    """A known budget refusal is not uncertainty about which tests to run."""
+
+    def __init__(self, details):
+        super().__init__('impact selection cannot fit the process budget on approved slots')
+        self.details = details
 
 
 def require(condition, message):
@@ -199,17 +208,23 @@ def select_impact(nodes, selection, existing=frozenset()):
             and all(isinstance(value, str) and value for value in selectors), "invalid impact selectors")
     modules = {value for value in selectors if "::" not in value}
     definitions = [value for value in selectors if "::" in value]
-    chosen = [node for node in nodes if node.split("::", 1)[0] in modules
-              or any(node == value or node.startswith(value + "::") or node.startswith(value + "[")
-                     for value in definitions)]
+    definitions = set(definitions)
+    matched = set()
+    chosen = []
+    for node in nodes:
+        # Exact-ID replay contains thousands of selectors. Index membership
+        # avoids a quadratic scan while preserving class and parameter prefixes.
+        prefixes = {node, *(node[:match.start()] for match in re.finditer(r"::|\[", node))}
+        hits = prefixes & definitions
+        matched.update(hits)
+        if node.split("::", 1)[0] in modules or hits:
+            chosen.append(node)
     require(bool(chosen), "empty impact selection")
     # Every owner and baseline obligation must still be collected; a missing
     # one (renamed, deleted or uncollectable) never shrinks the selection.
     collected = {node.split("::", 1)[0] for node in chosen}
     missing = sorted(value for value in modules if value not in collected and value not in existing)
-    missing += sorted(value for value in definitions
-                      if not any(node == value or node.startswith(value + "::") or node.startswith(value + "[")
-                                 for node in chosen))
+    missing += sorted(definitions - matched)
     require(not missing, "impact selector not collected: " + ", ".join(missing[:5]))
     return chosen
 
@@ -254,53 +269,180 @@ def capacity_policy(value, count):
     return capacities, matrix
 
 
+def impact_slots(capacities):
+    """Prefer capacity, then the base policy's original stable slot order."""
+    return sorted(range(len(capacities)), key=lambda index: (-capacities[index], index))
+
+
+def _pack(nodes, costs, capacities, *, nonempty=False, reserves=None):
+    count = len(capacities)
+    buckets = [[] for _ in capacities]
+    loads = [0.0] * count
+    tails = [0.0] * count
+    reserves = reserves or dict.fromkeys(nodes, 0.0)
+    positions = {node: index for index, node in enumerate(nodes)}
+    ordered = sorted(nodes, key=lambda node: (-(costs[node] + reserves[node]), positions[node]))
+    for offset, node in enumerate(ordered):
+        candidates = range(count)
+        empty = [index for index in candidates if not buckets[index]]
+        # Only the cheapest remaining work may be forced into empty slots.
+        # This preserves the weighted LPT rule without emitting idle workers.
+        if nonempty and len(ordered) - offset == len(empty):
+            candidates = empty
+        index = min(candidates, key=lambda index: (
+            (loads[index] + costs[node] + max(tails[index], reserves[node])) / capacities[index], index))
+        buckets[index].append(node)
+        loads[index] += costs[node]
+        tails[index] = max(tails[index], reserves[node])
+    return buckets, {index: load + tails[index] for index, load in enumerate(loads)}, tails
+
+
+def impact_costs(nodes, weights, default):
+    """Separate typical unknown work from one tail risk per assigned shard.
+
+    A new parameter inherits its own definition, not a different heavy test.
+    For unrelated unknown definitions use p90 bulk work, with the historical
+    maximum reserved once per shard rather than once for every cheap case.
+    """
+    modules, definitions = {}, {}
+    for node, value in weights.items():
+        if '::' in node:
+            value = number(value, MAX_TEST_SECONDS)
+            modules.setdefault(node.split('::', 1)[0], []).append(value)
+            definition = node.split('[', 1)[0]
+            definitions[definition] = max(definitions.get(definition, 0), value)
+
+    def p90(values):
+        ordered = sorted(values)
+        return max(1.0, ordered[math.ceil(len(ordered) * .9) - 1]) if ordered else 1.0
+
+    global_bulk = min(default, p90([value for values in modules.values() for value in values]))
+    bulk = {module: p90(values) for module, values in modules.items()}
+    costs, reserves, sources = {}, {}, {}
+    for node in nodes:
+        module, definition = node.split('::', 1)[0], node.split('[', 1)[0]
+        if node in weights:
+            cost, tail, kind = number(weights[node], MAX_TEST_SECONDS), 0, 'exact'
+        elif definition in definitions:
+            cost, tail, kind = definitions[definition], 0, 'definition'
+        elif module in weights or module in bulk:
+            tail = max(default, number(weights.get(module, 0), MAX_TEST_SECONDS), max(modules.get(module, [0])))
+            cost, kind = min(tail, bulk.get(module, global_bulk)), 'module'
+        else:
+            cost, tail, kind = global_bulk, default, 'global'
+        costs[node], reserves[node], sources[node] = cost, max(0, tail - cost), kind
+    return costs, reserves, sources
+
+
+def impact_layout(nodes, costs, capacities, calibration, reserves=None):
+    """Bound the static active envelope by work and the owned process budget."""
+    slots = impact_slots(capacities)
+    overhead = number(calibration.get('overhead_seconds', 0), MAX_TEST_SECONDS)
+    uncertainty = number(calibration.get('uncertainty_factor', 1))
+    require(uncertainty >= 1, 'optimistic impact uncertainty')
+    target = max(IMPACT_SHARD_SECONDS, max(costs.values()) / capacities[slots[0]])
+    best = None
+    closest = math.inf
+    maximum = min(len(nodes), len(slots))
+    # Counts below the work/capacity lower bound cannot attain the target.
+    minimum = next((n for n in range(1, maximum + 1)
+                    if sum(costs.values()) <= target * sum(capacities[i] for i in slots[:n])), maximum)
+    for count in range(minimum, maximum + 1):
+        active = slots[:count]
+        buckets, loads, tails = _pack(nodes, costs, [capacities[index] for index in active], nonempty=True, reserves=reserves)
+        elapsed = [loads[index] / capacities[slot] for index, slot in enumerate(active)]
+        predicted = [seconds * uncertainty + overhead for seconds in elapsed]
+        closest = min(closest, max(predicted))
+        if max(predicted) <= MAX_TEST_SECONDS and (best is None or max(elapsed) < best[0]):
+            best = max(elapsed), buckets, loads, active, predicted, tails
+        if max((loads[index] - tails[index]) / capacities[slot] for index, slot in enumerate(active)) <= target and max(predicted) <= MAX_TEST_SECONDS:
+            break
+    if best is None:
+        # A tiny last capacity may force indivisible work onto an unsafe slot.
+        # Before refusing, retain any feasible smaller fast prefix, even when
+        # it cannot meet the work target. Never equate a target miss with failure.
+        for count in range(1, minimum):
+            active = slots[:count]
+            buckets, loads, tails = _pack(nodes, costs, [capacities[index] for index in active], nonempty=True, reserves=reserves)
+            elapsed = [loads[index] / capacities[slot] for index, slot in enumerate(active)]
+            predicted = [seconds * uncertainty + overhead for seconds in elapsed]
+            closest = min(closest, max(predicted))
+            if max(predicted) <= MAX_TEST_SECONDS and (best is None or max(elapsed) < best[0]):
+                best = max(elapsed), buckets, loads, active, predicted, tails
+    if best is None:
+        raise ImpactBudgetError({'reason': 'impact-budget-unschedulable', 'hard_budget_seconds': MAX_TEST_SECONDS,
+                                 'minimum_max_predicted_seconds': closest if math.isfinite(closest) else None})
+    _, buckets, loads, active, predicted, tails = best
+    return buckets, loads, {'slots': active, 'capacities': [capacities[index] for index in active],
+                            'predicted_seconds': predicted, 'overhead_seconds': overhead,
+                            'uncertainty_factor': uncertainty,
+                            'unknown_reserve_seconds': tails,
+                            'target_met': max((loads[index] - tails[index]) / capacities[slot] for index, slot in enumerate(active)) <= IMPACT_SHARD_SECONDS}
+
+
 def make_plan(nodes, count, *, source_sha, source_digest, mode, weights=None, git_head=None, selection_policy=None,
-              capacities=None, impact_selection=None, existing_modules=frozenset()):
+              capacities=None, impact_selection=None, existing_modules=frozenset(),
+              impact_calibration=None, diagnostics=None):
     _nodeids(nodes)
     require(mode in {"plain", "coverage"}, "invalid shard mode")
     full_collection_digest = digest(nodes)
+    require(impact_selection is None or (mode == "plain" and selection_policy is None),
+            "impact selection is allowed only in plain mode without another selection")
     if selection_policy is not None:
         require(mode == "plain", "sentinel selection is allowed only in plain mode")
         nodes = select_sentinels(nodes, selection_policy)
     weights = weights or {}
     default = 0.1 if mode == "plain" else 0.2
     if impact_selection is not None:
-        require(mode == "plain" and selection_policy is None and capacities is None,
-                "impact selection is allowed only in uniform plain mode")
         nodes = select_impact(nodes, impact_selection, existing_modules)
-        estimate = sum(number(weights.get(node, weights.get(node.split("::", 1)[0], default)), MAX_TEST_SECONDS)
-                       for node in nodes)
-        require(type(count) is int and count >= 1, "invalid shard count")
-        count = max(1, min(count, len(nodes), math.ceil(estimate / IMPACT_SHARD_SECONDS)))
-    require(type(count) is int and 1 <= count <= min(64, len(nodes)), "invalid shard count")
-
+        default = number((impact_calibration or {}).get('default_seconds', 1), MAX_TEST_SECONDS)
+        require(default >= 1, 'optimistic impact global fallback')
+    require(type(count) is int and 1 <= count <= 64, "invalid shard count")
+    require(impact_selection is not None or count <= len(nodes), "invalid shard count")
     if capacities is not None:
-        require(mode == "coverage", "relative capacities are allowed only in coverage mode")
         require(isinstance(capacities, list) and len(capacities) == count, "invalid shard capacities")
         require(all(not isinstance(capacity, bool) and isinstance(capacity, (int, float))
                     and 0 < capacity <= sys.float_info.max and math.isfinite(capacity)
                     for capacity in capacities), "invalid shard capacity")
     costs = {node: number(weights.get(node, weights.get(node.split("::", 1)[0], default)), MAX_TEST_SECONDS) for node in nodes}
-    buckets = [[] for _ in range(count)]
-    positions = {node: index for index, node in enumerate(nodes)}
-    ordered = sorted(nodes, key=lambda item: (-costs[item], positions[item]))
-    if capacities is None or len(set(capacities)) == 1:
-        # Preserve the original default LPT path exactly for plain/public/ARM
-        # and for explicitly uniform coverage capacity.
-        loads = [(0.0, index) for index in range(count)]
-        heapq.heapify(loads)
-        for node in ordered:
-            load, index = heapq.heappop(loads)
-            buckets[index].append(node)
-            heapq.heappush(loads, (load + costs[node], index))
-        estimates = {index: seconds for seconds, index in loads}
+    if impact_selection is not None:
+        costs, reserves, sources = impact_costs(nodes, weights, default)
+        counts = {kind: sum(value == kind for value in sources.values())
+                  for kind in ('exact', 'definition', 'module', 'global')}
+        try:
+            buckets, estimates, details = impact_layout(nodes, costs, capacities or [1.0] * count,
+                                                        impact_calibration or {}, reserves)
+        except ImpactBudgetError as error:
+            largest = max(nodes, key=lambda node: costs[node] + reserves[node])
+            error.details.update(collection_digest=digest(nodes), fallback_counts=counts,
+                                 largest_case={'nodeid': largest, 'cost_source': sources[largest],
+                                               'bulk_seconds': costs[largest], 'reserve_seconds': reserves[largest]})
+            raise
+        details['fallback_counts'] = counts
+        if diagnostics is not None:
+            diagnostics.update(details)
     else:
-        loads = [0.0] * count
-        for node in ordered:
-            index = min(range(count), key=lambda index: ((loads[index] + costs[node]) / capacities[index], index))
-            buckets[index].append(node)
-            loads[index] += costs[node]
-        estimates = dict(enumerate(loads))
+        buckets = [[] for _ in range(count)]
+        positions = {node: index for index, node in enumerate(nodes)}
+        ordered = sorted(nodes, key=lambda item: (-costs[item], positions[item]))
+        if capacities is None or len(set(capacities)) == 1:
+            # Preserve the original default LPT path exactly for plain/public/ARM
+            # and for explicitly uniform coverage capacity.
+            loads = [(0.0, index) for index in range(count)]
+            heapq.heapify(loads)
+            for node in ordered:
+                load, index = heapq.heappop(loads)
+                buckets[index].append(node)
+                heapq.heappush(loads, (load + costs[node], index))
+            estimates = {index: seconds for seconds, index in loads}
+        else:
+            loads = [0.0] * count
+            for node in ordered:
+                index = min(range(count), key=lambda index: ((loads[index] + costs[node]) / capacities[index], index))
+                buckets[index].append(node)
+                loads[index] += costs[node]
+            estimates = dict(enumerate(loads))
+    positions = {node: index for index, node in enumerate(nodes)}
     value = {
         "schema_version": 2, "source_sha": source_sha, "source_digest": source_digest,
         "git_head": git_head or source_sha, "mode": mode, "runtime": runtime(),
@@ -396,24 +538,52 @@ def verify_results(plan, rows, expected_source, expected_digest, paths=None):
         require(type(index) is int and 0 <= index < len(rows) and index not in seen,
                 "invalid or duplicated result index" + (f": {inventory}" if inventory else ""))
         seen.add(index)
-        label = _shard_label(row, path)
-        for key in ("source_sha", "source_digest", "plan_digest", "mode", "scope", "runtime", "collection_digest", "full_collection_digest", "selection_policy_digest"):
-            require(key in row and row[key] == plan[key], f"stale or mismatched {key}")
-        require(row.get("run_id") == plan["run_id"], "wrong workflow run")
-        code = row.get("pytest_return_code")
-        require(type(code) is int and code == 0, f"{label}: pytest did not succeed (return code {code!r})")
-        wall += number(row.get("wall_seconds"), MAX_TEST_SECONDS)
-        cases = row.get("cases")
-        require(isinstance(cases, list), "missing case evidence")
-        ids = [case.get("nodeid") for case in cases if isinstance(case, dict)]
-        require(len(ids) == len(cases) and len(set(ids)) == len(ids), "duplicated or invalid executed case")
-        require(set(ids) == set(plan["shards"][index]["nodeids"]), "partial or extra case execution")
-        failed = [str(case["nodeid"]) for case in cases if case.get("outcome") not in {"passed", "skipped"}]
-        require(not failed, f"{label}: failed/error case: {', '.join(failed[:5])}" +
-                (f" (+{len(failed) - 5} more)" if len(failed) > 5 else ""))
-        if plan["scope"] == "plain-sentinels":
-            require(all(case["outcome"] == "passed" for case in cases), f"{label}: every sentinel must have passed")
+        wall += _verify_row(plan, row, index, _shard_label(row, path))
     return wall
+
+
+def _verify_row(plan, row, index, label):
+    """Checks one shard result against its planned partition; returns its wall time.
+
+    Shared by the complete aggregate and by a single worker's own check
+    (#2995), so both apply the same oracle to every row.
+    """
+    for key in ("source_sha", "source_digest", "plan_digest", "mode", "scope", "runtime", "collection_digest", "full_collection_digest", "selection_policy_digest"):
+        require(key in row and row[key] == plan[key], f"stale or mismatched {key}")
+    require(row.get("run_id") == plan["run_id"], "wrong workflow run")
+    code = row.get("pytest_return_code")
+    require(type(code) is int and code == 0, f"{label}: pytest did not succeed (return code {code!r})")
+    wall = number(row.get("wall_seconds"), MAX_TEST_SECONDS)
+    cases = row.get("cases")
+    require(isinstance(cases, list), "missing case evidence")
+    ids = [case.get("nodeid") for case in cases if isinstance(case, dict)]
+    require(len(ids) == len(cases) and len(set(ids)) == len(ids), "duplicated or invalid executed case")
+    require(set(ids) == set(plan["shards"][index]["nodeids"]), "partial or extra case execution")
+    failed = [str(case["nodeid"]) for case in cases if case.get("outcome") not in {"passed", "skipped"}]
+    require(not failed, f"{label}: failed/error case: {', '.join(failed[:5])}" +
+            (f" (+{len(failed) - 5} more)" if len(failed) > 5 else ""))
+    if plan["scope"] == "plain-sentinels":
+        require(all(case["outcome"] == "passed" for case in cases), f"{label}: every sentinel must have passed")
+    return wall
+
+
+def verify_shard(plan, row, index, expected_source, expected_digest, expected_plan_digest, path=None):
+    """Prove one worker's own result without the other shards' evidence (#2995).
+
+    The native ARM64 lane exchanges no artifact between jobs: each worker
+    re-plans the collection, and expected_plan_digest is the digest the
+    collection job published as a GitHub job output. Equality binds this
+    worker to the same complete partition as every other worker of the run,
+    whatever attempt each one ran in; the row checks are the aggregate's.
+    """
+    validate_plan(plan)
+    require(plan["source_sha"] == expected_source and plan["source_digest"] == expected_digest, "stale source plan")
+    require(isinstance(expected_plan_digest, str) and plan["plan_digest"] == expected_plan_digest,
+            "plan differs from the collection job's plan")
+    require(type(index) is int and 0 <= index < len(plan["shards"]), "invalid shard index")
+    require(isinstance(row, dict) and type(row.get("schema_version")) is int and row.get("schema_version") == 2, "invalid result schema")
+    require(type(row.get("index")) is int and row["index"] == index, "result is not the assigned shard")
+    return _verify_row(plan, row, index, _shard_label(row, path))
 
 
 def _collection_diagnostic_tail(stdout):
@@ -463,7 +633,10 @@ def collect(root):
         output = directory / "collection.json"
         env = {**os.environ, "CI_SHARD_COLLECTION": str(output),
                "PYTHONPATH": str(directory) + os.pathsep + os.environ.get("PYTHONPATH", "")}
-        result = owned_run([sys.executable, "-m", "pytest", "tests", "--collect-only", "-q", "--strict-markers", "-p", "_ci_collection"],
+        # Collection only needs node IDs; rewriting every test assertion adds
+        # CPU cost without executing tests. Shard execution keeps pytest's
+        # default rewriting and the inventory/digest checks remain unchanged.
+        result = owned_run([sys.executable, "-m", "pytest", "tests", "--collect-only", "--assert=plain", "-q", "--strict-markers", "-p", "_ci_collection"],
                            root, env=env, capture=True, seconds=90)
         require(result.returncode == 0, "complete pytest collection failed:\n" + result.stdout[-2000:])
         value = read_json(output)
@@ -508,6 +681,83 @@ def junit_cases(path, nodes):
     return result
 
 
+def unsafe_ancestor(path):
+    """The first of the directory and its ancestors that is owned by another
+    user, or writable by anybody else without the sticky bit (/tmp); None when
+    the whole chain is private.
+
+    The Claude Code plugin refuses a checkpoint store under such a chain
+    (#1387, ``chainProblem`` in integrations/claude-code/lib/checkpoints.mjs).
+    """
+    uid = os.getuid()
+    current = Path(os.path.realpath(path))
+    while True:
+        info = os.stat(current)
+        if info.st_uid not in (uid, 0):
+            return current
+        if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+            return current
+        if current.parent == current:
+            return None
+        current = current.parent
+
+
+def private_chain(path):
+    return unsafe_ancestor(path) is None
+
+
+def durable_temp_root(candidates, classify=None, unsafe=unsafe_ancestor):
+    """First candidate on a filesystem the operational store accepts (#1501),
+    preferring one under a private directory chain (#1539).
+
+    Core refuses tmpfs/overlay operational state by design; tests keep that
+    guard, so the shard places its temporary root on a durable local disk and
+    fails closed without one. The plugin's checkpoint store also refuses a root
+    another user could swap, so a private chain is preferred; when no durable
+    candidate has one, the first durable root is kept with a warning naming the
+    unsafe ancestor, and only the plugin cases that need it fail.
+    """
+    from hivemind_storage.sqlite import StoreError
+    if classify is None:
+        from hivemind_storage.sqlite import _local_filesystem as classify
+    refused, shared = [], None
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            path = Path(candidate).resolve() / "hivemind-pytest"
+            path.mkdir(mode=0o700, exist_ok=True)
+            if classify(path) == "local":
+                ancestor = unsafe(path)
+                if ancestor is None:
+                    return path
+                shared = shared or (path, ancestor)
+                continue
+        except (OSError, StoreError):
+            pass
+        refused.append(f"{candidate} (not durable)")
+    if shared is not None:
+        print(f"[ci shard] warning: temporary root {shared[0]} is not private: {shared[1]} is owned"
+              " or writable by another user; plugin checkpoint store cases will refuse it",
+              file=sys.stderr, flush=True)
+        return shared[0]
+    raise ShardError("no durable local temporary directory among " + ", ".join(refused)
+                     + "; point TMPDIR at an ext4/XFS/btrfs/ZFS (or APFS/HFS) directory"
+                     + " whose parents only you or root can write")
+
+
+def log_temp_disk(path, phase):
+    """Measure the volume the test child actually receives as TMPDIR."""
+    try:
+        usage = shutil.disk_usage(path)
+    except OSError as error:
+        print(f"[ci shard] temporary disk {phase}: {type(error).__name__}",
+              file=sys.stderr, flush=True)
+    else:
+        print(f"[ci shard] temporary disk {phase}: total_bytes={usage.total} "
+              f"free_bytes={usage.free}", file=sys.stderr, flush=True)
+
+
 def coverage_config(path):
     path.write_text(f"[run]\nbranch = True\nrelative_files = True\nsource = {COVERAGE_SOURCE}\n", encoding="utf-8")
 
@@ -523,21 +773,32 @@ def run_shard(root, plan, index, output, *, selection_policy=None):
     verify_collection(root, plan, selection_policy=selection_policy)
     require(type(index) is int and 0 <= index < len(plan["shards"]), "invalid shard index")
     require(not output.exists(), "shard evidence directory must be fresh")
+    try:
+        cache_root = Path.home() / ".cache"
+    except RuntimeError:
+        cache_root = None
+    temp_root = durable_temp_root((tempfile.gettempdir(), os.environ.get("RUNNER_TEMP"),
+                                   cache_root, Path("/var/tmp"), Path("/tmp"), root / ".artifacts"))
+    print(f"[ci shard] temporary root {temp_root}", file=sys.stderr, flush=True)
     output.mkdir(parents=True)
     arguments = output / "selection.txt"
     arguments.write_text("\n".join(plan["shards"][index]["nodeids"]) + "\n", encoding="utf-8")
     junit = output / "pytest.xml"
-    env = dict(os.environ)
+    env = dict(os.environ, TMPDIR=str(temp_root))
     command = [sys.executable]
     if plan["mode"] == "coverage":
         rc = output / "coverage.ini"
         coverage_config(rc)
         env.update(COVERAGE_RCFILE=str(rc), COVERAGE_FILE=str(output / ".coverage"))
         command += ["-m", "coverage", "run", "--branch", f"--source={COVERAGE_SOURCE}"]
-    command += ["-m", "pytest", f"@{arguments}", "-q", "--strict-markers", "--durations=50", f"--junitxml={junit}"]
+    command += ["-m", "pytest", f"@{arguments}", "-v", "--strict-markers", "--durations=50", f"--junitxml={junit}"]
+    log_temp_disk(temp_root, "before pytest")
     started = time.monotonic()
-    result = owned_run(command, root, env=env)
-    wall = time.monotonic() - started
+    try:
+        result = owned_run(command, root, env=env)
+        wall = time.monotonic() - started
+    finally:
+        log_temp_disk(temp_root, "after pytest")
     require(source_digest(root) == plan["source_digest"], "source changed while tests ran")
     value = {
         "schema_version": 2, "source_sha": plan["source_sha"], "source_digest": plan["source_digest"],
@@ -589,6 +850,21 @@ def aggregate_collected(root, plan, results, output, expected_source, *, invento
     require(plan["git_head"] == head and head == subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(), "wrong aggregate checkout")
     return _aggregate_evidence(root, plan, results, output, expected_source)
+
+
+def verify_shard_evidence(root, plan, results, index, expected_source, expected_plan_digest):
+    """Check one worker's result directory on its own checkout (#2995)."""
+    require(plan.get("run_id") == os.environ.get("GITHUB_RUN_ID", "local"), "wrong workflow run")
+    require(plan.get("git_head") == subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
+            "wrong worker checkout")
+    row = read_json(results / "result.json")
+    wall = verify_shard(plan, row, index, expected_source, source_digest(root), expected_plan_digest,
+                        path=PurePosixPath("result.json"))
+    junit = results / "pytest.xml"
+    require(row.get("junit_sha256") == file_digest(junit), "corrupt JUnit evidence")
+    require(row["cases"] == junit_cases(junit, plan["nodeids"]), "JUnit/result disagreement")
+    print(f"Verified shard {index}: {len(row['cases'])} of {len(plan['nodeids'])} planned cases; test-process time {wall:.2f}s")
+    return wall
 
 
 def _aggregate_evidence(root, plan, results, output, expected_source):
@@ -665,30 +941,65 @@ def main():
         else:
             sub.add_argument("--results", type=Path, required=True)
             sub.add_argument("--source-sha", required=True)
+    # #2995: one worker checks its own evidence; nothing is aggregated.
+    shard = commands.add_parser("verify-shard")
+    shard.add_argument("--root", type=Path, default=Path.cwd())
+    shard.add_argument("--plan", type=Path, required=True)
+    shard.add_argument("--results", type=Path, required=True)
+    shard.add_argument("--index", type=int, required=True)
+    shard.add_argument("--source-sha", required=True)
+    shard.add_argument("--plan-digest", required=True)
     args = parser.parse_args()
     try:
         root = args.root.resolve()
         if args.command == "plan":
-            weights = read_json(args.weights).get(args.mode, {}) if args.weights else {}
+            args.output.with_suffix(".impact.json").unlink(missing_ok=True)
+            args.output.with_suffix('.impact-refused.json').unlink(missing_ok=True)
+            weight_file = read_json(args.weights) if args.weights else {}
+            weights = weight_file.get(args.mode, {})
+            diagnostics = {}
             require(args.selection_policy is None or args.mode == "plain", "sentinel selection is allowed only in plain mode")
             policy = read_selection_policy(root, args.selection_policy) if args.selection_policy is not None else None
-            require(args.capacity_policy is None or args.mode == "coverage", "capacity policy is allowed only in coverage mode")
             capacities = capacity_policy(read_json(args.capacity_policy), args.shards)[0] if args.capacity_policy is not None else None
             git_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
             impact = read_json(args.impact_selection) if args.impact_selection is not None else None
             existing = frozenset(value for value in (impact or {}).get("selectors", [])
                                  if isinstance(value, str) and "::" not in value and value.endswith(".py")
                                  and _safe_relative(value) and (root / value).is_file())
-            value = make_plan(collect(root), args.shards, source_sha=args.source_sha, source_digest=source_digest(root), mode=args.mode, weights=weights, git_head=git_head, selection_policy=policy, capacities=capacities, impact_selection=impact, existing_modules=existing)
+            value = make_plan(collect(root), args.shards, source_sha=args.source_sha, source_digest=source_digest(root), mode=args.mode, weights=weights, git_head=git_head, selection_policy=policy, capacities=capacities, impact_selection=impact, existing_modules=existing,
+                              impact_calibration=weight_file.get("impact_calibration"), diagnostics=diagnostics)
             write_json(args.output, value)
+            if impact is not None:
+                diagnostics.update(source_sha=value['source_sha'], source_digest=value['source_digest'],
+                                   plan_digest=value['plan_digest'], collection_digest=value['collection_digest'],
+                                   run_id=value['run_id'], runtime=value['runtime'], base_sha=impact.get('base'), head_sha=impact.get('head'),
+                                   selection_policy_digest=value['selection_policy_digest'],
+                                   capacity_policy_digest=file_digest(args.capacity_policy) if args.capacity_policy else None,
+                                   weights_digest=file_digest(args.weights) if args.weights else None)
+                diagnostics['receipt_digest'] = digest(diagnostics)
+                write_json(args.output.with_suffix('.impact.json'), diagnostics)
+                print('Impact planning: ' + json.dumps(diagnostics, sort_keys=True))
             print(f"Planned {len(value['nodeids'])} cases in {len(value['shards'])} disjoint shards; max estimated test time {max(row['estimated_seconds'] for row in value['shards']):.1f}s")
         elif args.command == "run":
             policy=read_json(args.selection_policy_evidence) if args.selection_policy_evidence else None
             run_shard(root, read_json(args.plan), args.index, args.output.resolve(),selection_policy=policy)
+        elif args.command == "verify-shard":
+            verify_shard_evidence(root, read_json(args.plan), args.results.resolve(), args.index,
+                                  args.source_sha, args.plan_digest)
         else:
             aggregate(root, read_json(args.plan), args.results, args.output.resolve(), args.source_sha)
         return 0
     except (OSError, ValueError, KeyError, TypeError, ET.ParseError, subprocess.SubprocessError) as error:
+        if isinstance(error, ImpactBudgetError):
+            refusal = dict(error.details, source_sha=args.source_sha, source_digest=source_digest(root),
+                           runtime=runtime(), run_id=os.environ.get('GITHUB_RUN_ID', 'local'),
+                           weights_digest=file_digest(args.weights) if args.weights else None,
+                           capacity_policy_digest=file_digest(args.capacity_policy) if args.capacity_policy else None,
+                           selection_policy_digest=digest(impact))
+            refusal['receipt_digest'] = digest(refusal)
+            write_json(args.output.with_suffix('.impact-refused.json'), refusal)
+            print('Impact budget refusal: ' + json.dumps(refusal, sort_keys=True), file=sys.stderr)
+            return 3
         print(f"CI shard evidence failed closed: {error}", file=sys.stderr)
         return 2
 

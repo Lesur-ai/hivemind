@@ -10,8 +10,8 @@ Gère toutes les opérations sur le graphe de connaissances :
 
 import asyncio
 import hashlib
-import inspect
 import json
+import re
 import sys
 from typing import Optional, List, Dict, Any
 from datetime import datetime
@@ -34,7 +34,7 @@ from .maintenance import (
 )
 from .temporal import (
     OCCURRENCES_PER_RELATION, OccurrenceBudget, TemporalOccurrenceConflict,
-    TemporalOutputError, check_text_record, import_temporal_state, load_record,
+    TemporalOutputError, check_text_record, import_temporal_state, legacy_document_lifecycle, load_record,
     load_text_record, persisted_rows,
 )
 
@@ -45,6 +45,14 @@ MAX_REINDEX_OCCURRENCES_PER_DOCUMENT = 100_000
 _DOCUMENT_SOURCE_NORMALIZATION_BATCH_SIZE = 1_000
 _DOCUMENT_SCHEMA_MIGRATION_ID = "document-source-path-empty-to-null-v1"
 _DOCUMENT_SCHEMA_MIGRATION_VERSION = 1
+
+
+class UnresolvedRelationEndpoints(ValueError):
+    """Exact endpoints absent after merged extraction and same-memory lookup."""
+
+    def __init__(self):
+        # Preserve the guard's sanitized message; type identifies its origin.
+        super().__init__("graph_relation_endpoint_missing")
 
 
 class DocumentSchemaUnavailable(RuntimeError):
@@ -81,6 +89,28 @@ def _archive_source_fields(raw) -> dict:
         return {}
     return {key: metadata[key] for key in ("provenance", "captured_at", "preimage_id", "bank_path")
             if isinstance(metadata.get(key), str) and metadata[key]}
+
+
+def _capture_instant(stamp) -> Optional[datetime]:
+    """Parse a capture stamp into an aware instant, or None when it cannot order captures.
+
+    Stamps are compared as instants, never as text: ``isoformat()`` drops zero
+    microseconds and writers differ on "Z" versus "+00:00", so text order can
+    rank an older capture first. A stamp without a timezone is ambiguous and is
+    refused rather than guessed.
+    """
+    try:
+        instant = datetime.fromisoformat(stamp)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return instant if instant.tzinfo is not None else None
+
+
+def _archive_capture_field(raw) -> dict:
+    stamp = _archive_source_fields(raw).get("captured_at")
+    if stamp:
+        return {"captured_at": stamp}
+    return {}
 
 
 def _automatic_ontology_state(node: dict) -> Optional[dict]:
@@ -142,6 +172,8 @@ def _guard_graph_import(method):
         memory_id = memory.get("id") if type(memory) is dict else None
         if type(memory_id) is not str or not memory_id:
             raise ValueError("backup memory id is invalid")
+        from .ontology_setup import chosen_definition
+        chosen_definition(memory)
         for collection_name in (
             "documents",
             "entities",
@@ -156,9 +188,13 @@ def _guard_graph_import(method):
         for item in data.get("documents", []) + data.get("entities", []):
             if "memory_id" in item and item["memory_id"] != memory_id:
                 raise ValueError("backup graph namespace mismatch")
-        from .validators import validate_graph_document_references
+        from .validators import (
+            document_resolver_from_settings,
+            validate_graph_document_references,
+        )
 
-        validate_graph_document_references(data, memory_id, get_settings().s3_bucket_name)
+        validate_graph_document_references(
+            data, memory_id, document_resolver_from_settings(get_settings()))
         from .maintenance import get_maintenance_coordinator
 
         async with get_maintenance_coordinator().ordinary(memory_id):
@@ -167,69 +203,12 @@ def _guard_graph_import(method):
     return guarded
 
 
-class _MutationResult:
-    """Observe deferred SDK outcomes before application error handling."""
-
-    def __init__(self, result, failed):
-        self._result = result
-        self._failed = failed
-
-    def __getattr__(self, name):
-        value = getattr(self._result, name)
-        if not callable(value):
-            return value
-
-        def observed(*args, **kwargs):
-            try:
-                result = value(*args, **kwargs)
-            except BaseException as error:
-                self._failed(error)
-                raise
-            if not inspect.isawaitable(result):
-                return result
-
-            async def completed():
-                try:
-                    return await result
-                except BaseException as error:
-                    self._failed(error)
-                    raise
-            return completed()
-        return observed
-
-    def __aiter__(self):
-        async def observed():
-            try:
-                async for record in self._result:
-                    yield record
-            except BaseException as error:
-                self._failed(error)
-                raise
-        return observed()
-
-
-class _MutationSession:
-    """Only the run API used by captured-state mutations is exposed."""
-
-    def __init__(self, session, failed):
-        self._session = session
-        self._failed = failed
-
-    async def run(self, *args, **kwargs):
-        try:
-            result = await self._session.run(*args, **kwargs)
-        except BaseException as error:
-            self._failed(error)
-            raise
-        return _MutationResult(result, self._failed)
-
-
 class GraphService:
     """
     Service de gestion du Knowledge Graph (Neo4j).
     
     Utilise des labels préfixés par memory_id pour l'isolation multi-tenant.
-    Ex: quoteflow_legal_Document, quoteflow_legal_Entity
+    Example: example_legal_Document, example_legal_Entity
     
     Recherche: utilise un index fulltext Lucene avec analyzer 'standard-folding'
     pour la recherche accent-insensitive (é→e, ç→c, etc.).
@@ -267,7 +246,73 @@ class GraphService:
         await self._driver.close()
     
     @asynccontextmanager
-    async def session(self) -> AsyncSession:
+    async def session(self, *, source_effect=True) -> AsyncSession:
+        from hivemind_inference.selective_maintenance import CURRENT, operation, _thread
+        parent = CURRENT.get()
+        kind = 'read' if parent is not None and parent.kind == 'read' else 'mutation'
+        async with operation('graph', parent.scope if parent is not None else '*', kind) as ticket:
+            pending = set()
+            body_error = None
+            async def unknown():
+                if ticket is not None and source_effect and pending:
+                    await _thread(ticket.gate.record_unknown, ticket)
+            class ObservedResult:
+                def __init__(self, result, marker):
+                    self.result, self.marker = result, marker
+                def __getattr__(self, name):
+                    value = getattr(self.result, name)
+                    if name not in {'consume', 'single', 'data', 'values', 'value'}:
+                        return value
+                    async def terminal(*args, **kwargs):
+                        try:
+                            result = await value(*args, **kwargs)
+                        except BaseException:
+                            await unknown()
+                            raise
+                        pending.discard(self.marker)
+                        return result
+                    return terminal
+                async def __aiter__(self):
+                    try:
+                        async for record in self.result:
+                            yield record
+                    except BaseException:
+                        await unknown()
+                        raise
+                    else:
+                        pending.discard(self.marker)
+            class ObservedSession:
+                def __init__(self, raw):
+                    self.raw = raw
+                def __getattr__(self, name):
+                    return getattr(self.raw, name)
+                async def run(self, *args, **kwargs):
+                    marker = object()
+                    if kind == 'mutation':
+                        await _thread(ticket.gate.mark_submitted, ticket)
+                        pending.add(marker)
+                    try:
+                        result = await self.raw.run(*args, **kwargs)
+                    except BaseException:
+                        await unknown()
+                        raise
+                    return ObservedResult(result, marker)
+            try:
+                async with self._session() as session:
+                    try:
+                        yield ObservedSession(session) if ticket is not None else session
+                    except BaseException as error:
+                        body_error = error
+                        raise
+            except BaseException as error:
+                # A successful close consumed pending results. A waiter/body
+                # error alone is not evidence of an unknown Neo4j outcome.
+                if error is not body_error or isinstance(error, asyncio.CancelledError):
+                    await unknown()
+                raise
+
+    @asynccontextmanager
+    async def _session(self) -> AsyncSession:
         """Context manager pour obtenir une session Neo4j."""
         session = self._driver.session(database=self._database)
         cancelled = False
@@ -294,51 +339,22 @@ class GraphService:
                         pass
                     raise
 
-    @asynccontextmanager
-    async def mutation_session(self, scope: str) -> AsyncSession:
-        """Retain mutation ownership through auto-result commit/session close.
-
-        A cancelled Neo4j request can still commit remotely; cancellation and
-        transport errors therefore remain unknown even after local close/cancel.
-        """
-        from .selective_maintenance import get_controller
-
-        from neo4j import exceptions as driver_errors
-
-        rejected = getattr(driver_errors, "ClientError", None)
-
-        def known_rejection(error):
-            return isinstance(rejected, type) and isinstance(error, rejected)
-
-        controller = get_controller()
-        body_error = None
-
-        def outcome_unknown(error):
-            # Definitive server rejection is settled, including during close.
-            if known_rejection(error):
-                return False
-            # SDK errors have already marked the ticket at their origin. A
-            # logical caller refusal settles only after successful session exit.
-            return error is not body_error or not isinstance(error, Exception)
-
-        with controller.physical(scope, outcome_unknown=outcome_unknown) as ticket:
-            def sdk_failed(error):
-                if not known_rejection(error):
-                    controller.mark_unknown(ticket)
-
-            async with self.session() as session:
-                try:
-                    yield _MutationSession(session, sdk_failed)
-                except BaseException as error:
-                    body_error = error
-                    raise
-
     @staticmethod
-    async def _run_consumed(session: AsyncSession, query, **params) -> None:
+    async def _run_consumed(session: AsyncSession, query, *, memory_effect=True, **params) -> None:
         """Run one write/DDL and observe its deferred PULL/commit outcome."""
 
-        result = await session.run(query, **params)
-        await result.consume()
+        from hivemind_inference.selective_maintenance import CURRENT, operation, _thread
+        parent = CURRENT.get()
+        async with operation('graph', parent.scope if parent is not None else '*', 'mutation') as ticket:
+            if ticket is not None:
+                await _thread(ticket.gate.mark_submitted, ticket)
+            try:
+                result = await session.run(query, **params)
+                await result.consume()
+            except BaseException:
+                if ticket is not None and memory_effect:
+                    await _thread(ticket.gate.record_unknown, ticket)
+                raise
 
     def _document_schema_is_ready(self) -> bool:
         return (
@@ -419,7 +435,10 @@ class GraphService:
         description: Optional[str] = None,
         ontology: str = "default",
         ontology_uri: Optional[str] = None,
-        owner_token: Optional[str] = None
+        owner_token: Optional[str] = None,
+        ontology_setup_mode: Optional[str] = None,
+        ontology_setup_id: Optional[str] = None,
+        ontology_setup_yaml: Optional[str] = None,
     ) -> Memory:
         """
         Crée une nouvelle mémoire (namespace).
@@ -429,7 +448,7 @@ class GraphService:
         """
         ns = self._ns(memory_id)
         
-        async with self.mutation_session(memory_id) as session:
+        async with self.session() as session:
             # Vérifier si la mémoire existe déjà
             check = await session.run(
                 "MATCH (m:Memory {id: $id}) RETURN m",
@@ -449,6 +468,9 @@ class GraphService:
                     description: $description,
                     ontology: $ontology,
                     ontology_uri: $ontology_uri,
+                    ontology_setup_mode: $ontology_setup_mode,
+                    ontology_setup_id: $ontology_setup_id,
+                    ontology_setup_yaml: $ontology_setup_yaml,
                     namespace: $namespace,
                     owner_token_hash: $owner_token,
                     created_at: datetime()
@@ -460,6 +482,9 @@ class GraphService:
                 description=description,
                 ontology=ontology,
                 ontology_uri=ontology_uri,
+                ontology_setup_mode=ontology_setup_mode,
+                ontology_setup_id=ontology_setup_id,
+                ontology_setup_yaml=ontology_setup_yaml,
                 namespace=ns,
                 owner_token=owner_token
             )
@@ -475,6 +500,9 @@ class GraphService:
                 description=description,
                 ontology=ontology,
                 ontology_uri=ontology_uri,
+                ontology_setup_mode=ontology_setup_mode,
+                ontology_setup_id=ontology_setup_id,
+                ontology_setup_yaml=ontology_setup_yaml,
                 created_at=node["created_at"].to_native() if node.get("created_at") else datetime.utcnow(),
                 owner_token=owner_token
             )
@@ -497,6 +525,10 @@ class GraphService:
                 name=node["name"],
                 description=node.get("description"),
                 ontology=node.get("ontology", "default"),
+                ontology_uri=node.get("ontology_uri"),
+                ontology_setup_mode=node.get("ontology_setup_mode"),
+                ontology_setup_id=node.get("ontology_setup_id"),
+                ontology_setup_yaml=node.get("ontology_setup_yaml"),
                 created_at=node["created_at"].to_native() if node.get("created_at") else datetime.utcnow()
             )
 
@@ -523,7 +555,7 @@ class GraphService:
         conditional write also verifies incarnation, previous state and the
         absence of documents. After freeze only an exact replay is admitted.
         """
-        async with self.mutation_session(memory_id) as session:
+        async with self.session() as session:
             result = await session.run(
                 "MATCH (m:Memory {id: $id}) RETURN m", id=memory_id
             )
@@ -575,6 +607,47 @@ class GraphService:
             if await result.single() is None:
                 raise ValueError("automatic ontology assignment refused: memory changed or populated")
     
+    async def ontology_selection_snapshot(self, memory_id: str) -> Optional[dict]:
+        """Read exact choice and physical emptiness, including non-document records."""
+        async with self.session() as session:
+            result = await session.run("""
+                MATCH (m:Memory {id: $memory_id})
+                RETURN m, NOT EXISTS { MATCH (:Document {memory_id: $memory_id}) }
+                  AND NOT EXISTS { MATCH (:Entity {memory_id: $memory_id}) }
+                  AND NOT EXISTS { MATCH (:TemporalOccurrence {memory_id: $memory_id}) } AS empty
+                """, memory_id=memory_id)
+            row = await result.single()
+            if row is None:
+                return None
+            snapshot = dict(row['m'])
+            _automatic_ontology_state(snapshot)
+            return dict(snapshot, empty=row['empty'])
+
+    @_guard_graph_mutation
+    async def set_empty_ontology(self, memory_id: str, *, expected: dict,
+                                 mode: str, name: str, content: Optional[str]) -> bool:
+        """The caller holds exclusive maintenance; CAS remains the last check."""
+        from .ontology_selection import CHOICE_FIELDS
+        comparisons = ' AND '.join(f"coalesce(m.{key}, '') = $previous_{key}" for key in CHOICE_FIELDS)
+        parameters = {f'previous_{key}': expected.get(key) or '' for key in CHOICE_FIELDS}
+        setup_id = hashlib.sha256(json.dumps([_iso(expected['created_at']), mode, name, content],
+            ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+        async with self.session() as session:
+            result = await session.run("""
+                MATCH (m:Memory {id: $memory_id})
+                WHERE m.created_at.epochSeconds = $expected_node_created_at.epochSeconds
+                  AND m.created_at.nanosecond = $expected_node_created_at.nanosecond
+                  AND """ + comparisons + """
+                  AND NOT EXISTS { MATCH (n) WHERE n.memory_id = $memory_id }
+                  AND NOT EXISTS { MATCH ()-[r]->() WHERE r.memory_id = $memory_id }
+                SET m.ontology_setup_mode = $mode, m.ontology_setup_yaml = $content,
+                    m.ontology = $name, m.ontology_setup_id = $setup_id
+                REMOVE m.automatic_ontology_json, m.ontology_uri
+                RETURN m
+                """, memory_id=memory_id, expected_node_created_at=expected['created_at'],
+                mode=mode, content=content, name=name, setup_id=setup_id, **parameters)
+            return await result.single() is not None
+
     @_guard_graph_mutation
     async def update_memory(
         self,
@@ -591,7 +664,7 @@ class GraphService:
         Returns:
             La mémoire mise à jour, ou None si non trouvée.
         """
-        async with self.mutation_session(memory_id) as session:
+        async with self.session() as session:
             # Construire dynamiquement la clause SET
             set_parts = []
             params = {"id": memory_id}
@@ -638,7 +711,7 @@ class GraphService:
         """
         ns = self._ns(memory_id)
         
-        async with self.mutation_session(memory_id) as session:
+        async with self.session() as session:
             # Supprimer tous les nœuds du namespace
             # Les labels dynamiques ne sont pas supportés directement,
             # donc on utilise apoc ou on supprime par propriété memory_id
@@ -686,6 +759,9 @@ class GraphService:
                     description=node.get("description"),
                     ontology=node.get("ontology", "default"),
                     ontology_uri=node.get("ontology_uri"),
+                    ontology_setup_mode=node.get("ontology_setup_mode"),
+                    ontology_setup_id=node.get("ontology_setup_id"),
+                    ontology_setup_yaml=node.get("ontology_setup_yaml"),
                     created_at=node["created_at"].to_native() if node.get("created_at") else datetime.utcnow()
                 ))
             
@@ -732,7 +808,7 @@ class GraphService:
         )
         try:
             async with asyncio.timeout(timeout_seconds):
-                async with self.session() as session:
+                async with self.session(source_effect=False) as session:
                     result = await session.run(
                         Query(
                             """
@@ -748,12 +824,28 @@ class GraphService:
                 "⚠️ [Graph] Index (memory_id, id) was not created",
                 file=sys.stderr,
             )
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                async with self.session(source_effect=False) as session:
+                    result = await session.run(Query(
+                        """
+                        CREATE INDEX entity_memory_id_name IF NOT EXISTS
+                        FOR (e:Entity) ON (e.memory_id, e.name)
+                        """, timeout=timeout_seconds))
+                    await result.consume()
+        except Exception:
+            print("⚠️ [Graph] Entity lookup index was not created", file=sys.stderr)
         # Temporal occurrence lookups (T04): performance only, same budget and
         # fail-open policy. Identity is enforced by validated MERGE writes.
         try:
             async with asyncio.timeout(timeout_seconds):
-                async with self.session() as session:
+                async with self.session(source_effect=False) as session:
+                    # Composite indexes exclude rows missing their secondary
+                    # property and cannot serve memory-only existence reads.
                     for statement in (
+                        "CREATE INDEX document_memory_id IF NOT EXISTS FOR (d:Document) ON (d.memory_id)",
+                        "CREATE INDEX entity_memory_id IF NOT EXISTS FOR (e:Entity) ON (e.memory_id)",
+                        "CREATE INDEX temporal_occurrence_memory_id IF NOT EXISTS FOR (o:TemporalOccurrence) ON (o.memory_id)",
                         """
                         CREATE INDEX temporal_occurrence_memory_id_id IF NOT EXISTS
                         FOR (o:TemporalOccurrence) ON (o.memory_id, o.id)
@@ -914,7 +1006,7 @@ class GraphService:
         """Publish durable completion only after migration and DDL succeeded."""
 
         try:
-            async with self.mutation_session("*") as session:
+            async with self.session() as session:
                 result = await session.run(
                     Query(
                         """
@@ -1003,6 +1095,23 @@ class GraphService:
         async with self._doc_constraints_lock:
             if self._document_schema_is_ready():
                 return
+            from hivemind_inference.selective_maintenance import serving_gate, operation, _thread
+            bound = serving_gate('graph')
+            if bound is not None and (await _thread(bound[0].status))['operations']:
+                # An unclean restart can keep reads serving during a held
+                # pause. Verify existing invariants; never replay schema/data
+                # writes or claim readiness when the prior schema is absent.
+                async with operation('graph', '*', 'read'):
+                    await self._verify_node_uniqueness_constraint_locked(
+                        label='HivemindSchemaMigration', properties=('id',))
+                    if not await self._read_document_migration_marker_locked():
+                        raise DocumentSchemaUnavailable()
+                    await self._verify_node_uniqueness_constraint_locked(
+                        label='Document', properties=('memory_id', 'source_path'))
+                    self._doc_source_normalization_done = True
+                    self._doc_migration_marker_ready = True
+                    self._doc_constraints_ready = True
+                return
             await self._ensure_document_migration_marker_constraint_locked()
             marker_ready = await self._read_document_migration_marker_locked()
             if marker_ready:
@@ -1010,7 +1119,7 @@ class GraphService:
                 self._doc_migration_marker_ready = True
             if not self._doc_source_normalization_done:
                 try:
-                    async with self.mutation_session("*") as session:
+                    async with self.session() as session:
                         while True:
                             result = await session.run(
                                 Query(
@@ -1122,7 +1231,7 @@ class GraphService:
         if not self._document_schema_is_ready():
             await self.ensure_document_constraints()
 
-        async with self.mutation_session(memory_id) as session:
+        async with self.session() as session:
             # Neo4j n'accepte que les types primitifs, convertir metadata en JSON string
             metadata_json = json.dumps(metadata) if metadata else "{}"
             # source_path normalisé : null si absent (compatibilité contrainte d'unicité)
@@ -1201,7 +1310,7 @@ class GraphService:
         UNIQUEMENT après succès de toutes les étapes (Neo4j + Qdrant). C'est ce
         marqueur durable qui empêche un faux `skipped` sur ingestion partielle.
         """
-        async with self.mutation_session(memory_id) as session:
+        async with self.session() as session:
             result = await session.run(
                 """
                 MATCH (d:Document {id: $doc_id, memory_id: $memory_id})
@@ -1238,7 +1347,7 @@ class GraphService:
         2. Le nouveau document reçoit le source_path canonique et passe en status 'succeeded'.
         """
         norm_source_path = self.normalize_source_path(canonical_source_path)
-        async with self.mutation_session(memory_id) as session:
+        async with self.session() as session:
             result = await session.run(
                 """
                 MATCH (old:Document {id: $old_doc_id, memory_id: $memory_id})
@@ -1317,7 +1426,43 @@ class GraphService:
             )
             records = await result.data()
             return [r["id"] for r in records if r.get("id")]
-    
+
+    async def get_latest_capture_doc_ids(self, memory_id: str) -> list[str]:
+        """Return the newest succeeded MID capture document of each bank file.
+
+        Every consolidation re-captures the bank files as new documents, so an
+        unfiltered vector search lets old captures outvote the current one. Only
+        documents carrying complete capture metadata take part (a legacy capture
+        has none and stays reachable through the unfiltered search). The status
+        filter is applied before the reduction so a newer capture that is still
+        running, failed or deprecated never hides the latest searchable one.
+        ``captured_at`` only ranks captures; it is not a date for their content.
+        Ties on the instant go to the greatest document id so the result is stable.
+        """
+        async with self.session() as session:
+            result = await session.run(
+                """
+                MATCH (d:Document {memory_id: $memory_id, ingestion_status: 'succeeded'})
+                WHERE d.metadata_json CONTAINS 'mid_archive'
+                RETURN d.id as id, d.metadata_json as metadata_json
+                """,
+                memory_id=memory_id,
+            )
+            records = await result.data()
+
+        # The CONTAINS clause only narrows the scan; the parsed provenance decides.
+        newest: dict[str, tuple[datetime, str]] = {}
+        for record in records:
+            fields = _archive_source_fields(record.get("metadata_json"))
+            bank_path = fields.get("bank_path")
+            instant = _capture_instant(fields.get("captured_at"))
+            if not record.get("id") or not bank_path or instant is None:
+                continue
+            rank = (instant, record["id"])
+            if bank_path not in newest or rank > newest[bank_path]:
+                newest[bank_path] = rank
+        return [newest[bank_path][1] for bank_path in sorted(newest)]
+
     async def get_document_by_hash(self, memory_id: str, doc_hash: str) -> Optional[Document]:
         """Trouve un document par son hash."""
         async with self.session() as session:
@@ -1513,7 +1658,7 @@ class GraphService:
                d.chunk_count as chunk_count,
                d.size_bytes as size_bytes,
                d.text_length as text_length,
-               d.content_type as content_type
+               d.content_type as content_type, d.metadata_json as metadata_json
         ORDER BY d.ingested_at DESC, d.id ASC
         {pagination_clause}
         """
@@ -1545,6 +1690,7 @@ class GraphService:
                     "size_bytes": r["size_bytes"] or 0,
                     "text_length": r["text_length"] or 0,
                     "content_type": r["content_type"],
+                    **_archive_capture_field(r.get("metadata_json")),
                 })
 
             return {
@@ -1589,7 +1735,7 @@ class GraphService:
                d.chunk_count as chunk_count,
                d.size_bytes as size_bytes,
                d.text_length as text_length,
-               d.content_type as content_type
+               d.content_type as content_type, d.metadata_json as metadata_json
         ORDER BY d.ingested_at DESC
         LIMIT 1
         """
@@ -1617,7 +1763,40 @@ class GraphService:
                 "size_bytes": r["size_bytes"] or 0,
                 "text_length": r["text_length"] or 0,
                 "content_type": r["content_type"],
+                **_archive_capture_field(r.get("metadata_json")),
             }
+
+    async def archive_health(self, memory_id):
+        """Content-free inventory for the operator, including the remote incarnation."""
+        async with self.session() as session:
+            result = await session.run("""
+                MATCH (m:Memory {id: $memory_id})
+                OPTIONAL MATCH (d:Document {memory_id: $memory_id})
+                RETURN m.created_at AS created_at, m.ontology AS ontology,
+                    m.ontology_setup_mode AS ontology_setup_mode,
+                    count(d) AS documents,
+                    CASE WHEN count(d) = count(d.size_bytes) THEN sum(d.size_bytes) END AS archive_bytes,
+                    m.last_rebuild_at AS last_at, m.last_rebuild_reason AS last_reason,
+                    m.last_rebuild_status AS last_status
+            """, memory_id=memory_id)
+            row = await result.single()
+            if row is None or row['created_at'] is None:
+                return None
+            return {**dict(row), 'created_at': row['created_at'].to_native().isoformat()}
+
+    async def observe_rebuild_result(self, memory_id, started_at, finished_at, status, reason):
+        """Derived observation only. A late reporter cannot replace a newer attempt."""
+        async with self.session() as session:
+            await (await session.run("""
+                MATCH (m:Memory {id: $memory_id})
+                WHERE m.created_at <= datetime($started_at)
+                    AND (m.last_rebuild_at IS NULL OR
+                        coalesce(m.last_rebuild_started_at, datetime(m.last_rebuild_at)) <= datetime($started_at))
+                SET m.last_rebuild_started_at=datetime($started_at),
+                    m.last_rebuild_at=$finished_at, m.last_rebuild_status=$status,
+                    m.last_rebuild_reason=$reason
+            """, memory_id=memory_id, started_at=started_at, finished_at=finished_at,
+                status=status, reason=reason)).consume()
 
     async def list_reindex_documents(self, memory_id: str) -> List[Dict[str, Any]]:
         """Return the exact retained-source fields used by maintenance reindex.
@@ -1741,6 +1920,53 @@ class GraphService:
                 return None
             return record["ontology_uri"]
 
+    async def has_other_original_reference(
+        self, memory_id: str, doc_id: str, aliases: list[str],
+    ) -> bool:
+        """Check every lifecycle state for references that still own the original."""
+        async with self.session() as session:
+            result = await session.run(
+                """
+                RETURN EXISTS {
+                    MATCH (d:Document {memory_id: $memory_id})
+                    WHERE d.uri IN $aliases AND (d.id IS NULL OR d.id <> $doc_id)
+                } OR EXISTS {
+                    MATCH (m:Memory {id: $memory_id})
+                    WHERE m.ontology_uri IN $aliases
+                } AS referenced
+                """,
+                memory_id=memory_id,
+                doc_id=doc_id,
+                aliases=aliases,
+            )
+            row = await result.single(strict=True)
+            if type(row["referenced"]) is not bool:
+                raise RuntimeError("Original document references could not be verified")
+            return row["referenced"]
+
+    async def list_original_references(self, memory_id: str) -> set[str]:
+        """Read all retained original references in a held maintenance namespace."""
+        async with self.session() as session:
+            result = await session.run(
+                """
+                MATCH (d:Document {memory_id: $memory_id})
+                WHERE d.uri IS NOT NULL
+                RETURN d.uri AS reference
+                UNION
+                MATCH (m:Memory {id: $memory_id})
+                WHERE m.ontology_uri IS NOT NULL
+                RETURN m.ontology_uri AS reference
+                """,
+                memory_id=memory_id,
+            )
+            references = set()
+            async for row in result:
+                reference = row["reference"]
+                if type(reference) is not str:
+                    raise RuntimeError("Original document references could not be verified")
+                references.add(reference)
+            return references
+
     @_guard_graph_mutation
     async def delete_document(self, memory_id: str, doc_id: str) -> Dict[str, Any]:
         """
@@ -1752,7 +1978,7 @@ class GraphService:
         3. Les entités orphelines (non mentionnées par d'autres documents)
         4. Les relations RELATED_TO impliquant des entités orphelines
         """
-        async with self.mutation_session(memory_id) as session:
+        async with self.session() as session:
             # D'abord, récupérer les entités mentionnées UNIQUEMENT par ce document
             # (celles qui deviendront orphelines après suppression)
             orphan_result = await session.run(
@@ -1862,7 +2088,17 @@ class GraphService:
         relations_merged = 0
         occurrence_rows = persisted_rows(extraction, memory_id, doc_id)
 
-        async with self.mutation_session(memory_id) as session:
+        async with self.session() as session:
+            # Refuse unresolved references before enriching any shared facts.
+            # Exact endpoints already in this extraction will be written below.
+            unresolved = {name for r in extraction.relations for name in (r.from_entity, r.to_entity)}
+            unresolved -= {e.name for e in extraction.entities}
+            if unresolved:
+                existing = await session.run(
+                    "MATCH (e:Entity {memory_id: $memory_id}) WHERE e.name IN $names RETURN e.name AS name",
+                    memory_id=memory_id, names=sorted(unresolved))
+                if {r['name'] async for r in existing} != unresolved:
+                    raise UnresolvedRelationEndpoints()
             if occurrence_rows:
                 # Same generation-scoped ID with another annotation (or owner)
                 # is a conflict: refuse the candidate before any graph write.
@@ -1886,6 +2122,7 @@ class GraphService:
             for entity in extraction.entities:
                 result = await session.run(
                     """
+                    MATCH (d:Document {id: $doc_id, memory_id: $memory_id})
                     MERGE (e:Entity {name: $name, memory_id: $memory_id})
                     ON CREATE SET 
                         e.type = $type,
@@ -1912,13 +2149,10 @@ class GraphService:
                             WHEN e.type = 'Unknown' OR e.type = 'Other' THEN $type
                             ELSE e.type
                         END
-                    WITH e,
-                         CASE WHEN e.created_at = e.updated_at THEN true ELSE false END as was_created
-                    MATCH (d:Document {id: $doc_id})
                     MERGE (d)-[r:MENTIONS]->(e)
                     ON CREATE SET r.count = 1
                     ON MATCH SET r.count = r.count + 1
-                    RETURN was_created
+                    RETURN 1 AS written
                     """,
                     name=entity.name,
                     memory_id=memory_id,
@@ -1926,11 +2160,13 @@ class GraphService:
                     description=entity.description,
                     doc_id=doc_id
                 )
-                record = await result.single()
-                if record and record["was_created"]:
-                    entities_created += 1
-                else:
-                    entities_merged += 1
+                records = [record async for record in result]
+                if not records:
+                    raise ValueError("graph_document_unavailable")
+                summary = await result.consume()
+                created = summary.counters.nodes_created
+                entities_created += created
+                entities_merged += len(records) - created
             
             # =================================================================
             # Phase 2 : Ajouter/Enrichir les relations entre entités
@@ -1938,6 +2174,7 @@ class GraphService:
             for relation in extraction.relations:
                 result = await session.run(
                     """
+                    MATCH (d:Document {id: $doc_id, memory_id: $memory_id})
                     MATCH (from:Entity {name: $from_name, memory_id: $memory_id})
                     MATCH (to:Entity {name: $to_name, memory_id: $memory_id})
                     MERGE (from)-[r:RELATED_TO {type: $rel_type}]->(to)
@@ -1954,7 +2191,7 @@ class GraphService:
                             WHEN r.description CONTAINS $description THEN r.description
                             ELSE r.description + ' | ' + $description
                         END
-                    RETURN r.created_at = datetime() as was_created
+                    RETURN 1 AS written
                     """,
                     from_name=relation.from_entity,
                     to_name=relation.to_entity,
@@ -1964,11 +2201,13 @@ class GraphService:
                     weight=relation.weight,
                     doc_id=doc_id
                 )
-                record = await result.single()
-                if record:
-                    relations_created += 1
-                else:
-                    relations_merged += 1
+                records = [record async for record in result]
+                if not records:
+                    raise ValueError("graph_relation_endpoint_missing")
+                summary = await result.consume()
+                created = summary.counters.relationships_created
+                relations_created += created
+                relations_merged += len(records) - created
 
             # =================================================================
             # Phase 3 : Occurrences temporelles de cette génération (T04)
@@ -2091,7 +2330,7 @@ class GraphService:
         L'index couvre name, description et type de toutes les :Entity.
         """
         try:
-            async with self.session() as session:
+            async with self.session(source_effect=False) as session:
                 await self._run_consumed(
                     session,
                     Query(
@@ -2102,6 +2341,7 @@ class GraphService:
                         """,
                         timeout=self._schema_query_timeout_seconds,
                     ),
+                    memory_effect=False,
                 )
                 self._fulltext_index_ready = True
                 print("🔍 [Graph] Verified full-text index 'entity_fulltext' (standard-folding)", file=sys.stderr)
@@ -2247,7 +2487,7 @@ class GraphService:
         
         Tokenise la requête, retire les stop words français, et recherche.
         Ex: "réversibilité" → trouve "Réversibilité", "REVERSIBILITE", etc.
-        Ex: "Cloud Temple" → trouve "Cloud Temple SAS", "Contrat Cloud Temple", etc.
+        For example, "ExampleCloud" matches "ExampleCloud SAS" and "ExampleCloud contract".
         Ex: "certification" → trouve toutes les entités de type Certification
         """
         import re
@@ -2420,6 +2660,115 @@ class GraphService:
     # Export du Graphe Complet
     # =========================================================================
     
+    async def get_answer_graph(self, memory_id: str, document_ids: list[str], answer: str) -> dict:
+        """Project only indexed mentions in the cited captures and their sourced relations."""
+        text = answer.lower()
+        # A period or hyphen between words belongs to the name (node.js, fw-one).
+        interior = {i for word in re.finditer(r"\w+(?:[.-]\w+)*", text)
+                    for i in range(word.start() + 1, word.end())}
+        starts = [i for i, char in enumerate(text) if i not in interior and not char.isspace()]
+        ends = [i for i in range(len(text) + 1) if i not in interior]
+        async with self.session() as session:
+            result = await session.run("""
+                MATCH (d:Document {memory_id: $memory_id})-[:MENTIONS]->(e:Entity {memory_id: $memory_id})
+                WHERE d.id IN $ids AND e.name <> '' AND $text CONTAINS toLower(e.name)
+                AND any(i IN $starts WHERE i + size(toLower(e.name)) IN $ends
+                        AND substring($text, i, size(toLower(e.name))) = toLower(e.name))
+                RETURN DISTINCT d.id AS doc, e.name AS name, e.type AS type, e.mention_count AS mentions
+                ORDER BY size(name) DESC, name, doc LIMIT 129
+                """, memory_id=memory_id, ids=document_ids, text=text, starts=starts, ends=ends)
+            mentions = [dict(row) async for row in result]
+            truncated = len(mentions) > 128
+            entities, edges = {}, []
+            for row in mentions[:128]:
+                name = row["name"]
+                entities[name] = {"id": "entity:" + name, "label": name, "type": row["type"],
+                                  "mentions": row["mentions"], "node_type": "entity"}
+                edges.append({"from": "doc:" + row["doc"], "to": "entity:" + name, "type": "MENTIONS"})
+            if entities:
+                result = await session.run("""
+                    MATCH (a:Entity {memory_id: $memory_id})-[r:RELATED_TO]->(b:Entity {memory_id: $memory_id})
+                    WHERE a.name IN $names AND b.name IN $names AND (r.source_doc IN $ids OR EXISTS {
+                        MATCH (d:Document {memory_id: $memory_id, ingestion_status: 'succeeded'})
+                            -[:HAS_TEMPORAL_OCCURRENCE]->(o:TemporalOccurrence {memory_id: $memory_id})
+                        WHERE d.id IN $ids AND o.doc_id = d.id AND o.from_entity = a.name
+                            AND o.to_entity = b.name AND o.type = r.type })
+                    RETURN DISTINCT a.name AS source, b.name AS target, r.type AS type
+                    ORDER BY source, target, type LIMIT 129
+                    """, memory_id=memory_id, ids=document_ids, names=list(entities))
+                relations = [dict(row) async for row in result]
+                truncated |= len(relations) > 128
+                edges.extend({"from": "entity:" + row["source"], "to": "entity:" + row["target"], "type": row["type"]}
+                             for row in relations[:128])
+        return {"nodes": list(entities.values()), "edges": edges, "truncated": truncated}
+
+    async def get_graph_preview(self, memory_id: str) -> Dict[str, Any]:
+        """Read only the Portal's 160-node / 320-edge selection, not an export.
+
+        Equal mentions use name order; equal document dates use id order.
+        Relations precede mentions, with deterministic endpoint/type/weight order.
+        Counts are scalar aggregates; no source metadata crosses this read.
+        """
+        max_nodes, max_edges, document_budget = 160, 320, 24
+        async with self.session() as session:
+            result = await session.run(
+                """
+                MATCH (e:Entity {memory_id: $memory_id})
+                RETURN e.name AS id, e.name AS label, e.type AS type,
+                       e.description AS description, e.mention_count AS mentions
+                ORDER BY CASE WHEN coalesce(e.mention_count, 0) = 0 THEN 1 ELSE e.mention_count END DESC, e.name
+                LIMIT $limit
+                """, memory_id=memory_id, limit=max_nodes)
+            entities = [{"id": r["id"], "label": r["label"], "type": r["type"] or "Unknown",
+                         "description": str(r["description"] or "").replace("\x00", "")[:500], "mentions": r["mentions"] or 1,
+                         "node_type": "entity"} async for r in result]
+            result = await session.run(
+                """
+                MATCH (d:Document {memory_id: $memory_id})
+                RETURN d.id AS id, d.filename AS filename
+                ORDER BY d.ingested_at DESC, d.id
+                LIMIT $limit
+                """, memory_id=memory_id, limit=max(document_budget, max_nodes - len(entities)))
+            documents = [{"id": "doc:" + r["id"], "label": f"📄 {r['filename']}",
+                          "type": "Document", "description": "", "mentions": 0,
+                          "node_type": "document", "filename": r["filename"]} async for r in result]
+            nodes = entities[:max_nodes - document_budget] + documents[:document_budget]
+            nodes += (entities[max_nodes - document_budget:] + documents[document_budget:])[:max_nodes - len(nodes)]
+            names = [n["id"] for n in nodes if n["node_type"] == "entity"]
+            doc_ids = [n["id"][4:] for n in nodes if n["node_type"] == "document"]
+            result = await session.run(
+                """
+                MATCH (a:Entity {memory_id: $memory_id})-[r:RELATED_TO]->(b:Entity {memory_id: $memory_id})
+                WHERE a.name IN $names AND b.name IN $names
+                RETURN a.name AS source, b.name AS target, r.type AS type, r.weight AS weight
+                ORDER BY source, target, type, weight
+                LIMIT $limit
+                """, memory_id=memory_id, names=names, limit=max_edges)
+            edges = [{"from": r["source"], "to": r["target"],
+                      "type": r["type"] or "RELATED_TO", "weight": r["weight"] or 1.0} async for r in result]
+            if len(edges) < max_edges:
+                result = await session.run(
+                    """
+                    MATCH (d:Document {memory_id: $memory_id})-[r:MENTIONS]->(e:Entity {memory_id: $memory_id})
+                    WHERE d.id IN $doc_ids AND e.name IN $names
+                    RETURN d.id AS doc_id, e.name AS entity_name, r.count AS count
+                    ORDER BY doc_id, entity_name, count
+                    LIMIT $limit
+                    """, memory_id=memory_id, names=names, doc_ids=doc_ids, limit=max_edges - len(edges))
+                edges += [{"from": "doc:" + r["doc_id"], "to": r["entity_name"],
+                           "type": "MENTIONS", "weight": r["count"] or 1} async for r in result]
+            result = await session.run(
+                """
+                RETURN COUNT { MATCH (:Entity {memory_id: $memory_id}) }
+                     + COUNT { MATCH (:Document {memory_id: $memory_id}) } AS total_node_count,
+                       COUNT { MATCH (:Entity {memory_id: $memory_id})-[:RELATED_TO]->(:Entity {memory_id: $memory_id}) }
+                     + COUNT { MATCH (:Document {memory_id: $memory_id})-[:MENTIONS]->(:Entity {memory_id: $memory_id}) } AS total_edge_count
+                """, memory_id=memory_id)
+            totals = await result.single()
+            return {"nodes": nodes, "edges": edges,
+                    "total_node_count": totals["total_node_count"],
+                    "total_edge_count": totals["total_edge_count"]}
+
     async def get_full_graph(self, memory_id: str) -> Dict[str, Any]:
         """
         Récupère le graphe complet d'une mémoire (entités + relations + documents).
@@ -2583,23 +2932,29 @@ class GraphService:
     # Export / Import (Backup)
     # =========================================================================
     
-    async def export_memory_data(self, memory_id: str) -> Dict[str, Any]:
-        """
-        Exporte toutes les données d'une mémoire pour backup.
-        
-        Retourne un dict contenant :
-        - memory: propriétés du nœud Memory
-        - documents: liste des nœuds Document (propriétés)
-        - entities: liste des nœuds Entity (propriétés)
-        - relations: liste des relations RELATED_TO (from, to, propriétés)
-        - mentions: liste des relations MENTIONS (doc_id, entity_name, count)
-        
-        Args:
-            memory_id: ID de la mémoire à exporter
-            
-        Returns:
-            Dictionnaire complet des données de la mémoire
-        """
+    async def export_memory_data(self, memory_id: str, *, max_records=None, max_bytes=None) -> Dict[str, Any]:
+        """Compatibility collector over the same concrete streaming queries."""
+        bounded = max_records is not None or max_bytes is not None
+        if bounded and (type(max_records) is not int or not 1 <= max_records <= 100_000
+                        or type(max_bytes) is not int or not 1 <= max_bytes <= 64 * 1024 * 1024):
+            raise ValueError('backup_export_capacity')
+        exported = dict(documents=[], entities=[], relations=[], mentions=[])
+        occurrences, count, size = [], 0, 0
+        async for kind, value in self.export_memory_records(memory_id):
+            count += 1
+            if bounded:
+                size += len(json.dumps(value, ensure_ascii=True, allow_nan=False).encode())
+                if count > max_records or size > max_bytes:
+                    raise ValueError('backup_export_capacity')
+            if kind == 'memory': exported['memory'] = value
+            elif kind == 'occurrences': occurrences.append(value)
+            else: exported[kind].append(value)
+        if occurrences or any('extracted_text_json' in d for d in exported['documents']):
+            exported.update(temporal_schema_version=1, occurrences=occurrences)
+        return {'memory':exported['memory'], **{key:value for key,value in exported.items() if key != 'memory'}}
+
+    async def export_memory_records(self, memory_id):
+        """One record at a time; Neo4j driver fetches its ordinary bounded pages."""
         async with self.session() as session:
             # 1. Exporter le nœud Memory
             mem_result = await session.run(
@@ -2616,6 +2971,8 @@ class GraphService:
                 if hasattr(v, 'to_native'):
                     memory_props[k] = v.to_native().isoformat()
             
+            yield "memory", memory_props
+
             # 2. Exporter les Documents
             docs_result = await session.run(
                 """
@@ -2625,7 +2982,6 @@ class GraphService:
                 """,
                 memory_id=memory_id
             )
-            documents = []
             async for record in docs_result:
                 props = dict(record["d"])
                 for k, v in props.items():
@@ -2636,7 +2992,7 @@ class GraphService:
                         load_text_record(props["extracted_text_json"], memory_id, props.get("id"))
                     except TemporalOutputError:
                         raise ValueError("retained extracted text record is invalid") from None
-                documents.append(props)
+                yield "documents", props
             
             # 3. Exporter les Entities
             ents_result = await session.run(
@@ -2647,7 +3003,6 @@ class GraphService:
                 """,
                 memory_id=memory_id
             )
-            entities = []
             async for record in ents_result:
                 props = dict(record["e"])
                 for k, v in props.items():
@@ -2655,7 +3010,7 @@ class GraphService:
                         props[k] = v.to_native().isoformat()
                     elif isinstance(v, list):
                         props[k] = list(v)  # Convertir les listes Neo4j
-                entities.append(props)
+                yield "entities", props
             
             # 4. Exporter les relations RELATED_TO
             rels_result = await session.run(
@@ -2668,7 +3023,6 @@ class GraphService:
                 """,
                 memory_id=memory_id
             )
-            relations = []
             async for record in rels_result:
                 rel = {
                     "from_name": record["from_name"],
@@ -2680,7 +3034,7 @@ class GraphService:
                 }
                 if record["created_at"] and hasattr(record["created_at"], 'to_native'):
                     rel["created_at"] = record["created_at"].to_native().isoformat()
-                relations.append(rel)
+                yield "relations", rel
             
             # 5. Exporter les relations MENTIONS
             ments_result = await session.run(
@@ -2690,13 +3044,12 @@ class GraphService:
                 """,
                 memory_id=memory_id
             )
-            mentions = []
             async for record in ments_result:
-                mentions.append({
+                yield "mentions", {
                     "doc_id": record["doc_id"],
                     "entity_name": record["entity_name"],
                     "count": record["count"]
-                })
+                }
 
             # 6. Occurrences temporelles v1 (T04), liées à leur document.
             # Un enregistrement invalide refuse l'export : jamais de backup
@@ -2710,32 +3063,14 @@ class GraphService:
                 """,
                 memory_id=memory_id
             )
-            occurrences = []
             async for record in occ_result:
                 try:
                     row = load_record(record["record_json"], memory_id, record["doc_id"], record["id"])
                 except TemporalOutputError:
                     raise ValueError("temporal occurrence record is invalid") from None
-                occurrences.append(row.model_dump(mode="json"))
+                yield "occurrences", row.model_dump(mode="json")
 
-            print(f"📦 [Graph Export] {memory_id}: {len(documents)} docs, "
-                  f"{len(entities)} entities, {len(relations)} relations, "
-                  f"{len(mentions)} mentions, {len(occurrences)} occurrences", file=sys.stderr)
 
-            exported = {
-                "memory": memory_props,
-                "documents": documents,
-                "entities": entities,
-                "relations": relations,
-                "mentions": mentions
-            }
-            if occurrences or any("extracted_text_json" in d for d in documents):
-                # Declared feature boundary (backup 1.1); absent otherwise so a
-                # legacy export stays byte-identical.
-                exported["temporal_schema_version"] = 1
-                exported["occurrences"] = occurrences
-            return exported
-    
     @_guard_graph_import
     async def import_memory_data(self, data: Dict[str, Any]) -> Dict[str, int]:
         """
@@ -2756,6 +3091,7 @@ class GraphService:
         # restore the automatic default too, before any import mutation.
         _automatic_ontology_state(memory_props)
         temporal = import_temporal_state(data, memory_id)
+        lifecycle = legacy_document_lifecycle(data) if temporal is None else None
 
         # Vérifier que la mémoire n'existe pas
         existing = await self.get_memory(memory_id)
@@ -2765,6 +3101,17 @@ class GraphService:
                 "Delete it before restoring."
             )
         
+        return await self._import_memory_page(data, temporal=temporal, lifecycle=lifecycle, create=True)
+
+    @_guard_graph_import
+    async def _import_memory_page(self, data, *, temporal=None, lifecycle=None, create=False):
+        """Already validated stream page; only the held backup root calls this.
+
+        Legacy restore above shares these exact mutation queries. The stream
+        consumer prevalidates the entire archive before invoking any page.
+        """
+        memory_props = data['memory']
+        memory_id = memory_props['id']
         counters = {
             "memory": 0,
             "documents": 0,
@@ -2773,34 +3120,41 @@ class GraphService:
             "mentions": 0
         }
         
-        async with self.mutation_session(memory_id) as session:
-            # 1. Recréer le nœud Memory
-            await self._run_consumed(
-                session,
-                """
-                CREATE (m:Memory {
-                    id: $id,
-                    name: $name,
-                    description: $description,
-                    ontology: $ontology,
-                    ontology_uri: $ontology_uri,
-                    automatic_ontology_json: $automatic_ontology_json,
-                    namespace: $namespace,
-                    owner_token_hash: $owner_token_hash,
-                    created_at: datetime($created_at)
-                })
-                """,
-                id=memory_props["id"],
-                name=memory_props.get("name", ""),
-                description=memory_props.get("description"),
-                ontology=memory_props.get("ontology", "default"),
-                ontology_uri=memory_props.get("ontology_uri"),
-                automatic_ontology_json=memory_props.get("automatic_ontology_json"),
-                namespace=memory_props.get("namespace", self._ns(memory_id)),
-                owner_token_hash=memory_props.get("owner_token_hash"),
-                created_at=memory_props.get("created_at", datetime.utcnow().isoformat())
-            )
-            counters["memory"] = 1
+        async with self.session() as session:
+            if create:
+                # 1. Recréer le nœud Memory
+                await self._run_consumed(
+                    session,
+                    """
+                    CREATE (m:Memory {
+                        id: $id,
+                        name: $name,
+                        description: $description,
+                        ontology: $ontology,
+                        ontology_uri: $ontology_uri,
+                        ontology_setup_mode: $ontology_setup_mode,
+                        ontology_setup_id: $ontology_setup_id,
+                        ontology_setup_yaml: $ontology_setup_yaml,
+                        automatic_ontology_json: $automatic_ontology_json,
+                        namespace: $namespace,
+                        owner_token_hash: $owner_token_hash,
+                        created_at: datetime($created_at)
+                    })
+                    """,
+                    id=memory_props["id"],
+                    name=memory_props.get("name", ""),
+                    description=memory_props.get("description"),
+                    ontology=memory_props.get("ontology", "default"),
+                    ontology_uri=memory_props.get("ontology_uri"),
+                    ontology_setup_mode=memory_props.get("ontology_setup_mode"),
+                    ontology_setup_id=memory_props.get("ontology_setup_id"),
+                    ontology_setup_yaml=memory_props.get("ontology_setup_yaml"),
+                    automatic_ontology_json=memory_props.get("automatic_ontology_json"),
+                    namespace=memory_props.get("namespace", self._ns(memory_id)),
+                    owner_token_hash=memory_props.get("owner_token_hash"),
+                    created_at=memory_props.get("created_at", datetime.utcnow().isoformat())
+                )
+                counters["memory"] = 1
             
             # 2. Recréer les Documents
             for doc in data.get("documents", []):
@@ -2875,7 +3229,8 @@ class GraphService:
                         type: $rel_type,
                         description: $description,
                         weight: $weight,
-                        source_doc: $source_doc
+                        source_doc: $source_doc,
+                        created_at: CASE WHEN $created_at IS NULL THEN null ELSE datetime($created_at) END
                     }]->(to)
                     """,
                     from_name=rel["from_name"],
@@ -2884,7 +3239,8 @@ class GraphService:
                     rel_type=rel.get("type", "RELATED_TO"),
                     description=rel.get("description"),
                     weight=rel.get("weight", 1.0),
-                    source_doc=rel.get("source_doc")
+                    source_doc=rel.get("source_doc"),
+                    created_at=rel.get("created_at"),
                 )
                 counters["relations"] += 1
             
@@ -2903,6 +3259,22 @@ class GraphService:
                     count=mention.get("count", 1)
                 )
                 counters["mentions"] += 1
+
+            # 6a. Legacy format (backup 1.0) still carries each Document's
+            # lifecycle; restore it too, without retained text or occurrences.
+            if lifecycle:
+                await self._run_consumed(
+                    session,
+                    """
+                    UNWIND $lifecycle AS state
+                    MATCH (d:Document {id: state.id, memory_id: $memory_id})
+                    SET d.ingestion_status = state.ingestion_status,
+                        d.chunk_count = state.chunk_count,
+                        d.last_ingest_job_id = state.last_ingest_job_id
+                    """,
+                    lifecycle=lifecycle,
+                    memory_id=memory_id,
+                )
 
             # 6. Format temporel (backup 1.1) : état de publication des
             # documents, qui borne la visibilité, puis occurrences liées.
@@ -2960,8 +3332,9 @@ class GraphService:
                 """
                 MATCH (m:Memory {id: $memory_id})
                 OPTIONAL MATCH (d:Document {memory_id: $memory_id})
+                WITH m, count(DISTINCT d) as doc_count
                 OPTIONAL MATCH (e:Entity {memory_id: $memory_id})
-                WITH m, count(DISTINCT d) as doc_count, count(DISTINCT e) as entity_count
+                WITH m, doc_count, count(DISTINCT e) as entity_count
                 OPTIONAL MATCH (:Entity {memory_id: $memory_id})-[r:RELATED_TO]-()
                 RETURN doc_count, entity_count, count(DISTINCT r) as rel_count
                 """,

@@ -216,6 +216,18 @@ class _ToolHive:
         return False
 
 
+
+def _usage_meter(monkeypatch):
+    """#2170: the MID files written that reach the analytics writer."""
+    from types import SimpleNamespace
+
+    from live_mem.core import analytics
+
+    seen: list = []
+    meter = SimpleNamespace(add=lambda space, counts: seen.append((space, counts)))
+    monkeypatch.setattr(analytics, "get_writer", lambda: SimpleNamespace(usage=meter))
+    return seen
+
 def _bank_keys(storage: GuardFakeStorage, space_id: str) -> set[str]:
     return {k for k in storage.objects if k.startswith(f"{space_id}/bank/")}
 
@@ -363,10 +375,11 @@ async def test_staged_commit_empty_buffer_is_noop() -> None:
 
 
 @pytest.mark.asyncio
-async def test_bank_write_staged_hive_routes_through_commit() -> None:
+async def test_bank_write_staged_hive_routes_through_commit(monkeypatch) -> None:
     """bank_write on a healthy hive (HELD token) -> the file lands at its live
     bank key ONLY after a BankCommit + bumped pointer (staged), never via a
     direct storage.put."""
+    seen = _usage_meter(monkeypatch)
     storage = GuardFakeStorage()
     await _seed_held_hive(storage, "hive-a")
 
@@ -380,6 +393,33 @@ async def test_bank_write_staged_hive_routes_through_commit() -> None:
     assert _commit_count(storage, "hive-a") == 1
     pointer_raw = storage.objects.get(layout.bank_version_key("hive-a"))
     assert pointer_raw is not None and '"bank_version": 0' in pointer_raw
+    assert seen == [("hive-a", (0, 0, 0, 1, 0))]  # #2170: one MID file written, once committed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signal", [RuntimeError, asyncio.CancelledError])
+async def test_bank_write_commit_that_may_have_persisted_is_counted_uncertain(monkeypatch, signal) -> None:
+    """#2170: a commit that raised after landing the file is never left out as unwritten."""
+    seen = _usage_meter(monkeypatch)
+    storage = GuardFakeStorage()
+    await _seed_held_hive(storage, "hive-a")
+    original = StagedHivemindWriteSink.commit
+
+    async def commit_then_raise(self, *args, **kwargs):
+        await original(self, *args, **kwargs)
+        raise signal("committed, then raised")
+
+    monkeypatch.setattr(StagedHivemindWriteSink, "commit", commit_then_raise)
+    with _ToolHive(storage):
+        bank_write = _tool(register_bank_tools, "bank_write")
+        try:
+            res = await bank_write("hive-a", "activeContext.md", "# body\n")
+        except asyncio.CancelledError:
+            res = None
+
+    assert res is None or res["status"] == "error"
+    assert storage.objects["hive-a/bank/activeContext.md"] == "# body\n"  # it did land
+    assert seen == [("hive-a", (0, 0, 0, 0, 1))]
 
 
 @pytest.mark.asyncio
@@ -546,10 +586,11 @@ async def test_compact_hivemind_still_fail_closed() -> None:
 
 
 @pytest.mark.asyncio
-async def test_bank_write_hive_no_held_token_fails_closed_no_write() -> None:
+async def test_bank_write_hive_no_held_token_fails_closed_no_write(monkeypatch) -> None:
     """A healthy hive with NO HELD token -> bank_write safe_errors via
     RegistryRefused (the deferred lease-acquisition ceremony); zero bank writes.
     Pins the chosen fail-closed scope."""
+    seen = _usage_meter(monkeypatch)
     storage = GuardFakeStorage()
     # HEALTHY hive but NO token seeded.
     await _seed_meta(storage, "hive-nt")
@@ -568,6 +609,7 @@ async def test_bank_write_hive_no_held_token_fails_closed_no_write() -> None:
     assert res["status"] == "error"  # safe_error (RegistryRefused)
     assert _bank_keys(storage, "hive-nt") == set()  # zero bank writes
     assert storage.objects == before
+    assert seen == []  # #2170: a refused write is never counted
 
 
 @pytest.mark.asyncio
@@ -1230,3 +1272,168 @@ async def test_bank_write_non_hivemind_byte_identical_to_direct() -> None:
         storage.objects["plain/bank/activeContext.md"]
         == direct.objects["plain/bank/activeContext.md"]
     )
+
+
+# =============================================================================
+# #1282: a managed caller's staged commit runs under one Mesh commit ticket
+# =============================================================================
+
+
+class _MeshTicket:
+    """Records the barrier calls with the durable state each one observes."""
+
+    def __init__(self, storage, space_id, *, deny=False, on_check=None):
+        self.storage, self.space_id, self.deny, self.on_check, self.calls = storage, space_id, deny, on_check, []
+        self.reported = False
+        self.clock = ["2026-10-10T00:00:05.000000Z"]
+
+    def now(self):
+        return self.clock[0]
+
+    def _state(self):
+        keys = list(self.storage.objects)
+        return dict(staged=any(f"{self.space_id}/" in k and "/staging/" in k for k in keys),
+                    commits=_commit_count(self.storage, self.space_id))
+
+    async def register(self, peer_id, manifest_sha256):
+        self.calls.append(("register", peer_id, manifest_sha256, self._state()))
+
+    async def check(self):
+        self.calls.append(("check", self._state()))
+        if self.on_check is not None:
+            await self.on_check()
+        if self.deny:
+            await self.fenced()
+            raise RuntimeError("control_epoch")
+
+    async def settled(self, evidence, linearized_at=None):
+        self.reported = True
+        self.calls.append(("settled", evidence, self._state(), linearized_at))
+
+    async def fenced(self):
+        self.reported = True
+        self.calls.append(("fenced", self._state()))
+
+
+def _ticketed_sink(storage, space_id, ticket):
+    sink = _staged_sink(storage, space_id)
+    sink._commit_ticket = ticket
+    return sink
+
+
+@pytest.mark.asyncio
+async def test_managed_staged_commit_is_registered_before_staging_checked_before_apply_and_settled():
+    storage = GuardFakeStorage()
+    await _seed_held_hive(storage, "hive-a")
+    ticket = _MeshTicket(storage, "hive-a")
+    sink = _ticketed_sink(storage, "hive-a", ticket)
+    await sink.put("hive-a/bank/activeContext.md", "# body\n")
+    await sink.commit(reason="bank_write")
+    (r, peer, digest, at_register), (c, at_check), (s, evidence, at_settle, linearized_at) = ticket.calls
+    assert (r, c, s) == ("register", "check", "settled") and peer == NODE_ID and len(digest) == 64
+    assert at_register == dict(staged=False, commits=0)  # bound before any staging write
+    assert at_check == dict(staged=True, commits=0)      # checked after staging, before apply
+    assert at_settle["commits"] == 1 and evidence["bank_version"] == 0
+    # Stamped with Core's clock read right after the pointer write returned.
+    assert linearized_at == "2026-10-10T00:00:05.000000Z"
+    assert storage.objects["hive-a/bank/activeContext.md"] == "# body\n"
+
+
+@pytest.mark.asyncio
+async def test_managed_staged_commit_refused_at_check_is_fenced_and_never_applied():
+    storage = GuardFakeStorage()
+    await _seed_held_hive(storage, "hive-a")
+    ticket = _MeshTicket(storage, "hive-a", deny=True)
+    sink = _ticketed_sink(storage, "hive-a", ticket)
+    await sink.put("hive-a/bank/activeContext.md", "# never\n")
+    with pytest.raises(RuntimeError, match="control_epoch"):
+        await sink.commit(reason="bank_write")
+    assert [c[0] for c in ticket.calls] == ["register", "check", "fenced"]
+    assert _commit_count(storage, "hive-a") == 0 and "hive-a/bank/activeContext.md" not in storage.objects
+    pointer_raw = storage.objects.get(layout.bank_version_key("hive-a"))
+    assert '"bank_version": -1' in pointer_raw
+
+
+@pytest.mark.asyncio
+async def test_managed_staged_commit_reports_fenced_only_for_a_g0_refusal_and_never_an_uncertain_apply(monkeypatch):
+    from live_mem.core.hivemind.lease_runtime import CommitNotAuthorized
+    # G0 refuses the intent (lease lost between check and apply): fenced, no commit.
+    storage = GuardFakeStorage()
+    await _seed_held_hive(storage, "hive-a")
+    store = HivemindStateStore(storage=storage, space_id="hive-a")  # type: ignore[arg-type]
+    async def lose_lease():
+        token = await store.get_token()
+        await store.set_token(token.model_copy(update={"holder_node_id": "n2"}))
+    ticket = _MeshTicket(storage, "hive-a", on_check=lose_lease)
+    sink = _ticketed_sink(storage, "hive-a", ticket)
+    await sink.put("hive-a/bank/activeContext.md", "# lost\n")
+    with pytest.raises(CommitNotAuthorized):
+        await sink.commit(reason="bank_write")
+    assert [c[0] for c in ticket.calls] == ["register", "check", "fenced"] and _commit_count(storage, "hive-a") == 0
+    # An apply failure after the journal-first append may have taken effect: unreported.
+    storage = GuardFakeStorage()
+    await _seed_held_hive(storage, "hive-a")
+    ticket = _MeshTicket(storage, "hive-a")
+    sink = _ticketed_sink(storage, "hive-a", ticket)
+    original = sink._crt._materialize_commit
+    async def crash_after_journal(commit, **kwargs):
+        await sink._store.append_commit(commit)
+        raise OSError("crash between journal append and promote")
+    monkeypatch.setattr(sink._crt, "_materialize_commit", crash_after_journal)
+    await sink.put("hive-a/bank/activeContext.md", "# maybe\n")
+    with pytest.raises(OSError):
+        await sink.commit(reason="bank_write")
+    assert [c[0] for c in ticket.calls] == ["register", "check"]
+    # A failure after the pointer flip (post-pointer cleanup) is a linearized commit: settled.
+    storage = GuardFakeStorage()
+    await _seed_held_hive(storage, "hive-a")
+    ticket = _MeshTicket(storage, "hive-a")
+    sink = _ticketed_sink(storage, "hive-a", ticket)
+    async def cleanup_fails(commit):
+        raise OSError("staging cleanup failed")
+    monkeypatch.setattr(sink._crt, "_cleanup_staging", cleanup_fails)
+    await sink.put("hive-a/bank/activeContext.md", "# landed\n")
+    with pytest.raises(OSError):
+        await sink.commit(reason="bank_write")
+    assert [c[0] for c in ticket.calls] == ["register", "check", "settled"]
+    assert storage.objects["hive-a/bank/activeContext.md"] == "# landed\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["staging", "check_transport"])
+async def test_managed_staged_commit_fences_every_pre_apply_failure(monkeypatch, fault):
+    """#1282: between registration and apply_commit nothing can commit, so the ticket is fenced."""
+    storage = GuardFakeStorage()
+    await _seed_held_hive(storage, "hive-a")
+    async def transport_down():
+        raise OSError("Core unreachable during the check")
+    ticket = _MeshTicket(storage, "hive-a", on_check=transport_down if fault == "check_transport" else None)
+    sink = _ticketed_sink(storage, "hive-a", ticket)
+    if fault == "staging":
+        async def staging_fails(**kwargs):
+            raise OSError("staging write failed")
+        monkeypatch.setattr(sink._crt, "stage_commit", staging_fails)
+    await sink.put("hive-a/bank/activeContext.md", "# never\n")
+    with pytest.raises(OSError):
+        await sink.commit(reason="bank_write")
+    assert [c[0] for c in ticket.calls][-1] == "fenced" and "settled" not in [c[0] for c in ticket.calls]
+    assert _commit_count(storage, "hive-a") == 0
+
+
+@pytest.mark.asyncio
+async def test_managed_staged_commit_stamps_the_observed_flip_not_the_apply_start(monkeypatch):
+    """#1282: a promotion that runs past the deadline is stamped when the pointer actually flips."""
+    storage = GuardFakeStorage()
+    await _seed_held_hive(storage, "hive-a")
+    ticket = _MeshTicket(storage, "hive-a")
+    sink = _ticketed_sink(storage, "hive-a", ticket)
+    write_pointer = HivemindStateStore.set_bank_version_pointer
+    async def slow_flip(self, pointer, *args, **kwargs):
+        ticket.clock[0] = "2026-10-10T00:00:40.000000Z"  # promotion took 35 s
+        return await write_pointer(self, pointer, *args, **kwargs)
+    monkeypatch.setattr(HivemindStateStore, "set_bank_version_pointer", slow_flip)
+    await sink.put("hive-a/bank/activeContext.md", "# slow\n")
+    await sink.commit(reason="bank_write")
+    settled = [c for c in ticket.calls if c[0] == "settled"]
+    assert settled and settled[0][3] == "2026-10-10T00:00:40.000000Z"
+    assert "set_bank_version_pointer" not in vars(sink._store)  # the observation is scoped to one apply

@@ -24,7 +24,10 @@ import yaml
 
 from hivemind_inference.errors import InferenceError
 from hivemind_inference.records import ChatMessage, ChatResult
-from .ontology_validator import _validate_and_parse_ontology
+from .ontology_validator import (
+    MAX_ENTITY_TYPES, MAX_RELATION_TYPES, MAX_NAME_LEN, MAX_TYPE_DESC_LEN,
+    MAX_ONTOLOGY_BYTES, _NAME_REGEX, _validate_and_parse_ontology,
+)
 
 METHOD = "hivemind-fact-first-d1-8-d2-4-v1"
 SYSTEM = (
@@ -80,14 +83,38 @@ CORRECTION = " Return a valid JSON response matching the supplied schema and exa
 
 
 REJECTION_REASONS = {"malformed_json", "schema_failure", "evidence_failure", "catalogue_validation"}
+VALIDATION_REASONS = {
+    "malformed_json", "extraction_schema", "evidence_reference_unknown",
+    "evidence_reference_duplicate", "evidence_reference_order", "evidence_quote_mismatch",
+    "catalogue_schema", "catalogue_name", "catalogue_name_length",
+    "catalogue_description_empty", "catalogue_description_length", "catalogue_duplicate_name",
+    "catalogue_reserved_name", "catalogue_type_limit", "catalogue_engine_size", "catalogue_engine_validation",
+}
+CORRECTION_DIAGNOSTIC = " Validation failure: {reason}. Correct that failure while preserving the supported claims and exact source references."
+CATALOGUE_RULES = (
+    f" Entity names follow {_NAME_REGEX.pattern}: start with an ASCII letter or digit,"
+    " then ASCII letters, digits, underscores or hyphens; no whitespace."
+    " Relation names remain UPPER_SNAKE_CASE, starting with an uppercase letter."
+    f" Names are at most {MAX_NAME_LEN} characters and unique ignoring case within each type list."
+    f" Descriptions must contain non-whitespace text and at most {MAX_TYPE_DESC_LEN} characters."
+    f" The engine supports at most {MAX_ENTITY_TYPES} entity types and {MAX_RELATION_TYPES} relation types;"
+    f" the complete YAML ontology must fit {MAX_ONTOLOGY_BYTES} UTF-8 bytes."
+)
 
 
 class OntologyConstructionError(ValueError):
-    """Value-free error code safe for an operational status response."""
+    """Value-free error code safe for an operational status response.
 
-    def __init__(self, code, *, rejection_reason=None):
+    ``detail`` carries only enums, counts, digests and the normalized provider
+    correlation id of the failing logical call; never source or response text.
+    """
+
+    def __init__(self, code, *, rejection_reason=None, validation_reason=None, detail=None):
         super().__init__(code)
         self.rejection_reason = rejection_reason if rejection_reason in REJECTION_REASONS else None
+        self.detail = dict(detail or {})
+        if validation_reason in VALIDATION_REASONS:
+            self.detail["validation_reason"] = validation_reason
 
 
 class _Split(Exception):
@@ -116,6 +143,8 @@ def _object(properties):
 
 
 _STRING = {"type": "string", "minLength": 1}
+# These canonical schemas are frozen checkpoint identities. The catalogue sent
+# to a provider uses _catalogue_wire_schema, with its separate checked binding.
 _CATALOGUE_SCHEMA = _object({kind: {"type": "array", "minItems": 1,
     "items": _object({"name": _STRING, "description": _STRING})}
     for kind in ("entity_types", "relation_types")})
@@ -140,47 +169,102 @@ _REFERENCE_SCHEMA = deepcopy(_EXTRACTION_SCHEMA)
 _REFERENCE_SCHEMA["properties"]["assertions"]["items"]["properties"]["evidence"]["items"] = _object({"passage_id": _STRING})
 
 
+def _validate_references(ids, known):
+    # Validate before reconstructing any source quotation. The order remains
+    # strict: a refusal never silently repairs an unknown or misordered proof.
+    for invalid, reason in (
+        (not set(ids) <= known.keys(), "evidence_reference_unknown"),
+        (len(set(ids)) != len(ids), "evidence_reference_duplicate"),
+    ):
+        if invalid:
+            raise OntologyConstructionError("invalid_extraction", rejection_reason="evidence_failure",
+                                            validation_reason=reason)
+    if ids != sorted(ids, key=lambda k: known[k]["text_start"]):
+        raise OntologyConstructionError("invalid_extraction", rejection_reason="evidence_failure",
+                                        validation_reason="evidence_reference_order")
+
+
 def _restore_references(payload, units):
     try:
         jsonschema.validate(payload, _REFERENCE_SCHEMA)
     except jsonschema.ValidationError:
-        raise OntologyConstructionError("invalid_extraction", rejection_reason="schema_failure") from None
+        raise OntologyConstructionError("invalid_extraction", rejection_reason="schema_failure",
+                                        validation_reason="extraction_schema") from None
     # Validate every reference before attaching even one source quote.
     known = {p["passage_id"]: p for p in units}
     for row in payload["assertions"]:
         ids = [e["passage_id"] for e in row["evidence"]]
-        if (len(set(ids)) != len(ids) or not set(ids) <= known.keys()
-                or ids != sorted(ids, key=lambda k: known[k]["text_start"])):
-            raise OntologyConstructionError("invalid_extraction", rejection_reason="evidence_failure")
+        _validate_references(ids, known)
     for row in payload["assertions"]:
         for evidence in row["evidence"]:
             evidence["quote"] = known[evidence["passage_id"]]["text"]
     return _validate_facts(payload, units)
 
 
-def _validate_catalogue(payload, replacing=False):
+def _catalogue_wire_schema(replacing=False):
+    """The actual engine limits, without re-keying historical admissions."""
     schema = deepcopy(_CATALOGUE_SCHEMA)
+    for kind, limit in (("entity_types", MAX_ENTITY_TYPES), ("relation_types", MAX_RELATION_TYPES)):
+        name = {**_STRING, "maxLength": MAX_NAME_LEN,
+                "pattern": _NAME_REGEX.pattern if kind == "entity_types" else r"^[A-Z][A-Z0-9_]{0,63}$",
+                "not": {"anyOf": [{"pattern": r"\s"}, {"pattern": r"^[Oo][Tt][Hh][Ee][Rr]$"},
+                    *([{"enum": ["RELATED_TO"]}] if kind == "relation_types" else [])]}}
+        schema["properties"][kind] = {"type": "array", "minItems": 1, "maxItems": limit,
+            "uniqueItems": True, "items": _object({"name": name, "description": {
+                **_STRING, "maxLength": MAX_TYPE_DESC_LEN, "pattern": r"\S"}})}
     if replacing:
         schema["properties"]["mode"] = {"const": "complete"}
         schema["required"].append("mode")
+    return schema
+
+
+def _catalogue_schema_reason(error):
+    field = tuple(error.absolute_path)[-1:] or (None,)
+    if error.validator == "maxItems":
+        return "catalogue_type_limit"
+    if error.validator == "uniqueItems":
+        return "catalogue_duplicate_name"
+    if field == ("description",):
+        if error.validator == "maxLength":
+            return "catalogue_description_length"
+        return "catalogue_description_empty" if error.validator in {"minLength", "pattern"} else "catalogue_schema"
+    if field == ("name",):
+        if error.validator == "maxLength":
+            return "catalogue_name_length"
+        if isinstance(error.instance, str) and error.instance.casefold() in {"other", "related_to"}:
+            return "catalogue_reserved_name"
+        return "catalogue_name"
+    return "catalogue_schema"
+
+
+def _validate_catalogue(payload, replacing=False):
     try:
-        jsonschema.validate(payload, schema)
+        jsonschema.validate(payload, _catalogue_wire_schema(replacing))
+    except jsonschema.ValidationError as error:
+        raise OntologyConstructionError("invalid_catalogue", rejection_reason="catalogue_validation",
+                                        validation_reason=_catalogue_schema_reason(error)) from None
+    try:
         catalogue = {k: payload[k] for k in ("entity_types", "relation_types")}
         for kind, rows in catalogue.items():
-            pattern = r"[A-Z][A-Z0-9_]{0,63}" if kind == "relation_types" else r"[A-Za-z][A-Za-z0-9_]{0,63}"
             names = [row["name"].casefold() for row in rows]
-            if (len(set(names)) != len(names) or "other" in names
-                    or (kind == "relation_types" and "related_to" in names)
-                    or any(not re.fullmatch(pattern, row["name"]) or not row["description"].strip() for row in rows)):
-                raise ValueError
-        verdict, _ = _validate_and_parse_ontology(yaml.safe_dump({
+            if len(set(names)) != len(names):
+                raise OntologyConstructionError("invalid_catalogue", rejection_reason="catalogue_validation",
+                                                validation_reason="catalogue_duplicate_name")
+        serialized = yaml.safe_dump({
             "name": "automatic", "version": "1.0.0",
             "description": "Automatically constructed documentary ontology.",
-            **catalogue}, allow_unicode=True))
+            **catalogue}, allow_unicode=True)
+        if len(serialized.encode()) > MAX_ONTOLOGY_BYTES:
+            raise OntologyConstructionError("invalid_catalogue", rejection_reason="catalogue_validation",
+                                            validation_reason="catalogue_engine_size")
+        verdict, _ = _validate_and_parse_ontology(serialized)
         if not verdict["valid"]:
             raise ValueError
-    except (ValueError, TypeError, KeyError, jsonschema.ValidationError):
-        raise OntologyConstructionError("invalid_catalogue", rejection_reason="catalogue_validation") from None
+    except OntologyConstructionError:
+        raise
+    except (ValueError, TypeError, KeyError):
+        raise OntologyConstructionError("invalid_catalogue", rejection_reason="catalogue_validation",
+                                        validation_reason="catalogue_engine_validation") from None
     return deepcopy(catalogue)
 
 
@@ -286,20 +370,21 @@ def _validate_facts(payload, units):
         try:
             jsonschema.validate(payload, _EXTRACTION_SCHEMA)
         except jsonschema.ValidationError:
-            raise OntologyConstructionError("invalid_extraction", rejection_reason="schema_failure") from None
+            raise OntologyConstructionError("invalid_extraction", rejection_reason="schema_failure",
+                                            validation_reason="extraction_schema") from None
         known = {p["passage_id"]: p for p in units}
         known_texts = {p["text"] for p in units}
         for row in payload["assertions"]:
             ids = [e["passage_id"] for e in row["evidence"]]
-            if (len(set(ids)) != len(ids) or not set(ids) <= known.keys()
-                    or ids != sorted(ids, key=lambda k: known[k]["text_start"])
-                    or any(e["quote"] != known[e["passage_id"]]["text"] and e["quote"] in known_texts
-                           for e in row["evidence"])):
-                raise ValueError
+            _validate_references(ids, known)
+            if any(e["quote"] != known[e["passage_id"]]["text"] and e["quote"] in known_texts for e in row["evidence"]):
+                raise OntologyConstructionError("invalid_extraction", rejection_reason="evidence_failure",
+                                                validation_reason="evidence_quote_mismatch")
     except OntologyConstructionError:
         raise
     except (ValueError, KeyError, TypeError):
-        raise OntologyConstructionError("invalid_extraction", rejection_reason="evidence_failure") from None
+        raise OntologyConstructionError("invalid_extraction", rejection_reason="evidence_failure",
+                                        validation_reason="extraction_schema") from None
     # All references are valid. Canonicalize the owned payload before invoke
     # hashes/persists it; source text, not the model's recopy, defines the quote.
     for row in payload["assertions"]:
@@ -372,10 +457,12 @@ async def construct_ontology(
         checkpoint.update(deepcopy(value))
 
     if not checkpoint:
-        await persist({"method": METHOD, "input_sha256": binding, "calls": {}, "splits": [], "attempts": []})
+        await persist({"method": METHOD, "input_sha256": binding, "calls": {}, "splits": [], "attempts": [],
+                       "catalogue_sizing": "wire-v1"})
     if (checkpoint.get("method") != METHOD or checkpoint.get("input_sha256") != binding
             or not isinstance(checkpoint.get("calls"), dict) or not isinstance(checkpoint.get("splits"), list)
-            or not isinstance(checkpoint.get("attempts"), list)):
+            or not isinstance(checkpoint.get("attempts"), list)
+            or checkpoint.get("catalogue_sizing") not in (None, "wire-v1")):
         raise OntologyConstructionError("checkpoint_binding_mismatch")
     try:
         for row in checkpoint["attempts"]:
@@ -399,11 +486,36 @@ async def construct_ontology(
     except (KeyError, TypeError, ValueError):
         raise OntologyConstructionError("checkpoint_admitted_output_invalid") from None
 
+    # Private refusal evidence is never a new admission or input. Verify its
+    # own bytes and attribution before reusing any checkpoint from disk.
+    try:
+        private = checkpoint.get("rejected_outputs", {})
+        if not isinstance(private, dict):
+            raise ValueError
+        if private:
+            refused = {(row.get("logical_call_sha256"), row.get("request_sha256"), row.get("response_sha256"))
+                       for row in checkpoint["attempts"] if row.get("rejection_reason") in REJECTION_REASONS}
+            for key, rows in private.items():
+                if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{64}", key) or not isinstance(rows, list) or not 1 <= len(rows) <= 2:
+                    raise ValueError
+                for row in rows:
+                    if (not isinstance(row, dict) or set(row) != {"request_sha256", "response_sha256", "text"}
+                            or not isinstance(row["text"], str) or _text_sha(row["text"]) != row["response_sha256"]
+                            or (key, row["request_sha256"], row["response_sha256"]) not in refused):
+                        raise ValueError
+    except (KeyError, TypeError, ValueError, UnicodeError):
+        raise OntologyConstructionError("checkpoint_rejected_outputs_invalid") from None
+
     # Explicit compatible transport upgrade: the legacy semantic/source binding
     # has passed unchanged. Canonical admissions are not rewritten or re-keyed.
     # Every later transport change is independently bound before any inference.
+    catalogue_transport = [_catalogue_wire_schema(), _catalogue_wire_schema(True), CATALOGUE_RULES]
+    if checkpoint.get("catalogue_sizing") == "wire-v1":
+        catalogue_transport.append("wire-v1")
     bindings = {"extraction_transport_sha256": _digest([EXTRACT_REFERENCES, _REFERENCE_SCHEMA]),
-                "output_framing_sha256": _digest(OUTPUT_FRAMING)}
+                "output_framing_sha256": _digest(OUTPUT_FRAMING),
+                "catalogue_transport_sha256": _digest(catalogue_transport),
+                "validation_diagnostics_sha256": _digest([CORRECTION_DIAGNOSTIC, sorted(VALIDATION_REASONS)])}
     for name, expected in bindings.items():
         if name in checkpoint and checkpoint[name] != expected:
             raise OntologyConstructionError("checkpoint_binding_mismatch")
@@ -411,7 +523,17 @@ async def construct_ontology(
     if upgrades:
         await persist(deepcopy(checkpoint) | upgrades)
 
-    async def invoke(instruction, data, schema, validate, *, wire=None):
+    def failed(error, phase, key=None, receipt=None):
+        detail = {"phase": phase}
+        if key is not None:
+            detail.update(logical_call_sha256=key, attempts=sum(
+                row.get("logical_call_sha256") == key for row in checkpoint["attempts"]))
+        if receipt is not None:
+            detail.update({k: receipt[k] for k in ("correlation_id", "response_sha256") if receipt.get(k)})
+        error.detail = detail | error.detail
+        return error
+
+    async def invoke(instruction, data, schema, validate, *, phase, wire=None):
         messages = _messages(instruction, data, schema)
         key = _digest([{"role": m.role, "content": m.content} for m in messages])
         if key in checkpoint["calls"]:
@@ -429,18 +551,26 @@ async def construct_ontology(
         if key in checkpoint["splits"]:
             # Only provider output truncations are persisted in this list.
             raise _Split("physical_output_limit")
-        corrected = False
+        corrected, rejected = False, None
         for attempt in range(4):
             if attempt:
                 await asyncio.sleep((2, 4, 8)[attempt - 1])
             wire_instruction, wire_schema, wire_validate = wire or (instruction, schema, validate)
-            request = _messages(wire_instruction + (CORRECTION if corrected else ""), data, wire_schema)
+            correction = CORRECTION + CORRECTION_DIAGNOSTIC.format(reason=rejected["validation_reason"]) if corrected else ""
+            request = _messages(wire_instruction + correction, data, wire_schema)
             if _message_bytes(request) > input_budget_bytes:
                 raise _Split("physical_input_limit")
-            started = time.monotonic()
             receipt = {"request_sha256": _digest([{"role": m.role, "content": m.content} for m in request]),
                        "logical_call_sha256": key, "input_tokens": None, "output_tokens": None,
-                       "total_tokens": None, "cost_eur": None, "status": "interrupted"}
+                       "total_tokens": None, "cost_eur": None, "status": "interrupted",
+                       "elapsed_seconds": 0.0}
+            if corrected:
+                # The single correction answers exactly this recorded rejection.
+                receipt["correction_of"] = rejected
+            # Write ahead: a process stop during the call leaves this durable,
+            # unadmitted attempt; usage then stays unknown instead of understated.
+            await persist(deepcopy(checkpoint) | {"attempts": checkpoint["attempts"] + [receipt]})
+            started = time.monotonic()
             payload, value, failure, split, retry = None, None, None, False, False
             try:
                 try:
@@ -448,12 +578,15 @@ async def construct_ontology(
                 except InferenceError:
                     raise
                 except Exception:
-                    raise OntologyConstructionError("inference_failed") from None
+                    raise failed(OntologyConstructionError("inference_failed"), phase, key) from None
                 if not isinstance(response, ChatResult):
-                    raise OntologyConstructionError("invalid_provider_result")
+                    raise failed(OntologyConstructionError("invalid_provider_result"), phase, key)
                 receipt.update({k: getattr(response, k) for k in (
                     "input_tokens", "output_tokens", "total_tokens", "configured_model",
                     "resolved_model", "model_evidence", "correlation_id")})
+                # Public receipts contain fingerprints only. A validation refusal
+                # may retain its text separately in private construction state.
+                receipt["response_sha256"] = _text_sha(response.text)
                 if response.finish_reason == "length":
                     split = True
                 elif response.finish_reason != "stop":
@@ -463,25 +596,44 @@ async def construct_ontology(
                         try:
                             payload = _parse(response.text)
                         except (ValueError, TypeError):
-                            raise OntologyConstructionError("invalid_output", rejection_reason="malformed_json") from None
+                            raise OntologyConstructionError("invalid_output", rejection_reason="malformed_json",
+                                                            validation_reason="malformed_json") from None
                         # Only validated references can restore the owned quotes.
                         value = wire_validate(payload)
                     except (ValueError, TypeError) as exc:
                         reason = getattr(exc, "rejection_reason", None)
                         receipt["rejection_reason"] = reason if reason in REJECTION_REASONS else "schema_failure"
+                        detail = getattr(exc, "detail", {})
+                        diagnostic = detail.get("validation_reason") if isinstance(detail, dict) else None
+                        receipt["validation_reason"] = diagnostic if diagnostic in VALIDATION_REASONS else (
+                            "extraction_schema" if phase == "extraction" else "catalogue_schema")
                         retry = not corrected
                         corrected = True
+                        rejected = {"request_sha256": receipt["request_sha256"],
+                                    "rejection_reason": receipt["rejection_reason"],
+                                    "validation_reason": receipt["validation_reason"]}
                         failure = None if retry else OntologyConstructionError(
-                            "invalid_output", rejection_reason=receipt["rejection_reason"])
+                            "invalid_output", rejection_reason=receipt["rejection_reason"],
+                            validation_reason=receipt["validation_reason"])
                 receipt["status"] = "admitted" if value is not None else "split" if split else "rejected"
             except InferenceError as exc:
                 receipt["status"] = "inference_" + exc.category
+                receipt["correlation_id"] = exc.correlation_id
                 retry = exc.retryable and exc.category in {"rate_limited", "timeout", "unavailable"}
-                failure = OntologyConstructionError("inference_" + exc.category)
+                failure = OntologyConstructionError("inference_" + exc.category,
+                    detail={"category": exc.category, "diagnostic": exc.diagnostic})
             finally:
                 receipt["elapsed_seconds"] = time.monotonic() - started
                 updated = deepcopy(checkpoint)
-                updated["attempts"].append(receipt)
+                # Replace this attempt's own write-ahead receipt.
+                updated["attempts"][-1] = receipt
+                if receipt.get("rejection_reason"):
+                    # Bounded private evidence. Public usage copies attempts,
+                    # not this construction-only state, and freeze drops it.
+                    outputs = updated.setdefault("rejected_outputs", {})
+                    outputs[key] = [*outputs.get(key, []), {
+                        "request_sha256": receipt["request_sha256"],
+                        "response_sha256": receipt["response_sha256"], "text": response.text}][-2:]
                 if value is not None:
                     # Store canonical source quotes, not the verbatim provider response.
                     updated["calls"][key] = {"payload": payload, "payload_sha256": _digest(payload)}
@@ -493,17 +645,19 @@ async def construct_ontology(
             if split:
                 raise _Split("physical_output_limit")
             if not retry or attempt == 3:
-                raise failure or OntologyConstructionError("inference_retries_exhausted")
+                raise failed(failure or OntologyConstructionError("inference_retries_exhausted"),
+                             phase, key, receipt)
         raise AssertionError("unreachable")
 
     async def extract(source, units):
         data = {"source_id": source["id"], "passages": units}
         try:
             return await invoke(EXTRACT, data, _EXTRACTION_SCHEMA, lambda p: _validate_facts(p, units),
+                                phase="extraction",
                                 wire=(EXTRACT_REFERENCES, _REFERENCE_SCHEMA, lambda p: _restore_references(p, units)))
         except _Split as exc:
             if len(units) < 2:
-                raise OntologyConstructionError(str(exc)) from None
+                raise OntologyConstructionError(str(exc), detail={"phase": "extraction"}) from None
             middle = len(units) // 2
             return await extract(source, units[:middle]) + await extract(source, units[middle:])
 
@@ -537,14 +691,26 @@ async def construct_ontology(
             # Fit whole facts with their complete evidence; a growing catalogue
             # is counted on every step. Never drop a fact or truncate a definition.
             count = len(items) - offset
-            while count > 1 and _message_bytes(_messages(*discovery(items[offset:offset + count], current))) > input_budget_bytes:
+            while count > 1:
+                instruction, data, schema = discovery(items[offset:offset + count], current)
+                # Existing checkpoints keep their original catalogue boundaries
+                # and call keys. New constructions size the actual wire packet.
+                if checkpoint.get("catalogue_sizing") == "wire-v1":
+                    instruction += CATALOGUE_RULES
+                    schema = _catalogue_wire_schema(current is not None)
+                if _message_bytes(_messages(instruction, data, schema)) <= input_budget_bytes:
+                    break
                 count = max(1, count // 2)
             batch = items[offset:offset + count]
             try:
-                current = await invoke(*discovery(batch, current), lambda p: _validate_catalogue(p, current is not None))
+                instruction, data, schema = discovery(batch, current)
+                replacing = current is not None
+                current = await invoke(instruction, data, schema, lambda p: _validate_catalogue(p, replacing),
+                                       phase="catalogue", wire=(instruction + CATALOGUE_RULES,
+                                           _catalogue_wire_schema(replacing), lambda p: _validate_catalogue(p, replacing)))
             except _Split as exc:
                 if len(batch) == 1:
-                    raise OntologyConstructionError(str(exc)) from None
+                    raise OntologyConstructionError(str(exc), detail={"phase": "catalogue"}) from None
                 middle = len(batch) // 2
                 current = await fold(batch[:middle], current)
                 current = await fold(batch[middle:], current)

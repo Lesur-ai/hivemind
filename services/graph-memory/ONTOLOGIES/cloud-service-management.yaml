@@ -48,7 +48,7 @@ entity_types:
     description: Managed cloud service exposed to customers or users
     priority: high
     examples:
-      - "LLMaaS Cloud Temple"
+      - "LLMaaS ExampleCloud"
       - "Database as a Service PostgreSQL"
       - "Agent-as-a-Service"
       - "Object Storage S3 compatible"
@@ -647,7 +647,7 @@ extraction_rules:
     # --- CANONICAL NAMING ---
     - Entity names must be stable across documents.
     - For a service: "ServiceName (type)" if the type clarifies the domain.
-      Example: "LLMaaS Cloud Temple (AI inference service)".
+      Example: "LLMaaS ExampleCloud (AI inference service)".
     - For an endpoint: retain the method and path when available.
       Example: "POST /v1/rerank".
     - For a component: add a short, stable responsibility.

@@ -1,0 +1,525 @@
+/* Live views (#2157). The TV display keeps the delivered rules, scoped to its root (:where adds no
+   specificity); the Space Overview tab has its own rules below, rooted on .hm-overview-live. */
+.hm-live-shortcuts,:where(.hm-space-live) .hm-live-bar,:where(.hm-space-live) .hm-live-title,:where(.hm-space-live) .hm-live-tools,:where(.hm-space-live) .hm-live-note-meta,:where(.hm-space-live) .hm-live-footer,:where(.hm-space-live) .hm-live-flow,:where(.hm-space-live) .hm-live-receipt-actions { display:flex; align-items:center; gap:var(--hm-space-100); }
+.hm-live-shortcuts { gap:var(--hm-space-050); }
+.hm-live-hit { position:relative; }
+.hm-live-hit::after { content:""; position:absolute; inset:50% auto auto 50%; transform:translate(-50%,-50%); min-width:44px; min-height:44px; }
+.hm-live-shortcuts > * { margin-inline:6px; }
+.hm-shell-live [data-slot="skip-link"] { display:none; }
+.hm-shell-live [data-slot="sidebar-inset"] { margin:0; }
+.hm-shell-live #content,.hm-shell-live .hm-legacy-island,.hm-shell-live .hm-space-base-mount { padding:0; margin:0; max-width:none; min-width:0; }
+.hm-space-live {
+  --hm-live-pad:var(--hm-space-150);
+  color:var(--hm-color-text-default);
+  background:var(--hm-elevation-surface-default);
+  font-family:var(--hm-font-body-family);
+  font-size:var(--hm-font-body-size);
+  line-height:var(--hm-font-body-line-height);
+}
+.hm-space-live-tv { position:fixed; inset:0; overflow:clip; }
+:where(.hm-space-live) .hm-live-stage { box-sizing:border-box; display:flex; flex-direction:column; gap:var(--hm-space-150); padding:var(--hm-space-150) var(--hm-space-300); min-height:100dvh; }
+.hm-space-live-tv .hm-live-stage {
+  --hm-live-pad:var(--hm-space-200);
+  position:absolute; top:50%; left:50%; transform:translate(-50%,-50%) scale(var(--hm-live-scale));
+  width:1920px; height:1080px; min-height:0;
+  padding:30px 32px 22px; gap:var(--hm-space-200);
+}
+:where(.hm-space-live) .hm-live-bar { justify-content:space-between; flex:none; padding-bottom:var(--hm-space-100); border-bottom:1px solid var(--hm-color-border-default); }
+:where(.hm-space-live) .hm-live-title { min-width:0; }
+:where(.hm-space-live) .hm-live-title img { flex:none; }
+:where(.hm-space-live) .hm-live-title h1 {
+  margin:0; overflow-wrap:anywhere; outline:none;
+  font:var(--hm-font-heading-xlarge-weight) var(--hm-font-heading-xlarge-size)/var(--hm-font-heading-xlarge-line-height) var(--hm-font-heading-xlarge-family);
+}
+.hm-space-live-tv .hm-live-title h1 { font-size:38px; line-height:1.15; }
+:where(.hm-space-live) .hm-live-tools { flex-wrap:wrap; }
+:where(.hm-space-live) .hm-live-clock { font-size:var(--hm-font-heading-medium-size); font-variant-numeric:tabular-nums; white-space:nowrap; }
+.hm-space-live-tv .hm-live-clock { font-size:29px; }
+:where(.hm-space-live) .hm-live-grid {
+  display:grid; grid-template-columns:minmax(270px,.82fr) minmax(0,1.5fr) minmax(0,1.16fr);
+  flex:1; gap:var(--hm-space-150); align-items:start;
+}
+.hm-space-live-tv .hm-live-grid {
+  min-height:0; grid-template-columns:410px minmax(0,1.55fr) minmax(0,1fr);
+  grid-template-rows:minmax(0,1fr); gap:var(--hm-space-200); align-items:stretch;
+}
+:where(.hm-space-live) .hm-live-center { display:flex; flex-direction:column; gap:var(--hm-space-150); min-width:0; }
+.hm-space-live-tv .hm-live-center { min-height:0; }
+.hm-space-live [data-slot="card-header"] { padding:var(--hm-live-pad) var(--hm-live-pad) var(--hm-space-100); }
+.hm-space-live [data-slot="card-content"] { padding:0 var(--hm-live-pad) var(--hm-live-pad); }
+.hm-space-live-tv .hm-live-feed { flex:1; }
+:where(.hm-space-live) .hm-live-muted,:where(.hm-space-live) .hm-live-description,:where(.hm-space-live) .hm-live-rules,:where(.hm-space-live) .hm-live-footer { color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); }
+.hm-space-live p,.hm-space-live ul,.hm-space-live ol,.hm-space-live dl { margin:0; }
+:where(.hm-space-live) .hm-live-notes,:where(.hm-space-live) .hm-live-agents,:where(.hm-space-live) .hm-live-categories,:where(.hm-space-live) .hm-live-active-list { list-style:none; padding:0; }
+:where(.hm-space-live) .hm-live-notes > li {
+  display:grid; grid-template-columns:76px minmax(0,1fr); gap:var(--hm-space-100);
+  border-top:1px solid var(--hm-color-border-default); padding:var(--hm-space-075) 0;
+}
+:where(.hm-space-live) .hm-live-note-day { display:block; }
+:where(.hm-space-live) .hm-live-notes time,:where(.hm-space-live) .hm-live-note-day { color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); font-variant-numeric:tabular-nums; }
+:where(.hm-space-live) .hm-live-note-meta { gap:var(--hm-space-075); flex-wrap:wrap; }
+:where(.hm-space-live) .hm-live-note-meta button { min-height:24px; padding-block:0; }
+:where(.hm-space-live) .hm-live-note p { margin-top:var(--hm-space-050); line-height:1.34; overflow-wrap:anywhere; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
+.hm-space-live-tv .hm-live-notes > li { grid-template-columns:94px minmax(0,1fr); padding-block:10px; }
+.hm-space-live-tv .hm-live-notes time,.hm-space-live-tv .hm-live-note-meta { font-size:16px; }
+.hm-space-live-tv .hm-live-note p { font-size:22px; }
+:where(.hm-space-live) .hm-live-rules { overflow-wrap:anywhere; line-height:1.35; }
+.hm-space-live-tv :is(.hm-live-description,.hm-live-facts dt,.hm-live-facts dd,.hm-live-muted) { font-size:15px; }
+:where(.hm-space-live) .hm-live-dashboard-section + .hm-live-dashboard-section { margin-top:7px; padding-top:7px; border-top:1px solid var(--hm-color-border-default); }
+:where(.hm-space-live) .hm-live-dashboard-section h3 { margin:0 0 var(--hm-space-050); font-size:var(--hm-font-body-size); font-weight:var(--hm-font-weight-semibold); }
+.hm-space-live-tv .hm-live-dashboard-section h3 { font-size:18px; }
+:where(.hm-space-live) .hm-live-dashboard-section h3 > span { margin-left:var(--hm-space-025); }
+:where(.hm-space-live) .hm-live-facts { display:grid; gap:2px; }
+:where(.hm-space-live) .hm-live-facts div { display:flex; justify-content:space-between; align-items:baseline; gap:var(--hm-space-100); }
+:where(.hm-space-live) .hm-live-facts dt,:where(.hm-space-live) .hm-live-metrics dt,:where(.hm-space-live) .hm-live-receipt-metrics dt { color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); }
+:where(.hm-space-live) .hm-live-facts dt { flex:none; }
+:where(.hm-space-live) .hm-live-facts dd { margin:0; min-width:0; overflow-wrap:anywhere; text-align:end; font-size:var(--hm-font-body-small-size); font-weight:var(--hm-font-weight-medium); }
+:where(.hm-space-live) .hm-live-metrics,:where(.hm-space-live) .hm-live-receipt-metrics { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--hm-space-100); }
+:where(.hm-space-live) .hm-live-metrics > div + div { padding-inline-start:var(--hm-space-150); border-inline-start:1px solid var(--hm-color-border-default); }
+:where(.hm-space-live) .hm-live-metrics dd,:where(.hm-space-live) .hm-live-receipt-metrics dd { margin:0; font-variant-numeric:tabular-nums; }
+:where(.hm-space-live) .hm-live-metrics dd:first-of-type { font-size:var(--hm-font-heading-xlarge-size); line-height:1.15; font-weight:var(--hm-font-heading-xlarge-weight); }
+:where(.hm-space-live) .hm-live-metrics dd:last-child { font-size:var(--hm-font-body-small-size); color:var(--hm-color-text-subtle); }
+.hm-space-live-tv .hm-live-metrics dd:first-of-type { font-size:36px; }
+:where(.hm-space-live) .hm-live-agents { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:var(--hm-space-050); }
+:where(.hm-space-live) .hm-live-agents li { display:grid; grid-template-columns:auto 1fr; gap:2px 4px; font-size:var(--hm-font-body-small-size); }
+:where(.hm-space-live) .hm-live-agents li > :nth-child(2) { grid-column:1 / -1; grid-row:2; overflow-wrap:anywhere; }
+:where(.hm-space-live) .hm-live-agents li > :last-child { grid-column:2; grid-row:1; }
+:where(.hm-space-live) .hm-live-categories { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:4px 8px; }
+:where(.hm-space-live) .hm-live-categories li { display:flex; justify-content:space-between; align-items:center; gap:4px; font-size:var(--hm-font-body-small-size); }
+:where(.hm-space-live) .hm-live-categories li > :last-child { white-space:nowrap; }
+.hm-space-live .hm-live-consolidations { margin:0; max-width:none; padding:0; background:transparent; gap:var(--hm-space-150); align-content:start; }
+:where(.hm-space-live) .hm-live-active { min-height:220px; }
+.hm-space-live-tv .hm-live-active { height:246px; }
+.hm-space-live-tv .hm-live-active .consol-tile-grid { max-height:66px; overflow:hidden; }
+.hm-space-live .hm-consolidation .consol-job-row { gap:var(--hm-space-050); padding-block:var(--hm-space-075); }
+.hm-space-live .hm-consolidation .consol-job-row:first-child { padding-top:0; }
+.hm-space-live .hm-consolidation .consol-job-row:last-child { padding-bottom:0; }
+.hm-space-live .hm-consolidation .consol-job-heading { gap:var(--hm-space-050); }
+.hm-space-live .hm-consolidation .consol-job-heading .hm-consolidation-space { flex:1 1 100px; }
+.hm-space-live .hm-consolidation .consol-job-heading button { min-height:28px; padding-block:3px; }
+:where(.hm-space-live) .hm-live-active-list li + li { padding-top:var(--hm-space-050); border-top:1px solid var(--hm-color-border-default); }
+:where(.hm-space-live) .hm-live-active-row { display:flex; align-items:center; justify-content:space-between; gap:var(--hm-space-100); }
+:where(.hm-space-live) .hm-live-summary { display:grid; gap:var(--hm-space-075); }
+:where(.hm-space-live) .hm-live-summary > p { overflow-wrap:anywhere; line-height:1.35; }
+:where(.hm-space-live) .hm-live-receipt-actions { justify-content:flex-end; flex-wrap:wrap; }
+:where(.hm-space-live) .hm-live-receipt-metrics { grid-template-columns:repeat(3,minmax(0,1fr)); border-block:1px solid var(--hm-color-border-default); padding-block:var(--hm-space-075); }
+:where(.hm-space-live) .hm-live-receipt-metrics dd { font-size:var(--hm-font-heading-medium-size); font-weight:var(--hm-font-heading-medium-weight); }
+:where(.hm-space-live) .hm-live-history { border-top:1px solid var(--hm-color-border-default); padding-top:var(--hm-space-075); }
+:where(.hm-space-live) .hm-live-footer { flex:none; justify-content:space-between; }
+:where(.hm-space-live) .hm-live-footer > div { display:flex; flex-wrap:wrap; align-items:center; gap:var(--hm-space-075); }
+
+/* ── Live Overview (#2157): the Space Overview tab, from the approved prototype (5b44adf2b). Rooted on
+   .hm-overview-live so the TV rules above and these never meet. ── */
+:where(.hm-overview-live) .hm-live-note-meta,
+:where(.hm-overview-live) .hm-live-flow { display:flex; align-items:center; gap:var(--hm-space-100); }
+.hm-overview-live { --hm-live-pad:var(--hm-space-150); color:var(--hm-color-text-default); background:var(--hm-elevation-surface-default); font-family:var(--hm-font-body-family); font-size:var(--hm-font-body-size); line-height:var(--hm-font-body-line-height); }
+/* The operator view is the Space Overview: it inherits the Portal theme and surface. */
+.hm-overview-live { background:transparent; outline:none; }
+/* Overview: the feed is a sunken rail, not a card. Its side rules run from the tabs rule to the page end
+   (it overlaps the Space body padding, --hm-space-300), and every note rule spans the rail between them. */
+.hm-overview-live .hm-live-grid { align-items:stretch; }
+/* The dashboard earns room for its agents and categories boards. */
+@media (min-width: 1200px) {
+  .hm-overview-live .hm-live-grid { grid-template-columns:minmax(300px,1fr) minmax(0,1.35fr) minmax(0,1fr); }
+}
+.hm-overview-live .hm-live-center { --hm-live-pad:var(--hm-space-300); margin-block:calc(-1 * var(--hm-space-300)); padding-block:var(--hm-space-200); /* A touch lighter than the sunken surface: it blends a third with the page behind, in both themes. */ background:color-mix(in srgb, var(--hm-elevation-surface-sunken) 65%, transparent); border-inline:1px solid var(--hm-color-border-default); }
+/* Light theme: the Overview ground is white in all three columns, like the Space header and every tab. */
+:root[data-hm-theme="light"] .hm-overview-live :is(.hm-live-center, .hm-live-dashboard, .hm-live-consolidations) { background:transparent; }
+.hm-overview-live .hm-live-feed { border:0; border-radius:0; box-shadow:none; background:transparent; }
+.hm-overview-live .hm-live-feed::before,
+.hm-overview-live .hm-live-feed::after { display:none; }
+.hm-overview-live .hm-live-feed > [data-slot="card-header"],
+.hm-overview-live .hm-live-feed > [data-slot="card-panel"] { padding-inline:var(--hm-live-pad); }
+/* The column already pads its top: the title line gets as much air above (16 + 4) as below (20). */
+.hm-overview-live .hm-live-feed > [data-slot="card-header"] { padding-block:var(--hm-space-050) var(--hm-space-250); align-items:center; }
+/* The action spans the header rows: centre the title on the filters (one row, both centred). */
+.hm-overview-live .hm-live-feed > [data-slot="card-header"] { grid-template-rows:auto; grid-template-columns:max-content minmax(0,1fr); column-gap:var(--hm-space-200); }
+.hm-overview-live .hm-live-feed [data-slot="card-action"] { justify-self:end; min-width:0; }
+.hm-overview-live .hm-live-feed [data-slot="card-action"] { grid-row:1; align-self:center; }
+.hm-overview-live .hm-live-feed [data-slot="card-title"] { grid-row:1; align-self:center; }
+.hm-overview-live .hm-live-notes { margin-inline:calc(-1 * var(--hm-live-pad)); margin-top:0; }
+.hm-overview-live .hm-live-notes > li { border-top:1px solid var(--hm-color-border-default); }
+.hm-overview-live .hm-live-notes > li:last-child { border-bottom:1px solid var(--hm-color-border-default); }
+.hm-overview-live .hm-live-note-row { border-radius:0; padding-inline:var(--hm-live-pad); }
+.hm-overview-live .hm-live-feed .hm-live-notes + button { margin-inline-start:calc(-1 * var(--hm-space-100)); }
+/* Live indicators: a ruled band across the whole feed rail, between the feed title and its list. */
+.hm-overview-live .hm-live-pulse { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); /* The list's first row rule closes the band: no gap, no doubled line. */ margin:0 calc(-1 * var(--hm-live-pad)); border-top:1px solid var(--hm-color-border-default); }
+:where(.hm-overview-live) .hm-live-pulse-item { display:flex; flex-direction:column; gap:var(--hm-space-025); min-width:0; padding:var(--hm-space-150) var(--hm-live-pad); }
+:where(.hm-overview-live) .hm-live-pulse-item:nth-child(even) { border-inline-start:1px solid var(--hm-color-border-default); }
+:where(.hm-overview-live) .hm-live-pulse-item:nth-child(n+3) { border-top:1px solid var(--hm-color-border-default); }
+:where(.hm-overview-live) .hm-live-feed-action { display:inline-flex; align-items:center; gap:var(--hm-space-200); }
+:where(.hm-overview-live) .hm-live-status { display:inline-flex; align-items:center; color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); font-variant-numeric:tabular-nums; white-space:nowrap; }
+:where(.hm-overview-live) .hm-live-pulse dt { color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); }
+:where(.hm-overview-live) .hm-live-pulse dd { margin:0; min-width:0; overflow-wrap:anywhere; }
+:where(.hm-overview-live) .hm-live-pulse-value { white-space:nowrap; font-size:var(--hm-font-heading-xlarge-size); line-height:1.15; font-weight:var(--hm-font-heading-xlarge-weight); font-variant-numeric:tabular-nums; }
+:where(.hm-overview-live) .hm-live-pulse-spark { height:24px; }
+/* Notes read blue (the SHORT colour), tokens orange. The curve morphs; the dot at its end beats. */
+:where(.hm-overview-live) .hm-live-spark { position:relative; display:block; width:100%; height:24px; color:var(--hm-color-text-subtle); }
+:where(.hm-overview-live) .hm-live-spark.is-notes { color:var(--hm-color-border-accent-blue); }
+:where(.hm-overview-live) .hm-live-spark.is-tokens { color:var(--hm-color-border-accent-orange); }
+:where(.hm-overview-live) .hm-live-spark.is-mid { color:var(--hm-color-border-accent-purple); }
+:where(.hm-overview-live) .hm-live-spark.is-reads { color:var(--hm-color-border-accent-teal); }
+:where(.hm-overview-live) .hm-live-spark.is-consolidations { color:var(--hm-color-border-accent-green); }
+:where(.hm-overview-live) .hm-live-spark.is-processed { color:var(--hm-color-border-accent-yellow, var(--hm-color-border-accent-orange)); }
+:where(.hm-overview-live) .hm-live-spark svg { display:block; width:100%; height:100%; overflow:visible; }
+:where(.hm-overview-live) .hm-live-spark path { fill:none; stroke:currentColor; stroke-width:1.5; stroke-linejoin:round; transition:d .8s cubic-bezier(.22,.8,.24,1); }
+:where(.hm-overview-live) .hm-live-spark-now { position:absolute; right:-3px; width:6px; height:6px; margin-top:-3px; border-radius:50%; background:currentColor; transition:top .8s cubic-bezier(.22,.8,.24,1); animation:hm-live-beat 1.6s ease-out infinite; }
+:where(.hm-overview-live) .hm-live-grid { display:grid; grid-template-columns:minmax(270px,.82fr) minmax(0,1.5fr) minmax(0,1.16fr); flex:1; gap:var(--hm-space-150); align-items:start; }
+:where(.hm-overview-live) .hm-live-center { display:flex; flex-direction:column; gap:var(--hm-space-150); min-width:0; }
+.hm-overview-live [data-slot="card-header"] { padding:var(--hm-live-pad) var(--hm-live-pad) var(--hm-space-100); }
+.hm-overview-live [data-slot="card-content"] { padding:0 var(--hm-live-pad) var(--hm-live-pad); }
+:where(.hm-overview-live) .hm-live-feed .hm-live-notes + button { margin-top:var(--hm-space-100); }
+:where(.hm-overview-live) .hm-live-feed .hm-live-notes { margin-top:var(--hm-space-075); }
+:where(.hm-overview-live) .hm-live-filters { display:grid; grid-template-columns:repeat(2,max-content); gap:var(--hm-space-100); }
+:where(.hm-overview-live) .hm-live-filters [data-slot] { min-width:0; }
+:where(.hm-overview-live) .hm-live-feed [data-slot=card-title] { white-space:nowrap; width:max-content; }
+:where(.hm-overview-live) .hm-live-feed-title { display:inline-flex; align-items:center; gap:var(--hm-space-100); }
+:where(.hm-overview-live) .hm-live-feed-title .hm-live-dot { margin:0; }
+/* A smaller title on the Overview, like the column's other block titles. */
+.hm-overview-live .hm-live-feed [data-slot="card-title"],
+.hm-overview-live .hm-live-board h3 { font-size:var(--hm-font-body-large-size); line-height:1.4; }
+:where(.hm-overview-live) .hm-live-feed-title .hm-live-status { font-weight:var(--hm-font-body-weight, 400); }
+:where(.hm-overview-live) .hm-live-muted { color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); }
+.hm-overview-live p,
+.hm-overview-live ul,
+.hm-overview-live ol,
+.hm-overview-live dl { margin:0; }
+:where(.hm-overview-live) .hm-live-notes { list-style:none; padding:0; }
+:where(.hm-overview-live) .hm-live-notes > li + li { border-top:1px solid var(--hm-color-border-default); }
+:where(.hm-overview-live) .hm-live-note-row { display:grid; grid-template-columns:72px minmax(0,1fr); gap:var(--hm-space-200); width:100%; padding:var(--hm-space-150) var(--hm-space-100); margin:0; border:0; border-radius:var(--hm-radius-medium); background:transparent; color:inherit; font:inherit; text-align:start; }
+:where(.hm-overview-live) button.hm-live-note-row { cursor:pointer; }
+:where(.hm-overview-live) button.hm-live-note-row:hover { background:var(--hm-elevation-surface-row-hovered); }
+:where(.hm-overview-live) button.hm-live-note-row:focus-visible { outline:2px solid var(--hm-color-border-focused); outline-offset:-2px; }
+:where(.hm-overview-live) .hm-live-notes { margin-inline:calc(-1 * var(--hm-space-100)); }
+:where(.hm-overview-live) .hm-live-note-when { display:flex; flex-direction:column; gap:var(--hm-space-025); padding-top:2px; }
+:where(.hm-overview-live) .hm-live-note { display:flex; flex-direction:column; gap:var(--hm-space-075); min-width:0; }
+:where(.hm-overview-live) .hm-live-note-day { display:block; }
+:where(.hm-overview-live) .hm-live-notes time,
+:where(.hm-overview-live) .hm-live-note-day { color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); font-variant-numeric:tabular-nums; }
+:where(.hm-overview-live) .hm-live-note-meta { gap:var(--hm-space-100); flex-wrap:wrap; }
+:where(.hm-overview-live) .hm-live-note-text { line-height:1.5; overflow-wrap:anywhere; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
+:where(.hm-overview-live) .hm-live-dashboard-section + .hm-live-dashboard-section { margin-top:7px; padding-top:7px; border-top:1px solid var(--hm-color-border-default); }
+:where(.hm-overview-live) .hm-live-dashboard-section h3 { margin:0 0 var(--hm-space-050); font-size:var(--hm-font-body-size); font-weight:var(--hm-font-weight-semibold); }
+:where(.hm-overview-live) .hm-live-dashboard-section h3 > span { margin-left:var(--hm-space-025); }
+.hm-overview-live .hm-live-consolidations { margin:0; max-width:none; padding:0; background:transparent; gap:var(--hm-space-150); align-content:start; }
+/* TV keeps the running part's height so the rest of the card never moves when a job starts or ends. */
+:where(.hm-overview-live) .hm-live-queue-drawer { padding:0; }
+@media (max-width:1120px) {
+  .hm-overview-live .hm-live-grid { grid-template-columns:minmax(230px,.75fr) minmax(0,1.2fr); }
+  .hm-overview-live .hm-live-consolidations { grid-column:1/-1; }
+}
+@media (max-width:720px) {
+  .hm-overview-live :is(.hm-live-grid,.hm-live-consolidations) { grid-template-columns:minmax(0,1fr); }
+  .hm-overview-live .hm-live-center { grid-row:1; }
+  .hm-overview-live .hm-live-note-row { grid-template-columns:minmax(0,1fr); gap:var(--hm-space-075); }
+}
+/* Live cues. A new note first opens its row (height 0 → auto through grid rows, so the notes below glide
+   down instead of jumping), then its content rises from below and fades in, with a glow that fades out. */
+:where(.hm-overview-live) .hm-live-notes > li { display:grid; grid-template-rows:1fr; }
+:where(.hm-overview-live) .hm-live-note-shell { min-height:0; overflow:hidden; }
+:where(.hm-overview-live) .hm-live-notes > li.is-new { animation:hm-live-open .55s cubic-bezier(.22,.8,.24,1) both; }
+:where(.hm-overview-live) .hm-live-notes > li.is-new .hm-live-note-row { animation:hm-live-rise .6s cubic-bezier(.22,.8,.24,1) .12s both, hm-live-glow 2.2s ease-out .12s both; }
+/* Rolling figures: a digit column shows one line of its 0–9 strip and slides to the new digit. */
+:where(.hm-overview-live) .hm-live-roll { display:inline-flex; }
+:where(.hm-overview-live) .hm-live-roll-col { display:inline-block; height:1.15em; overflow:hidden; }
+:where(.hm-overview-live) .hm-live-roll-strip { display:flex; flex-direction:column; transition:transform .9s cubic-bezier(.22,.8,.24,1); }
+:where(.hm-overview-live) .hm-live-roll-strip > span { height:1.15em; line-height:1.15em; }
+:where(.hm-overview-live) .hm-live-dot { display:inline-block; width:8px; height:8px; margin-inline-end:6px; border-radius:50%; background:var(--hm-color-icon-success, #3fb950); animation:hm-live-breathe 1.6s ease-in-out infinite; vertical-align:middle; }
+:where(.hm-overview-live) .hm-live-dot.is-paused { animation:none; background:var(--hm-color-text-subtle); }
+@media (prefers-reduced-motion: reduce) {
+  :where(.hm-overview-live) .hm-live-notes > li.is-new,
+:where(.hm-overview-live) .hm-live-notes > li.is-new .hm-live-note-row,
+:where(.hm-overview-live) .hm-live-dot { animation:none; }
+  :where(.hm-overview-live) .hm-live-roll-strip { transition:none; }
+  :where(.hm-overview-live) .hm-live-spark path,
+:where(.hm-overview-live) .hm-live-spark-now { transition:none; animation:none; }
+}
+/* Count and "See all" close the list on one line. */
+:where(.hm-overview-live) .hm-live-feed-foot { display:flex; align-items:center; justify-content:space-between; gap:var(--hm-space-150); margin-top:var(--hm-space-150); }
+:where(.hm-overview-live) .hm-live-feed-foot > p { margin:0; }
+/* Agent avatars stay discreet: smaller than the design system's smallest size (24 px). */
+.hm-overview-live .hm-live-note-meta [data-slot="avatar"] { width:18px; height:18px; font-size:8px; }
+/* Space dashboard boards: agents and categories, both filtering the Live feed. */
+:where(.hm-overview-live) .hm-live-board h3 { display:flex; align-items:baseline; gap:var(--hm-space-100); margin-bottom:var(--hm-space-150); }
+:where(.hm-overview-live) .hm-live-board h3 > .hm-live-muted { font-weight:var(--hm-font-body-weight, 400); font-size:var(--hm-font-body-small-size); margin:0; }
+.hm-overview-live .hm-live-dashboard-section + .hm-live-dashboard-section { margin-top:var(--hm-space-300); padding-top:var(--hm-space-300); }
+:where(.hm-overview-live) .hm-live-agent-list,
+:where(.hm-overview-live) .hm-live-category-list { list-style:none; margin:0; padding:0; }
+:where(.hm-overview-live) .hm-live-agent-list > li > button,
+:where(.hm-overview-live) .hm-live-agent-list > li > div,
+:where(.hm-overview-live) .hm-live-category-list > li > button,
+:where(.hm-overview-live) .hm-live-category-list > li > div { display:grid; align-items:center; width:100%; padding:var(--hm-space-100); border:0; border-radius:var(--hm-radius-200, 8px); background:transparent; color:inherit; font:inherit; text-align:left; transition:background-color .2s ease; }
+:where(.hm-overview-live) .hm-live-agent-list > li > button,
+:where(.hm-overview-live) .hm-live-category-list > li > button { cursor:pointer; }
+:where(.hm-overview-live) .hm-live-agent-list > li > button:hover,
+:where(.hm-overview-live) .hm-live-category-list > li > button:hover { background:var(--hm-elevation-surface-row-hovered); }
+:where(.hm-overview-live) .hm-live-agent-list > li > button:focus-visible,
+:where(.hm-overview-live) .hm-live-category-list > li > button:focus-visible { outline:2px solid var(--hm-color-border-focused); outline-offset:-2px; }
+/* Selection: the chosen row takes the design system's selected fill and the other rows of its board step back. */
+:where(.hm-overview-live) .hm-live-agent-list > li > button,
+:where(.hm-overview-live) .hm-live-category-list > li > button { transition:background-color .2s ease, opacity .25s ease; }
+:where(.hm-overview-live) .hm-live-agent-list > li.is-selected > button,
+:where(.hm-overview-live) .hm-live-category-list > li.is-selected > button,
+:where(.hm-overview-live) .hm-live-agent-list > li.is-selected > button:hover,
+:where(.hm-overview-live) .hm-live-category-list > li.is-selected > button:hover { background:var(--hm-color-background-selected-default); }
+:where(.hm-overview-live) .hm-live-board.has-selection li:not(.is-selected) > button { opacity:.4; }
+:where(.hm-overview-live) .hm-live-board.has-selection li:not(.is-selected) > button:hover,
+:where(.hm-overview-live) .hm-live-board.has-selection li:not(.is-selected) > button:focus-visible { opacity:1; }
+:where(.hm-overview-live) .hm-live-agent-list { margin-inline:calc(-1 * var(--hm-space-100)); }
+:where(.hm-overview-live) .hm-live-agent-list > li > * { grid-template-columns:auto minmax(0,1fr) 60px; gap:var(--hm-space-150); }
+:where(.hm-overview-live) .hm-live-agent-avatar { position:relative; display:inline-flex; }
+:where(.hm-overview-live) .hm-live-agent-avatar [data-slot="avatar"] { width:24px; height:24px; font-size:9px; }
+:where(.hm-overview-live) .hm-live-agent-live { position:absolute; right:-1px; bottom:-1px; width:9px; height:9px; border-radius:50%; background:var(--hm-color-icon-success, #2fbf71); box-shadow:0 0 0 2px var(--hm-elevation-surface-raised, var(--hm-elevation-surface-default, #1a1815)); }
+/* Presence, steady: every agent active in the last hour carries the green dot. */
+:where(.hm-overview-live) .hm-live-agent-presence { width:8px; height:8px; border-radius:50%; background:var(--hm-color-icon-success, #2fbf71); }
+/* Asleep mirrors Active: the same dot, in grey. */
+:where(.hm-overview-live) .hm-live-agent-presence.is-asleep { background:var(--hm-color-icon-subtle, var(--hm-color-text-subtle)); }
+:where(.hm-overview-live) .hm-live-agent-name { display:flex; flex-direction:column; min-width:0; }
+:where(.hm-overview-live) .hm-live-agent-name strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:var(--hm-font-weight-semibold); }
+:where(.hm-overview-live) .hm-live-agent-name .hm-live-muted { font-size:var(--hm-font-body-small-size); margin:0; font-variant-numeric:tabular-nums; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+/* Bars stand on one continuous baseline; an empty five minutes is just the line. */
+:where(.hm-overview-live) .hm-live-agent-bars { display:flex; align-items:flex-end; gap:2px; height:24px; border-bottom:1px solid var(--hm-color-border-default); }
+:where(.hm-overview-live) .hm-live-agent-bars > span { flex:1; border-radius:1px 1px 0 0; background:var(--hm-color-border-accent-blue); transition:height .6s cubic-bezier(.22,.8,.24,1); }
+:where(.hm-overview-live) .hm-live-agent-bars > span.is-empty { height:0; }
+:where(.hm-overview-live) .hm-live-category-bar { display:flex; gap:2px; height:10px; margin-bottom:var(--hm-space-150); border-radius:999px; overflow:hidden; }
+:where(.hm-overview-live) .hm-live-category-bar > span { flex-basis:0; min-width:3px; transition:flex-grow .7s cubic-bezier(.22,.8,.24,1), opacity .2s ease; }
+:where(.hm-overview-live) .hm-live-category-bar > span.is-dim { opacity:.25; }
+:where(.hm-overview-live) .hm-live-category-list { display:grid; gap:2px; margin-inline:calc(-1 * var(--hm-space-100)); }
+:where(.hm-overview-live) .hm-live-category-list > li > * { grid-template-columns:10px minmax(0,1fr) auto; gap:var(--hm-space-150); padding-block:var(--hm-space-075, 6px); }
+:where(.hm-overview-live) .hm-live-category-count { text-align:right; }
+:where(.hm-overview-live) .hm-live-category-dot { width:10px; height:10px; border-radius:3px; }
+:where(.hm-overview-live) .hm-live-category-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+:where(.hm-overview-live) .hm-live-category-count { font-variant-numeric:tabular-nums; white-space:nowrap; }
+:where(.hm-overview-live) .hm-live-category-count .hm-live-muted { font-size:var(--hm-font-body-small-size); }
+:where(.hm-overview-live) .hm-live-board-note { margin:var(--hm-space-150) 0 0; font-size:var(--hm-font-body-small-size); }
+:where(.hm-overview-live) [data-color="blue"].hm-live-category-dot,
+:where(.hm-overview-live) .hm-live-category-bar > [data-color="blue"] { background:var(--hm-color-border-accent-blue); }
+:where(.hm-overview-live) [data-color="purple"].hm-live-category-dot,
+:where(.hm-overview-live) .hm-live-category-bar > [data-color="purple"] { background:var(--hm-color-border-accent-purple); }
+:where(.hm-overview-live) [data-color="red"].hm-live-category-dot,
+:where(.hm-overview-live) .hm-live-category-bar > [data-color="red"] { background:var(--hm-color-border-accent-red); }
+:where(.hm-overview-live) [data-color="yellow"].hm-live-category-dot,
+:where(.hm-overview-live) .hm-live-category-bar > [data-color="yellow"] { background:var(--hm-color-border-accent-yellow); }
+:where(.hm-overview-live) [data-color="teal"].hm-live-category-dot,
+:where(.hm-overview-live) .hm-live-category-bar > [data-color="teal"] { background:var(--hm-color-border-accent-teal); }
+:where(.hm-overview-live) [data-color="green"].hm-live-category-dot,
+:where(.hm-overview-live) .hm-live-category-bar > [data-color="green"] { background:var(--hm-color-border-accent-green); }
+:where(.hm-overview-live) [data-color="gray"].hm-live-category-dot,
+:where(.hm-overview-live) .hm-live-category-bar > [data-color="gray"] { background:var(--hm-color-border-accent-gray); }
+@media (prefers-reduced-motion: reduce) {
+  :where(.hm-overview-live) .hm-live-agent-bars > span,
+:where(.hm-overview-live) .hm-live-category-bar > span { transition:none; }
+}
+/* Active agents lead with their bars; asleep agents follow in a sunken, compact, desaturated group. */
+:where(.hm-overview-live) .hm-live-agent-group { display:flex; align-items:center; gap:var(--hm-space-100); margin:0 0 var(--hm-space-075, 6px); font-size:var(--hm-font-body-small-size); font-weight:var(--hm-font-body-weight, 400); color:var(--hm-color-text-subtle); font-variant-numeric:tabular-nums; }
+/* The Agents heading carries the counts: total, active (green dot, as on the avatars), users. */
+:where(.hm-overview-live) .hm-live-agent-stats { display:inline-flex; align-items:center; gap:var(--hm-space-250); margin-left:auto !important; font-size:var(--hm-font-body-size); font-weight:var(--hm-font-body-weight, 400); color:var(--hm-color-text-subtle); font-variant-numeric:tabular-nums; white-space:nowrap; }
+:where(.hm-overview-live) .hm-live-agent-stats > span { display:inline-flex; align-items:center; gap:var(--hm-space-050, 4px); }
+:where(.hm-overview-live) .hm-live-agent-stats strong { color:var(--hm-color-text-default); font-weight:var(--hm-font-weight-semibold); }
+/* Waking up: the row opens in the active list, the avatar regains its colour, then the green dot lands. */
+@keyframes hm-live-wake-color { from { filter:grayscale(1); opacity:.6; } to { filter:none; opacity:1; } }
+@keyframes hm-live-wake-dot { 0% { transform:scale(0); } 70% { transform:scale(1.35); } 100% { transform:scale(1); } }
+@keyframes hm-live-wake-glow { from { background:var(--hm-color-background-success-default); } to { background:transparent; } }
+:where(.hm-overview-live) .hm-live-agent-list > li.is-waking { display:grid; animation:hm-live-open .55s cubic-bezier(.22,.8,.24,1) both; }
+:where(.hm-overview-live) .hm-live-agent-list > li.is-waking > * { min-height:0; overflow:hidden; animation:hm-live-wake-glow 2.4s ease-out .3s both; }
+:where(.hm-overview-live) .hm-live-agent-list > li.is-waking [data-slot="avatar"] { animation:hm-live-wake-color 1s ease-out .35s both; }
+:where(.hm-overview-live) .hm-live-agent-list > li.is-waking .hm-live-agent-live { animation:hm-live-wake-dot .5s cubic-bezier(.22,.8,.24,1) 1.1s both; }
+:where(.hm-overview-live) .hm-live-agent-list > li.is-waking .hm-live-agent-bars > span { animation:hm-live-rise .6s cubic-bezier(.22,.8,.24,1) .5s both; }
+@media (prefers-reduced-motion: reduce) {
+  .hm-overview-live .hm-live-agent-list > li.is-waking,
+  .hm-overview-live .hm-live-agent-list > li.is-waking * { animation:none !important; }
+}
+/* The asleep group sits under the active list with the air of a block, without a rule of its own. */
+:where(.hm-overview-live) .hm-live-agent-group.is-asleep { margin-top:var(--hm-space-300); }
+:where(.hm-overview-live) .hm-live-agent-list.is-asleep > li > * { grid-template-columns:auto minmax(0,1fr) auto; color:var(--hm-color-text-subtle); }
+:where(.hm-overview-live) .hm-live-agent-list.is-asleep .hm-live-agent-avatar [data-slot="avatar"] { width:18px; height:18px; font-size:8px; }
+:where(.hm-overview-live) .hm-live-agent-list.is-asleep strong { font-weight:var(--hm-font-weight-medium, 500); }
+:where(.hm-overview-live) .hm-live-agent-none { margin:0 0 var(--hm-space-100); font-size:var(--hm-font-body-small-size); }
+:where(.hm-overview-live) .hm-live-agent-total { font-size:var(--hm-font-body-small-size); font-variant-numeric:tabular-nums; white-space:nowrap; }
+/* Overview dashboard column without a box: it runs from the page edge to the Live feed rail, from the tabs
+   divider down. Only its main blocks are ruled, by lines that take the whole width; rows inside a block are not. */
+.hm-overview-live .hm-live-dashboard { --hm-dash-pad:var(--hm-space-300); /* Same ground as the Live feed rail, down to the bottom of the page. */ margin:calc(-1 * var(--hm-space-300)) calc(-1 * var(--hm-space-150)) calc(-1 * var(--hm-space-300)) calc(-1 * var(--hm-space-300)); padding-top:var(--hm-space-200); border:0; border-radius:0; box-shadow:none; background:color-mix(in srgb, var(--hm-elevation-surface-sunken) 65%, transparent); }
+.hm-overview-live .hm-live-dashboard > [data-slot="card-header"] { padding:var(--hm-space-050) var(--hm-dash-pad) var(--hm-space-250); }
+.hm-overview-live .hm-live-dashboard > [data-slot="card-panel"] { padding:0 0 var(--hm-space-300); }
+/* Without a title, the first block lines up with the Live feed title. */
+.hm-overview-live .hm-live-dashboard > [data-slot="card-panel"]:first-child { padding-top:var(--hm-space-150); }
+.hm-overview-live .hm-live-dashboard-section,
+.hm-overview-live .hm-live-board-note { padding-inline:var(--hm-dash-pad); }
+.hm-overview-live .hm-live-dashboard-section + .hm-live-dashboard-section { margin-top:var(--hm-space-300); padding-top:var(--hm-space-300); border-top:1px solid var(--hm-color-border-default); }
+.hm-overview-live :is(.hm-live-agent-list,.hm-live-category-list) { margin-inline:calc(-1 * var(--hm-dash-pad)); padding:0; gap:0; border-radius:0; background:none; }
+.hm-overview-live :is(.hm-live-agent-list,.hm-live-category-list) > li > * { border-radius:0; padding:var(--hm-space-100) var(--hm-dash-pad); }
+.hm-overview-live .hm-live-category-list > li > * { padding-block:var(--hm-space-075, 6px); }
+/* The live indicators at the head of the dashboard column: the same 2×2 band, edge to edge, closed by a
+   full-width line like the other main blocks. */
+.hm-overview-live .hm-live-dashboard { --hm-live-pad:var(--hm-dash-pad); }
+.hm-overview-live .hm-live-dashboard .hm-live-pulse { margin:0; border-top:0; border-bottom:1px solid var(--hm-color-border-default); }
+/* The band starts on the tabs divider, so its middle rule meets it; the first row keeps the Live feed title's air. */
+.hm-overview-live .hm-live-dashboard:has(> [data-slot="card-panel"]:first-child > .hm-live-pulse:first-child) { padding-top:0; }
+.hm-overview-live .hm-live-dashboard > [data-slot="card-panel"]:first-child:has(> .hm-live-pulse:first-child) { padding-top:0; }
+.hm-overview-live .hm-live-dashboard .hm-live-pulse > :nth-child(-n+2) { padding-top:var(--hm-space-250); }
+.hm-overview-live .hm-live-dashboard .hm-live-pulse + .hm-live-dashboard-section { padding-top:var(--hm-space-300); }
+/* Overview consolidation column, laid out like the dashboard column: no box, the same ground as the other two
+   columns from the tabs divider to the page edge and bottom, the title at the Live feed size, and only its main
+   blocks ruled by full-width lines. */
+@media (min-width: 1121px) {
+  .hm-overview-live .hm-live-consolidations { margin:calc(-1 * var(--hm-space-300)) calc(-1 * var(--hm-space-300)) calc(-1 * var(--hm-space-300)) calc(-1 * var(--hm-space-150)); }
+}
+.hm-overview-live .hm-live-consolidations { --hm-dash-pad:var(--hm-space-300); --hm-live-pad:var(--hm-dash-pad); display:flex; flex-direction:column; gap:0; align-items:stretch; background:color-mix(in srgb, var(--hm-elevation-surface-sunken) 65%, transparent); }
+.hm-overview-live .hm-live-consolidation { flex:1 1 auto; padding-top:var(--hm-space-200); border:0; border-radius:0; box-shadow:none; background:transparent; }
+/* The two indicators start on the tabs divider, like the dashboard band, and a full-width line closes them. */
+.hm-overview-live .hm-live-consolidation-pulse { margin:0; border-top:0; border-bottom:1px solid var(--hm-color-border-default); }
+.hm-overview-live .hm-live-consolidation-pulse > :nth-child(-n+2) { padding-top:var(--hm-space-250); }
+.hm-overview-live .hm-live-consolidation-pulse + .hm-live-consolidation { padding-top:var(--hm-space-300); }
+.hm-overview-live .hm-live-consolidation::before,
+.hm-overview-live .hm-live-consolidation::after { display:none; }
+.hm-overview-live .hm-live-consolidation > [data-slot="card-header"] { padding:var(--hm-space-050) var(--hm-dash-pad) var(--hm-space-250); }
+.hm-overview-live .hm-live-consolidation [data-slot="card-title"] { font-size:var(--hm-font-body-large-size); line-height:1.4; }
+.hm-overview-live .hm-live-consolidation > [data-slot="card-panel"] { padding:0 0 var(--hm-space-300); }
+/* Between runs the last run's squares rest, quieter, until the next job starts. */
+/* Now / Next / Last result: each block a heading and plain sentences; whole lines open the job. Now keeps
+   three rows of squares and Next is one line, whatever the queue does, so the column never jumps. */
+.hm-overview-live .hm-live-flow-block { padding:var(--hm-space-300) var(--hm-dash-pad, var(--hm-space-300)) 0; border-top:1px solid var(--hm-color-border-default); }
+.hm-overview-live .hm-live-flow-block + .hm-live-flow-block { margin-top:var(--hm-space-300); }
+.hm-overview-live .hm-live-flow-block > h3 { display:flex; align-items:baseline; gap:var(--hm-space-100); margin:0 0 var(--hm-space-100); color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); font-weight:var(--hm-font-weight-medium, 500); }
+:where(.hm-overview-live) .hm-live-flow-line { all:unset; box-sizing:border-box; display:flex; align-items:baseline; justify-content:space-between; gap:var(--hm-space-150); width:calc(100% + 2 * var(--hm-dash-pad, var(--hm-space-300))); margin-inline:calc(-1 * var(--hm-dash-pad, var(--hm-space-300))); padding:var(--hm-space-075, 6px) var(--hm-dash-pad, var(--hm-space-300)); min-width:0; font-size:var(--hm-font-body-size); }
+:where(.hm-overview-live) button.hm-live-flow-line { cursor:pointer; transition:background-color .2s ease; }
+:where(.hm-overview-live) button.hm-live-flow-line:hover { background:var(--hm-elevation-surface-row-hovered); }
+:where(.hm-overview-live) button.hm-live-flow-line:focus-visible { outline:2px solid var(--hm-color-border-focused); outline-offset:-2px; }
+:where(.hm-overview-live) .hm-live-flow-line > :first-child { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+:where(.hm-overview-live) .hm-live-flow-line strong { font-weight:var(--hm-font-weight-semibold); }
+:where(.hm-overview-live) .hm-live-flow-line.is-idle { color:var(--hm-color-text-subtle); }
+:where(.hm-overview-live) .hm-live-flow-line > .hm-live-muted { white-space:nowrap; font-size:var(--hm-font-body-small-size); margin:0; }
+/* The running consolidation, large. Running and idle share one frame, so nothing below moves (#2245). The frame holds
+   the idle block at its tallest: a newer failure, every figure and three lines of summary; every line of that block is
+   a single line or clamped, so the frame is fixed. A run keeps that height unless its squares need more. */
+.hm-overview-live .hm-live-flow-now { min-height:var(--hm-live-now-height, 300px); box-sizing:border-box; }
+:where(.hm-overview-live) .hm-live-hero { display:flex; flex-direction:column; gap:var(--hm-space-100); }
+:where(.hm-overview-live) .hm-live-hero-kicker { display:flex; align-items:center; gap:var(--hm-space-075, 6px); margin:0; font-size:var(--hm-font-body-small-size); color:var(--hm-color-text-information, var(--hm-color-text-default)); }
+:where(.hm-overview-live) .hm-live-hero.is-idle .hm-live-hero-kicker { color:var(--hm-color-text-subtle); }
+:where(.hm-overview-live) .hm-live-hero-dot { width:8px; height:8px; border-radius:50%; background:var(--hm-color-border-accent-blue); animation:hm-live-beat 1.6s ease-out infinite; color:var(--hm-color-border-accent-blue); }
+:where(.hm-overview-live) .hm-live-hero.is-idle .hm-live-hero-dot { background:var(--hm-color-icon-subtle, var(--hm-color-text-subtle)); animation:none; }
+:where(.hm-overview-live) .hm-live-hero-main { all:unset; box-sizing:border-box; display:flex; align-items:baseline; justify-content:space-between; gap:var(--hm-space-200); min-width:0; min-height:40px; }
+:where(.hm-overview-live) button.hm-live-hero-main:not(:disabled) { cursor:pointer; }
+:where(.hm-overview-live) button.hm-live-hero-main:not(:disabled):hover .hm-live-hero-subject { text-decoration:underline; text-underline-offset:3px; }
+:where(.hm-overview-live) button.hm-live-hero-main:focus-visible { outline:2px solid var(--hm-color-border-focused); outline-offset:2px; border-radius:4px; }
+:where(.hm-overview-live) .hm-live-hero-subject { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:var(--hm-font-heading-medium-size, 20px); font-weight:var(--hm-font-weight-semibold); line-height:1.25; }
+:where(.hm-overview-live) .hm-live-hero.is-idle .hm-live-hero-subject { color:var(--hm-color-text-subtle); font-weight:var(--hm-font-weight-medium, 500); }
+:where(.hm-overview-live) .hm-live-hero-pct { display:inline-flex; align-items:baseline; white-space:nowrap; font-variant-numeric:tabular-nums; font-size:var(--hm-font-heading-medium-size, 20px); font-weight:var(--hm-font-weight-semibold); line-height:1.25; color:var(--hm-color-text-subtle); }
+/* A thick bar that fills batch by batch, with stripes running while the job works. */
+:where(.hm-overview-live) .hm-live-hero-bar { position:relative; height:12px; border-radius:999px; overflow:hidden; background:color-mix(in srgb, var(--hm-color-border-default) 70%, transparent); }
+:where(.hm-overview-live) .hm-live-hero-bar > span { position:absolute; inset:0 auto 0 0; border-radius:inherit; transition:width .9s cubic-bezier(.22,.8,.24,1); background:repeating-linear-gradient(-45deg, var(--hm-color-border-accent-blue) 0 7px, color-mix(in srgb, var(--hm-color-border-accent-blue) 72%, white) 7px 14px); background-size:28px 100%; animation:hm-live-stripes 1s linear infinite; }
+:where(.hm-overview-live) .hm-live-hero-meta { display:flex; flex-wrap:wrap; gap:var(--hm-space-050) var(--hm-space-200); margin:0; min-height:20px; font-size:var(--hm-font-body-small-size); color:var(--hm-color-text-subtle); font-variant-numeric:tabular-nums; }
+:where(.hm-overview-live) .hm-live-hero-meta strong { color:var(--hm-color-text-default); font-weight:var(--hm-font-weight-semibold); }
+@media (prefers-reduced-motion: reduce) {
+  :where(.hm-overview-live) .hm-live-hero-bar > span,
+:where(.hm-overview-live) .hm-live-hero-dot { animation:none; transition:none; }
+}
+/* Whose notes: avatar and name, as in the feed and the agents board. */
+:where(.hm-overview-live) .hm-live-scope { display:inline-flex; align-items:center; gap:var(--hm-space-100); min-width:0; max-width:100%; vertical-align:middle; }
+:where(.hm-overview-live) .hm-live-scope-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+:where(.hm-overview-live) .hm-live-scope [data-slot="avatar"] { width:20px; height:20px; font-size:8px; flex:none; }
+:where(.hm-overview-live) .hm-live-scope.is-large [data-slot="avatar"] { width:28px; height:28px; font-size:11px; }
+:where(.hm-overview-live) .hm-live-scope-stack { display:inline-flex; flex:none; }
+:where(.hm-overview-live) .hm-live-scope-stack > [data-slot="avatar"] + [data-slot="avatar"] { margin-left:-8px; }
+:where(.hm-overview-live) .hm-live-scope-stack > [data-slot="avatar"] { box-shadow:0 0 0 2px var(--hm-elevation-surface-default); }
+:where(.hm-overview-live) .hm-live-hero-subject { display:flex; }
+/* A note its consolidation batch took away from SHORT slides out by the feed's right edge, under the consolidation
+   column, then its row closes so the notes below glide up instead of jumping (#2176). */
+:where(.hm-overview-live) .hm-live-notes > li.is-leaving { pointer-events:none; animation:hm-live-close .3s ease .6s both; }
+:where(.hm-overview-live) .hm-live-notes > li.is-leaving .hm-live-note-row { animation:hm-live-leave .6s cubic-bezier(.55,0,.8,.2) both; }
+@media (prefers-reduced-motion: reduce) {
+  :where(.hm-overview-live) .hm-live-notes > li.is-leaving,
+:where(.hm-overview-live) .hm-live-notes > li.is-leaving .hm-live-note-row { animation:none; }
+}
+/* A run that starts arms for a beat, then its bar fills from empty and its squares pop in; the feed does not move. */
+:where(.hm-overview-live) .hm-live-hero { position:relative; }
+:where(.hm-overview-live) .hm-live-hero > * { transition:opacity .25s ease; }
+:where(.hm-overview-live) .hm-live-hero[data-phase="arming"] > * { opacity:.25; }
+@media (prefers-reduced-motion: reduce) { :where(.hm-overview-live) .hm-live-hero > * { transition:none; } }
+:where(.hm-overview-live) .hm-live-hero[data-phase="launch"] .hm-live-hero-bar > span { animation:hm-live-fill .9s cubic-bezier(.22,.8,.24,1) both, hm-live-stripes 1s linear infinite; }
+/* Last consolidation as a flow of big numbers, and the rewritten summary as a quote. */
+:where(.hm-overview-live) .hm-live-last-body { display:flex; flex-direction:column; gap:var(--hm-space-150); min-width:0; width:100%; white-space:normal; }
+:where(.hm-overview-live) .hm-live-flow-line > .hm-live-last-body { overflow:visible; }
+:where(.hm-overview-live) .hm-live-last-scope { font-size:var(--hm-font-body-size); font-weight:var(--hm-font-weight-semibold); color:var(--hm-color-text-default); }
+/* Read → updated: a plain DS arrow on the numbers' line, never a drawn track. */
+:where(.hm-overview-live) .hm-live-last-arrow { display:inline-flex; align-self:flex-start; padding:0 var(--hm-space-100); margin-top:10px; color:var(--hm-color-text-subtle); font-size:20px; }
+/* Idle (#2245): the last consolidation in the top block; a space that never consolidated gets its first step instead. */
+:where(.hm-overview-live) .hm-live-hero.hm-live-last { gap:var(--hm-space-100); }
+:where(.hm-overview-live) .hm-live-hero.hm-live-last .hm-live-hero-kicker .hm-live-muted { color:inherit; }
+:where(.hm-overview-live) .hm-live-hero-first { display:flex; flex-direction:column; align-items:flex-start; gap:var(--hm-space-150); margin-top:var(--hm-space-050); }
+:where(.hm-overview-live) .hm-live-hero-first > p { margin:0; }
+:where(.hm-overview-live) .hm-live-hero.is-idle .hm-live-hero-first > .hm-live-hero-subject { white-space:normal; overflow:visible; color:var(--hm-color-text-default); font-weight:var(--hm-font-weight-semibold); }
+/* An empty queue: the Home's quiet state, centred in the queue's fixed five-row box. */
+:where(.hm-overview-live) .hm-live-queue-empty { height:100%; justify-content:center; }
+:where(.hm-overview-live) .hm-live-last-flow { display:flex; align-items:flex-end; gap:var(--hm-space-150); }
+:where(.hm-overview-live) .hm-live-last-stat { display:flex; flex-direction:column; gap:var(--hm-space-050); min-width:0; }
+:where(.hm-overview-live) .hm-live-last-stat > strong { font-size:var(--hm-font-heading-xlarge-size); font-weight:var(--hm-font-heading-xlarge-weight); line-height:1.1; font-variant-numeric:tabular-nums; }
+:where(.hm-overview-live) .hm-live-last-stat > span { display:inline-flex; align-items:center; gap:var(--hm-space-075, 6px); font-size:var(--hm-font-body-small-size); color:var(--hm-color-text-subtle); white-space:nowrap; }
+/* The tier badge sits on the number's line, bottoms aligned; what was counted reads underneath. */
+:where(.hm-overview-live) .hm-live-last-stat > .hm-live-last-figure { display:flex; align-items:flex-end; gap:var(--hm-space-100); color:var(--hm-color-text-default); }
+:where(.hm-overview-live) .hm-live-last-figure > strong { font-size:var(--hm-font-heading-xlarge-size); font-weight:var(--hm-font-heading-xlarge-weight); line-height:1; font-variant-numeric:tabular-nums; }
+:where(.hm-overview-live) .hm-live-last-figure > :last-child { margin-bottom:2px; }
+:where(.hm-overview-live) .hm-live-last-stat.is-dropped { margin-left:auto; text-align:right; }
+:where(.hm-overview-live) .hm-live-last-stat.is-dropped > strong { color:var(--hm-color-text-subtle); font-size:var(--hm-font-heading-medium-size, 20px); }
+/* A short track between the two numbers, with a light running along it, SHORT to MID. */
+:where(.hm-overview-live) .hm-live-last-quote { margin:var(--hm-space-200) 0 0; }
+:where(.hm-overview-live) .hm-live-last-quote figcaption { margin-bottom:var(--hm-space-075, 6px); font-size:var(--hm-font-body-small-size); color:var(--hm-color-text-subtle); }
+:where(.hm-overview-live) .hm-live-last-quote blockquote { margin:0; font-size:var(--hm-font-body-size); line-height:1.5; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }
+/* One square per note of the run, under its bar: they pop in as the run starts (the whole entrance lasts under a second
+   whatever their number: 500ms of staggering plus the .35s pop), then fill as batches finish. */
+/* One square per note, never clipped: the box sizes itself to its rows and keeps 28px as its minimum, which is the idle
+   frame (and a run of up to two rows). The note count of a run is frozen, so the height changes at a run's start and
+   end only, never while it runs. */
+:where(.hm-overview-live) .hm-live-hero-squares { display:flex; flex-wrap:wrap; align-content:flex-start; gap:4px; min-height:28px; }
+:where(.hm-overview-live) .hm-live-hero-kicker,
+:where(.hm-overview-live) .hm-live-hero-meta { flex-wrap:nowrap; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+:where(.hm-overview-live) .hm-live-hero-kicker { display:block; }
+:where(.hm-overview-live) .hm-live-hero-kicker > .hm-live-hero-dot { display:inline-block; margin-right:var(--hm-space-075, 6px); vertical-align:1px; }
+:where(.hm-overview-live) .hm-live-hero-squares > .consol-tile { width:12px; height:12px; }
+:where(.hm-overview-live) .hm-live-hero[data-phase="arming"] .hm-live-hero-squares > span { opacity:0; }
+:where(.hm-overview-live) .hm-live-hero[data-phase="launch"] .hm-live-hero-squares > span { animation:hm-live-square-in .35s cubic-bezier(.22,.8,.24,1) both; animation-delay:calc(var(--i) * min(22ms, 500ms / var(--n, 1))); }
+@media (prefers-reduced-motion: reduce) {
+  :where(.hm-overview-live) .hm-live-hero[data-phase="launch"] .hm-live-hero-squares > span { animation:none; }
+}
+/* The consolidation header matches the Live feed header line for line: same height, title centred on the same axis. */
+.hm-overview-live .hm-live-consolidation > [data-slot="card-header"] { min-height:56px; box-sizing:border-box; grid-template-rows:auto; align-items:center; align-content:center; }
+.hm-overview-live .hm-live-consolidation [data-slot="card-title"] { line-height:24px; grid-row:1; align-self:center; }
+.hm-overview-live .hm-live-consolidation [data-slot="card-action"] { grid-row:1; align-self:center; }
+/* The queue reads like the Agents board: same title, same rows, the run position where the agents have their count. */
+.hm-overview-live .hm-live-flow-queue > h3 { margin:0 0 var(--hm-space-150); color:var(--hm-color-text-default); font-size:var(--hm-font-body-large-size); line-height:1.4; font-weight:var(--hm-font-weight-semibold); }
+:where(.hm-overview-live) .hm-live-flow-queue .hm-live-agent-total { text-align:right; }
+.hm-overview-live .hm-live-flow-queue > h3 { display:flex; align-items:baseline; gap:var(--hm-space-100); }
+:where(.hm-overview-live) .hm-live-flow-queue .hm-live-agent-list > li > * { height:58px; box-sizing:border-box; }
+:where(.hm-overview-live) .hm-live-queue-slots { height:calc(5 * 58px); overflow:hidden; }
+:where(.hm-overview-live) .hm-live-queue-more { all:unset; margin-left:auto; font-size:var(--hm-font-body-small-size); font-weight:var(--hm-font-weight-regular, 400); color:var(--hm-color-text-subtle); }
+:where(.hm-overview-live) button.hm-live-queue-more { cursor:pointer; }
+:where(.hm-overview-live) button.hm-live-queue-more:hover { color:var(--hm-color-text-default); text-decoration:underline; text-underline-offset:3px; }
+/* After a failed run the idle block's line reads "Last run failed HH:MM" and opens that run's details (#2178). */
+:where(.hm-overview-live) .hm-live-hero-failed { all:unset; cursor:pointer; color:var(--hm-color-text-danger); font-weight:var(--hm-font-weight-semibold); }
+:where(.hm-overview-live) .hm-live-hero-failed:hover { text-decoration:underline; text-underline-offset:3px; }
+:where(.hm-overview-live) .hm-live-hero-failed:focus-visible { outline:2px solid var(--hm-color-border-focused); outline-offset:2px; border-radius:2px; }
+:where(.hm-overview-live) button.hm-live-queue-more:focus-visible { outline:2px solid var(--hm-color-border-focused); outline-offset:2px; border-radius:4px; }
+:where(.hm-overview-live) .hm-live-flow-queue .hm-live-scope-stack [data-slot="avatar"] { width:24px; height:24px; font-size:9px; }
+.hm-overview-live .hm-live-flow-queue .hm-live-agent-list > li > * { grid-template-columns:auto minmax(0,1fr) auto; }
+/* Names line up whether a row has one avatar or the all-agents stack. */
+:where(.hm-overview-live) .hm-live-flow-queue .hm-live-agent-avatar { width:56px; }
+:where(.hm-overview-live) .hm-live-flow-queue .hm-live-agent-total { color:var(--hm-color-text-default); }
+@keyframes hm-live-beat { 0% { box-shadow:0 0 0 0 color-mix(in srgb, currentColor 55%, transparent); } 100% { box-shadow:0 0 0 7px transparent; } }
+@keyframes hm-live-open { from { grid-template-rows:0fr; } to { grid-template-rows:1fr; } }
+@keyframes hm-live-rise { from { opacity:0; transform:translateY(14px); } to { opacity:1; transform:none; } }
+@keyframes hm-live-glow { from { background:var(--hm-color-background-information-default); } to { background:transparent; } }
+@keyframes hm-live-breathe { 0%,100% { opacity:1; transform:scale(1); } 50% { opacity:.35; transform:scale(.7); } }
+@keyframes hm-live-stripes { from { background-position:0 0; } to { background-position:28px 0; } }
+@keyframes hm-live-close { from { grid-template-rows:1fr; opacity:1; } to { grid-template-rows:0fr; opacity:0; } }
+@keyframes hm-live-leave { from { transform:none; } to { transform:translateX(102%); } }
+@keyframes hm-live-fill { from { clip-path:inset(0 100% 0 0); } to { clip-path:inset(0 0 0 0); } }
+@keyframes hm-live-square-in { 0% { transform:scale(0); opacity:0; } 70% { transform:scale(1.25); opacity:1; } 100% { transform:scale(1); opacity:1; } }
+/* 44px hit regions (Dashboard gate): compact controls keep their paint and gain an invisible pointer area; a
+   category row is as tall as an agent row. */
+:where(.hm-overview-live) :is(.hm-live-filters, .hm-live-feed-foot) button { position:relative; }
+:where(.hm-overview-live) :is(.hm-live-filters, .hm-live-feed-foot) button::after { content:""; position:absolute; inset:50% auto auto 50%; transform:translate(-50%,-50%); width:100%; min-width:44px; min-height:44px; }
+.hm-overview-live .hm-live-category-list > li > * { min-height:44px; }
+/* Reduced motion: nothing in the Overview moves (rolls, curves, arrivals, the launch). */
+@media (prefers-reduced-motion: reduce) {
+  .hm-overview-live *, .hm-overview-live *::before, .hm-overview-live *::after { animation:none !important; transition:none !important; }
+}

@@ -15,6 +15,9 @@
       "mid_list",
       "mid_read",
       "mid_read_all",
+      "journal_query",
+      "short_trash_list",
+      "short_trash_read",
       "bank_consolidation_queues",
       "bank_consolidation_status",
       "bank_stale_spaces",
@@ -34,6 +37,9 @@
       "mid_list",
       "mid_read",
       "mid_read_all",
+      "journal_query",
+      "short_trash_list",
+      "short_trash_read",
       "bank_consolidation_queues",
       "bank_consolidation_status",
       "bank_stale_spaces",
@@ -41,7 +47,9 @@
       "long_status",
       "short_note",
       "long_push",
-      "mid_consolidate"
+      "mid_consolidate",
+      "short_trash_restore",
+      "long_ingest"
     ],
     "manage": [
       "system_about",
@@ -56,6 +64,9 @@
       "mid_list",
       "mid_read",
       "mid_read_all",
+      "journal_query",
+      "short_trash_list",
+      "short_trash_read",
       "bank_consolidation_queues",
       "bank_consolidation_status",
       "bank_stale_spaces",
@@ -64,6 +75,7 @@
       "short_note",
       "long_push",
       "mid_consolidate",
+      "short_trash_restore",
       "long_ingest",
       "space_create",
       "token_create",
@@ -82,6 +94,9 @@
       "mid_list",
       "mid_read",
       "mid_read_all",
+      "journal_query",
+      "short_trash_list",
+      "short_trash_read",
       "bank_consolidation_queues",
       "bank_consolidation_status",
       "bank_stale_spaces",
@@ -90,12 +105,72 @@
       "short_note",
       "long_push",
       "mid_consolidate",
+      "short_trash_restore",
       "long_ingest",
       "space_create",
       "token_create",
       "space_invite_token"
     ]
   },
+  "line_unavailable": [
+    "short_note_once",
+    "short_note_receipt"
+  ],
+  "local_discovery": [
+    "system_about",
+    "system_health",
+    "system_whoami",
+    "space_list",
+    "space_info",
+    "space_rules",
+    "space_summary",
+    "short_read",
+    "short_search",
+    "mid_list",
+    "mid_read",
+    "mid_read_all",
+    "journal_query",
+    "bank_consolidation_queues",
+    "bank_consolidation_status",
+    "bank_stale_spaces",
+    "long_query",
+    "long_status",
+    "short_note",
+    "long_push",
+    "mid_consolidate",
+    "long_ingest",
+    "space_create",
+    "space_update",
+    "space_update_rules",
+    "space_auto_consolidation",
+    "space_export",
+    "space_delete",
+    "mid_write",
+    "mid_delete",
+    "bank_repair",
+    "mid_archive_retry",
+    "bank_compact",
+    "long_reindex",
+    "long_archive_reindex",
+    "ontology_list",
+    "long_ontology_set",
+    "ontology_get",
+    "ontology_validate",
+    "long_ingest_async",
+    "long_ingest_status",
+    "long_ingest_list",
+    "long_pending_list",
+    "long_ingest_cancel",
+    "long_document_list",
+    "long_document_get",
+    "backup_create",
+    "backup_list",
+    "backup_restore",
+    "backup_download",
+    "backup_delete",
+    "space_activity_summary",
+    "space_activity_operations"
+  ],
   "entries": [
     {
       "canonical_name": "system_about",
@@ -204,6 +279,30 @@
       "space_scope_argument": "space_id"
     },
     {
+      "canonical_name": "journal_query",
+      "aliases": [],
+      "audience": "agent_core",
+      "minimum_permission": "read",
+      "operation": "read",
+      "space_scope_argument": "space_id"
+    },
+    {
+      "canonical_name": "short_trash_list",
+      "aliases": [],
+      "audience": "agent_core",
+      "minimum_permission": "read",
+      "operation": "read",
+      "space_scope_argument": "space_id"
+    },
+    {
+      "canonical_name": "short_trash_read",
+      "aliases": [],
+      "audience": "agent_core",
+      "minimum_permission": "read",
+      "operation": "read",
+      "space_scope_argument": "space_id"
+    },
+    {
       "canonical_name": "bank_consolidation_queues",
       "aliases": [],
       "audience": "agent_core",
@@ -276,10 +375,18 @@
       "space_scope_argument": "space_id"
     },
     {
+      "canonical_name": "short_trash_restore",
+      "aliases": [],
+      "audience": "agent_core",
+      "minimum_permission": "write",
+      "operation": "mutation",
+      "space_scope_argument": "space_id"
+    },
+    {
       "canonical_name": "long_ingest",
       "aliases": [],
       "audience": "agent_core",
-      "minimum_permission": "manage",
+      "minimum_permission": "write",
       "operation": "mutation",
       "space_scope_argument": "space_id"
     },
@@ -308,6 +415,94 @@
       "space_scope_argument": "space_id"
     },
     {
+      "canonical_name": "space_personal",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "read",
+      "operation": "mutation",
+      "space_scope_argument": null
+    },
+    {
+      "canonical_name": "publication_draft",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "write",
+      "operation": "mutation",
+      "space_scope_argument": null
+    },
+    {
+      "canonical_name": "publication_revise",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "write",
+      "operation": "mutation",
+      "space_scope_argument": null
+    },
+    {
+      "canonical_name": "publication_submit",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "write",
+      "operation": "mutation",
+      "space_scope_argument": null
+    },
+    {
+      "canonical_name": "publication_cancel",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "write",
+      "operation": "mutation",
+      "space_scope_argument": null
+    },
+    {
+      "canonical_name": "publication_apply",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "write",
+      "operation": "mutation",
+      "space_scope_argument": null
+    },
+    {
+      "canonical_name": "publication_get",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "read",
+      "operation": "read",
+      "space_scope_argument": null
+    },
+    {
+      "canonical_name": "publication_list",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "read",
+      "operation": "read",
+      "space_scope_argument": null
+    },
+    {
+      "canonical_name": "publication_review",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "manage",
+      "operation": "mutation",
+      "space_scope_argument": null
+    },
+    {
+      "canonical_name": "publication_policy_get",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "read",
+      "operation": "read",
+      "space_scope_argument": "space_id"
+    },
+    {
+      "canonical_name": "publication_policy_set",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "manage",
+      "operation": "mutation",
+      "space_scope_argument": "space_id"
+    },
+    {
       "canonical_name": "space_update",
       "aliases": [],
       "audience": "operator",
@@ -317,6 +512,14 @@
     },
     {
       "canonical_name": "space_update_rules",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "manage",
+      "operation": "mutation",
+      "space_scope_argument": "space_id"
+    },
+    {
+      "canonical_name": "space_auto_consolidation",
       "aliases": [],
       "audience": "operator",
       "minimum_permission": "manage",
@@ -412,11 +615,27 @@
       "space_scope_argument": "space_id"
     },
     {
+      "canonical_name": "long_archive_reindex",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "manage",
+      "operation": "mutation",
+      "space_scope_argument": "space_id"
+    },
+    {
       "canonical_name": "ontology_list",
       "aliases": [],
       "audience": "operator",
       "minimum_permission": "read",
       "operation": "read",
+      "space_scope_argument": "space_id"
+    },
+    {
+      "canonical_name": "long_ontology_set",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "manage",
+      "operation": "mutation",
       "space_scope_argument": "space_id"
     },
     {
@@ -453,6 +672,14 @@
     },
     {
       "canonical_name": "long_ingest_list",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "read",
+      "operation": "read",
+      "space_scope_argument": "space_id"
+    },
+    {
+      "canonical_name": "long_pending_list",
       "aliases": [],
       "audience": "operator",
       "minimum_permission": "read",
@@ -532,6 +759,14 @@
       "space_scope_argument": null
     },
     {
+      "canonical_name": "admin_configuration",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "admin",
+      "operation": "read",
+      "space_scope_argument": null
+    },
+    {
       "canonical_name": "admin_audit_recent",
       "aliases": [],
       "audience": "operator",
@@ -601,6 +836,38 @@
       "audience": "operator",
       "minimum_permission": "admin",
       "operation": "mutation",
+      "space_scope_argument": "space_id"
+    },
+    {
+      "canonical_name": "space_activity_summary",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "read",
+      "operation": "read",
+      "space_scope_argument": "space_ids"
+    },
+    {
+      "canonical_name": "space_activity_operations",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "read",
+      "operation": "read",
+      "space_scope_argument": "space_ids"
+    },
+    {
+      "canonical_name": "space_hourly_summaries",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "read",
+      "operation": "read",
+      "space_scope_argument": "space_ids"
+    },
+    {
+      "canonical_name": "space_hourly_sources",
+      "aliases": [],
+      "audience": "operator",
+      "minimum_permission": "read",
+      "operation": "read",
       "space_scope_argument": "space_id"
     }
   ]

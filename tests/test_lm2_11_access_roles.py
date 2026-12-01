@@ -93,12 +93,28 @@ class FakeStorage:
             content_type="application/json",
         )
 
+    async def put_create_once(self, key: str, content: str) -> bool:
+        """Atomic absent-only storage condition used by the journal (#1363)."""
+        if key in self.objects:
+            return False
+        await self.put(key, content, "application/json")
+        return True
+
     async def get(self, key: str) -> str | None:
         count = self.get_counts.get(key, 0) + 1
         self.get_counts[key] = count
         if count in self.fail_get_calls.get(key, set()):
             raise TimeoutError(f"read timeout: {key}")
         return self.objects.get(key)
+
+    async def read_exact_bytes(self, key, *, max_bytes):
+        raw = await self.get(key)
+        if raw is None:
+            return None
+        data = raw.encode("utf8")
+        if len(data) > max_bytes:
+            raise ValueError("bounded read")
+        return data
 
     async def get_json(self, key: str) -> dict | None:
         raw = await self.get(key)
@@ -111,18 +127,27 @@ class FakeStorage:
             raise TimeoutError(f"exists timeout: {key}")
         return key in self.objects
 
+    async def list_prefixes(self, prefix, delimiter='/', max_prefixes=0):
+        return sorted({key.split('/', 1)[0] + '/' for key in self.objects if '/' in key})
+
     async def list_objects(self, prefix: str, max_keys: int = 0) -> list[dict]:
         keys = sorted(k for k in self.objects if k.startswith(prefix))
         if max_keys:
             keys = keys[:max_keys]
         return [{"Key": key, "Size": len(self.objects[key])} for key in keys]
 
-    async def list_and_get(self, prefix: str, exclude_keep: bool = True) -> list[dict]:
-        return [
-            {"key": obj["Key"], "content": await self.get(obj["Key"])}
+    async def list_and_get(
+        self, prefix: str, exclude_keep: bool = True, *, nested: list | None = None
+    ) -> list[dict]:
+        rows = [
+            obj
             for obj in await self.list_objects(prefix)
             if not exclude_keep or not obj["Key"].endswith(".keep")
         ]
+        if nested is not None:
+            nested.extend(o["Key"] for o in rows if "/" in o["Key"][len(prefix):])
+            rows = [o for o in rows if "/" not in o["Key"][len(prefix):]]
+        return [{"key": obj["Key"], "content": await self.get(obj["Key"])} for obj in rows]
 
     async def delete_many(self, keys: list[str]) -> int:
         self.events.append("delete_many")
@@ -518,8 +543,8 @@ async def test_token_create_ambiguous_save_returns_secret_as_partial_without_aud
     manager = _token("manager", "a", permissions=["manage"])
     _seed_store(storage, manager)
     storage.persist_then_raise.add(TOKENS_KEY)
-    # call 1 = initial actor load; call 2 = confirmation reload
-    storage.fail_get_calls[TOKENS_KEY] = {2}
+    # call 1 = actor load; 2 = strict pre-save guard; 3 = confirmation reload
+    storage.fail_get_calls[TOKENS_KEY] = {3}
 
     with caplog.at_level(logging.INFO, logger="live_mem.audit"):
         result = await service.create_delegated_token(
@@ -531,12 +556,14 @@ async def test_token_create_ambiguous_save_returns_secret_as_partial_without_aud
     assert result["status"] == "partial"
     assert result["recovery_required"] is True
     assert result["token"].startswith("lm_")
+    assert len(json.loads(storage.objects[TOKENS_KEY])["tokens"]) == 2
     assert re.fullmatch(r"sha256:[0-9a-f]{64}", result["token_hash"])
     assert not [r for r in caplog.records if '"event": "token_create"' in r.message]
 
 
 @pytest.mark.asyncio
-async def test_token_store_v1_migrates_once_and_v2_never_rewidens_empty_scope(wired):
+@pytest.mark.parametrize("lazy_inventory", [False, True])
+async def test_token_store_v1_migrates_once_and_v2_never_rewidens_empty_scope(wired, lazy_inventory):
     storage, service = wired
     legacy_writer = _token("legacy", "a", permissions=["read", "write"])
     legacy_admin = _token(
@@ -554,7 +581,10 @@ async def test_token_store_v1_migrates_once_and_v2_never_rewidens_empty_scope(wi
     )
     storage.objects[TOKENS_KEY] = json.dumps(legacy.model_dump())
 
-    first = await service.migrate_empty_space_ids(["alpha", "beta"])
+    from unittest.mock import AsyncMock
+    storage.list_prefixes = AsyncMock(return_value=['alpha/', 'beta/', '_system/', 'orphan/'])
+    storage.objects.update({'alpha/_meta.json': '{}', 'beta/_meta.json': '{}'})
+    first = await service.migrate_empty_space_ids(None if lazy_inventory else ["alpha", "beta"])
     assert first["migrated"] == 1
     assert first["admin_scopes_cleared"] == 2
     migrated = _stored_tokens(storage)
@@ -564,7 +594,7 @@ async def test_token_store_v1_migrates_once_and_v2_never_rewidens_empty_scope(wi
     assert migrated.tokens[2].space_ids == []
 
     snapshot = storage.objects[TOKENS_KEY]
-    second = await service.migrate_empty_space_ids(["gamma"])
+    second = await service.migrate_empty_space_ids(None if lazy_inventory else ["gamma"])
     assert second["already_migrated"] is True
     assert storage.objects[TOKENS_KEY] == snapshot
 
@@ -574,6 +604,7 @@ async def test_token_store_v1_migrates_once_and_v2_never_rewidens_empty_scope(wi
     third = await service.migrate_empty_space_ids(["alpha", "beta", "gamma"])
     assert third["already_migrated"] is True
     assert _stored_tokens(storage).tokens[-1].space_ids == []
+    assert storage.list_prefixes.await_count == int(lazy_inventory)
 
 
 @pytest.mark.asyncio
@@ -581,7 +612,7 @@ async def test_token_store_v1_migrates_once_and_v2_never_rewidens_empty_scope(wi
 async def test_token_store_unknown_or_corrupt_version_fails_closed(wired, version):
     storage, service = wired
     storage.objects[TOKENS_KEY] = json.dumps({"version": version, "tokens": []})
-    with pytest.raises(RuntimeError, match="[Vv]ersion|[Cc]orrupt"):
+    with pytest.raises(RuntimeError, match="[Vv]ersion|[Cc]orrupt|^auth_runtime_document$"):
         await service._load_store()
 
 
@@ -880,8 +911,8 @@ async def test_historical_token_create_read_ambiguity_returns_secret_as_partial(
     storage, service = wired
     _seed_store(storage)
     storage.persist_then_raise.add(TOKENS_KEY)
-    # call 1 = initial load; call 2 = confirmation after ambiguous PUT
-    storage.fail_get_calls[TOKENS_KEY] = {2}
+    # call 1 = load; 2 = strict pre-save guard; 3 = ambiguous PUT confirmation
+    storage.fail_get_calls[TOKENS_KEY] = {3}
 
     result = await service.create_token("reader", "read")
     assert result["status"] == "partial"
@@ -953,7 +984,7 @@ async def test_asgi_lifespan_runs_migration_even_with_zero_spaces(
 
     class _Tokens:
         async def migrate_empty_space_ids(self, ids):
-            calls.append(list(ids))
+            calls.append(ids)
             return {"status": "ok", "migrated": 0, "already_migrated": False}
 
         async def register_internal_long_token(self, token):
@@ -978,7 +1009,7 @@ async def test_asgi_lifespan_runs_migration_even_with_zero_spaces(
     monkeypatch.setattr(consolidator_module, "close_consolidator_if_initialized", _close)
     async with server._lifespan(None):
         pass
-    assert calls == [[]]
+    assert calls == [None]
     assert registrations == ["durable-embedded-token"]
 
 
@@ -1001,6 +1032,8 @@ async def test_asgi_lifespan_fails_closed_before_serving_on_migration_error(
         async def migrate_empty_space_ids(self, _ids):
             nonlocal migration_calls
             migration_calls += 1
+            if failure_at == "space_list":
+                raise RuntimeError("migration inventory failed")
             raise RuntimeError("migration write failed")
 
     monkeypatch.setattr(space_module, "get_space_service", lambda: _Spaces())
@@ -1009,7 +1042,7 @@ async def test_asgi_lifespan_fails_closed_before_serving_on_migration_error(
     with pytest.raises(RuntimeError, match="migr|lister"):
         async with server._lifespan(None):
             pytest.fail("lifespan must not yield after migration failure")
-    assert migration_calls == (0 if failure_at == "space_list" else 1)
+    assert migration_calls == 1
 
 
 @pytest.mark.asyncio
@@ -1283,8 +1316,8 @@ async def test_invite_save_failure_never_invalidates_or_audits_unconfirmed(
     _seed_committed_space(storage, "alpha")
     storage.fail_before_put.add(TOKENS_KEY)
     if ambiguous_read:
-        # actor load = 1; confirmation after failed save = 2
-        storage.fail_get_calls[TOKENS_KEY] = {2}
+        # actor load = 1; strict pre-save guard = 2; confirmation = 3
+        storage.fail_get_calls[TOKENS_KEY] = {3}
     invalidated: list[list[str]] = []
     monkeypatch.setattr(
         service,
@@ -1367,7 +1400,6 @@ async def test_space_create_orders_prepare_grant_then_meta_and_confirms(
             "alpha",
             "description",
             "# Rules\n",
-            owner="owner",
             actor_token_hash=manager.hash,
         )
 
@@ -1379,6 +1411,9 @@ async def test_space_create_orders_prepare_grant_then_meta_and_confirms(
     assert order.index("put:alpha/bank/.keep") < order.index(f"put:{TOKENS_KEY}")
     assert order.index(f"put:{TOKENS_KEY}") < order.index("put:alpha/_meta.json")
     assert _stored_tokens(storage).tokens[0].space_ids == ["alpha"]
+    # #2810: a stored manager token names no person: the legacy path records
+    # "created by" empty (never the token name).
+    assert json.loads(storage.objects["alpha/_meta.json"])["owner"] == ""
     audit = json.loads(caplog.records[-1].message)
     assert audit == {
         "event": "space_create",
@@ -1458,6 +1493,30 @@ async def test_space_create_refuses_delete_recreate_with_actor_historical_grant(
     assert "space_delete(confirm=True" in result["recovery"]["action"]
     assert "recover_access_grants=True" in result["recovery"]["action"]
     assert storage.objects == before
+
+
+@pytest.mark.asyncio
+async def test_space_delete_removes_the_short_write_receipts_with_the_space(
+    wired, monkeypatch: pytest.MonkeyPatch
+):
+    """#1348: receipts live under the space prefix, so a deleted space leaves none for a recreated one."""
+    storage, _ = wired
+    manager = _token("manager", "a", permissions=["manage"], spaces=["alpha"])
+    _seed_store(storage, manager)
+    _seed_committed_space(storage, "alpha")
+    root = "alpha/_short_write_receipts/v1/" + "a" * 64 + "/"
+    event = "7a1e2c3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d/" + "b" * 64 + "/"
+    for relative in ("fence.json", event + "admission.json", event + "terminal.json"):
+        storage.objects[root + relative] = "{}"
+
+    async def _local_only(*_args, **_kwargs):
+        return "local_only"
+
+    monkeypatch.setattr(space_module, "hive_status_label", _local_only)
+    deleted = await SpaceService().delete("alpha", actor_token_hash=manager.hash)
+
+    assert deleted["status"] == "deleted" and deleted["files_deleted"] == 4 + 3
+    assert set(storage.objects) == {TOKENS_KEY}
 
 
 @pytest.mark.asyncio
@@ -1573,6 +1632,14 @@ async def test_space_delete_then_backup_restore_keeps_access_revoked(
     assert deleted["access_grants_removed"] == 2
 
     restored = await BackupService().restore(backup_id)
+    origin = restored.pop("catalog_restore_origin")
+    assert origin["source"] == "backup" and origin["backup_ref"] == backup_id
+    assert origin["authorized_by"] == dict(kind="unattributed", name=None, owner_email=None, user_id=None, reference=None)
+    assert origin["authorized_at"] and origin["captured_at"] is None
+    archived = json.loads(storage.objects[backup_prefix+"_meta.json"])
+    marker = json.loads(storage.objects["alpha/_meta.json"])
+    assert marker == dict(archived, catalog_incarnation=marker["catalog_incarnation"], catalog_restore_origin=origin)
+    assert len(marker["catalog_incarnation"]) == 32 and marker["catalog_incarnation"] != archived.get("catalog_incarnation")
     assert restored == {
         "status": "ok",
         "backup_id": backup_id,
@@ -1658,6 +1725,14 @@ async def test_mcp_delete_restore_and_bootstrap_regrant_flow(
     finally:
         auth_context.current_token_info.reset(bootstrap_context)
 
+    origin = restored.pop("catalog_restore_origin")
+    assert origin["source"] == "backup" and origin["backup_ref"] == backup_id
+    assert origin["authorized_by"] == dict(kind="bootstrap", name="admin", owner_email=None, user_id=None, reference="bootstrap-key")
+    assert origin["authorized_at"] and origin["captured_at"] is None
+    archived = json.loads(storage.objects[f"_backups/{backup_id}/_meta.json"])
+    marker = json.loads(storage.objects["alpha/_meta.json"])
+    assert marker == dict(archived, catalog_incarnation=marker["catalog_incarnation"], catalog_restore_origin=origin)
+    assert len(marker["catalog_incarnation"]) == 32 and marker["catalog_incarnation"] != archived.get("catalog_incarnation")
     assert restored == {
         "status": "ok",
         "backup_id": backup_id,
@@ -2055,7 +2130,7 @@ async def test_space_delete_locked_rejects_missing_actor_before_mutation(wired):
 @pytest.mark.parametrize(
     ("failure", "expected_error"),
     [
-        ("invalid_json", json.JSONDecodeError),
+        ("invalid_json", RuntimeError),
         ("future_version", RuntimeError),
         ("read_timeout", TimeoutError),
     ],
@@ -2110,8 +2185,8 @@ async def test_space_delete_token_confirmation_read_failure_never_reports_succes
             "token_hash": manager.hash,
         }
     )
-    # Call 1 authorizes the actor; call 2 confirms the token cleanup.
-    storage.fail_get_calls[TOKENS_KEY] = {2}
+    # Call 1 authorizes; 2 guards pre-save; 3 confirms token cleanup.
+    storage.fail_get_calls[TOKENS_KEY] = {3}
 
     async def _local_only(*_args, **_kwargs):
         return "local_only"
@@ -2548,8 +2623,8 @@ async def test_ambiguous_persisted_space_grant_is_not_directly_retryable(wired):
     manager = _token("manager", "a", permissions=["manage"])
     _seed_store(storage, manager)
     storage.persist_then_raise.add(TOKENS_KEY)
-    # Call 1 authorizes the actor; call 2 is the post-timeout grant reprobe.
-    storage.fail_get_calls[TOKENS_KEY] = {2}
+    # Call 1 authorizes; 2 guards pre-save; 3 is the post-timeout grant reprobe.
+    storage.fail_get_calls[TOKENS_KEY] = {3}
 
     result = await SpaceService().create(
         "alpha", "description", "# Rules", actor_token_hash=manager.hash
@@ -2752,7 +2827,8 @@ def test_space_create_mutation_guard_manage_only_no_actorless_grant():
     ("module_name", "handler", "durable_marker"),
     [
         ("live", "live_note", "return await engine.write_note"),
-        ("space", "space_update", "return await get_space_service().update"),
+        ("space", "space_update", "result = await get_space_service().update("),
+        ("space", "space_update", "await get_auth_runtime().native.spaces.set_local_mid_policy("),
         ("backup", "backup_create", "return await get_backup_service().create(space_id"),
         ("graph", "graph_connect", "return await get_engine_registry().long_engine().connect"),
         ("graph", "graph_push", "return await get_engine_registry().long_engine().push"),
@@ -2766,7 +2842,75 @@ def test_write_space_mutations_keep_allowlist_guard_before_durable_path(
     """Removing check_access while retaining write permission must be RED."""
     module = __import__(f"live_mem.tools.{module_name}", fromlist=["register"])
     body = _function_body(module, handler)
-    guard = "access_err = check_access(space_id)"
+    guard = (
+        "access_err = None if native else (await read_authority(check_access, space_id))"
+        if handler == 'bank_consolidate'
+        else "access_err = (await read_authority(check_access, space_id))"
+    )
+    if handler=='bank_consolidate':
+        assert "native = token_info is not None and token_info.get('type') == 'auth17'" in body
+        assert 'await runtime.mid.authorize(native_identity, space_id, selected)' in body
+        assert body.index('await runtime.mid.authorize') < body.index(guard)
     assert guard in body
+    if handler=='bank_consolidate':
+        assert 'queue = get_consolidation_queue()' in body
+        durable_marker='await queue.enqueue'
     assert durable_marker in body
-    assert body.index(guard) < body.index(durable_marker)
+    if handler == 'backup_create':
+        # The browser branch has its own current-resource guard; the final
+        # create call is the legacy branch protected by check_access.
+        assert body.count(durable_marker) == 2
+        # The native guard binds both the current identity and authority mode;
+        # retain those checks when comparing the wrapped call across line breaks.
+        native_guard = re.search(
+            r"denied = refusal\(space_id, 'write', operator=complete,\s*"
+            r"_identity=info,\s*store_mode=store_mode\)", body,
+        )
+        native_effect = body.index(durable_marker)
+        assert native_guard is not None
+        assert native_guard.end() < native_effect
+        assert re.search(r'if denied:\s+return denied', body[native_guard.end():native_effect])
+        assert body.index(guard) < body.rindex(durable_marker)
+    else:
+        assert body.index(guard) < body.index(durable_marker)
+
+
+@pytest.mark.parametrize("failure", ["list", "metadata"])
+async def test_lazy_migration_inventory_failure_never_commits_a_partial_scope(wired, failure):
+    from unittest.mock import AsyncMock
+    storage, service = wired
+    storage.objects[TOKENS_KEY] = json.dumps(TokensStore(version=1,
+        tokens=[_token('legacy', 'a', permissions=['read'])]).model_dump())
+    before = storage.objects[TOKENS_KEY]
+    storage.list_prefixes = AsyncMock(side_effect=ConnectionError('inventory unavailable')) if failure == 'list' else AsyncMock(return_value=['alpha/'])
+    if failure == 'metadata': storage.objects['alpha/_meta.json'] = '[]'
+    with pytest.raises(ConnectionError if failure == 'list' else RuntimeError):
+        await service.migrate_empty_space_ids(None)
+    assert storage.objects[TOKENS_KEY] == before
+
+
+@pytest.mark.parametrize('operation', ['create', 'update'])
+@pytest.mark.parametrize('failed_inventory', [False, True])
+async def test_wildcard_grants_use_canonical_inventory_and_never_empty_on_failure(wired, monkeypatch, operation, failed_inventory):
+    from unittest.mock import AsyncMock
+    storage, service = wired
+    record = _token('existing', 'a', permissions=['read'], spaces=['alpha'])
+    storage.objects[TOKENS_KEY] = json.dumps(TokensStore(tokens=[record]).model_dump())
+    storage.objects.update({'alpha/_meta.json': '{}', 'beta/_meta.json': '{}'})
+    monkeypatch.setattr('live_mem.core.space.get_space_service', lambda: type('UnavailableCatalog', (), {
+        'list_spaces': AsyncMock(side_effect=AssertionError('IAM used derived catalog'))})())
+    if failed_inventory:
+        storage.list_prefixes = AsyncMock(side_effect=ConnectionError('inventory unavailable'))
+    before = storage.objects[TOKENS_KEY]
+    async def invoke():
+        return await service.create_token('snapshot', 'read', space_ids='*') if operation == 'create' else await service.update_token(record.hash, space_ids='*')
+    if failed_inventory:
+        with pytest.raises(ConnectionError): await invoke()
+        assert storage.objects[TOKENS_KEY] == before
+    else:
+        result = await invoke()
+        assert result['status'] in ('ok', 'created')
+        if operation == 'create': assert result['space_ids'] == ['alpha', 'beta']
+        assert result['snapshot_taken'] is True
+        target = _stored_tokens(storage).tokens[-1] if operation == 'create' else _stored_tokens(storage).tokens[0]
+        assert target.space_ids == ['alpha', 'beta']

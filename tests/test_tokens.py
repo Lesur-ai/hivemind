@@ -233,9 +233,9 @@ async def test_create_token_star_takes_snapshot():
 
     with patch.object(svc, "_load_store", new=AsyncMock(return_value=TokensStore())), \
          patch.object(svc, "_save_store", new=AsyncMock()), \
-         patch(
-             "live_mem.core.space.get_space_service", return_value=fake_space_service
-         ):
+         patch.object(svc, "_canonical_space_ids", new=AsyncMock(return_value=[
+             row["space_id"] for row in fake_space_service.list_spaces.return_value["spaces"]
+         ])):
         result = await svc.create_token(
             name="snapshot", permissions="read,write", space_ids="*"
         )
@@ -260,9 +260,9 @@ async def test_create_token_all_is_synonym_for_star():
 
     with patch.object(svc, "_load_store", new=AsyncMock(return_value=TokensStore())), \
          patch.object(svc, "_save_store", new=AsyncMock()), \
-         patch(
-             "live_mem.core.space.get_space_service", return_value=fake_space_service
-         ):
+         patch.object(svc, "_canonical_space_ids", new=AsyncMock(return_value=[
+             row["space_id"] for row in fake_space_service.list_spaces.return_value["spaces"]
+         ])):
         result = await svc.create_token(
             name="all-tok", permissions="read", space_ids="all"
         )
@@ -283,9 +283,9 @@ async def test_create_token_star_with_no_spaces_warns():
 
     with patch.object(svc, "_load_store", new=AsyncMock(return_value=TokensStore())), \
          patch.object(svc, "_save_store", new=AsyncMock()), \
-         patch(
-             "live_mem.core.space.get_space_service", return_value=fake_space_service
-         ):
+         patch.object(svc, "_canonical_space_ids", new=AsyncMock(return_value=[
+             row["space_id"] for row in fake_space_service.list_spaces.return_value["spaces"]
+         ])):
         result = await svc.create_token(
             name="empty-snap", permissions="read", space_ids="*"
         )
@@ -365,9 +365,9 @@ async def test_update_token_star_takes_snapshot():
 
     with patch.object(svc, "_load_store", new=AsyncMock(return_value=store)), \
          patch.object(svc, "_save_store", new=AsyncMock()), \
-         patch(
-             "live_mem.core.space.get_space_service", return_value=fake_space_service
-         ):
+         patch.object(svc, "_canonical_space_ids", new=AsyncMock(return_value=[
+             row["space_id"] for row in fake_space_service.list_spaces.return_value["spaces"]
+         ])):
         result = await svc.update_token(token_hash=h, space_ids="*")
 
     assert result["status"] == "ok"
@@ -395,9 +395,9 @@ async def test_update_token_warns_when_star_yields_empty_list():
 
     with patch.object(svc, "_load_store", new=AsyncMock(return_value=store)), \
          patch.object(svc, "_save_store", new=AsyncMock()), \
-         patch(
-             "live_mem.core.space.get_space_service", return_value=fake_space_service
-         ):
+         patch.object(svc, "_canonical_space_ids", new=AsyncMock(return_value=[
+             row["space_id"] for row in fake_space_service.list_spaces.return_value["spaces"]
+         ])):
         result = await svc.update_token(token_hash=h, space_ids="*")
 
     assert result["status"] == "ok"
@@ -447,9 +447,9 @@ async def test_update_token_admin_no_warning_when_emptied():
 
     with patch.object(svc, "_load_store", new=AsyncMock(return_value=store)), \
          patch.object(svc, "_save_store", new=AsyncMock()), \
-         patch(
-             "live_mem.core.space.get_space_service", return_value=fake_space_service
-         ):
+         patch.object(svc, "_canonical_space_ids", new=AsyncMock(return_value=[
+             row["space_id"] for row in fake_space_service.list_spaces.return_value["spaces"]
+         ])):
         result = await svc.update_token(token_hash=h, space_ids="*")
 
     assert result["status"] == "ok"

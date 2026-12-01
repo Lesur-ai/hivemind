@@ -20,6 +20,10 @@ Principes :
 Voir CONSOLIDATION_LLM.md pour les détails du pipeline et des prompts.
 """
 
+from .analytics.activity import observe_completion, observe_usage, usage_scope
+
+from .core_catalog import catalog_mutation
+
 import asyncio
 import hashlib
 import re
@@ -32,7 +36,7 @@ import unicodedata
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterable
 import datetime as _calendar  # parsing seam, distinct from the replaceable clock below
 from datetime import datetime, timezone
@@ -203,6 +207,20 @@ _TOLERATED_DEDUP_REFUSALS = frozenset(
 )
 
 
+def _trash_cleanup_listing(storage):
+    """Read-only lister of SHORT trash keys for a run's storage.
+
+    A native facade lists through the plain storage service (its own listing
+    is capped at 512 objects). An epoch wrapper only adds the epoch proof to
+    effects, so it is looked through; ``get``/``delete`` keep using the
+    wrapped storage and its guards.
+    """
+    from .auth_mid import MidStorage
+    from .local_mode import EpochJobStorage
+    base = storage.inner if isinstance(storage, EpochJobStorage) else storage
+    return base.adapter.runtime.storage if isinstance(base, MidStorage) else storage
+
+
 def _compaction_failed_phase(failure_reason: object) -> str:
     """Map a stable compaction token to the last safely known phase.
 
@@ -288,6 +306,52 @@ _NORMAL_RECOVERABLE_DELIVERY_FAULT_REASONS = frozenset(
         _NORMAL_PROVIDER_RESPONSE_FAULT_REASON,
         "normal_consolidation_completion_length",
         "normal_consolidation_completion_other",
+    }
+)
+#: Closed stop cause of each terminal generation outcome (CONS-1). The reason
+#: tokens above keep their meaning and their retry rules; this only names the
+#: observed cause for the run report. An unlisted outcome has no cause.
+_NORMAL_GENERATION_STOP_CAUSES = {
+    "invalid_normal_consolidation_json": "model_invalid_json",
+    "blank_normal_consolidation_completion": "model_empty_response",
+    "normal_consolidation_completion_length": "model_truncated",
+    "invalid_normal_utf8": "model_invalid_encoding",
+    "invalid_normal_schema": "model_invalid_plan",
+    "normal_consolidation_completion_content_rejected": "provider_content_rejected",
+    "normal_consolidation_completion_other": "provider_invalid_response",
+    "invalid_normal_consolidation_finish_reason": "provider_invalid_response",
+    "invalid_normal_consolidation_completion": "provider_invalid_response",
+    _NORMAL_PROVIDER_RESPONSE_FAULT_REASON: "provider_invalid_response",
+    "normal_context_window_exhausted": "context_window_exhausted",
+}
+#: Closed cause and phase of a run-level stop reason that needs no further
+#: observation. Journal codes and ``batch_write_failed`` are resolved in
+#: ``_normal_stop_diagnostic``.
+_NORMAL_STOP_REASON_DIAGNOSTICS = {
+    "batch_refresh_failed": ("storage_failed", "refresh"),
+    "batch_prompt_failed": ("prompt_failed", "prompt"),
+    "batch_llm_failed": ("unknown", "generation"),
+    "batch_budget_exhausted": ("batch_budget_exhausted", "generation"),
+    "batch_budget_invalid": ("batch_budget_invalid", "generation"),
+    "batch_finalization_failed": ("finalization_failed", "finalization"),
+    "journal_prepare_failed": ("journal_refused", "journal"),
+    "journal_source_read_failed": ("storage_failed", "finalization"),
+    "automation_capacity": ("automation_capacity", "provenance"),
+    "native_provenance_refused": ("provenance_refused", "provenance"),
+    "note_finalization_plan_failed": ("finalization_failed", "finalization"),
+    "metadata_update_failed": ("metadata_update_failed", "finalization"),
+    "trash_retention_failed": ("storage_failed", "finalization"),
+    "note_delete_failed": ("storage_failed", "finalization"),
+}
+#: Reasons whose stop site observes a cause of its own (journal codes too).
+#: Beside any other reason an observation is stale and is ignored.
+_NORMAL_OBSERVED_STOP_REASONS = frozenset(
+    {
+        "batch_llm_failed",
+        "batch_write_failed",
+        "batch_refresh_failed",
+        "automation_capacity",
+        "native_provenance_refused",
     }
 )
 #: Closed sub-rules behind invalid_normal_replacement_structure: which
@@ -662,6 +726,8 @@ class _PreparedNormalBatch:
     notes_applied: tuple[int, ...] = ()
     notes_discarded: tuple[int, ...] = ()
     discard_reasons: tuple[tuple[int, str], ...] = ()
+    # Frozen before the first journaled effect, including native provenance.
+    synthesis_md: str | None = None
 
 
 @dataclass(frozen=True)
@@ -669,6 +735,12 @@ class _NormalBatchPreparationFailure:
     """Content-free validation details for a batch refused before writes."""
 
     operation_failures: tuple[dict[str, object], ...]
+
+
+def _normal_synthesis_markdown(batch, notes_count, stamp):
+    return (f'---\nconsolidated_at: "{stamp}"\nnotes_processed: {notes_count}\n'
+            f'mode: surgical_edit\noperations_applied: {batch.operations_applied}\n'
+            f'operations_failed: 0\n---\n\n{batch.synthesis_content}')
 
 
 def _strict_compaction_fence_open(raw_line: str) -> tuple[str, int] | None:
@@ -1125,6 +1197,29 @@ def _normal_model_form_faults_only(failures: object) -> bool:
         and failure.get("reason") in _NORMAL_MODEL_FORM_FAULT_REASONS
         for failure in failures
     )
+
+
+async def _journal_allows_isolation(journal, notes, batch_idx: int, batch_count: int) -> bool:
+    """Whether a twice-refused batch may be replayed note by note (#1769, #1783).
+
+    A pending journal marker durably reserves exactly these sources and only
+    this batch's own identity can retire it.  Consuming its notes under
+    single-note identities would leave the marker holding absent sources and
+    block every later selection, so such a batch stays terminal.  A failed
+    check fails closed the same way.
+    """
+    try:
+        held = await journal.held(notes)
+    except Exception:
+        held = True
+    if held:
+        logger.warning(
+            "Batch %d/%d reserved by an unfinished journal marker "
+            "(or unverifiable) — not isolated",
+            batch_idx,
+            batch_count,
+        )
+    return not held
 
 
 def _normal_failures_log_summary(failures: object, limit: int = 1200) -> str:
@@ -3848,6 +3943,28 @@ These rules are MANDATORY and take precedence over every other consideration:
    note. You do not know today's date; the consolidation day is NOT a valid date for
    anything. A batch whose notes span several dates yields several dated entries, one
    per date, never one entry dated today.
+   A note's recording date is NOT the validity date of its facts. For the SAME
+   fact and scope, compare explicit validity dates and the source authority
+   defined by the space rules. A late-arriving old fact must not overwrite a
+   newer valid state. Missing dates or conflicting authorities mean preserve
+   uncertainty / request verification, not automatic rejection. Discard a note
+   as superseded only when its entire useful content is superseded.
+   Discard reason codes are literal: already_in_bank means the SAME information
+   is already present; superseded means an older DIFFERENT value of the same
+   fact has been replaced by an established newer valid value. An undated
+   conflicting value is not certainly obsolete: retain it as a conflict to
+   verify, while keeping the dated current value. Never put an explanation in
+   the reason field instead of one of the four closed codes.
+   VALIDITY TAKES PRECEDENCE over the general current-focus / CLEAN ACTIVELY
+   instructions below. A newer note, present-tense wording or a later recording
+   date does not establish when its value became effective. If that validity
+   date is missing, KEEP the dated bank value verbatim and integrate the new
+   conflicting claim ONLY as UNDATED / UNVERIFIED, pending verification. Do not
+   retire, move to history or replace the dated current value on that basis.
+   Explicitly older validity dates for the same non-clinical administrative
+   fact at the same authority describe a former state, not an unresolved
+   conflict: use superseded if there is no other useful content. Domain source
+   authority, clinical safety and human-verification requirements remain in force.
 
 ## General rules:
 
@@ -3990,6 +4107,329 @@ def _terminal_result(result: dict) -> dict:
     return result
 
 
+def _normal_generation_stop_cause(llm_result: object, *, original_prompt: bool) -> str | None:
+    """Closed cause of a terminal generation outcome, or ``None``.
+
+    Reads only closed tokens set by ``_call_llm``: the transient category, the
+    frozen provider refusal category, or the completion/JSON reason. No
+    message, provider text or completion is consulted.
+
+    An original batch or a capacity-isolated unit starts with a fresh prompt
+    built from stored state. A corrective prompt and isolation for model form
+    faults depend on sampled output, so their exhaustion does not establish
+    the same stop on a later run.
+    """
+
+    if type(llm_result) is not dict:
+        return None
+    for key in ("transient_failure", "provider_failure"):
+        category = llm_result.get(key)
+        if type(category) is str:
+            return f"provider_{category}"
+    reason = llm_result.get("reason")
+    cause = _NORMAL_GENERATION_STOP_CAUSES.get(reason) if type(reason) is str else None
+    if cause == "context_window_exhausted" and not original_prompt:
+        return "correction_window_exhausted"
+    return cause
+
+
+def _normal_stop_diagnostic(
+    failure_reason: object,
+    failure_stage: object,
+    *,
+    cause: str | None = None,
+    observed: dict | None = None,
+    attempts: dict | None = None,
+    acquired: dict | None = None,
+    remaining: dict | None = None,
+) -> dict | None:
+    """Closed description of why a run stopped (CONS-1), or ``None``.
+
+    ``cause`` is what a batch stop site observed. ``observed`` holds the
+    causes consumed while finalizing the run, keyed by their own stop reason.
+    The stable ``failure_reason`` supplies the cause otherwise, and always
+    supplies the phase. A reason outside the closed tables is reported as an
+    unknown cause rather than guessed. The result describes the past only: it
+    is never a permission to run again.
+    """
+
+    from hivemind_authority.job_diagnostics import CAUSES, diagnostic
+    from .stop_diagnostics import journal_cause
+
+    if type(failure_reason) is not str:
+        return None
+    # An observation outside the closed vocabulary is ignored, never relayed.
+    cause = cause if cause in CAUSES else None
+    # A later reason can replace the one a stop site observed (for example a
+    # finalization mismatch after a failed batch): that observation and its
+    # attempts describe another stop and must not be paired with this reason.
+    if failure_reason not in _NORMAL_OBSERVED_STOP_REASONS and not failure_reason.startswith("journal_"):
+        cause = attempts = None
+    # A cause consumed while finalizing is read under its own reason only.
+    if cause is None and type(observed) is dict and observed.get(failure_reason) in CAUSES:
+        cause = observed[failure_reason]
+    mapped_cause, mapped_phase = "unknown", "unknown"
+    if failure_reason in _NORMAL_STOP_REASON_DIAGNOSTICS:
+        mapped_cause, mapped_phase = _NORMAL_STOP_REASON_DIAGNOSTICS[failure_reason]
+    elif failure_reason == "batch_write_failed":
+        mapped_cause, mapped_phase = (
+            ("plan_refused", "plan_validation")
+            if failure_stage == "plan_validation"
+            else ("storage_failed", "persistence")
+        )
+    elif failure_reason.startswith("journal_"):
+        mapped_cause, mapped_phase = journal_cause(failure_reason), "journal"
+    return diagnostic(
+        cause or mapped_cause,
+        mapped_phase,
+        attempts=attempts,
+        acquired=acquired,
+        remaining=remaining,
+    )
+
+
+def _normal_note_prompt(note, index, total):
+    """Format one SHORT source identically for preflight and generation."""
+    content = note["content"]
+    # Extraire les métadonnées du nom de fichier S3
+    # Format: {ts}_{agent}_{category}_{uuid}.md
+    note_key = note.get("key", "")
+    note_filename = note_key.split("/")[-1] if note_key else ""
+    agent_name, category = _parse_live_note_identity(note_filename)
+    # Les tags ne sont pas dans le filename, mais dans le contenu YAML front-matter
+    # On les extrait si présents au début du contenu
+    tags = ""
+    content_clean = content
+    exact_agent_name = _parse_live_note_agent(content)
+    parsed_front_matter = split_live_note_front_matter(content)
+    if parsed_front_matter is not None:
+        front_matter, content_clean = parsed_front_matter
+        for line in front_matter.split("\n"):
+            stripped = line.strip()
+            if stripped.startswith("agent:"):
+                if exact_agent_name is not None:
+                    agent_name = exact_agent_name
+            elif stripped.startswith("category:"):
+                category = stripped.split(":", 1)[1].strip().strip('"')
+            elif stripped.startswith("tags:"):
+                tags = stripped.split(":", 1)[1].strip()
+
+    # The day the note was written travels with it, so the
+    # model can date facts by their source instead of by the run.
+    note_date = _live_note_date(
+        note_filename,
+        parsed_front_matter[0] if parsed_front_matter is not None else None,
+    )
+    return (
+        f"\n--- Note {index}/{total} "
+        f"[agent={agent_name}, category={category}"
+        f"{', date=' + note_date if note_date else ''}"
+        f"{', tags=' + tags if tags else ''}] ---\n"
+        f"{content_clean}\n"
+    )
+
+
+def _normal_prompt_messages(space_id, rules, synthesis, notes_section, notes_count, bank_section):
+    # Construire le prompt utilisateur
+    user_prompt = f"""=== RULES FOR SPACE "{space_id}" ===
+{rules}
+
+=== PREVIOUS SYNTHESIS ===
+{synthesis}
+
+=== LIVE NOTES TO INTEGRATE ({notes_count} notes) ===
+{notes_section}
+
+=== CURRENT BANK FILES ===
+{bank_section}
+
+=== RESPONSE FORMAT ===
+Return JSON with this exact structure:
+{{
+  "file_edits": [
+    {{
+      "filename": "progress.md",
+      "action": "edit",
+      "operations": [
+        {{
+          "type": "append_to_section",
+          "heading": "## Decisions Log",
+          "content": "- <note date> — Scope replaced by the decision in note 1; superseded items: ...",
+          "reason": "Preserve the superseded scope in the history file BEFORE the current-context deletion below (file_edits apply in order).",
+          "notes": [1]
+        }}
+      ]
+    }},
+    {{
+      "filename": "activeContext.md",
+      "action": "edit",
+      "operations": [
+        {{
+          "type": "replace_section",
+          "heading": "## Current Focus",
+          "content": "New section content...",
+          "reason": "The notes provide a verifiable update.",
+          "notes": [1]
+        }},
+        {{
+          "type": "append_to_section",
+          "heading": "## Recent Work",
+          "content": "- New item added\\n- Another item",
+          "reason": "The notes add a new historical fact.",
+          "notes": [2]
+        }},
+        {{
+          "type": "add_section",
+          "heading": "## New Section",
+          "content": "New section content",
+          "reason": "The rules require a missing section.",
+          "after": "## Existing Section",
+          "notes": [3]
+        }},
+        {{
+          "type": "delete_section",
+          "heading": "## Obsolete Section",
+          "reason": "Superseded by the decision in note 1; its durable facts are preserved by the progress.md append listed first in file_edits.",
+          "notes": [1]
+        }}
+      ]
+    }},
+    {{
+      "filename": "new_file.md",
+      "action": "create",
+      "content": "# Title\\n\\nFull contents of the new file...",
+      "reason": "The notes require this new file.",
+      "notes": [4]
+    }},
+    {{
+      "filename": "restructured_file.md",
+      "action": "rewrite",
+      "content": "# Title\\n\\nFully rewritten content...",
+      "reason": "Major restructuring is required because...",
+      "notes": [5]
+    }}
+  ],
+  "discarded_notes": [
+    {{"note": 6, "reason": "already_in_bank"}}
+  ],
+  "synthesis": "Concise summary of the processed notes..."
+}}
+
+=== IMPORTANT INSTRUCTIONS ===
+1. For EXISTING files, use action "edit" with surgical operations
+2. For NEW files, use action "create" with the full contents
+3. Action "rewrite" = COMPLETE rewrite — ONLY when major restructuring is required
+4. Unchanged files MUST NOT appear in file_edits
+5. EVERY note of the batch must be either integrated (its number appears in "notes" of an operation, create or rewrite) or declared in "discarded_notes" with one of the reasons already_in_bank, superseded, obsolete, no_bank_value — never both. Declare useless only what the bank already contains or what became obsolete; when in doubt, integrate. file_edits may be empty when every note is declared useless; NEVER invent an edit
+6. Operation headings must EXACTLY match those in the file (for example "## Current Focus")
+7. Prefer append_to_section when ADDING information without losing anything
+8. Prefer replace_section when UPDATING a section whose content changes
+9. For history/progress files: ALWAYS append and NEVER delete history
+10. The residual synthesis must summarize the processed notes in English
+11. Write generated prose in English, but preserve required existing headings, exact project terminology, code identifiers, URLs, and quoted source text verbatim
+12. Do not translate or rewrite existing bank content solely to change its language
+13. Return exactly ONE direct valid JSON object: no prose, Markdown fence, comment, or <think> block
+14. Add no fields outside this schema: every operation, create, and rewrite needs a non-blank reason; required content must never be blank
+15. create targets must be absent, edit/rewrite targets must exist, and an existing H1 title must never change. replace_section, append_to_section and prepend_to_section may target an existing H1 but edit ONLY its direct body through the next heading; never delete or add an H1 or include the target heading in content. Do not combine an H1 body operation with child-section operations in the same file; address the child sections instead
+16. MANDATORY 'notes': non-empty list of 1-based integers within batch note bounds (e.g. [1, 2]) on every create, rewrite, and operation indicating source note numbers represented
+17. Every date you write comes from the note's `date` field or from an explicit date inside the note — never from the consolidation day, which you do not know
+18. Never delete content no note of this batch completes or supersedes; when a note supersedes an item, write its durable outcome first (one line, dated with the note's `date` when it has one — undated otherwise, never an invented date — in the file the rules assign, citing the note, listed BEFORE the removal in file_edits — writes apply in order) and delete the superseded state: an intermediate status, value or transient state leaves no line; an over-target file grows only by the condensed minimum its new facts require — age-based condensation is compaction's job, not yours
+19. One line per fact in the file that owns it, dated with the note's `date` when it has one (never an invented date), about 200 characters as a target — longer only to keep every identifier or the verbatim material the rules require (a definition, a quotation, an exact term), never for free prose; no note sentence word for word except that required verbatim material; one cardinality everywhere: a line carries one fact, or the facts of one event when they fit together; a fact never spans two lines; no line without a fact (pointers in other files are not facts)
+20. BEFORE replacing a bank value, compare EXPLICIT VALIDITY dates for that same fact and source authority. A later note date is NOT a later validity date; present tense is NOT evidence of validity. If the incoming contradictory value has NO validity date, keep the dated bank value verbatim as current and add ONLY an UNDATED/UNVERIFIED claim pending verification. Never retire that dated value or move it to history based on the later note date. If the incoming validity date is explicitly older, it does not change the current value; discard wholly superseded content with literal reason superseded. For non-clinical administrative values from the same authority, successive validity dates alone are not an unresolved conflict. This temporal rule overrides generic current-focus/retirement guidance, while retaining domain source authority and clinical/human-verification safeguards."""
+
+    system_prompt = SYSTEM_PROMPT_ENGLISH
+
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+
+def _normal_input_chars(messages):
+    return sum(len(message.get("content", "")) for message in messages)
+
+
+def _normal_input_tokens(messages):
+    return _normal_input_chars(messages) // 4
+
+
+def _source_capacity_quarantine(space_id, notes, context_window):
+    """Identify notes whose own bytes independently prove a capacity refusal."""
+    from .consolidation_journal import source_exceeds_capacity
+
+    frame_chars = _normal_input_chars(_normal_prompt_messages(space_id, '', '', '', 1, ''))
+    source_can_exhaust_context = bool(context_window) and frame_chars // 4 < context_window
+    quarantined = {}
+    for note in notes:
+        if source_exceeds_capacity(note):
+            quarantined[note["key"]] = "journal_source_capacity"
+        elif source_can_exhaust_context and (
+                frame_chars + len(_normal_note_prompt(note, 1, 1))) // 4 >= context_window:
+            quarantined[note["key"]] = "context_source_capacity"
+    return quarantined
+
+
+async def _consolidatable_notes(storage, space_id, nested=None):
+    """Shared retained-note deferrals; never admits work or reads bank bodies.
+
+    Keys ignored as nested ``live/`` objects are appended to ``nested``.
+    """
+    live_prefix = f"{space_id}/live/"
+    # #1408: nested keys are listed but never read (a non-UTF-8 or oversized
+    # legacy object must not block the flat notes); they land in ``listed``.
+    listed: list[str] = []
+    notes_raw = await storage.list_and_get(live_prefix, nested=listed)
+
+    # P5-7 : les sidecars de provenance live/_origin/{note_id}.json sont des
+    # clés imbriquées, donc jamais lus ni consommés (sinon : prompt LLM, ajout
+    # à notes_keys -> SUPPRIMÉ en fin de conso, perte de provenance). On
+    # miroite read_notes/search_notes : ils ne sont des sidecars attendus, et
+    # donc non comptés ci-dessous, QUE sur un space Hivemind CONFIRMÉ
+    # (fail-closed : la corruption critique propage CorruptedStateError).
+    from .hivemind.layout import origin_prefix
+    from .hivemind.lifecycle import is_hivemind_space
+
+    if await is_hivemind_space(storage, space_id):
+        _origin = origin_prefix(space_id)
+        listed = [key for key in listed if not key.startswith(_origin)]
+
+    # #1408 (P5-7 revision): a SHORT note is a flat ``live/`` key. Any other
+    # nested object (for example a legacy ``live/_origin/...`` on a
+    # non-Hivemind space) is never consumed, journaled or deleted; it stays in
+    # place and is reported, like the exact-key GC allowlist. The journal
+    # refuses such sources, so admitting one would block every consolidation.
+    if listed:
+        logger.warning(
+            "Ignored %d nested live object(s) in %s — reason=nested_live_key_ignored; "
+            "they are left in place and never consolidated",
+            len(listed),
+            space_id,
+        )
+        if nested is not None:
+            nested.extend(listed)
+
+    # #715: a publication note stays in SHORT until its target receipt is
+    # committed; deferral is never deletion. An exact GC selection that
+    # names a deferred note therefore reports the set as changed below.
+    from .publication import deferred_notes
+    deferred = await deferred_notes(storage, space_id, notes_raw)
+    if deferred:
+        logger.info("Deferred %d publication note(s) awaiting a committed receipt in %s",
+                    len(deferred), space_id)
+        notes_raw = [n for n in notes_raw if n["key"] not in deferred]
+
+    # #1348: a receipted SHORT note stays until its terminal record is durable. Every
+    # consumer of ``_collect_inputs`` (normal, manual, GC-driven) is covered here.
+    from .short_receipts import deferred_receipted_notes
+    deferred = await deferred_receipted_notes(storage, space_id, notes_raw)
+    if deferred:
+        logger.info("Deferred %d receipted note(s) awaiting a terminal record in %s",
+                    len(deferred), space_id)
+        notes_raw = [n for n in notes_raw if n["key"] not in deferred]
+
+    return notes_raw
+
+
 class ConsolidatorService:
     """
     Service de consolidation LLM : transforme les notes live en bank.
@@ -4091,6 +4531,23 @@ class ConsolidatorService:
             # A healthy Hivemind space returns STAGED.  Compaction has no shared
             # apply in #394, so refuse before any legacy storage/provider path.
             raise StagedWriteNotImplemented(op=operation, key=f"{space_id}/bank/")
+        # #2913 (§7.5): a local job's compaction proves its captured epoch and
+        # common space before every storage effect, like its consolidation.
+        from ..auth.context import get_local_caller
+        from .local_mode import LocalJobStorage, current_local_job, local_mode_active
+
+        submission = current_local_job(space_id)
+        if (submission is None and operation != "consolidate" and local_mode_active()
+                and get_local_caller() is None):
+            # A compaction with no request caller and no job of this task:
+            # nothing proves the epoch of its effects, so refuse before any
+            # read or write. ``consolidate`` only proves the route here; a
+            # local job always injects its own epoch-proving storage.
+            raise StagedWriteNotImplemented(op=operation, key=f"{space_id}/bank/")
+        if submission is not None:
+            sink = DirectLocalWriteSink(
+                storage=LocalJobStorage(sink.storage, submission, space_id), space_id=space_id
+            )
         return sink
 
     async def _final_direct_local_compaction_sink(
@@ -4122,6 +4579,8 @@ class ConsolidatorService:
         )
 
 
+    @catalog_mutation()
+    @usage_scope
     async def consolidate(
         self,
         space_id: str,
@@ -4129,6 +4588,8 @@ class ConsolidatorService:
         enforce_cooldown: bool = True,
         progress_callback: Callable[[dict], Awaitable[None] | None] | None = None,
         note_keys: Iterable[str] | None = None,
+        storage=None,
+        inference_budget_callback=None,
     ) -> dict:
         """
         Pipeline complet de consolidation pour un espace, par lots.
@@ -4185,6 +4646,9 @@ class ConsolidatorService:
         # collecte, tout appel réseau et toute mutation durable (fail-closed,
         # zéro fallback). Le démarrage sans provider reste valide ; c'est
         # l'opération qui le signale.
+        from hivemind_authority.job_diagnostics import diagnostic as stop_diagnostic
+        from .stop_diagnostics import exception_cause, journal_cause, tag_phase
+
         if self._chat_profile is None:
             return _terminal_result({
                 "status": "error",
@@ -4193,6 +4657,7 @@ class ConsolidatorService:
                     "INFERENCE_CHAT_* family or the legacy LLMAAS_API_URL + "
                     "LLMAAS_API_KEY pair."
                 ),
+                "diagnostic": stop_diagnostic("provider_unconfigured", "admission"),
             })
 
         # #394: route proof precedes input collection, provider planning, and
@@ -4201,10 +4666,15 @@ class ConsolidatorService:
         # manual compact_bank path may consume its tool-scoped authority for
         # initial reads, but it still performs a fresh final route fence after
         # provider planning and immediately before preimage/apply mutation.
-        direct_local_sink = await self._resolve_direct_local_compaction_sink(
-            space_id, operation="consolidate"
-        )
-        storage = direct_local_sink.storage
+        try:
+            direct_local_sink = await self._resolve_direct_local_compaction_sink(
+                space_id, operation="consolidate"
+            )
+        except Exception as error:
+            # Same exception, same handling: only its phase is remembered.
+            tag_phase(error, "admission")
+            raise
+        storage = direct_local_sink.storage if storage is None else storage
         agent_label = agent or "(all)"
 
         async def emit_progress(payload: dict) -> None:
@@ -4243,23 +4713,29 @@ class ConsolidatorService:
                             f"{self._cooldown_seconds}s cooldown protects the "
                             "LLM budget and prevents lock saturation."
                         ),
+                        "diagnostic": stop_diagnostic("cooldown_active", "admission"),
                     })
             _last_consolidation_started[space_id] = time.monotonic()
 
         logger.info("Consolidation start — space=%s agent=%s", space_id, agent_label)
 
         # ── Étape 1 : Collecter les inputs ────────────────
-        inputs = await self._collect_inputs(
-            space_id,
-            agent=agent,
-            note_keys=note_keys,
-            storage=storage,
-        )
+        try:
+            inputs = await self._collect_inputs(
+                space_id,
+                agent=agent,
+                note_keys=note_keys,
+                storage=storage,
+            )
+        except Exception as error:
+            tag_phase(error, "collection")
+            raise
         if inputs.get("status") in {"error", "conflict"}:
             return _terminal_result(inputs)
 
         all_notes = inputs["notes"]
         all_notes_keys = inputs["notes_keys"]
+        quarantine = inputs.get("quarantined_notes", {})
 
         # ── Indicateur de taille — avant tout retour anticipé ──
         # La compaction est une décision humaine (`bank_compact`) : une
@@ -4267,8 +4743,11 @@ class ConsolidatorService:
         # BANK_FILE_MAX_SIZE est journalisé et rapporté (`bank_size_advisory`,
         # tailles telles que relues au début du job), même quand il n'y a
         # aucune note à consolider, et jamais agi.
+        from .mid_policy import mid_overrides
+
+        threshold, _ = await mid_overrides(space_id)
         bank_size_advisory = _bank_size_advisory(
-            inputs["bank_files"], self._bank_file_max_size, space_id=space_id
+            inputs["bank_files"], threshold if threshold is not None else self._bank_file_max_size, space_id=space_id
         )
 
         # Pas de notes → rien à faire
@@ -4294,7 +4773,45 @@ class ConsolidatorService:
             }
             if bank_size_advisory:
                 idle_result["bank_size_advisory"] = bank_size_advisory
+            if inputs.get("nested_live_objects_ignored"):
+                idle_result["nested_live_objects_ignored"] = inputs["nested_live_objects_ignored"]
+            if quarantine:
+                idle_result["quarantined_notes"] = quarantine
             return idle_result
+
+        # CONS-1: counters that are already invalid can only be refused by the
+        # final control, after inference and bank writes were paid. Refuse
+        # them now, on the metadata this run has already read (no extra
+        # read). The final control below is kept unchanged: it still refuses a
+        # document that changes after this check.
+        if "meta" in inputs and not _normal_metadata_counters_are_valid(inputs["meta"]):
+            logger.error(
+                "Consolidation refused before any model call — space=%s: "
+                "metadata counters are invalid; %d note(s) retained",
+                space_id,
+                len(all_notes),
+            )
+            waiting = inputs.get("notes_remaining", 0) + len(all_notes)
+            return _terminal_result({
+                "status": "error",
+                "space_id": space_id,
+                "notes_total": len(all_notes),
+                "notes_processed": 0,
+                "notes_remaining": waiting,
+                "reason": "consolidation_failed",
+                "failure_reason": "metadata_invalid",
+                "message": (
+                    "Consolidation stopped before any model call or write: the "
+                    "space metadata counters are invalid. No note, bank file "
+                    "or metadata was changed."
+                ),
+                "diagnostic": stop_diagnostic(
+                    "metadata_invalid",
+                    "preflight",
+                    acquired={"notes": 0},
+                    remaining={"notes": waiting},
+                ),
+            })
 
         # P12-1 : suivi d'issue honnête à trois états (ok/error/partial).
         # `failed_batch` n'est renseigné que pour un échec de LOT identifiable
@@ -4302,6 +4819,15 @@ class ConsolidatorService:
         # `error` dès qu'une mutation durable peut rester en place (entrée dans
         # _write_results, même sur exception).
         runtime_failure_reason: str | None = None
+        # CONS-1: what the stop site observed beyond the stable reason — a
+        # closed cause and the generation attempts of the unit. Unset, the
+        # cause is derived from the reason; nothing is ever guessed.
+        stop_cause: str | None = None
+        stop_attempts: dict[str, int] | None = None
+        # Closed causes consumed while finalizing the run (metadata, trash
+        # retention, deletion), keyed by the stop reason they belong to, so
+        # none can be reported beside another reason.
+        stop_observed: dict[str, str] = {}
         failed_batch: int | None = None
         # #1769: `batch_write_failed` covers both a plan refused before any
         # storage call and a write/readback failure; this closed stage tells
@@ -4317,14 +4843,75 @@ class ConsolidatorService:
 
         # ── Étape 2 : Découper en lots ────────────────────
         batch_size = self._batch_size
-        batches = []
-        for i in range(0, len(all_notes), batch_size):
-            batch_notes = all_notes[i : i + batch_size]
-            batch_keys = all_notes_keys[i : i + batch_size]
-            batches.append((batch_notes, batch_keys))
+        from .consolidation_journal import Journal, JournalError, PreparationCapacityError
+        journal = Journal(storage, space_id, direct_local_sink._assert_mutation_allowed)
+        try:
+            batches = await journal.batches(all_notes, batch_size)
+        except Exception as error:
+            reason = str(error) if isinstance(error, JournalError) else "journal_unavailable"
+            refusal = dict(status="error", notes_processed=0, synthesis_written=False,failure_reason=reason)
+            refusal["diagnostic"] = stop_diagnostic(
+                exception_cause(error, "journal") or journal_cause(reason), "journal"
+            )
+            if reason == 'journal_selection_required':
+                refusal['message'] = ('An unfinished batch holds this bank. Retry its complete original selection; '
+                    'for a mixed-agent or unavailable-caller batch, a space manager must explicitly run '
+                    'mid_consolidate with agent="" (manage required). Sources were retained.')
+            return _terminal_result(refusal)
+        preflight = getattr(storage, 'preflight_consolidation', None)
+        if callable(preflight):
+            try:
+                await preflight(len(all_notes), len(batches))
+            except Exception as error:
+                from .auth_automation import AutomaticCapacityRefused
+                if isinstance(error, AutomaticCapacityRefused):
+                    return _terminal_result(dict(status='not_run', notes_processed=0,
+                        synthesis_written=False, failure_reason='automation_capacity',
+                        automatic_capacity_preflight=True,
+                        diagnostic=stop_diagnostic('automation_capacity', 'preflight')))
+                tag_phase(error, "preflight")
+                raise
+        input_positions = {key:i+1 for i,key in enumerate(all_notes_keys)}
+        journal_completed = []
 
         batch_count = len(batches)
         rules = inputs["rules"]
+
+        # #2200: original batches and possible isolated notes share one run
+        # allowance. Durable jobs reserve it in their existing payload before
+        # provider dispatch; direct execution uses the same grammar locally.
+        from hivemind_authority.inference_budget import advance, empty_budget, limits, validate, BudgetError
+        from .consolidation_journal import digest, encoded
+        budget = empty_budget()
+        budget_started = False
+        budget_plan = dict(selection=digest(encoded([
+            [[note['key'], digest(note['content'])] for note in notes] for notes, _keys in batches])),
+            units=batch_count + sum(len(notes) for notes, _keys in batches if len(notes) > 1),
+            transient_retries=self._transient_retries)
+        continuation = getattr(storage, 'continuation', None)
+        if continuation is not None:
+            budget_plan = await continuation.selection(
+                all_notes, rules, batch_size, budget_plan, quarantine=quarantine
+            )
+
+        async def reserve_budget(operation, amount):
+            nonlocal budget, budget_started
+            if continuation is not None:
+                from .job_fence import stop_at_boundary
+                stop_at_boundary()
+            async def change(kind, value):
+                if inference_budget_callback is None:
+                    return advance(budget, kind, value)
+                return validate(await inference_budget_callback(kind, value))
+            if not budget_started:
+                budget = await change('start', budget_plan)
+                budget_started = True
+                calls_limit, wait_limit = limits(budget)
+                logger.info('Consolidation inference allowance: calls=%d/%d wait_seconds=%d/%d',
+                            budget['calls'], calls_limit, budget['wait_seconds'], wait_limit)
+            budget = await change(operation, amount)
+            if continuation is not None:
+                await continuation.revalidate()
 
         # Métriques accumulées
         total_notes = 0
@@ -4350,6 +4937,8 @@ class ConsolidatorService:
         # own successful ``delete``.
         pending_dispositions: dict[str, str] = {}
         deleted_note_keys: list[str] = []
+        # Sources kept active because their trash retention was not verified.
+        trash_failed_keys: list[str] = []
         batches_completed = 0
         # Units (whole batches or isolated single notes) whose notes joined the
         # pending prefix.  Prefix safety and the honest status key on this, not
@@ -4406,23 +4995,36 @@ class ConsolidatorService:
 
         # ── Étape 3 : Traiter chaque lot ──────────────────
         # #1769: units of work in run order.  A unit is an original batch, or
-        # one note of a batch isolated after a second refusal for model form
-        # faults only (`isolated` = its 1-based position and the batch size).
+        # one note isolated for capacity or model form faults (`isolated` is
+        # its 1-based position, the batch size, and the isolation cause).
         # Sub-units go to the FRONT of the queue, in order, so no later note
         # is ever integrated before an earlier one.  `batch_idx` stays the
         # original batch index: `batches_total` and `failed_batch` keep their
         # documented meaning.
-        units: deque[tuple[int, list, list, tuple[int, int] | None]] = deque(
+        units: deque[tuple[int, list, list, tuple[int, int, str] | None]] = deque(
             (idx, notes, keys, None) for idx, (notes, keys) in enumerate(batches, 1)
         )
+
+        def isolate_batch(batch_idx, notes, keys, cause):
+            nonlocal isolated_batches
+            isolated_batches += 1
+            sub_count = len(notes)
+            for index in range(sub_count - 1, -1, -1):
+                units.appendleft((batch_idx, [notes[index]], [keys[index]], (index + 1, sub_count, cause)))
+
         units_started = 0
         current_isolated_note: int | None = None
         batch_start_offset = 0
         while units:
+            if continuation is not None:
+                from .job_fence import stop_at_boundary
+                stop_at_boundary()
             batch_idx, batch_notes, batch_keys, isolated = units.popleft()
             units_started += 1
+            # Same index space as `notes_applied` (selection order), even when
+            # the journal regroups pending work ahead of fresh notes.
             current_isolated_note = (
-                batch_start_offset + 1 if isolated is not None else None
+                input_positions.get(batch_keys[0]) if isolated is not None else None
             )
             if isolated is None:
                 logger.info(
@@ -4436,7 +5038,8 @@ class ConsolidatorService:
                     "Batch %d/%d — isolated note %d/%d",
                     batch_idx,
                     batch_count,
-                    *isolated,
+                    isolated[0],
+                    isolated[1],
                 )
             await emit_progress(
                 {
@@ -4461,8 +5064,9 @@ class ConsolidatorService:
                     current_synthesis = await storage.get(
                         f"{space_id}/_synthesis.md"
                     )
-                except Exception:
+                except Exception as error:
                     runtime_failure_reason = "batch_refresh_failed"
+                    stop_cause = exception_cause(error, "refresh")
                     failed_batch = batch_idx
                     logger.exception(
                         "Batch %d/%d refresh failed after %d completed batch(es)",
@@ -4482,323 +5086,429 @@ class ConsolidatorService:
                     fname = _sanitize_filename(raw_relpath)
                     bank_before_batch[fname] = bf.get("content", "")
 
-            # Construire le prompt pour ce lot
             try:
-                messages = self._build_prompt(
-                    space_id=space_id,
-                    rules=rules,
-                    synthesis=current_synthesis,
-                    notes=batch_notes,
-                    bank_files=current_bank,
-                )
-            except Exception:
-                runtime_failure_reason = "batch_prompt_failed"
+                previous_batch = await journal.previous(batch_notes)
+            except Exception as error:
+                runtime_failure_reason = str(error) if isinstance(error, JournalError) else "journal_unavailable"
+                stop_cause = exception_cause(error, "journal")
                 failed_batch = batch_idx
-                logger.exception(
-                    "Batch %d/%d prompt construction failed", batch_idx, batch_count
-                )
                 break
-
-            # One model correction plus a shared transient budget for this batch.
-            # Owner 2026-09-07: up to 3 transient retries at 60/120/300s BEFORE writes.
-            # At most five generation requests including the existing model correction;
-            # transport retries are disabled in _call_llm. Never retry persistence.
-            batch_usage: dict = {}
-            llm_result: dict = {}
-            prepared_batch: _PreparedNormalBatch | None = None
-            isolation_failures: list[dict[str, object]] | None = None
-            attempt_messages = messages
-            transient_retries_used = 0  # Shared across both correction operations.
-            for attempt in (1, 2):
+            if previous_batch is not None:
+                journal_record, write_result = previous_batch
                 try:
-                    while True:
-                        llm_result = await self._call_llm(attempt_messages)
-                        category = llm_result.get("transient_failure")
-                        if llm_result.get("status") != "error" or category not in {
-                            "timeout", "rate_limited", "unavailable",
-                        }:
-                            break
-                        if transient_retries_used >= self._transient_retries:
-                            logger.warning(
-                                "Batch %d/%d — transient %s retries exhausted (%d/%d); "
-                                "stopping before batch writes",
-                                batch_idx, batch_count, category,
-                                transient_retries_used, self._transient_retries,
-                            )
-                            break
-                        delay = (60, 120, 300)[transient_retries_used]
-                        transient_retries_used += 1
-                        logger.warning(
-                            "Batch %d/%d — transient %s: retry %d/%d in %ds; "
-                            "no batch writes; failed-request usage unavailable",
-                            batch_idx, batch_count, category, transient_retries_used,
-                            self._transient_retries, delay,
-                        )
-                        await emit_progress({
-                            "phase": "batch_retry_wait", "current_batch": batch_idx,
-                            "retry_reason": category, "retry_attempt": transient_retries_used,
-                            "retry_limit": self._transient_retries,
-                            "retry_delay_seconds": delay,
-                        })
-                        await asyncio.sleep(delay)
-                        logger.info(
-                            "Batch %d/%d — resuming retry %d/%d",
-                            batch_idx, batch_count, transient_retries_used, self._transient_retries,
-                        )
-                        await emit_progress({
-                            "phase": "batch_running", "current_batch": batch_idx,
-                            "retry_reason": None, "retry_attempt": transient_retries_used,
-                            "retry_limit": self._transient_retries, "retry_delay_seconds": 0,
-                        })
+                    prepared_batch = journal.prepared(journal_record)
+                except JournalError:
+                    runtime_failure_reason = "journal_document"
+                    failed_batch = batch_idx
+                    break
+                batch_usage = {}
+            else:
+                # Construire le prompt pour ce lot
+                try:
+                    messages = self._build_prompt(
+                        space_id=space_id,
+                        rules=rules,
+                        synthesis=current_synthesis,
+                        notes=batch_notes,
+                        bank_files=current_bank,
+                    )
                 except Exception:
-                    runtime_failure_reason = "batch_llm_failed"
+                    runtime_failure_reason = "batch_prompt_failed"
                     failed_batch = batch_idx
                     logger.exception(
-                        "Batch %d/%d LLM call raised unexpectedly", batch_idx, batch_count
+                        "Batch %d/%d prompt construction failed", batch_idx, batch_count
                     )
                     break
-                # Chaque complétion payée compte une fois, réussie ou rejetée.
-                batch_usage = _merge_llm_usage(batch_usage, llm_result.get("usage"))
-                if llm_result.get("status") == "error":
-                    llm_failures = llm_result.get("operation_failures", [])
-                    valid_llm_failures = (
-                        [
-                            failure
-                            for failure in llm_failures
-                            if isinstance(failure, dict)
-                        ]
-                        if isinstance(llm_failures, list)
-                        else []
-                    )
-                    llm_reason = llm_result.get("reason")
-                    # A parsed JSON that breaks the closed plan
-                    # grammar is the model's own form fault → one corrective
-                    # completion.  Eligibility is decided on the RAW failure
-                    # list: a single malformed entry fails closed, never on the
-                    # filtered copy used for the relay below.
-                    schema_fault = (
-                        llm_reason == "invalid_normal_schema"
-                        and _normal_model_form_faults_only(llm_failures)
-                    )
-                    # The provider delivered a complete, terminal
-                    # response whose CONTENT the model got wrong (not JSON, not
-                    # UTF-8, blank) → the same single corrective completion.
-                    # Returned invalid_response, length and other outcomes
-                    # may use this same operation (2026-09-06). A provider
-                    # refusal or an invalid local result object may not.
-                    completion_fault = (
-                        llm_reason
-                        if (
-                            llm_reason in _NORMAL_MODEL_COMPLETION_FAULT_REASONS
-                            or llm_reason in _NORMAL_RECOVERABLE_DELIVERY_FAULT_REASONS
-                        )
-                        else None
-                    )
-                    if attempt == 1 and (schema_fault or completion_fault):
-                        if completion_fault is not None:
+
+                # Test the actual current prompt before allocating a call. A
+                # group can exceed the window even when its sources fit alone.
+                context_window = getattr(self, "_context_window", 0)
+                if (context_window and _normal_input_tokens(messages) >= context_window
+                        and len(batch_notes) > 1
+                        and await _journal_allows_isolation(journal, batch_notes, batch_idx, batch_count)):
+                    logger.warning("Batch %d/%d exceeds the context window — isolating sources",
+                                   batch_idx, batch_count)
+                    isolate_batch(batch_idx, batch_notes, batch_keys, "capacity")
+                    continue
+
+                # One model correction plus a shared transient budget for this batch.
+                # Owner 2026-09-07: up to 3 transient retries at 60/120/300s BEFORE writes.
+                # At most five generation requests including the existing model correction;
+                # transport retries are disabled in _call_llm. Never retry persistence.
+                batch_usage: dict = {}
+                llm_result: dict = {}
+                prepared_batch: _PreparedNormalBatch | None = None
+                isolation_failures: list[dict[str, object]] | None = None
+                attempt_messages = messages
+                transient_retries_used = 0  # Shared across both correction operations.
+                generation_requests = 0  # CONS-1: reported only, never a budget.
+                for attempt in (1, 2):
+                    try:
+                        while True:
+                            await reserve_budget('call', 1)
+                            generation_requests += 1
+                            llm_result = await self._call_llm(attempt_messages)
+                            category = llm_result.get("transient_failure")
+                            if llm_result.get("status") != "error" or category not in {
+                                "timeout", "rate_limited", "unavailable",
+                            }:
+                                break
+                            if transient_retries_used >= self._transient_retries:
+                                logger.warning(
+                                    "Batch %d/%d — transient %s retries exhausted (%d/%d); "
+                                    "stopping before batch writes",
+                                    batch_idx, batch_count, category,
+                                    transient_retries_used, self._transient_retries,
+                                )
+                                break
+                            delay = (60, 120, 300)[transient_retries_used]
+                            await reserve_budget('wait', delay)
+                            transient_retries_used += 1
                             logger.warning(
-                                "Batch %d/%d returned an unusable completion "
-                                "(reason=%s) — starting the single corrective "
-                                "completion",
+                                "Batch %d/%d — transient %s: retry %d/%d in %ds; "
+                                "no batch writes; failed-request usage unavailable",
+                                batch_idx, batch_count, category, transient_retries_used,
+                                self._transient_retries, delay,
+                            )
+                            await emit_progress({
+                                "phase": "batch_retry_wait", "current_batch": batch_idx,
+                                "retry_reason": category, "retry_attempt": transient_retries_used,
+                                "retry_limit": self._transient_retries,
+                                "retry_delay_seconds": delay,
+                            })
+                            await asyncio.sleep(delay)
+                            logger.info(
+                                "Batch %d/%d — resuming retry %d/%d",
+                                batch_idx, batch_count, transient_retries_used, self._transient_retries,
+                            )
+                            await emit_progress({
+                                "phase": "batch_running", "current_batch": batch_idx,
+                                "retry_reason": None, "retry_attempt": transient_retries_used,
+                                "retry_limit": self._transient_retries, "retry_delay_seconds": 0,
+                            })
+                    except BudgetError as error:
+                        runtime_failure_reason = str(error)
+                        failed_batch = batch_idx
+                        break
+                    except Exception:
+                        runtime_failure_reason = "batch_llm_failed"
+                        failed_batch = batch_idx
+                        logger.exception(
+                            "Batch %d/%d LLM call raised unexpectedly", batch_idx, batch_count
+                        )
+                        break
+                    # Chaque complétion payée compte une fois, réussie ou rejetée.
+                    batch_usage = _merge_llm_usage(batch_usage, llm_result.get("usage"))
+                    if llm_result.get("status") == "error":
+                        llm_failures = llm_result.get("operation_failures", [])
+                        valid_llm_failures = (
+                            [
+                                failure
+                                for failure in llm_failures
+                                if isinstance(failure, dict)
+                            ]
+                            if isinstance(llm_failures, list)
+                            else []
+                        )
+                        llm_reason = llm_result.get("reason")
+                        # A parsed JSON that breaks the closed plan
+                        # grammar is the model's own form fault → one corrective
+                        # completion.  Eligibility is decided on the RAW failure
+                        # list: a single malformed entry fails closed, never on the
+                        # filtered copy used for the relay below.
+                        schema_fault = (
+                            llm_reason == "invalid_normal_schema"
+                            and _normal_model_form_faults_only(llm_failures)
+                        )
+                        # The provider delivered a complete, terminal
+                        # response whose CONTENT the model got wrong (not JSON, not
+                        # UTF-8, blank) → the same single corrective completion.
+                        # Returned invalid_response, length and other outcomes
+                        # may use this same operation (2026-09-06). A provider
+                        # refusal or an invalid local result object may not.
+                        completion_fault = (
+                            llm_reason
+                            if (
+                                llm_reason in _NORMAL_MODEL_COMPLETION_FAULT_REASONS
+                                or llm_reason in _NORMAL_RECOVERABLE_DELIVERY_FAULT_REASONS
+                            )
+                            else None
+                        )
+                        if attempt == 1 and (schema_fault or completion_fault):
+                            if completion_fault is not None:
+                                logger.warning(
+                                    "Batch %d/%d returned an unusable completion "
+                                    "(reason=%s) — starting the single corrective "
+                                    "completion",
+                                    batch_idx,
+                                    batch_count,
+                                    completion_fault,
+                                )
+                                attempt_messages = _corrective_messages(
+                                    messages,
+                                    None,
+                                    [],
+                                    completion_fault=completion_fault,
+                                )
+                                continue
+                            logger.warning(
+                                "Batch %d/%d plan rejected by the closed schema — "
+                                "starting the single corrective completion: %s",
                                 batch_idx,
                                 batch_count,
-                                completion_fault,
+                                _normal_failures_log_summary(valid_llm_failures),
                             )
                             attempt_messages = _corrective_messages(
-                                messages,
-                                None,
-                                [],
-                                completion_fault=completion_fault,
+                                messages, llm_result.get("data"), valid_llm_failures
                             )
                             continue
-                        logger.warning(
-                            "Batch %d/%d plan rejected by the closed schema — "
-                            "starting the single corrective completion: %s",
+                        # #1769: a parsed plan still breaking the closed grammar
+                        # after the correction is a model form fault like a
+                        # refused preparation: same note-by-note replay.  Malformed
+                        # JSON, unusable completions and provider errors are not
+                        # `schema_fault` and stay terminal.
+                        if (
+                            attempt == 2
+                            and schema_fault
+                            and isolated is None
+                            and len(batch_notes) > 1
+                            and await _journal_allows_isolation(
+                                journal, batch_notes, batch_idx, batch_count
+                            )
+                        ):
+                            isolation_failures = valid_llm_failures
+                            break
+                        runtime_failure_reason = "batch_llm_failed"
+                        stop_cause = _normal_generation_stop_cause(
+                            llm_result,
+                            original_prompt=attempt == 1 and (isolated is None or isolated[2] == "capacity"),
+                        )
+                        failed_batch = batch_idx
+                        operation_failures.extend(valid_llm_failures)
+                        total_ops_failed += len(valid_llm_failures)
+                        logger.error(
+                            "Batch %d/%d LLM failed: %s — stopping (previous batches "
+                            "OK) reason=%s failures=%s",
                             batch_idx,
                             batch_count,
+                            llm_result.get("message"),
+                            llm_result.get("reason"),
                             _normal_failures_log_summary(valid_llm_failures),
                         )
-                        attempt_messages = _corrective_messages(
-                            messages, llm_result.get("data"), valid_llm_failures
-                        )
-                        continue
-                    # #1769: a parsed plan still breaking the closed grammar
-                    # after the correction is a model form fault like a
-                    # refused preparation: same note-by-note replay.  Malformed
-                    # JSON, unusable completions and provider errors are not
-                    # `schema_fault` and stay terminal.
-                    if (
-                        attempt == 2
-                        and schema_fault
-                        and isolated is None
-                        and len(batch_notes) > 1
-                    ):
-                        isolation_failures = valid_llm_failures
                         break
-                    runtime_failure_reason = "batch_llm_failed"
-                    failed_batch = batch_idx
-                    operation_failures.extend(valid_llm_failures)
-                    total_ops_failed += len(valid_llm_failures)
-                    logger.error(
-                        "Batch %d/%d LLM failed: %s — stopping (previous batches "
-                        "OK) reason=%s failures=%s",
-                        batch_idx,
-                        batch_count,
-                        llm_result.get("message"),
-                        llm_result.get("reason"),
-                        _normal_failures_log_summary(valid_llm_failures),
-                    )
-                    break
 
-                # Prepare the *whole* batch first.  This phase only reads the
-                # supplied in-memory snapshot and may invoke the provider-neutral
-                # dedup merge seam; it has no storage dependency.  Therefore a
-                # first-batch failure here is honestly ``error``, not ``partial``.
-                try:
-                    prepared_or_failure = await self._prepare_normal_batch(
-                        space_id=space_id,
-                        llm_output=llm_result["data"],
-                        bank_files=current_bank,
-                        notes_count=len(batch_notes),
-                    )
-                except Exception:
-                    runtime_failure_reason = "batch_write_failed"
-                    failure_stage = "plan_validation"
-                    failed_batch = batch_idx
-                    logger.exception(
-                        "Batch %d/%d preparation failed unexpectedly",
-                        batch_idx,
-                        batch_count,
-                    )
-                    break
-                if isinstance(prepared_or_failure, _NormalBatchPreparationFailure):
-                    batch_failures = list(prepared_or_failure.operation_failures)
-                    # When every refusal is the model's own form
-                    # fault (grammar, dispositions, edit structure), the model
-                    # gets exactly one corrective completion that relays the
-                    # closed diagnostics.  Any environment fault refuses at once.
-                    if attempt == 1 and _normal_model_form_faults_only(batch_failures):
-                        logger.warning(
-                            "Batch %d/%d refused once for %d model form fault(s) — "
-                            "starting the single corrective completion: %s",
+                    # Prepare the *whole* batch first.  This phase only reads the
+                    # supplied in-memory snapshot and may invoke the provider-neutral
+                    # dedup merge seam; it has no storage dependency.  Therefore a
+                    # first-batch failure here is honestly ``error``, not ``partial``.
+                    try:
+                        prepared_or_failure = await self._prepare_normal_batch(
+                            space_id=space_id,
+                            llm_output=llm_result["data"],
+                            bank_files=current_bank,
+                            notes_count=len(batch_notes),
+                        )
+                    except Exception:
+                        runtime_failure_reason = "batch_write_failed"
+                        failure_stage = "plan_validation"
+                        failed_batch = batch_idx
+                        logger.exception(
+                            "Batch %d/%d preparation failed unexpectedly",
+                            batch_idx,
+                            batch_count,
+                        )
+                        break
+                    if isinstance(prepared_or_failure, _NormalBatchPreparationFailure):
+                        batch_failures = list(prepared_or_failure.operation_failures)
+                        # When every refusal is the model's own form
+                        # fault (grammar, dispositions, edit structure), the model
+                        # gets exactly one corrective completion that relays the
+                        # closed diagnostics.  Any environment fault refuses at once.
+                        if attempt == 1 and _normal_model_form_faults_only(batch_failures):
+                            logger.warning(
+                                "Batch %d/%d refused once for %d model form fault(s) — "
+                                "starting the single corrective completion: %s",
+                                batch_idx,
+                                batch_count,
+                                len(batch_failures),
+                                _normal_failures_log_summary(batch_failures),
+                            )
+                            attempt_messages = _corrective_messages(
+                                messages, llm_result["data"], batch_failures
+                            )
+                            continue
+                        # #1769: a multi-note batch whose corrective completion is
+                        # still refused for model form faults only does not stop
+                        # the run: it is replayed note by note below.  Nothing was
+                        # written (preparation is storage-free and precedes the
+                        # journal).  Environment or mixed faults, and a single
+                        # note (the poison), stay terminal.
+                        if (
+                            attempt == 2
+                            and isolated is None
+                            and len(batch_notes) > 1
+                            and _normal_model_form_faults_only(batch_failures)
+                            and await _journal_allows_isolation(
+                                journal, batch_notes, batch_idx, batch_count
+                            )
+                        ):
+                            isolation_failures = batch_failures
+                            break
+                        runtime_failure_reason = "batch_write_failed"
+                        failure_stage = "plan_validation"
+                        if _normal_model_form_faults_only(batch_failures):
+                            stop_cause = "model_invalid_plan"
+                        failed_batch = batch_idx
+                        total_ops_failed += len(batch_failures)
+                        operation_failures.extend(batch_failures)
+                        logger.error(
+                            "Batch %d/%d refused before storage mutation "
+                            "(%d failure(s), attempt %d/2): %s",
                             batch_idx,
                             batch_count,
                             len(batch_failures),
+                            attempt,
                             _normal_failures_log_summary(batch_failures),
                         )
-                        attempt_messages = _corrective_messages(
-                            messages, llm_result["data"], batch_failures
-                        )
-                        continue
-                    # #1769: a multi-note batch whose corrective completion is
-                    # still refused for model form faults only does not stop
-                    # the run: it is replayed note by note below.  Nothing was
-                    # written (preparation is storage-free).  Environment or
-                    # mixed faults, and a single note (the poison), stay
-                    # terminal.
-                    if (
-                        attempt == 2
-                        and isolated is None
-                        and len(batch_notes) > 1
-                        and _normal_model_form_faults_only(batch_failures)
-                    ):
-                        isolation_failures = batch_failures
                         break
-                    runtime_failure_reason = "batch_write_failed"
-                    failure_stage = "plan_validation"
-                    failed_batch = batch_idx
-                    total_ops_failed += len(batch_failures)
-                    operation_failures.extend(batch_failures)
-                    logger.error(
-                        "Batch %d/%d refused before storage mutation "
-                        "(%d failure(s), attempt %d/2): %s",
-                        batch_idx,
-                        batch_count,
-                        len(batch_failures),
-                        attempt,
-                        _normal_failures_log_summary(batch_failures),
-                    )
+                    prepared_batch = prepared_or_failure
                     break
-                prepared_batch = prepared_or_failure
-                break
-            if runtime_failure_reason is not None or prepared_batch is None:
-                # A batch refused after one or two paid completions still
-                # reports what it cost: the write path never
-                # runs for it, so its usage is added here, exactly once.
-                unit_tokens = batch_usage.get("total_tokens") or 0
-                total_tokens += unit_tokens
-                total_prompt_tokens += batch_usage.get("prompt_tokens") or 0
-                total_completion_tokens += batch_usage.get("completion_tokens") or 0
-                if isolated is not None:
-                    isolation_tokens += unit_tokens
-                if isolation_failures is not None and runtime_failure_reason is None:
-                    # #1769: one content-free line per isolation (closed
-                    # reasons and the sanitized relay schema only, as #484).
-                    isolated_batches += 1
-                    logger.warning(
-                        "Batch %d/%d refused twice for %d model form fault(s) "
-                        "only — isolating it into %d single-note sub-batch(es) "
-                        "replayed in order: reasons=%s failures=%s",
-                        batch_idx,
-                        batch_count,
-                        len(isolation_failures),
-                        len(batch_notes),
-                        sorted({str(f["reason"]) for f in isolation_failures}),
-                        _normal_failures_log_summary(isolation_failures),
-                    )
-                    sub_count = len(batch_notes)
-                    units.extendleft(
-                        reversed(
-                            [
-                                (
-                                    batch_idx,
-                                    [batch_notes[i]],
-                                    [batch_keys[i]],
-                                    (i + 1, sub_count),
-                                )
-                                for i in range(sub_count)
-                            ]
+                if runtime_failure_reason is not None or prepared_batch is None:
+                    if runtime_failure_reason is not None:
+                        # CONS-1: the generation attempts of this unit before it
+                        # stopped (an attempt refused locally counts as one).
+                        # Reported only; no budget is derived from it.
+                        stop_attempts = {
+                            "generation": generation_requests,
+                            "correction": attempt - 1,
+                            "transient_retry": transient_retries_used,
+                        }
+                    # A batch refused after one or two paid completions still
+                    # reports what it cost: the write path never
+                    # runs for it, so its usage is added here, exactly once.
+                    unit_tokens = batch_usage.get("total_tokens") or 0
+                    total_tokens += unit_tokens
+                    total_prompt_tokens += batch_usage.get("prompt_tokens") or 0
+                    total_completion_tokens += batch_usage.get("completion_tokens") or 0
+                    if isolated is not None:
+                        isolation_tokens += unit_tokens
+                    if isolation_failures is not None and runtime_failure_reason is None:
+                        # #1769: one content-free line per isolation (closed
+                        # reasons and the sanitized relay schema only, as #484).
+                        logger.warning(
+                            "Batch %d/%d refused twice for %d model form fault(s) "
+                            "only — isolating it into %d single-note sub-batch(es) "
+                            "replayed in order: reasons=%s failures=%s",
+                            batch_idx,
+                            batch_count,
+                            len(isolation_failures),
+                            len(batch_notes),
+                            sorted({str(f["reason"]) for f in isolation_failures}),
+                            _normal_failures_log_summary(isolation_failures),
                         )
-                    )
-                    # `batch_start_offset` is deliberately not advanced: the
-                    # first sub-unit starts at this batch's first note.
-                    continue
-                break
+                        isolate_batch(batch_idx, batch_notes, batch_keys, "model_form")
+                        continue
+                    break
 
-            # Apply the prepared bank/synthesis bundle. Source notes remain
-            # pending until the completed prefix reaches the one run-level
-            # metadata write/readback, including when a later batch fails.
-            # An all-discarded batch performs no durable write here
-            # (its notes are only consumed at finalization), so it must not
-            # turn a later pre-mutation exception into a misleading `partial`.
-            if prepared_batch.bank_writes:
-                durable_write_may_have_started = True
-            try:
-                write_result = await self._write_results(
-                    space_id=space_id,
-                    llm_output=llm_result["data"],
-                    bank_files=current_bank,
-                    notes_keys=batch_keys,
-                    notes_count=len(batch_notes),
-                    usage=batch_usage,
-                    skip_meta=True,
-                    storage=storage,
-                    defer_note_finalization=True,
-                    prepared_batch=prepared_batch,
-                )
-            except Exception:
-                runtime_failure_reason = "batch_write_failed"
-                failure_stage = "persistence"
-                failed_batch = batch_idx
-                # A batch without bank writes performs no durable
-                # mutation (no synthesis, no metadata); even a read failure
-                # inside it leaves the completed prefix safe to finalize.
-                if units_completed > 0 and prepared_batch.bank_writes:
-                    completed_prefix_finalization_safe = False
-                logger.exception(
-                    "Batch %d/%d write failed unexpectedly", batch_idx, batch_count
-                )
-                break
+                prepare_authorship = getattr(storage, 'prepare_authorship', None)
+                if callable(prepare_authorship):
+                    try:
+                        _, consolidation_id = await journal.identity(batch_notes)
+                        prepared_batch = await prepare_authorship(prepared_batch, batch_keys, current_bank, current_synthesis,
+                                                                 consolidation_id=consolidation_id)
+                    except Exception as error:
+                        from .auth_automation import AutomaticCapacityRefused
+                        runtime_failure_reason = ('automation_capacity' if isinstance(error, AutomaticCapacityRefused)
+                                                  else 'native_provenance_refused')
+                        stop_cause = exception_cause(error, "provenance")
+                        failed_batch = batch_idx
+                        completed_prefix_finalization_safe = False
+                        break
+
+                try:
+                    journal_record = await journal.prepare(batch_notes, llm_result["data"], prepared_batch, current_bank, current_synthesis)
+                    prepared_batch = journal.prepared(journal_record)
+                    write_result = None
+                except Exception as error:
+                    unit_tokens = batch_usage.get("total_tokens") or 0
+                    total_tokens += unit_tokens
+                    total_prompt_tokens += batch_usage.get("prompt_tokens") or 0
+                    total_completion_tokens += batch_usage.get("completion_tokens") or 0
+                    if isolated is not None:
+                        isolation_tokens += unit_tokens
+                    if (isinstance(error, PreparationCapacityError) and len(batch_notes) > 1
+                            and await _journal_allows_isolation(journal, batch_notes, batch_idx, batch_count)):
+                        logger.warning("Batch %d/%d exceeds the encoded journal capacity — isolating sources",
+                                       batch_idx, batch_count)
+                        isolate_batch(batch_idx, batch_notes, batch_keys, "capacity")
+                        continue
+                    # Closed operator diagnosis only; never log backend/model text.
+                    reason = str(error) if isinstance(error, JournalError) and str(error) in (
+                        'journal_binding', 'journal_document', 'journal_capacity', 'journal_unavailable',
+                        'journal_sources_changed', 'journal_conflict', 'journal_identifier', 'journal_generation',
+                    ) else 'journal_unavailable'
+                    logger.warning("Consolidation journal preparation refused — space=%s reason=%s", space_id, reason)
+                    runtime_failure_reason = "journal_prepare_failed"
+                    # The journal record is written here: a bound met at this
+                    # point depends on the generated plan.
+                    stop_cause = exception_cause(error, "persistence")
+                    failed_batch = batch_idx
+                    break
+
+            if write_result is None:
+                # Apply the prepared bank/synthesis bundle. Source notes remain
+                # pending until the completed prefix reaches the one run-level
+                # metadata write/readback, including when a later batch fails.
+                # An all-discarded batch performs no durable write here
+                # (its notes are only consumed at finalization), so it must not
+                # turn a later pre-mutation exception into a misleading `partial`.
+                if prepared_batch.bank_writes:
+                    durable_write_may_have_started = True
+                # The writer consumes its own exceptions and returns a partial
+                # failure. It reports the closed cause of the one it consumed
+                # here, for this batch only: the returned result is recorded
+                # in the journal as is and must not carry it.
+                write_stop: list[str] = []
+                try:
+                    write_result = await self._write_results(
+                        space_id=space_id,
+                        llm_output=journal_record["plan"],
+                        bank_files=current_bank,
+                        notes_keys=batch_keys,
+                        notes_count=len(batch_notes),
+                        usage=batch_usage,
+                        skip_meta=True,
+                        storage=storage,
+                        defer_note_finalization=True,
+                        prepared_batch=prepared_batch,
+                        stop_causes=write_stop,
+                    )
+                    if write_stop:
+                        stop_cause = write_stop[0]
+                    await journal.finish(journal_record, write_result)
+                except Exception as error:
+                    runtime_failure_reason = "batch_write_failed"
+                    failure_stage = "persistence"
+                    # The refusal the writer consumed came first and names the
+                    # stop; a later exception (recording the outcome) does not.
+                    if not write_stop:
+                        stop_cause = exception_cause(error, "persistence")
+                    failed_batch = batch_idx
+                    # A batch without bank writes performs no durable
+                    # mutation (no synthesis, no metadata); even a read failure
+                    # inside it leaves the completed prefix safe to finalize.
+                    if units_completed > 0 and prepared_batch.bank_writes:
+                        completed_prefix_finalization_safe = False
+                    logger.exception(
+                        "Batch %d/%d write failed unexpectedly", batch_idx, batch_count
+                    )
+                    if write_result is None:
+                        break
+                    # Journal verification can fail after the writer returned
+                    # known effects (e.g. authority revoked after a bank PUT).
+                    # Preserve those counters without finalizing any source.
+                    write_result = {**write_result, "status": "partial",
+                                    "persistence_failed": True}
 
             write_status = write_result.get("status")
             write_partial = write_status == "partial"
@@ -4889,8 +5599,38 @@ class ConsolidatorService:
                         dispositions_proof_ok,
                     )
                 else:
-                    pending_note_keys.extend(deferred_keys)
-                    pending_dispositions.update(deferred_dispositions)
+                    try:
+                        live_deferred = []
+                        for key in deferred_keys:
+                            present = await storage.get(key) is not None
+                            if continuation is not None:
+                                if not present and key not in continuation.source_hashes:
+                                    # #3192: consumed before this job selected its
+                                    # sources; ``batches`` supplied it from the
+                                    # applied unit's journal bytes. Never this
+                                    # job's source: neither counted nor deleted.
+                                    continue
+                                if not present and not await continuation.removed(key):
+                                    logger.warning(
+                                        "Consolidation source finalization refused — space=%s batch=%d/%d "
+                                        "note=%s check=unverified_consumed_source",
+                                        space_id, batch_idx, batch_count, key.rsplit("/", 1)[-1],
+                                    )
+                                    raise RuntimeError('unverified_consumed_source')
+                                live_deferred.append(key)
+                            elif present:
+                                live_deferred.append(key)
+                    except Exception as error:
+                        runtime_failure_reason = "journal_source_read_failed"
+                        stop_cause = exception_cause(error, "finalization")
+                        failed_batch = batch_idx
+                        write_integration_failed = True
+                        completed_prefix_finalization_safe = False
+                    else:
+                        pending_note_keys.extend(live_deferred)
+                        pending_dispositions.update(deferred_dispositions)
+                        write_result = {**write_result, "notes_processed": len(live_deferred)}
+                        journal_completed.append(journal_record)
 
             # Accumuler les métriques (toujours, même pour un lot refusé :
             # les compteurs reflètent les mutations réellement effectuées)
@@ -4907,16 +5647,19 @@ class ConsolidatorService:
             batch_notes_applied = write_result.get("notes_applied")
             if type(batch_notes_applied) is list and not write_integration_failed:
                 total_notes_applied.extend(
-                    batch_start_offset + idx for idx in batch_notes_applied
+                    input_positions[batch_keys[idx-1]] for idx in batch_notes_applied
+                    if batch_keys[idx-1] in input_positions
                 )
             batch_notes_discarded = write_result.get("notes_discarded")
             if type(batch_notes_discarded) is list and not write_integration_failed:
                 batch_reasons = dict(prepared_batch.discard_reasons)
                 for idx in batch_notes_discarded:
-                    total_notes_discarded.append(batch_start_offset + idx)
+                    if batch_keys[idx-1] not in input_positions: continue
+                    position = input_positions[batch_keys[idx-1]]
+                    total_notes_discarded.append(position)
                     total_discarded_details.append(
                         {
-                            "note": batch_start_offset + idx,
+                            "note": position,
                             "reason": batch_reasons.get(idx, "unknown"),
                         }
                     )
@@ -5072,24 +5815,30 @@ class ConsolidatorService:
                 )
             else:
                 try:
-                    now = datetime.now(timezone.utc).isoformat()
-                    meta = await storage.get_json(f"{space_id}/_meta.json")
-                    if not _normal_metadata_counters_are_valid(meta):
-                        raise RuntimeError("normal metadata missing or invalid")
-                    meta["last_consolidation"] = now
-                    meta["consolidation_count"] = (
-                        meta.get("consolidation_count", 0) + 1
-                    )
-                    meta["total_notes_processed"] = (
-                        meta.get("total_notes_processed", 0) + len(pending_note_keys)
-                    )
-                    await storage.put_json(f"{space_id}/_meta.json", meta)
-                    if await storage.get_json(f"{space_id}/_meta.json") != meta:
-                        raise RuntimeError("normal metadata readback mismatch")
+                    if continuation is not None:
+                        await continuation.finalize_metadata(pending_note_keys)
+                    else:
+                        now = datetime.now(timezone.utc).isoformat()
+                        meta = await storage.get_json(f"{space_id}/_meta.json")
+                        if not _normal_metadata_counters_are_valid(meta):
+                            raise RuntimeError("normal metadata missing or invalid")
+                        meta["last_consolidation"] = now
+                        meta["consolidation_count"] = (
+                            meta.get("consolidation_count", 0) + 1
+                        )
+                        meta["total_notes_processed"] = (
+                            meta.get("total_notes_processed", 0) + len(pending_note_keys)
+                        )
+                        await storage.put_json(f"{space_id}/_meta.json", meta)
+                        if await storage.get_json(f"{space_id}/_meta.json") != meta:
+                            raise RuntimeError("normal metadata readback mismatch")
                 except asyncio.CancelledError:
                     raise
-                except Exception:
+                except Exception as error:
                     metadata_update_failed = True
+                    finalization_cause = exception_cause(error, "finalization")
+                    if finalization_cause is not None:
+                        stop_observed["metadata_update_failed"] = finalization_cause
                     total_notes_delete_failed = len(pending_note_keys)
                     logger.exception(
                         "Consolidation metadata update failed before source deletion "
@@ -5099,7 +5848,8 @@ class ConsolidatorService:
 
                 if not metadata_update_failed:
                     notes_deleted, deleted_note_keys = await self._delete_notes_reporting(
-                        storage, space_id, pending_note_keys, pending_dispositions
+                        storage, space_id, pending_note_keys, pending_dispositions,
+                        trash_failed=trash_failed_keys, stop_causes=stop_observed,
                     )
                     if not isinstance(notes_deleted, int) or not 0 <= notes_deleted <= len(
                         pending_note_keys
@@ -5112,6 +5862,30 @@ class ConsolidatorService:
                         notes_deleted = 0
                     total_notes_deleted = notes_deleted
                     total_notes_delete_failed = len(pending_note_keys) - notes_deleted
+
+        for record in journal_completed:
+            try:
+                await journal.consumed(record)
+            except Exception:
+                # Immutable evidence is already durable. The next call can
+                # retire an observed-consumed marker without replaying effects.
+                logger.warning("Journal pending-marker cleanup deferred")
+
+        # #1211: bounded, best-effort removal of trash entries proven expired.
+        # Ordinary runs only: an exact GC selection keeps its planned effects.
+        # Notes consumed by isolated sub-units (#1769) count like a batch.
+        if note_keys is None and units_completed > 0:
+            from . import short_trash
+            listing = _trash_cleanup_listing(storage)
+            try:
+                await short_trash.cleanup(
+                    storage, space_id, listing=listing,
+                    write_guard=direct_local_sink._assert_mutation_allowed,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("SHORT trash cleanup deferred — space=%s", space_id)
 
         duration = round(time.monotonic() - t0, 1)
         logger.info(
@@ -5177,6 +5951,8 @@ class ConsolidatorService:
                 failure_reason = runtime_failure_reason
             elif metadata_update_failed:
                 failure_reason = "metadata_update_failed"
+            elif trash_failed_keys:
+                failure_reason = "trash_retention_failed"
             elif total_notes_delete_failed > 0:
                 failure_reason = "note_delete_failed"
             elif exact_selection_truncated:
@@ -5200,14 +5976,14 @@ class ConsolidatorService:
             "notes_applied": total_notes_applied,
             "notes_discarded": total_notes_discarded,
             "notes_discarded_count": len(total_notes_discarded),
-            # Bounded by construction: ``_load_inputs`` caps the run at
-            # ``CONSOLIDATION_MAX_NOTES`` notes, hence at most that many entries.
+            # One disposition per note in this run's fixed eligible snapshot.
             "discarded": total_discarded_details,
             # Nothing is ever retained "just in case"; the field
             # stays for consumers and is always empty.
             "notes_retained": [],
             "notes_deleted": total_notes_deleted,
             "notes_delete_failed": total_notes_delete_failed,
+            "notes_trash_failed": len(trash_failed_keys),
             "notes_remaining": notes_remaining,
             "synthesis_written": run_synthesis_written,
             "bank_files_updated": total_updated,
@@ -5239,6 +6015,11 @@ class ConsolidatorService:
         if bank_size_advisory:
             # Indicateur, jamais une action ni un refus.
             result["bank_size_advisory"] = bank_size_advisory
+        if inputs.get("nested_live_objects_ignored"):
+            # #1408: left in place, never consumed; reported, not silent.
+            result["nested_live_objects_ignored"] = inputs["nested_live_objects_ignored"]
+        if quarantine:
+            result["quarantined_notes"] = quarantine
         safe_operation_failures = _sanitize_normal_operation_failure_payloads(
             operation_failures, notes_count=batch_size
         )
@@ -5246,6 +6027,23 @@ class ConsolidatorService:
             result["operation_failures"] = safe_operation_failures
         if failure_reason is not None:
             result["failure_reason"] = failure_reason
+            # CONS-1: closed, bounded description of the stop for every
+            # consumer (job status, MCP, CLI). Acquired work is what was
+            # really consumed; a successful run carries no diagnostic.
+            stop = _normal_stop_diagnostic(
+                failure_reason,
+                failure_stage,
+                cause=stop_cause,
+                observed=stop_observed,
+                attempts=stop_attempts,
+                acquired={"notes": total_notes_deleted, "batches": batches_completed},
+                remaining={
+                    "notes": notes_remaining,
+                    "batches": max(0, batch_count - batches_completed),
+                },
+            )
+            if stop is not None:
+                result["diagnostic"] = stop
         # Only meaningful next to its own token: a later reason (for example a
         # finalization plan mismatch) never inherits a stale stage.
         if failure_reason == "batch_write_failed" and failure_stage is not None:
@@ -5305,11 +6103,16 @@ class ConsolidatorService:
                     "the counters and failure reason."
                 )
         if "failed_note" in result and "message" in result:
-            result["message"] += (
-                f" Batch {failed_batch} was replayed note by note after a "
-                "second model form-fault refusal; the run stopped at note "
-                f"{failed_note}."
-            )
+            if isolated[2] == "capacity":
+                result["message"] += (
+                    f" Batch {failed_batch} was split for capacity. The run stopped at note {failed_note}."
+                )
+            else:
+                result["message"] += (
+                    f" Batch {failed_batch} was replayed note by note after a "
+                    "second model form-fault refusal; the run stopped at note "
+                    f"{failed_note}."
+                )
         # P12-1 : la phase terminale de progression est honnête — `done`
         # UNIQUEMENT pour un succès complet, `failed` pour `error`/`partial`.
         await emit_progress(
@@ -5335,6 +6138,8 @@ class ConsolidatorService:
                 "examples": validation_examples,
             }
 
+        if callable(getattr(storage, 'provenance_result', None)):
+            result['authorship'] = storage.provenance_result(total_notes_applied, total_notes_discarded)
         return result
 
     async def _collect_inputs(
@@ -5371,24 +6176,8 @@ class ConsolidatorService:
         synthesis = await storage.get(f"{space_id}/_synthesis.md")
 
         # Lire les notes live
-        notes_raw = await storage.list_and_get(f"{space_id}/live/")
-
-        # P5-7 fix : exclure les sidecars de provenance live/_origin/{note_id}.json.
-        # ``list_and_get(.../live/)`` ramène TOUT le sous-arbre, sidecars inclus —
-        # sans ce skip, un sidecar serait traité comme une note (prompt LLM +
-        # ajouté à notes_keys -> SUPPRIMÉ en fin de conso, perte de provenance).
-        # On miroite read_notes/search_notes : le skip n'est légitime QUE sur un
-        # space Hivemind CONFIRMÉ (fail-closed : la corruption critique propage
-        # CorruptedStateError). Sur un space NON-Hivemind, live/_origin/ n'est pas
-        # un sidecar P5-7 mais un objet legacy ordinaire — ne pas le sauter
-        # préserve le comportement byte-for-byte d'avant P5-7 (no-op : un space
-        # non-Hivemind n'a aucun sidecar _origin/).
-        from .hivemind.layout import origin_prefix
-        from .hivemind.lifecycle import is_hivemind_space
-
-        if await is_hivemind_space(storage, space_id):
-            _origin = origin_prefix(space_id)
-            notes_raw = [n for n in notes_raw if not n["key"].startswith(_origin)]
+        nested_ignored: list[str] = []
+        notes_raw = await _consolidatable_notes(storage, space_id, nested=nested_ignored)
 
         # Exact-key allowlist (GC): filter BEFORE the agent predicate and
         # max-notes cap.  The default ``None`` preserves every historical
@@ -5440,24 +6229,68 @@ class ConsolidatorService:
         # filename est une projection normalisée et peut collisionner (a.b/ab).
         # Une note sans identité exacte exploitable est ignorée en scope ciblé
         # et reste récupérable uniquement via le scope global manage explicite.
-        if agent and note_keys is None:
+        native_selection = getattr(storage, 'selected_note', None)
+        if callable(native_selection):
+            notes_raw = [n for n in notes_raw if native_selection(n.get('content'))]
+        else:
+            from .auth_authorship import read_author
+            versioned = [n for n in notes_raw if read_author(n.get('content')) is not None]
+            if versioned and (note_keys is not None or not agent):
+                raise RuntimeError('native_authorship_adapter_required')
+            notes_raw = [n for n in notes_raw if n not in versioned]
+        if not callable(native_selection) and agent and note_keys is None:
             notes_raw = [
                 n
                 for n in notes_raw
                 if _parse_live_note_agent(n.get("content")) == agent
             ]
 
-        # Limiter au max_notes (les plus anciennes d'abord)
+        quarantine = {}
+        quarantined = {}
+        continuation = getattr(storage, 'continuation', None)
+        retained_selection = continuation.value['selection'] if continuation is not None else None
+        if retained_selection is not None:
+            quarantine = retained_selection.get('quarantined_notes', {})
+        else:
+            quarantined = _source_capacity_quarantine(
+                space_id, notes_raw, getattr(self, "_context_window", 0)
+            )
+            if quarantined:
+                from .consolidation_journal import Journal
+
+                held = await Journal(storage, space_id).pending_source_keys()
+                quarantined = {key: reason for key, reason in quarantined.items() if key not in held}
+        if quarantined:
+            quarantine = dict(Counter(quarantined.values()))
+            if note_keys is not None:
+                return {
+                    "status": "conflict",
+                    "reason": "selected_note_quarantined",
+                    "quarantined_notes": quarantine,
+                    "message": "The exact selection includes a quarantined SHORT note. No notes were consolidated.",
+                }
+            notes_raw = [note for note in notes_raw if note["key"] not in quarantined]
+
+        # Ordinary runs process the complete eligible snapshot in small batches.
+        # Only the exact GC selection retains its configured processing ceiling.
         notes_remaining = 0
-        if len(notes_raw) > self._max_notes:
+        if note_keys is not None and len(notes_raw) > self._max_notes:
             notes_remaining = len(notes_raw) - self._max_notes
             notes_raw = notes_raw[: self._max_notes]
 
         # Garder les clés pour la suppression ultérieure
         notes_keys = [n["key"] for n in notes_raw]
+        if callable(getattr(storage, 'capture_selection', None)):
+            storage.capture_selection(notes_keys)
 
         # Lire les fichiers bank actuels
         bank_raw = await storage.list_and_get(f"{space_id}/bank/")
+        # Selection support alone (for example LocalMidStorage) does not
+        # guarantee that a stripped envelope will be reconstructed on write.
+        if not callable(getattr(storage, 'prepare_authorship', None)):
+            from .auth_authorship import has_sources
+            if has_sources(synthesis) or any(has_sources(v['content']) for v in bank_raw):
+                raise RuntimeError('native_authorship_adapter_required')
 
         return {
             "rules": rules,
@@ -5465,6 +6298,8 @@ class ConsolidatorService:
             "notes": notes_raw,
             "notes_keys": notes_keys,
             "notes_remaining": notes_remaining,
+            "quarantined_notes": quarantine,
+            "nested_live_objects_ignored": len(nested_ignored),
             "bank_files": bank_raw,
             "meta": meta,
         }
@@ -5485,48 +6320,12 @@ class ConsolidatorService:
         Returns:
             Liste de messages [{"role": "system", ...}, {"role": "user", ...}]
         """
-        # Construire la section notes avec métadonnées (agent, catégorie, tags)
-        # Issue #17 : les métadonnées permettent au LLM d'isoler les notes
-        # par agent/tâche et de mieux respecter les catégories sémantiques.
-        notes_section = ""
-        for i, note in enumerate(notes, 1):
-            content = note["content"]
-            # Extraire les métadonnées du nom de fichier S3
-            # Format: {ts}_{agent}_{category}_{uuid}.md
-            note_key = note.get("key", "")
-            note_filename = note_key.split("/")[-1] if note_key else ""
-            agent_name, category = _parse_live_note_identity(note_filename)
-            # Les tags ne sont pas dans le filename, mais dans le contenu YAML front-matter
-            # On les extrait si présents au début du contenu
-            tags = ""
-            content_clean = content
-            exact_agent_name = _parse_live_note_agent(content)
-            parsed_front_matter = split_live_note_front_matter(content)
-            if parsed_front_matter is not None:
-                front_matter, content_clean = parsed_front_matter
-                for line in front_matter.split("\n"):
-                    stripped = line.strip()
-                    if stripped.startswith("agent:"):
-                        if exact_agent_name is not None:
-                            agent_name = exact_agent_name
-                    elif stripped.startswith("category:"):
-                        category = stripped.split(":", 1)[1].strip().strip('"')
-                    elif stripped.startswith("tags:"):
-                        tags = stripped.split(":", 1)[1].strip()
+        from .auth_authorship import strip_sources
 
-            # The day the note was written travels with it, so the
-            # model can date facts by their source instead of by the run.
-            note_date = _live_note_date(
-                note_filename,
-                parsed_front_matter[0] if parsed_front_matter is not None else None,
-            )
-            notes_section += (
-                f"\n--- Note {i}/{len(notes)} "
-                f"[agent={agent_name}, category={category}"
-                f"{', date=' + note_date if note_date else ''}"
-                f"{', tags=' + tags if tags else ''}] ---\n"
-                f"{content_clean}\n"
-            )
+        synthesis = strip_sources(synthesis) if synthesis is not None else None
+        notes_section = "".join(
+            _normal_note_prompt(note, index, len(notes)) for index, note in enumerate(notes, 1)
+        )
 
         # Construire la section bank (fichiers existants avec leur contenu)
         # On sanitise les filenames pour que le LLM voie des noms propres
@@ -5537,12 +6336,13 @@ class ConsolidatorService:
                 # Extraire le chemin relatif complet (supporte les sous-dossiers)
                 raw_relpath = bank_relpath(bf["key"], space_id)
                 filename = _sanitize_filename(raw_relpath)
+                content = strip_sources(bf["content"])
                 # The measured size lets the model apply the size
                 # targets stated in the rules instead of guessing.
                 bank_section += (
                     f"\n--- File: {filename} "
-                    f"({len(bf['content'].encode('utf-8'))} bytes) ---\n"
-                    f"{bf['content']}\n"
+                    f"({len(content.encode('utf-8'))} bytes) ---\n"
+                    f"{content}\n"
                     f"--- End file: {filename} ---\n"
                 )
         else:
@@ -5551,118 +6351,9 @@ class ConsolidatorService:
                 "Use the 'create' action to create files according to the rules."
             )
 
-        # Construire le prompt utilisateur
-        user_prompt = f"""=== RULES FOR SPACE "{space_id}" ===
-{rules}
-
-=== PREVIOUS SYNTHESIS ===
-{synthesis or "None — first consolidation"}
-
-=== LIVE NOTES TO INTEGRATE ({len(notes)} notes) ===
-{notes_section}
-
-=== CURRENT BANK FILES ===
-{bank_section}
-
-=== RESPONSE FORMAT ===
-Return JSON with this exact structure:
-{{
-  "file_edits": [
-    {{
-      "filename": "progress.md",
-      "action": "edit",
-      "operations": [
-        {{
-          "type": "append_to_section",
-          "heading": "## Decisions Log",
-          "content": "- <note date> — Scope replaced by the decision in note 1; superseded items: ...",
-          "reason": "Preserve the superseded scope in the history file BEFORE the current-context deletion below (file_edits apply in order).",
-          "notes": [1]
-        }}
-      ]
-    }},
-    {{
-      "filename": "activeContext.md",
-      "action": "edit",
-      "operations": [
-        {{
-          "type": "replace_section",
-          "heading": "## Current Focus",
-          "content": "New section content...",
-          "reason": "The notes provide a verifiable update.",
-          "notes": [1]
-        }},
-        {{
-          "type": "append_to_section",
-          "heading": "## Recent Work",
-          "content": "- New item added\\n- Another item",
-          "reason": "The notes add a new historical fact.",
-          "notes": [2]
-        }},
-        {{
-          "type": "add_section",
-          "heading": "## New Section",
-          "content": "New section content",
-          "reason": "The rules require a missing section.",
-          "after": "## Existing Section",
-          "notes": [3]
-        }},
-        {{
-          "type": "delete_section",
-          "heading": "## Obsolete Section",
-          "reason": "Superseded by the decision in note 1; its durable facts are preserved by the progress.md append listed first in file_edits.",
-          "notes": [1]
-        }}
-      ]
-    }},
-    {{
-      "filename": "new_file.md",
-      "action": "create",
-      "content": "# Title\\n\\nFull contents of the new file...",
-      "reason": "The notes require this new file.",
-      "notes": [4]
-    }},
-    {{
-      "filename": "restructured_file.md",
-      "action": "rewrite",
-      "content": "# Title\\n\\nFully rewritten content...",
-      "reason": "Major restructuring is required because...",
-      "notes": [5]
-    }}
-  ],
-  "discarded_notes": [
-    {{"note": 6, "reason": "already_in_bank"}}
-  ],
-  "synthesis": "Concise summary of the processed notes..."
-}}
-
-=== IMPORTANT INSTRUCTIONS ===
-1. For EXISTING files, use action "edit" with surgical operations
-2. For NEW files, use action "create" with the full contents
-3. Action "rewrite" = COMPLETE rewrite — ONLY when major restructuring is required
-4. Unchanged files MUST NOT appear in file_edits
-5. EVERY note of the batch must be either integrated (its number appears in "notes" of an operation, create or rewrite) or declared in "discarded_notes" with one of the reasons already_in_bank, superseded, obsolete, no_bank_value — never both. Declare useless only what the bank already contains or what became obsolete; when in doubt, integrate. file_edits may be empty when every note is declared useless; NEVER invent an edit
-6. Operation headings must EXACTLY match those in the file (for example "## Current Focus")
-7. Prefer append_to_section when ADDING information without losing anything
-8. Prefer replace_section when UPDATING a section whose content changes
-9. For history/progress files: ALWAYS append and NEVER delete history
-10. The residual synthesis must summarize the processed notes in English
-11. Write generated prose in English, but preserve required existing headings, exact project terminology, code identifiers, URLs, and quoted source text verbatim
-12. Do not translate or rewrite existing bank content solely to change its language
-13. Return exactly ONE direct valid JSON object: no prose, Markdown fence, comment, or <think> block
-14. Add no fields outside this schema: every operation, create, and rewrite needs a non-blank reason; required content must never be blank
-15. create targets must be absent, edit/rewrite targets must exist, and an existing H1 title must never change. replace_section, append_to_section and prepend_to_section may target an existing H1 but edit ONLY its direct body through the next heading; never delete or add an H1 or include the target heading in content. Do not combine an H1 body operation with child-section operations in the same file; address the child sections instead
-16. MANDATORY 'notes': non-empty list of 1-based integers within batch note bounds (e.g. [1, 2]) on every create, rewrite, and operation indicating source note numbers represented
-17. Every date you write comes from the note's `date` field or from an explicit date inside the note — never from the consolidation day, which you do not know
-18. Never delete content no note of this batch completes or supersedes; when a note supersedes an item, write its durable outcome first (one line, dated with the note's `date` when it has one — undated otherwise, never an invented date — in the file the rules assign, citing the note, listed BEFORE the removal in file_edits — writes apply in order) and delete the superseded state: an intermediate status, value or transient state leaves no line; an over-target file grows only by the condensed minimum its new facts require — age-based condensation is compaction's job, not yours
-19. One line per fact in the file that owns it, dated with the note's `date` when it has one (never an invented date), about 200 characters as a target — longer only to keep every identifier or the verbatim material the rules require (a definition, a quotation, an exact term), never for free prose; no note sentence word for word except that required verbatim material; one cardinality everywhere: a line carries one fact, or the facts of one event when they fit together; a fact never spans two lines; no line without a fact (pointers in other files are not facts)"""
-
-        system_prompt = SYSTEM_PROMPT_ENGLISH
-
-        return [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
+        return _normal_prompt_messages(
+            space_id, rules, synthesis or "None — first consolidation", notes_section, len(notes), bank_section
+        )
 
     async def _call_llm(self, messages: list[dict]) -> dict:
         """
@@ -5703,8 +6394,7 @@ Return JSON with this exact structure:
 
         def _compute_output_budget() -> int | None:
             # Estimer les tokens d'input (heuristique 1 token ≈ 4 chars)
-            input_chars = sum(len(m.get("content", "")) for m in messages)
-            estimated_input_tokens = input_chars // 4
+            estimated_input_tokens = _normal_input_tokens(messages)
             remaining_in_window = self._context_window - estimated_input_tokens
             output_budget = min(self._max_tokens, remaining_in_window)
 
@@ -5757,6 +6447,8 @@ Return JSON with this exact structure:
 
         _WINDOW_EXHAUSTED_ERROR = {
             "status": "error",
+            # Closed code: decided locally from the prompt estimate, before any request.
+            "reason": "normal_context_window_exhausted",
             "message": (
                 "The estimated context exhausts the model window, leaving no "
                 "positive output budget. Reduce the bank size or increase "
@@ -5777,8 +6469,8 @@ Return JSON with this exact structure:
             # ADR-0027 : un enregistrement d'opération ne peut pas
             # surcharger le profil) et le budget de sortie ne peut
             # qu'ABAISSER le plafond du profil.
-            result = await self._complete_chat(
-                messages, output_budget, retry_policy="none", normal_json=True
+            result = await observe_completion(
+                self._complete_chat, messages, output_budget, retry_policy="none", normal_json=True
             )
             # Extraire les métriques d'usage. ADR-0027 : une métrique absente
             # reste explicitement absente (None) — jamais une valeur inventée.
@@ -5919,13 +6611,21 @@ Return JSON with this exact structure:
             logger.error(
                 "LLM call exception (timeout_seconds=%s): %s", self._timeout, e
             )
+            # The frozen ADR-0027 category of a provider refusal is a safe,
+            # closed code; anything else stays without a cause.
+            refusal = (
+                {"provider_failure": e.category}
+                if isinstance(e, InferenceError) and e.role == "chat"
+                else {}
+            )
             from ..config import get_settings as _gs
             if _gs().mcp_server_debug:
                 return {
                     "status": "error",
                     "message": f"LLM call failed: {str(e)}",
+                    **refusal,
                 }
-            return {"status": "error", "message": "LLM call failed"}
+            return {"status": "error", "message": "LLM call failed", **refusal}
 
 
     async def _prepare_normal_batch(
@@ -5965,6 +6665,8 @@ Return JSON with this exact structure:
             return _NormalBatchPreparationFailure(tuple(disposition_failures))
 
         snapshot_failures: list[dict[str, object]] = []
+        from .auth_authorship import strip_sources
+
         bank_index: dict[str, str] = {}
         bank_raw_keys: dict[str, list[str]] = {}
         ambiguous_normalized_targets: set[str] = set()
@@ -6018,7 +6720,9 @@ Return JSON with this exact structure:
                 bank_index.pop(sanitized, None)
                 ambiguous_normalized_targets.add(sanitized)
                 continue
-            bank_index[sanitized] = content
+            # Plan against Markdown only; keep bank_files intact for the
+            # journal/readback and the server-owned prior-source union.
+            bank_index[sanitized] = strip_sources(content)
             bank_raw_keys[sanitized] = [raw_key]
 
         if snapshot_failures:
@@ -6511,6 +7215,8 @@ Return JSON with this exact structure:
         space_id: str,
         keys: list[str],
         dispositions: dict[str, str],
+        trash_failed: list[str] | None = None,
+        stop_causes: dict[str, str] | None = None,
     ) -> tuple[int, list[str]]:
         """Delete consumed notes one by one and report exactly which ones went.
 
@@ -6519,15 +7225,62 @@ Return JSON with this exact structure:
         exact deleted keys.  A note the model declared useless is logged only
         after its own ``delete`` returned, with its closed reason and never its
         content; a logging failure can neither raise nor alter
-        the counters.
+        the counters.  Every ``delete`` is preceded by a verified SHORT trash
+        entry (#1211); a key whose retention failed is appended to
+        ``trash_failed`` and left active.  ``stop_causes`` receives, per stop
+        reason, the closed cause of the first fixed-code refusal consumed here
+        (never its text); it changes neither the sequence nor the counters.
         """
         deleted_keys: list[str] = []
+        from . import short_trash
+
+        def observe(reason: str, error: BaseException) -> None:
+            # Reached only on a consumed failure: nothing runs on a healthy pass.
+            if stop_causes is None:
+                return
+            from .stop_diagnostics import exception_cause
+
+            cause = exception_cause(error, "finalization")
+            if cause is not None:
+                stop_causes.setdefault(reason, cause)
+        # One entry time per finalization, from the consolidator's own clock.
+        trashed_at = datetime.now(timezone.utc)
         for key in keys:
+            if getattr(storage, 'continuation', None) is not None:
+                from .job_fence import stop_at_boundary
+                stop_at_boundary()
+            # #1211: the exact current bytes are retained and read back in the
+            # recoverable trash before the active source may be removed. Any
+            # failure or ambiguity keeps the source; a retry converges on the
+            # same content-addressed entry.
+            try:
+                content = await storage.get(key)
+                if content is not None:
+                    reason = dispositions.get(key)
+                    await short_trash.retain(
+                        storage, space_id, key, content,
+                        disposition="discarded" if reason is not None else "integrated",
+                        reason=reason if reason in short_trash.DISCARD_REASONS else None,
+                        trashed_at=trashed_at,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                observe("trash_retention_failed", error)
+                if trash_failed is not None:
+                    trash_failed.append(key)
+                logger.warning(
+                    "Consolidation source retained: trash retention failed — space=%s note=%s",
+                    space_id,
+                    key.rsplit("/", 1)[-1],
+                )
+                continue
             try:
                 await storage.delete(key)
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as error:
+                observe("note_delete_failed", error)
                 logger.warning(
                     "Consolidation note deletion failed — space=%s note=%s",
                     space_id,
@@ -6535,6 +7288,8 @@ Return JSON with this exact structure:
                 )
                 continue
             deleted_keys.append(key)
+            if callable(getattr(storage, 'note_provenance', None)):
+                logger.info("Consolidation consumed source — %s", json.dumps(storage.note_provenance(key), sort_keys=True))
             reason = dispositions.get(key)
             if reason is None:
                 continue
@@ -6562,8 +7317,14 @@ Return JSON with this exact structure:
         skip_meta: bool,
         storage=None,
         defer_note_finalization: bool = False,
+        stop_causes: list[str] | None = None,
     ) -> dict:
-        """Persist a prepared batch in bank → verified → synthesis/meta → notes order."""
+        """Persist a prepared batch in bank → verified → synthesis/meta → notes order.
+
+        ``stop_causes`` receives the closed cause of a fixed-code refusal this
+        method consumes (never its text).  The returned result is unchanged:
+        it is what the journal records.
+        """
 
         storage = get_storage() if storage is None else storage
         safe_usage = usage if type(usage) is dict else {}
@@ -6624,7 +7385,13 @@ Return JSON with this exact structure:
 
         try:
             for write in prepared_batch.bank_writes:
-                await storage.put(f"{space_id}/bank/{write.filename}", write.content)
+                try:
+                    await storage.put(f"{space_id}/bank/{write.filename}", write.content)
+                except BaseException:
+                    # Raised or cancelled: it may have persisted (#2170).
+                    observe_usage(space=space_id, uncertain=1)
+                    raise
+                observe_usage(space=space_id, files=1)
                 if write.action == "create":
                     files_created += 1
                 else:
@@ -6650,7 +7417,8 @@ Return JSON with this exact structure:
             # touches one unambiguous historical alias.
             for write in prepared_batch.bank_writes:
                 for raw_key in write.cleanup_keys:
-                    await storage.delete(raw_key)
+                    if await storage.get(raw_key) is not None:
+                        await storage.delete(raw_key)
 
             now = datetime.now(timezone.utc).isoformat()
 
@@ -6672,16 +7440,12 @@ Return JSON with this exact structure:
             # batch's input.
             synthesis_written = bool(prepared_batch.bank_writes)
             if synthesis_written:
-                synthesis_md = (
-                    f"---\n"
-                    f'consolidated_at: "{now}"\n'
-                    f"notes_processed: {len(target_note_keys)}\n"
-                    f"mode: surgical_edit\n"
-                    f"operations_applied: {prepared_batch.operations_applied}\n"
-                    f"operations_failed: 0\n"
-                    f"---\n\n"
-                    f"{prepared_batch.synthesis_content}"
-                )
+                synthesis_md = prepared_batch.synthesis_md
+                if synthesis_md is None:
+                    synthesis_md = _normal_synthesis_markdown(prepared_batch, len(target_note_keys), now)
+                    decorate_synthesis = getattr(storage, 'decorate_synthesis', None)
+                    if callable(decorate_synthesis):
+                        synthesis_md = decorate_synthesis(synthesis_md)
                 await storage.put(f"{space_id}/_synthesis.md", synthesis_md)
                 if await storage.get(f"{space_id}/_synthesis.md") != synthesis_md:
                     return partial_failure("normal_synthesis_readback_failed")
@@ -6717,8 +7481,14 @@ Return JSON with this exact structure:
                 )
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as error:
             logger.exception("Prepared normal consolidation apply failed")
+            if stop_causes is not None:
+                from .stop_diagnostics import exception_cause
+
+                consumed = exception_cause(error, "persistence")
+                if consumed is not None:
+                    stop_causes.append(consumed)
             return partial_failure("normal_persistence_failure")
 
         result = {
@@ -6760,8 +7530,10 @@ Return JSON with this exact structure:
             )
             return result
 
+        trash_failed_keys: list[str] = []
         notes_deleted, _deleted_keys = await self._delete_notes_reporting(
-            storage, space_id, target_note_keys, dispositions
+            storage, space_id, target_note_keys, dispositions,
+            trash_failed=trash_failed_keys,
         )
         if not isinstance(notes_deleted, int) or not 0 <= notes_deleted <= len(target_note_keys):
             logger.error(
@@ -6777,9 +7549,17 @@ Return JSON with this exact structure:
                 "status": "partial" if has_partial else "ok",
                 "notes_deleted": notes_deleted,
                 "notes_delete_failed": notes_delete_failed,
+                "notes_trash_failed": len(trash_failed_keys),
             }
         )
-        if notes_delete_failed:
+        if trash_failed_keys:
+            result["reason"] = "trash_retention_failed"
+            result["message"] = (
+                "Consolidation was verified in the bank, but some live notes "
+                "could not be retained in the recoverable trash; they remain "
+                "active and eligible for controlled retry."
+            )
+        elif notes_delete_failed:
             result["reason"] = "partial_delete"
             result["message"] = (
                 "Consolidation was verified in the bank, but some live notes "
@@ -6799,6 +7579,7 @@ Return JSON with this exact structure:
         storage=None,
         defer_note_finalization: bool = False,
         prepared_batch: _PreparedNormalBatch | None = None,
+        stop_causes: list[str] | None = None,
     ) -> dict:
         """Apply only a complete, validated normal-consolidation batch.
 
@@ -6834,6 +7615,7 @@ Return JSON with this exact structure:
             skip_meta=skip_meta,
             storage=storage,
             defer_note_finalization=defer_note_finalization,
+            stop_causes=stop_causes,
         )
 
     async def _legacy_incremental_write_results(
@@ -7107,7 +7889,7 @@ INSTRUCTION: Merge these versions into ONE coherent version.
                     "DEDUP merge refused — context cannot fit visible body reservation"
                 )
                 return None
-            result = await self._complete_chat(messages, output_budget)
+            result = await observe_completion(self._complete_chat, messages, output_budget)
 
             merged, completion_error = _mutating_completion_text(
                 result, operation="dedup_merge"
@@ -7211,7 +7993,14 @@ INSTRUCTION: Merge these versions into ONE coherent version.
                 else None
             ),
         )
-        result = await provider.complete(request)
+        try:
+            result = await provider.complete(request)
+        except BaseException:
+            # A call that reached the provider and raised, or was cancelled,
+            # cost an unknown amount: its minute reports no tokens (#2170).
+            observe_usage(failed=True)
+            raise
+        observe_usage(result)
         if nonce in result.text:
             # Reject, never strip: editing a returned plan could change its
             # meaning. The existing caller-owned correction budget still applies.
@@ -7269,7 +8058,7 @@ INSTRUCTION: Merge these versions into ONE coherent version.
         return self._bank_file_max_size
 
     def _capture_compaction_snapshot(
-        self, space_id: str, bank_files: object
+        self, space_id: str, bank_files: object, *, threshold: int | None = None
     ) -> tuple[
         tuple[_CompactionSnapshotFile, ...],
         tuple[_CompactionPreparationFailure, ...],
@@ -7301,7 +8090,7 @@ INSTRUCTION: Merge these versions into ONE coherent version.
                 )
                 continue
             filename = _sanitize_filename(bank_relpath(source_key, space_id))
-            max_size = self._get_max_size_for_file(filename)
+            max_size = self._get_max_size_for_file(filename) if threshold is None else threshold
             if (
                 not filename
                 or type(max_size) is not int
@@ -7532,11 +8321,13 @@ INSTRUCTION: Merge these versions into ONE coherent version.
             )
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as error:
             return (), [
                 {
                     "filename": "",
-                    "error": "compaction_preimage_backup_failed",
+                    "error": ("compaction_preimage_capacity" if str(error) in
+                              {"control_capacity", "exact_io_inventory_capacity"}
+                              else "compaction_preimage_backup_failed"),
                 }
             ], None
 
@@ -7695,9 +8486,13 @@ INSTRUCTION: Merge these versions into ONE coherent version.
             assert type(archived) is str
             try:
                 await direct_local_sink.put(target.target_key, archived)
+                observe_usage(space=target.target_key.split("/", 1)[0], files=1)
             except asyncio.CancelledError:
+                observe_usage(space=target.target_key.split("/", 1)[0], uncertain=1)
                 raise
             except Exception:
+                # The restore may have persisted before raising (#2170).
+                observe_usage(space=target.target_key.split("/", 1)[0], uncertain=1)
                 failures.append(
                     {
                         "filename": target.filename,
@@ -7935,13 +8730,17 @@ INSTRUCTION: Merge these versions into ONE coherent version.
             attempted = (*attempted, preimage)
             try:
                 await direct_local_sink.put(target.target_key, target.result)
+                observe_usage(space=target.target_key.split("/", 1)[0], files=1)
             except asyncio.CancelledError as cancelled:
                 # A cancellation can race an in-flight PUT.  Restore only
                 # transaction-owned values before preserving the signal for the
                 # task owner; never manufacture a completed apply result.
+                # The PUT may have persisted: its file count is unknown (#2170).
+                observe_usage(space=target.target_key.split("/", 1)[0], uncertain=1)
                 await recover_cancelled_apply(cancelled, attempted)
                 raise
             except Exception:
+                observe_usage(space=target.target_key.split("/", 1)[0], uncertain=1)
                 return await fail_or_recover(
                     {
                         "filename": target.filename,
@@ -8205,6 +9004,8 @@ INSTRUCTION: Merge these versions into ONE coherent version.
             logger.warning("COMPACT plan rejected: %s", details["error"])
         return candidate
 
+    @catalog_mutation()
+    @usage_scope
     async def compact_bank(
         self,
         space_id: str,
@@ -8241,6 +9042,9 @@ INSTRUCTION: Merge these versions into ONE coherent version.
         meta = await storage.get_json(f"{space_id}/_meta.json")
         if meta is None:
             return {"status": "error", "message": f"Space '{space_id}' not found"}
+        from .mid_policy import mid_overrides
+
+        threshold, _ = await mid_overrides(space_id, created_at=meta.get('created_at', ''))
 
         # Lire la bank et les rules
         bank_files = await storage.list_and_get(f"{space_id}/bank/")
@@ -8249,7 +9053,7 @@ INSTRUCTION: Merge these versions into ONE coherent version.
         # One in-memory capture backs both the report and preparation.  There
         # is no candidate re-read between plan and apply.
         snapshot, snapshot_failures = self._capture_compaction_snapshot(
-            space_id, bank_files
+            space_id, bank_files, threshold=threshold
         )
         file_reports = [
             {
@@ -8319,6 +9123,17 @@ INSTRUCTION: Merge these versions into ONE coherent version.
             }
         if snapshot_failures:
             return failure_report(snapshot_failures)
+        preflight = getattr(storage, 'preflight_compaction', None)
+        if files_over_limit and callable(preflight):
+            try:
+                await preflight()
+            except Exception as error:
+                from .control_errors import ControlError
+                from .exact_io import ExactStorageIOError
+                if ((isinstance(error, ControlError) and str(error) == 'control_capacity')
+                        or (isinstance(error, ExactStorageIOError) and str(error) == 'exact_io_inventory_capacity')):
+                    return failure_report((_CompactionPreparationFailure('', 'compaction_preimage_capacity'),))
+                raise
         batch, failures = await self._prepare_compaction_snapshot(
             space_id, snapshot, rules
         )

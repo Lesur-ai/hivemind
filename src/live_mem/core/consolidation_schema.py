@@ -21,15 +21,15 @@ def _schema(*, anthropic: bool = False) -> dict:
                 "required": list(properties), "additionalProperties": False}
 
     operation_base = {"heading": text, "reason": text, "notes": notes}
-    operations = [closed({"type": {"const": kind}, **operation_base, "content": text})
+    operations = [closed({"type": {"type": "string", "const": kind}, **operation_base, "content": text})
                   for kind in ("replace_section", "append_to_section", "prepend_to_section", "add_section")]
-    operations += [closed({"type": {"const": "add_section"}, **operation_base,
+    operations += [closed({"type": {"type": "string", "const": "add_section"}, **operation_base,
                            "content": text, "after": text}),
-                   closed({"type": {"const": "delete_section"}, **operation_base})]
-    edits = [closed({"filename": text, "action": {"const": "edit"},
+                   closed({"type": {"type": "string", "const": "delete_section"}, **operation_base})]
+    edits = [closed({"filename": text, "action": {"type": "string", "const": "edit"},
                      "operations": {"type": "array", "minItems": 1,
                                     "items": {"anyOf": operations}}})]
-    edits += [closed({"filename": text, "action": {"const": kind},
+    edits += [closed({"filename": text, "action": {"type": "string", "const": kind},
                       "content": text, "reason": text, "notes": notes})
               for kind in ("create", "rewrite")]
     return closed({

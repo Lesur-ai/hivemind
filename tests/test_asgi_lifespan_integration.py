@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import shutil
 import subprocess
 import sys
@@ -30,29 +31,69 @@ _GRAPH_ENVIRONMENT = {
     "S3_REGION_NAME": "fr1",
     "LLMAAS_API_KEY": "test-llm-key",
     "LLMAAS_API_URL": "http://llm.test.invalid/v1",
+    "LLMAAS_EMBEDDING_MAX_INPUT_BYTES": "256",
     "NEO4J_PASSWORD": "test-neo4j-password",
-    # Memory-only selective-maintenance state: the real subprocess must not
-    # write under the image path /app.
-    "HIVEMIND_MAINTENANCE_STATE_DIR": "",
 }
 
 
+from live_mem.core.operational_backup import verify_binding as REAL_VERIFY_BINDING
+
+
 @pytest.fixture(autouse=True)
-def _offline_mid_archive_scan(monkeypatch):
+def _offline_mid_archive_scan(monkeypatch, tmp_path, request):
     # Exercise the real process-owned startup/shutdown without contacting S3.
     # Storage/Graph behavior is covered by test_mid_archive_projection.py.
+    from live_mem import server
+    from live_mem.core.operational import initialize
+    from hivemind_authority.install import bootstrap
+    from hivemind_authority.protocol import Audit
+    from hivemind_authority.sqlite import SQLiteAuthority
+    monkeypatch.setattr(server.settings, 'operational_directory', str(tmp_path))
+    initialize(server.settings)
+    authority_path = tmp_path / 'authority.sqlite'
+    deployment = '00000000-0000-4000-8000-000000001487'
+    stamp = '2026-11-02T20:00:00.000000Z'
+    mode = getattr(getattr(request.node, 'callspec', None), 'params', {}).get('auth', 'on')
+    authority = SQLiteAuthority(authority_path, deployment)
+    bootstrap(authority, deployment_id=deployment,
+              tenant_id='00000000-0000-4000-8000-000000001488',
+              user_id='00000000-0000-4000-8000-000000001489', owner_email='owner@example.org',
+              now=stamp, auth_mode=mode,
+              audit=Audit('00000000-0000-4000-8000-000000001490', stamp, 'system', deployment,
+                          'system', deployment, 'install', 'deployment', deployment, 'success'))
+    authority.close()
+    monkeypatch.setattr(server.settings, 'authority_backend', 'sqlite')
+    monkeypatch.setattr(server.settings, 'authority_store_path', str(authority_path))
     from live_mem.core.mid_archive_projection import MidArchiveProjector
     from live_mem.core import storage
-    from tests.test_write_sink import WriteSinkFakeStorage
+    from tests.test_write_sink import LifecycleStorage, ProcessLifecycleStorage
 
-    monkeypatch.setattr(storage, "get_storage", lambda: WriteSinkFakeStorage())
+    # Keep the real accessor: modules imported during a test can retain it.
+    monkeypatch.setattr(storage, "_storage", ProcessLifecycleStorage())
+    from live_mem.core import mid_automation
+    monkeypatch.setattr(mid_automation, 'get_storage', lambda: LifecycleStorage())
     monkeypatch.setattr(MidArchiveProjector, "run_once", AsyncMock())
+    # The new startup reader remains real; supply the exact legacy S3 bytes
+    # instead of letting these lifecycle-only tests contact external storage.
+    from mcp_memory.auth.s3_token_validator import S3TokenValidator
+    monkeypatch.setattr(S3TokenValidator, "_read_tokens_json_from_s3",
+                        AsyncMock(return_value='{"version":2,"tokens":[]}'))
 
 
 class _RecordingLifespanOn(LifespanOn):
     def __init__(self, config):
         super().__init__(config)
         self.sent = []
+        self.main_coroutine = None
+        self.main_task = None
+
+    def main(self):
+        # Passive observation only: Uvicorn still creates and controls its Task.
+        async def recorded():
+            self.main_task = asyncio.current_task()
+            return await super(_RecordingLifespanOn, self).main()
+        self.main_coroutine = recorded()
+        return self.main_coroutine
 
     async def send(self, message):
         self.sent.append(dict(message))
@@ -83,9 +124,17 @@ def _set_graph_memory_environment(monkeypatch) -> None:
 
 
 def _prepare_core_session_preflight(monkeypatch):
+    from live_mem import server
+    from live_mem.core import auth_runtime
     from live_mem.core import embedded_secret
     from live_mem.core import space as space_module
     from live_mem.core import tokens as tokens_module
+
+    # Authority mode is admitted against the real isolated store; unrelated
+    # AuthRuntime boot is covered by its own integration suite.
+    monkeypatch.setattr(server, '_start_auth_runtime', AsyncMock())
+    runtime = SimpleNamespace(_store_only=True, state='not_ready', authenticate=AsyncMock())
+    monkeypatch.setattr(auth_runtime, 'get_auth_runtime', lambda: runtime)
 
     class Spaces:
         async def list_spaces(self):
@@ -114,6 +163,7 @@ def _prepare_core_session_preflight(monkeypatch):
         "resolve_embedded_token",
         lambda *_args, **_kwargs: "durable-test-token",
     )
+    return runtime
 
 
 class TestCoreProcessScope:
@@ -123,7 +173,7 @@ class TestCoreProcessScope:
     ):
         from live_mem import server
 
-        _prepare_core_session_preflight(monkeypatch)
+        auth_runtime = _prepare_core_session_preflight(monkeypatch)
         closes = []
         process_phases = []
 
@@ -168,9 +218,19 @@ class TestCoreProcessScope:
         process = _lifespan(app)
         await asyncio.wait_for(process.startup(), timeout=2.0)
         assert closes == []
+        from hivemind_storage.operational import PersistenceState
+        from live_mem.core.operational import get_operational_runtime
+        operational = get_operational_runtime()
+        from live_mem.core import storage
+        process_storage = storage._storage
+        assert operational.store.status.state is PersistenceState.READY
+        assert operational.status.state is PersistenceState.RECONCILING
         from live_mem.core import mid_archive_projection
         projector = mid_archive_projection._projector_task
         assert projector is not None and not projector.done()
+        from live_mem.core import mid_automation
+        producer = mid_automation.get_auto_consolidation_service()._task
+        assert producer is not None and not producer.done()
 
         # Re-entering the MCP preflight must never close process-owned resources.
         # SDK 2 normally owns this context once for the HTTP app lifespan.
@@ -178,11 +238,19 @@ class TestCoreProcessScope:
             async with server._lifespan(None):
                 assert closes == []
                 assert mid_archive_projection._projector_task is projector
+                assert mid_automation.get_auto_consolidation_service()._task is producer
+        assert auth_runtime.authenticate.await_count == 3
+        auth_runtime.authenticate.assert_awaited_with('durable-test-token', internal=True)
 
         await asyncio.wait_for(process.shutdown(), timeout=2.0)
         assert closes == ["process-close"]
+        assert process_storage.close_calls == ['exact', 'legacy']
+        assert operational.status.code == 'store_closed'
         assert projector.done()
         assert mid_archive_projection._projector_task is None
+        assert producer.done() and mid_automation.get_auto_consolidation_service()._task is None
+        from live_mem.core import consolidation_queue
+        assert consolidation_queue._queue_service is None
         assert process_phases == ["startup", "shutdown"]
         assert not process.shutdown_failed
 
@@ -313,6 +381,14 @@ class TestGraphMemoryProcessScope:
             app_root / "hivemind_inference",
         )
         shutil.copytree(
+            _REPO_ROOT / "src" / "hivemind_identity",
+            app_root / "hivemind_identity",
+        )
+        shutil.copytree(
+            _REPO_ROOT / "src" / "hivemind_storage",
+            app_root / "hivemind_storage",
+        )
+        shutil.copytree(
             _REPO_ROOT / "services" / "graph-memory" / "ONTOLOGIES",
             app_root / "ONTOLOGIES",
         )
@@ -327,11 +403,15 @@ class TestGraphMemoryProcessScope:
             from pathlib import Path
 
             import hivemind_inference.asgi_lifespan as shared
+            import hivemind_identity.strict_json as identity
+            import hivemind_storage.references as storage
             import src.mcp_memory.server as graph
 
             app = graph._create_app()
             payload = {
                 "guard_module": str(Path(shared.__file__).resolve()),
+                "identity_module": str(Path(identity.__file__).resolve()),
+                "storage_module": str(Path(storage.__file__).resolve()),
                 "graph_module": str(Path(graph.__file__).resolve()),
                 "same_guard": isinstance(app, shared.LifespanGuard),
             }
@@ -362,6 +442,12 @@ class TestGraphMemoryProcessScope:
         assert payload == {
             "guard_module": str(
                 (app_root / "hivemind_inference" / "asgi_lifespan.py").resolve()
+            ),
+            "identity_module": str(
+                (app_root / "hivemind_identity" / "strict_json.py").resolve()
+            ),
+            "storage_module": str(
+                (app_root / "hivemind_storage" / "references.py").resolve()
             ),
             "graph_module": str(
                 (app_root / "src" / "mcp_memory" / "server.py").resolve()
@@ -536,6 +622,18 @@ class TestGraphMemoryProcessScope:
             raise RuntimeError("proxy://user:secret@example.invalid")
 
         monkeypatch.setattr(server, "_close_llm_singletons", failed_close)
+        # #1506 class: Graph pins the mode record before admitting the legacy
+        # registry. This lifecycle-only store has no mode record (canonical
+        # on/epoch 0); the actual registry reader stays real.
+        monkeypatch.setattr(
+            "mcp_memory.auth.local_mode_gate.read_transport_bundle", lambda: None
+        )
+        # #2776: that 1.6 store is a declared mode, never the meaning of a
+        # missing Core binding. Both settings objects a test can meet: the
+        # server module's and the accessor's (distinct after a cache clear).
+        from mcp_memory.config import get_settings as graph_settings
+        for current in {id(v): v for v in (server.settings, graph_settings())}.values():
+            monkeypatch.setattr(current, "graph_auth_mode", "legacy")
         # This test owns the shutdown-failure contract, not the independent
         # Neo4j schema-startup contract.  The top-level/public test environment
         # intentionally omits Graph Memory's service-only dependencies.
@@ -574,6 +672,17 @@ class TestGraphMemoryProcessScope:
             import json
             import mcp_memory.server as graph
             import uvicorn
+            from mcp_memory.auth.s3_token_validator import S3TokenValidator
+
+            async def exact_legacy_root(self):
+                return '{"version":2,"tokens":[]}'
+
+            S3TokenValidator._read_tokens_json_from_s3 = exact_legacy_root
+            # #2776: the 1.6 store is a declared mode, never a missing binding.
+            graph.settings.graph_auth_mode = "legacy"
+            # #1506 class: no mode record on this legacy store (on/epoch 0).
+            import mcp_memory.auth.local_mode_gate as local_mode_gate
+            local_mode_gate.read_transport_bundle = lambda: None
 
             closed = 0
 
@@ -718,3 +827,112 @@ class TestOperatorLifecycleContract:
                 "health-aware supervisor",
             ):
                 assert required in current
+
+
+async def test_core_operational_validation_failure_refuses_before_auth_and_analytics(monkeypatch, tmp_path):
+    """Distinct from shared guard tests: the real OP volume blocks serving."""
+    from live_mem import server
+    from live_mem.core.operational import DATABASE, get_operational_runtime
+    from hivemind_storage.sqlite import StoreError
+    _prepare_core_session_preflight(monkeypatch)
+    monkeypatch.setattr(server, '_reject_weak_bootstrap_key', lambda key: None)
+    monkeypatch.setattr(server.settings, 'hivemind_mesh_enabled', 'false')
+    monkeypatch.setattr(server.settings, 'analytics_enabled', False)
+    monkeypatch.setattr(server.mcp, 'streamable_http_app', _inner_app)
+    auth, analytics = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(server, '_start_auth_runtime', auth)
+    monkeypatch.setattr(server, '_start_analytics', analytics)
+    (tmp_path / DATABASE).write_bytes(b'corrupt retained operational database')
+    process = _lifespan(server.create_app())
+    await asyncio.wait_for(process.startup(), timeout=2)
+    assert process.should_exit
+    assert any(m['type'] == 'lifespan.startup.failed' for m in process.sent)
+    auth.assert_not_awaited()
+    analytics.assert_not_awaited()
+    with pytest.raises(StoreError, match='^operational_not_started$'):
+        get_operational_runtime()
+    assert (tmp_path / DATABASE).read_bytes() == b'corrupt retained operational database'
+
+
+@pytest.mark.parametrize('backend,auth', [('s3','on'), ('s3','off'), ('sqlite','on'), ('sqlite','off')])
+async def test_operational_store_is_owned_by_real_core_in_every_mode(monkeypatch, tmp_path, backend, auth):
+    from live_mem import server
+    from live_mem.core import storage as storage_module, local_mode
+    from live_mem.core.operational import get_operational_runtime
+    from hivemind_storage.operational import CatalogRecord, PersistenceState
+    from tests.test_local_declared import ExactMemoryStorage
+    _prepare_core_session_preflight(monkeypatch)
+    # OP7: the binding gate runs inside auth startup, once Core's lease is held.
+    lease_checks = []
+    async def start_auth(**options):
+        await options['after_lease'](SimpleNamespace(check=lambda: lease_checks.append('check')))
+    cfg = server.settings.model_copy(update=dict(storage_backend=backend,
+        hivemind_auth=auth, hivemind_mesh_enabled='false', analytics_enabled=False,
+        mcp_server_host='127.0.0.1', mcp_server_port=8002,
+        hivemind_local_ingress='loopback-bind' if auth=='off' else '',
+        hivemind_local_port='8002' if auth=='off' else ''))
+    if backend == 'sqlite':
+        directory = tmp_path / 'objects'; directory.mkdir(mode=0o700)
+        cfg = cfg.model_copy(update=dict(sqlite_path=str(directory/'core.db'),
+            sqlite_deployment_id='00000000-0000-4000-8000-000000001487',
+            sqlite_create=True, s3_endpoint_url='', s3_access_key_id='', s3_secret_access_key='',
+            s3_sse=None, s3_sse_kms_key_id=None))
+        canonical = storage_module.SQLiteStorageService(cfg)
+    else:
+        # No remote provider call: same canonical S3 seam double used by LOCAL-2.
+        canonical = ExactMemoryStorage()
+    monkeypatch.setattr(server, 'settings', cfg)
+    monkeypatch.setattr(storage_module, 'get_storage', lambda: canonical)
+    monkeypatch.setattr(local_mode, '_state', None)
+    monkeypatch.setattr(server, '_reject_weak_bootstrap_key', lambda key: None)
+    monkeypatch.setattr(server, '_start_auth_runtime', start_auth)
+    monkeypatch.setattr(server.mcp, 'streamable_http_app', _inner_app)
+    # #804: the actual outer Core lifecycle owns one nonblocking heartbeat.
+    # Keep its first probe pending so startup cannot accidentally await it.
+    from live_mem.core import service_health
+    probe_entered, probe_cancelled = asyncio.Event(), asyncio.Event()
+    async def pending_probe():
+        probe_entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            probe_cancelled.set()
+            raise
+    monkeypatch.setattr(service_health, '_collect', pending_probe)
+    monkeypatch.setattr(server, '_start_service_health', service_health._heartbeat.start)
+    # OP7 (#1493): the real binding gate runs on both object backends here.
+    from live_mem.core import operational_backup
+    monkeypatch.setattr(operational_backup, 'verify_binding', REAL_VERIFY_BINDING)
+    process = _lifespan(server.create_app())
+    await asyncio.wait_for(process.startup(), 2)
+    assert not process.should_exit
+    binding = await operational_backup.read_binding(canonical)
+    assert binding is not None and binding.instance_id == get_operational_runtime().status.instance_id
+    recorded = await get_operational_runtime().begin('checkpoint', operational_backup.BINDING).wait()
+    assert recorded.revision == binding.generation and not recorded.reset
+    assert lease_checks  # binding creation and record were fenced
+    await asyncio.wait_for(probe_entered.wait(), 1)
+    assert service_health._heartbeat._task is not None
+    assert service_health.service_health_snapshot()['freshness'] == 'unavailable'
+    owner = get_operational_runtime()
+    from live_mem.core.core_catalog import get_core_catalog
+    catalog = get_core_catalog()
+    assert catalog is not None and catalog.runtime is owner
+    assert catalog._task is not None and not catalog._task.done()
+    try:
+        assert owner.store.status.state is PersistenceState.READY
+        value = CatalogRecord('space','incarnation','r1','Space','')
+        # Hold the worker flight while testing the persistence seam: an absent
+        # canonical marker must otherwise remove this synthetic catalog row.
+        async with catalog._flight:
+            await owner.begin('put_catalog', value, expected=None).wait()
+            assert await owner.begin('catalog', 'space').wait() == value
+            assert (await catalog.query()).rows[0].freshness == 'unknown'
+    finally:
+        await process.shutdown()
+        if backend == 'sqlite':
+            await canonical.close_legacy_io()
+    assert not process.shutdown_failed
+    assert probe_cancelled.is_set() and service_health._heartbeat._task is None
+    assert get_core_catalog() is None and catalog._task is None
+    assert owner.status.state is PersistenceState.DEGRADED

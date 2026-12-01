@@ -35,13 +35,15 @@ def response(source, index=0):
                event_time=time_value("last week", [fact.passage_id], status="anchored_relative",
                                      precision="week", anchor=anchor), valid_time=None)
     body = json.loads(payload())
+    body['entities'] = [{'name': 'Mira', 'type': 'Device'}, {'name': 'Pip', 'type': 'Other'}]
     body["relations"] = [dict(row["fact"], description="adoption")]
     body.update(temporal_schema_version=1, occurrences=[row])
     return body
 
 
 @pytest.mark.parametrize("ontology", ["general", "yaml"])
-async def test_temporal_native_short_parser_and_generation_identity(extractor, ontology):
+@pytest.mark.parametrize('varying_case', [False, True])
+async def test_temporal_native_short_parser_and_generation_identity(extractor, ontology, varying_case):
     from mcp_memory.core.temporal import ExtractionSource, bind_source
     from tests.test_automatic_ontology_state import YAML
     source = ExtractionSource(TEXT, markdown=True)
@@ -50,10 +52,14 @@ async def test_temporal_native_short_parser_and_generation_identity(extractor, o
         body["entities"][0]["type"] = "Other"
         body["relations"][0]["type"] = "RELATED_TO"
         body["occurrences"][0]["fact"]["type"] = "RELATED_TO"
+    if varying_case:
+        body['relations'][0]['from_entity'] = body['occurrences'][0]['fact']['from_entity'] = 'MIRA'
     extractor._complete = AsyncMock(return_value=SimpleNamespace(text=json.dumps(body)))
     result = await extractor.extract_with_ontology(TEXT, YAML if ontology == "yaml" else ontology,
                                                    source_context=source)
     assert result.temporal_schema_version == 1
+    assert result.relations[0].from_entity == 'Mira'
+    assert result.occurrences[0].fact.from_entity == 'Mira'
     assert len(result.occurrences) == 1
     occurrence = result.occurrences[0]
     assert occurrence.event_time.expression == "last week"
@@ -84,13 +90,21 @@ async def test_temporal_native_short_parser_and_generation_identity(extractor, o
     assert result.occurrences[0].occurrence_id is None  # no caller mutation
 
 
-async def test_temporal_native_chunk_merge_keeps_two_sessions_and_replay(extractor, monkeypatch):
+@pytest.mark.parametrize('varying_case', [False, True, 'prior_entities', 'cross_type_alias', 'cross_type_distinct'])
+async def test_temporal_native_chunk_merge_keeps_two_sessions_and_replay(extractor, monkeypatch, varying_case):
     from mcp_memory.core.temporal import ExtractionSource
     from tests.test_automatic_ontology_state import YAML
     from mcp_memory.core import extractor as module
     source = ExtractionSource(TEXT, markdown=True)
     monkeypatch.setattr(module, "get_settings", lambda: SimpleNamespace(
         extraction_chunk_size=65, extraction_max_text_length=10000))
+    parsed = []
+    parse = extractor._parse_extraction
+    def record_parse(*args, **kwargs):
+        result = parse(*args, **kwargs)
+        parsed.append((result, result.model_copy(deep=True)))
+        return result
+    monkeypatch.setattr(extractor, '_parse_extraction', record_parse)
     outputs = []
     async def complete(messages):
         # The source packet identifies exactly the passages available in this call.
@@ -99,14 +113,56 @@ async def test_temporal_native_chunk_merge_keeps_two_sessions_and_replay(extract
         body = response(source, 1 if "Session B" in text or "2024" in text else 0)
         if "Mira adopted" not in text:
             body["relations"] = body["occurrences"] = []
+        if varying_case and outputs:
+            for entity in body['entities']:
+                if entity['name'] == 'Mira':
+                    entity['name'] = 'MIRA'
+            for relation in body['relations']:
+                relation['from_entity'] = 'MIRA'
+            for occurrence in body['occurrences']:
+                occurrence['fact']['from_entity'] = 'MIRA'
+        if varying_case == 'prior_entities' and outputs:
+            body['entities'] = []  # Prior chunk entities stay available without redeclaration.
+        if varying_case in ('cross_type_alias', 'cross_type_distinct'):
+            body['entities'].append({'name': 'mira', 'type': 'Other'})
+        if varying_case == 'cross_type_distinct':
+            if not outputs:
+                body['entities'].append({'name': 'MIRA', 'type': 'Device'})
+            for relation in body['relations']:
+                relation.update(from_entity='mira' if outputs else 'MIRA',
+                                description='other adoption longer' if outputs else 'device adoption')
+            for occurrence in body['occurrences']:
+                occurrence['fact']['from_entity'] = 'mira' if outputs else 'MIRA'
         outputs.append(body)
         return SimpleNamespace(text=json.dumps(body))
     extractor._complete = AsyncMock(side_effect=complete)
     result = await extractor.extract_with_ontology_chunked(TEXT, YAML, source_context=source)
-    assert len(result.relations) == 1
+    assert extractor._complete.await_count == len(extractor._split_text_for_extraction(TEXT, 65))
+    assert len(result.relations) == (2 if varying_case == 'cross_type_distinct' else 1)
     assert len(result.occurrences) == 2
+    assert result.relations[0].from_entity == 'Mira'
+    if varying_case == 'cross_type_distinct':
+        assert {(r.from_entity, r.to_entity, r.type, r.description) for r in result.relations} == {
+            ('Mira', 'Pip', 'CONNECTS', 'device adoption'),
+            ('mira', 'Pip', 'CONNECTS', 'other adoption longer')}
+        assert {(o.fact.from_entity, o.event_time.anchor.expression) for o in result.occurrences} == {
+            ('Mira', '12 April 2022'), ('mira', '12 January 2024')}
+        raw_merged = extractor._merge_extraction_results(
+            [e for model, _ in parsed for e in model.entities],
+            [r for model, _ in parsed for r in model.relations], [], [],
+            [o for model, _ in parsed for o in model.occurrences], temporal_schema_version=1)
+        assert raw_merged.relations == result.relations
+        assert raw_merged.occurrences == result.occurrences
+    else:
+        assert all(o.fact.from_entity == 'Mira' for o in result.occurrences)
     assert {o.event_time.anchor.expression for o in result.occurrences} == {"12 April 2022", "12 January 2024"}
     assert len({o.scope.start for o in result.occurrences}) == 2
+    if varying_case == 'cross_type_alias':
+        assert {(e.name, e.type) for e in result.entities} >= {('Mira', 'Device'), ('mira', 'Other')}
+        assert all(r['from_entity'] == 'MIRA' for body in outputs[1:] for r in body['relations'])
+        assert all(o['fact']['from_entity'] == 'MIRA' for body in outputs[1:] for o in body['occurrences'])
+    assert parsed
+    assert all(model == snapshot for model, snapshot in parsed)  # Actual parsed source models stay unchanged.
     merged = extractor._merge_extraction_results(result.entities, result.relations * 2, [], [],
                                                 result.occurrences * 2, temporal_schema_version=1)
     assert merged.occurrences == result.occurrences
@@ -149,9 +205,12 @@ async def test_temporal_invalid_output_uses_bounded_correction(extractor, fault,
         row["source_time"]["normalized"] = dict(kind="interval", start=None, end=None, bounds="[]")
     elif fault == "unexpressed_validity": row["valid_time"] = time_value()
     extractor._complete = AsyncMock(return_value=SimpleNamespace(text=json.dumps(body)))
-    with pytest.raises(ValueError, match="frozen ontology"):
+    with pytest.raises(ValueError, match="frozen ontology") as raised:
         await extractor.extract_with_ontology(TEXT, YAML, source_context=source)
     assert extractor._complete.await_count == 2
+    assert raised.value.safe_payload() == {
+        "phase": "llm_extract", "category": "temporal_validation", "finish_reason": None,
+    }
     captured = capsys.readouterr()
     assert "12 April 2022" not in captured.out + captured.err
 
@@ -163,7 +222,7 @@ async def test_temporal_distant_context_and_no_cumulative_date(extractor, monkey
     packet = source.slice(fact.start, fact.end).packet()
     assert any(p["quote"] == "12 April 2022" and not p["in_slice"] for p in packet["passages"])
     assert packet["context_status"] == "complete"
-    too_large = ExtractionSource("# Log\n" + "x" * 2100 + "\n\nFact.\n", markdown=True)
+    too_large = ExtractionSource("# Log\n" + "x" * 10000 + "\n\nFact.\n", markdown=True)
     limited = too_large.slice(len(too_large.text) - 6, len(too_large.text))
     assert limited.packet()["context_status"] == "partial"
     assert limited.packet()["warnings"] == ["context_budget_exceeded"]
@@ -171,7 +230,7 @@ async def test_temporal_distant_context_and_no_cumulative_date(extractor, monkey
     omitted = too_large.passages[1].passage_id
     # A truncated introduction has its own bounded reference; the original
     # full line cannot be restored from a shorter supplied passage.
-    assert all(p["end"] <= 2054 for p in limited.packet()["passages"] if not p["in_slice"])
+    assert all(p["end"] <= 8198 for p in limited.packet()["passages"] if not p["in_slice"])
     assert omitted not in limited.passages
     with pytest.raises(ValueError, match="invalid_temporal_reference"):
         limited.evidence([omitted])

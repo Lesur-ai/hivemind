@@ -1,14 +1,24 @@
 /**
- * Audit view (P8-6, issue #144).
+ * Audit view (P8-6, issue #144; design system #1482).
  *
  * The server payload is retained only in a WeakMap entry keyed by the current
- * .audit-view root. Navigating away therefore leaves no module-level strong
+ * route root. Navigating away therefore leaves no module-level strong
  * reference to audit data. Refresh is deliberately manual: one request on
  * initial admin render, then one request for each explicit refresh action.
+ *
+ * #1482: this controller keeps the request, the identity gate, the epoch and
+ * session guards and the payload. When the React shell owns the audit
+ * surface, it publishes a display-ready model (the filtered entries are
+ * computed here) and React draws it with design-system components; the
+ * legacy markup below remains the presentation of a host without that owner.
  */
 (function () {
     const viewState = new WeakMap();
     const sentinelStatuses = Object.freeze(['read_only', 'rate_limited', 'truncated']);
+    const surface = HivemindLegacyHost.auditView;
+    // Latest design-system presentation: a counter, never a reference to a
+    // root or its payload, so a stale route's teardown cannot clear a newer one.
+    let presentation = 0;
 
     function _scopeBanner() {
         return `<section class="audit-scope-banner" aria-labelledby="auditScopeTitle">
@@ -55,8 +65,9 @@
         if (!identity || typeof identity !== 'object' || !identity.client_name) {
             return 'missing';
         }
+        // A token carries `admin`; a signed-in session carries the operator capability instead (#1618).
         const permissions = Array.isArray(identity.permissions) ? identity.permissions : [];
-        return permissions.includes('admin') ? 'admin' : 'non-admin';
+        return permissions.includes('admin') || identityIsOperator(identity) ? 'admin' : 'non-admin';
     }
 
     function _resultSlot(root) {
@@ -72,7 +83,37 @@
         if (slot) slot.innerHTML = html;
     }
 
-    function _setLoading(root, loading) {
+    function _isCurrent(root, state) {
+        return root.isConnected && state.epoch === AdminRouter.epoch;
+    }
+
+    // The design-system model: entries only once loaded, so neither a pending
+    // refresh nor a failure can repaint an older payload.
+    function _publish(root, state) {
+        if (!_isCurrent(root, state)) return;
+        const loaded = state.phase === 'loaded';
+        surface.publish({
+            mount: root,
+            identity: state.identityKind,
+            denial: state.denial,
+            phase: state.phase,
+            notice: state.notice,
+            filters: { ...state.filters },
+            entries: loaded ? _filteredEntries(state) : [],
+            fetched: loaded ? state.entries.length : 0,
+            total: state.total,
+            capacity: state.capacity,
+            scopeNote: state.scopeNote,
+            onRefresh: () => _load(root),
+            onFilter: (filter, value) => _setFilter(root, filter, value),
+        });
+    }
+
+    function _setLoading(root, state, loading) {
+        if (state.presentation === 'design-system') {
+            _publish(root, state);
+            return;
+        }
         const button = _refreshControl(root);
         if (button) button.disabled = loading;
         if (loading) _setResult(root, stateLoading('Loading audit events…'));
@@ -142,6 +183,10 @@
     }
 
     function _renderEntries(root, state) {
+        if (state.presentation === 'design-system') {
+            _publish(root, state);
+            return;
+        }
         const returned = esc(String(state.total));
         const capacity = esc(String(state.capacity));
         const fetched = esc(String(state.entries.length));
@@ -181,16 +226,6 @@
         _setResult(root, `${meta(entries.length)}${table}`);
     }
 
-    function _renderResponseError(root, response) {
-        const message = response && response.message
-            ? String(response.message)
-            : 'The audit tool returned an unexpected response.';
-        _setResult(root, stateError({
-            title: "Couldn't load audit events",
-            message,
-        }));
-    }
-
     function _clearPayload(state) {
         state.entries = [];
         state.total = '—';
@@ -198,38 +233,42 @@
         state.scopeNote = '';
     }
 
-    function _finishFailedLoad(root, state) {
+    // One failure path: the payload is dropped first, then the unavailable
+    // (sentinel) or error state is shown with the reason the server gave.
+    function _finishFailedLoad(root, state, kind, message) {
         _clearPayload(state);
         state.phase = 'error';
-        _setLoading(root, false);
+        state.notice = { kind, message };
+        _setLoading(root, state, false);
+        if (state.presentation === 'design-system') return;
+        _setResult(root, kind === 'unavailable'
+            ? stateUnavailable(message)
+            : stateError({ title: "Couldn't load audit events", message }));
     }
 
     async function _load(root) {
         const state = viewState.get(root);
         if (!state || state.phase === 'loading') return;
         state.phase = 'loading';
-        _setLoading(root, true);
+        state.notice = null;
+        _setLoading(root, state, true);
 
         try {
             const response = await callTool('admin_audit_recent', { limit: 500 });
             if (!root.isConnected || state.epoch !== AdminRouter.epoch) return;
 
             if (response && sentinelStatuses.includes(response.status)) {
-                _finishFailedLoad(root, state);
-                _setResult(root, stateUnavailable(String(response.message || 'Audit data is unavailable.')));
+                _finishFailedLoad(root, state, 'unavailable', String(response.message || 'Audit data is unavailable.'));
                 return;
             }
             if (!response || response.status !== 'ok') {
-                _finishFailedLoad(root, state);
-                _renderResponseError(root, response);
+                _finishFailedLoad(root, state, 'error', response && response.message
+                    ? String(response.message)
+                    : 'The audit tool returned an unexpected response.');
                 return;
             }
             if (!Array.isArray(response.entries)) {
-                _finishFailedLoad(root, state);
-                _setResult(root, stateError({
-                    title: "Couldn't load audit events",
-                    message: 'The audit response did not include an entries list.',
-                }));
+                _finishFailedLoad(root, state, 'error', 'The audit response did not include an entries list.');
                 return;
             }
 
@@ -244,16 +283,26 @@
                 ? ''
                 : String(response.scope_note);
             state.phase = 'loaded';
-            _setLoading(root, false);
+            _setLoading(root, state, false);
             _renderEntries(root, state);
         } catch (error) {
             if (!root.isConnected || state.epoch !== AdminRouter.epoch) return;
-            _finishFailedLoad(root, state);
-            _setResult(root, stateError({
-                title: "Couldn't load audit events",
-                message: error && error.message ? String(error.message) : 'The audit request failed.',
-            }));
+            _finishFailedLoad(root, state, 'error', error && error.message ? String(error.message) : 'The audit request failed.');
         }
+    }
+
+    // Filters stay editable in every state; they only redraw a loaded payload.
+    function _setFilter(root, filter, value) {
+        const state = viewState.get(root);
+        if (!state) return;
+        if (filter !== 'event' && filter !== 'tool' && filter !== 'client') return;
+        state.filters[filter] = String(value ?? '');
+        if (state.presentation === 'design-system') {
+            _publish(root, state);
+            return;
+        }
+        if (state.phase !== 'loaded') return;
+        _renderEntries(root, state);
     }
 
     function _wire(root) {
@@ -267,18 +316,21 @@
         root.addEventListener('input', event => {
             const input = event.target.closest('[data-audit-filter]');
             if (!input || !root.contains(input)) return;
-            const state = viewState.get(root);
-            if (!state) return;
-            const filter = input.dataset.auditFilter;
-            if (filter !== 'event' && filter !== 'tool' && filter !== 'client') return;
-            state.filters[filter] = input.value;
-            if (state.phase !== 'loaded') return;
-            _renderEntries(root, state);
+            _setFilter(root, input.dataset.auditFilter, input.value);
         });
     }
 
-    function render(contentEl, _params, ctx) {
-        const identityKind = _identityKind(ctx && ctx.identity);
+    function _denial(identityKind, identity) {
+        if (identityKind === 'missing') return 'Identity unavailable.';
+        if (identityKind === 'non-admin') {
+            return identity.auth_mode === 'browser'
+                ? 'Requires deployment operator access'
+                : 'Requires admin permission';
+        }
+        return '';
+    }
+
+    function _legacyRoot(contentEl, identityKind) {
         const adminControls = identityKind === 'admin'
             ? `${pageHeader('Audit', _refreshButton())}${panel(`${_filters()}<div class="audit-results" data-audit-results aria-live="polite">${stateLoading('Loading audit events…')}</div>`)}`
             : `${pageHeader('Audit')}${panel(`<div class="audit-results" data-audit-results></div>`)}`;
@@ -287,12 +339,32 @@
             ${_scopeBanner()}
             ${adminControls}
         </div>`;
+        return contentEl.querySelector('.audit-view');
+    }
 
-        const root = contentEl.querySelector('.audit-view');
+    // #1482: the React owner draws the whole screen into this empty root.
+    function _designSystemRoot(contentEl, ctx) {
+        contentEl.innerHTML = '<div id="auditPage"></div>';
+        const token = ++presentation;
+        const signal = ctx && ctx.signal;
+        if (signal) signal.addEventListener('abort', () => {
+            if (token === presentation) surface.publish({ mount: null });
+        }, { once: true });
+        return contentEl.firstElementChild;
+    }
+
+    function render(contentEl, _params, ctx) {
+        const identityKind = _identityKind(ctx && ctx.identity);
+        const designSystem = surface.external();
+        const root = designSystem ? _designSystemRoot(contentEl, ctx) : _legacyRoot(contentEl, identityKind);
         if (!root) return;
         const state = {
             epoch: ctx ? ctx.epoch : AdminRouter.epoch,
+            presentation: designSystem ? 'design-system' : 'legacy',
+            identityKind,
+            denial: _denial(identityKind, ctx && ctx.identity),
             phase: 'idle',
+            notice: null,
             entries: [],
             total: '—',
             capacity: '—',
@@ -301,16 +373,14 @@
         };
         viewState.set(root, state);
 
-        if (identityKind === 'missing') {
-            _setResult(root, stateUnavailable('Identity unavailable.'));
-            return;
-        }
-        if (identityKind === 'non-admin') {
-            _setResult(root, stateUnavailable('Requires admin permission'));
+        // Missing identity and non-admin sessions never send the request.
+        if (identityKind !== 'admin') {
+            if (designSystem) _publish(root, state);
+            else _setResult(root, stateUnavailable(state.denial));
             return;
         }
 
-        _wire(root);
+        if (!designSystem) _wire(root);
         _load(root);
     }
 

@@ -17,7 +17,7 @@ autres, héritent de ce qu'ils ont appris, et comprennent ensemble des projets
 complexes.
 
 [![protocole](https://img.shields.io/badge/protocole-MCP-00A7C7?style=flat-square)](#-concept)
-[![version](https://img.shields.io/badge/version-1.6.6-9CA3AF?style=flat-square)](#-licence)
+[![version](https://img.shields.io/badge/version-1.7.0-9CA3AF?style=flat-square)](#-licence)
 [![CI](https://github.com/Lesur-ai/hivemind/actions/workflows/ci.yml/badge.svg)](https://github.com/Lesur-ai/hivemind/actions/workflows/ci.yml)
 [![licence](https://img.shields.io/badge/licence-Apache--2.0-111827?style=flat-square)](#-licence)
 [![python](https://img.shields.io/badge/python-3.14-F59E0B?style=flat-square)](#-pr%C3%A9requis)
@@ -151,7 +151,7 @@ synchronisation au niveau projet de Hivemind. En V1, elle est livrée en deux
   space ne compte qu'un membre actif. Il refuse une source qui compte déjà plus
   d'un membre actif ; l'ajout d'un troisième nœud par ce workflow n'est pas
   supporté en V1. Après le bootstrap, les deux pairs opèrent symétriquement. Les
-  opérateurs utilisent les routes `/admin` `#/mesh` protégées par capacité. Mesh
+  opérateurs utilisent les routes `/` `#/mesh` protégées par capacité. Mesh
   reste une surface HTTP admin/pair : la découverte agent plafonnée à 24 outils
   et la surface MCP complète n'exposent **aucun outil MCP `mesh_*`**.
 
@@ -326,7 +326,10 @@ graphe de connaissances `long`, lié au space en interne. C'est une
 
 - **Docker** >= 24.0 + **Docker Compose** >= 2.17.0 (`up --wait` est utilisé)
 - **Python 3.14** et [`uv`](https://docs.astral.sh/uv/) (CLI/tests locaux)
-- Un **stockage S3-compatible** (Dell ECS, AWS, MinIO)
+- Un **stockage S3 externe** qui respecte les écritures conditionnelles
+  (`If-None-Match` / `If-Match`), avec un bucket dédié à l'instance (Dell ECS,
+  AWS, un MinIO que vous opérez…). Hivemind n'embarque aucun serveur S3, y
+  compris en développement.
 - Une paire de rôles **chat + embeddings** configurée pour la consolidation
   `mid`, l'extraction et les requêtes `long`. La matrice v1.4 couvre des rôles
   OpenAI-compatibles et le chat Anthropic natif avec embeddings séparés.
@@ -367,13 +370,18 @@ cd hivemind
 ### 2. Créer un environnement local de développement
 
 ```bash
-python scripts/configure_dev_env.py
+python scripts/configure_dev_env.py \
+  --s3-endpoint-url https://s3.example.com --s3-bucket my-hivemind-dev \
+  --s3-region eu-west-3 --s3-signature-mode sigv4 \
+  --s3-credentials-file ~/.config/hivemind/s3-dev.credentials
 ```
 
-Le helper crée `.env` en mode `0600`, avec des credentials bootstrap/MinIO/
-Neo4j aléatoires, `sigv4` et Mesh désactivé pour une évaluation locale
-mono-nœud délibérée. Il refuse d'écraser un fichier existant et n'affiche
-jamais les secrets générés. Avant de tester `mid` ou `long`, configurez les
+Le helper crée `.env` en mode `0600` pour votre bucket S3 externe (endpoint,
+bucket, région, mode de signature et paire de clés lue dans un fichier privé
+`0600` contenant `S3_ACCESS_KEY_ID=` et `S3_SECRET_ACCESS_KEY=`), avec des
+credentials bootstrap/Neo4j aléatoires et Mesh désactivé pour une évaluation
+locale mono-nœud délibérée. Aucune valeur S3 par défaut n'existe. Il refuse
+d'écraser un fichier existant et n'affiche jamais les secrets. Avant de tester `mid` ou `long`, configurez les
 deux familles complètes `INFERENCE_CHAT_*` et `INFERENCE_EMBEDDING_*`. Les
 déploiements 1.x existants peuvent conserver la famille unifiée `LLMAAS_*`,
 mais les deux familles ne doivent jamais coexister. Suivez la matrice exacte à
@@ -387,12 +395,14 @@ volontairement non-Mesh doit définir explicitement `HIVEMIND_MESH_ENABLED=false
 ### 3a. Démarrage Docker (recommandé)
 
 ```bash
-# Construire les images, MinIO local inclus via le profil dev
-docker compose --profile dev build
+# Construire les images (aucun serveur S3 embarqué)
+docker compose build
+# Fresh installation or first upgrade from pre-OP1 only.
+docker compose run --rm --no-deps hivemind-operational-init
 
 # Démarrer la stack complète par défaut
 # (WAF + initialiseur secret + Hivemind + Graph Memory embarqué + Neo4j + Qdrant)
-docker compose --profile dev up -d --wait
+docker compose up -d --wait
 
 # Vérifier le statut
 docker compose ps
@@ -400,6 +410,11 @@ docker compose ps
 # Health check
 curl -s http://localhost:8080/health
 ```
+
+Operational storage: provision once on a fresh install or the first pre-OP1
+upgrade, with the same Compose configuration as Core. Ordinary restarts retain
+and validate it. Never use initialization to recover a lost/corrupt volume; see
+[the persistence contract](docs/OPERATIONAL_STORE.md).
 
 ### 3b. Démarrage local (développement)
 
@@ -597,13 +612,14 @@ en échec pour le diagnostic.
 | `MCP_SERVER_DEBUG`        | `false`           | Logs détaillés ; les diagnostics terminaux de l'outil de compaction bank restent filtrés et n'exposent jamais source, prompt ou completion LLM |
 | `CONSOLIDATION_TIMEOUT`   | `1800`            | Timeout par appel LLM (secondes) — borne contre un appel suspendu ; un modèle lent n'est pas une faute |
 | `CONSOLIDATION_TRANSIENT_RETRIES` | `3`      | Nouvelles tentatives par lot après timeout ou indisponibilité temporaire du fournisseur : `0..3`, attentes de 60, 120 puis 300 secondes ; `0` désactive ces retries |
-| `CONSOLIDATION_MAX_NOTES` | `200`             | Max de notes par consolidation  |
+| `CONSOLIDATION_MAX_NOTES` | `200`             | Plafond des sélections exactes du GC uniquement |
 | `CONSOLIDATION_BATCH_SIZE`| `3`               | Notes par batch LLM (petit = précis, grand = plus rapide) |
 | `CONSOLIDATION_COOLDOWN_SECONDS` | `60`      | Cooldown anti-spam par space pour `bank_consolidate` (`0` désactive) |
 | `CONSOLIDATION_VALIDATION_ENABLED` | `false` | Vérification optionnelle post-consolidation des claims non sourcés |
 | `CONSOLIDATION_VALIDATION_MAX_EXAMPLES` | `20` | Nombre max d'exemples retournés par la validation |
 | `MID_AUTO_COMPACT` | `true` | Passe de compaction après consolidation en file réussie ayant traité des notes ; DirectLocal uniquement |
 | `MID_AUTO_ARCHIVE` | `true` | Transfert des captures MID vers LONG ; `false` suspend sans supprimer les captures ni la file |
+| `MID_AUTO_ARCHIVE_SPACES` | non défini | Liste JSON d'identifiants de spaces exacts admis au transfert ; non défini = tous, `[]` = aucun ; `MID_AUTO_ARCHIVE=false` reste prioritaire ; les captures exclues restent en attente |
 | `BANK_FILE_MAX_SIZE`      | `35000`           | Seuil par fichier bank en octets UTF-8 persistés, utilisé pour le signalement et la sélection des fichiers à compacter. Jamais un plafond dur |
 | ~~`COMPACT_THRESHOLD`~~   | retiré            | N'admettait que l'auto-compaction, supprimée ; une valeur résiduelle est ignorée. Ancien texte : signal agrégé de pression de contexte ; nombre fini dans `(0, 1]` (0.6 = bank > 60% du budget). Les plans restent soumis aux gardes par fichier et de contexte |
 | `RESPONSE_MAX_BYTES`      | `524288`          | Taille max des réponses non-MCP avant troncature |
@@ -614,8 +630,9 @@ en échec pour le diagnostic.
 
 ## ▶️ Démarrage rapide
 
-Voici le parcours local copiable. Il utilise des secrets locaux générés, MinIO
-et le credential bootstrap uniquement pour l'évaluation initiale. Avant
+Voici le parcours local copiable. Il utilise des secrets locaux générés, votre
+bucket S3 externe et le credential bootstrap uniquement pour l'évaluation
+initiale. Avant
 `mid`, configurez dans `.env` l'URL, la clé, l'identifiant exact du modèle
 chat, celui du modèle embeddings et la dimension retournée ; sur ce chemin
 legacy unifié le fournisseur doit exposer `/chat/completions` et `/embeddings`
@@ -629,12 +646,18 @@ première écriture, mais l'ingestion et la requête sémantique long utilisent
 git clone https://github.com/Lesur-ai/hivemind.git
 cd hivemind
 
-# 2. Créer des credentials locaux aléatoires et installer la CLI verrouillée
-python scripts/configure_dev_env.py
+# 2. Créer le .env de votre bucket S3 externe et installer la CLI verrouillée
+python scripts/configure_dev_env.py \
+  --s3-endpoint-url https://s3.example.com --s3-bucket my-hivemind-dev \
+  --s3-region eu-west-3 --s3-signature-mode sigv4 \
+  --s3-credentials-file ~/.config/hivemind/s3-dev.credentials
 uv sync --locked --dev
 
-# 3. Démarrer WAF + Hivemind + MinIO + runtime long embarqué
-docker compose --profile dev up --build -d --wait
+# 3. Démarrer WAF + Hivemind + runtime long embarqué
+docker compose build
+# Fresh installation or first upgrade from pre-OP1 only; retain this volume.
+docker compose run --rm --no-deps hivemind-operational-init
+docker compose up -d --wait
 docker compose ps
 docker compose logs hivemind --tail 50
 
@@ -676,10 +699,12 @@ n'automatisez pas de boucle. Une réponse `failed`, `not_found` ou en erreur fai
 mémoire long.
 
 ```bash
-# 8. Vérifier le résultat mid terminé
+# 8. Vérifier le résultat mid terminé et les quatre flux de travail
 uv run python scripts/mcp_cli.py bank read-all hivemind-demo --json
+uv run python scripts/mcp_cli.py space status hivemind-demo
 
-# 9. long — nécessite aussi le modèle embeddings et sa dimension configurés
+# 9. Bootstrap explicite des fichiers MID éligibles, distinct des archives automatiques.
+# Nécessite aussi le modèle embeddings et sa dimension configurés.
 uv run python scripts/mcp_cli.py graph push hivemind-demo --json
 uv run python scripts/mcp_cli.py graph status hivemind-demo --json
 uv run python scripts/mcp_cli.py graph query hivemind-demo "hello" --json
@@ -703,16 +728,37 @@ pour les détails opérateur complets.
 
 ---
 
+## Roadmap — livraisons prévues
+
+Les fonctions prévues ne sont disponibles qu'à la sortie de leur version ; la
+ligne de développement 1.7.0 ne les ajoute pas aux versions 1.6.x. Décision du
+7 octobre 2026, amendée par les décisions 1.8.0 ci-dessous :
+
+| Cible | Périmètre prévu |
+| --- | --- |
+| **1.7.0** | Support de l'ontologie automatique pour l'ingestion documentaire ; onboarding et intégrations d'agents optionnels ; suites Portal pour l'accès en lecture, le diff et les gardes de sauvegarde des rules, la confirmation des droits d'accès, le parcours d'enrollment Mesh et l'inspection LONG. |
+| **1.8.0** | Provisioning SCIM et qualification ; mises à niveau sans interruption en mode standalone ; intégration de sauvegarde externe Plakar avec capture cohérente et restauration protégée par Hivemind. Travaux prévus, sans garantie de livraison déjà acquise. |
+| **V2** | Préparation amont Office/PDF ; connecteur Pocket AI ; évolution du graphe, des ontologies et des faits ; support Mesh pour MID, LONG et ontologies. |
+
+Les décisions de périmètre d'octobre remplacent l'ancienne annulation de la
+1.8.0. L'intégration Plakar cible la **1.8.0** (29 octobre) ; Hivemind n'ajoute
+pas de scheduler interne. Community utilise un ordonnanceur système externe ;
+un profil Control Plane nécessite sa propre qualification. Aucune date de
+livraison ni version plus précise n'est engagée pour V2. Cela change les
+cibles, pas le comportement
+existant : les captures MID utilisent l'ontologie automatique depuis la 1.6.0,
+les suivantes réutilisent le catalogue gelé, et les documents gardent leur choix.
+
 ## 🔧 Outils MCP
 
 Hivemind expose l'ensemble canonique documenté dans
 [tests/fixtures/tool_surface.json](tests/fixtures/tool_surface.json)
-(**73 noms enregistrés = 60 enregistrements directs + 13 alias de tier**,
+(**97 noms enregistrés = 84 enregistrements directs + 13 alias de tier**,
 totaux suivis par la fixture de surface) via le protocole MCP
 (Streamable HTTP) : outils historiques + alias canoniques de tier
 `short_*`/`mid_*`/`long_*` (les deux jeux restent appelables). Les tiers `short`/`mid`/`long`
 portent la grammaire publique ; `space_*`, `token_*`, `system_*`, `backup_*` et
-`admin_*` sont **transverses** et conservent leurs noms. Il existe 47 outils
+`admin_*` sont **transverses** et conservent leurs noms. Il existe 71 outils
 directs sans alias ; les 13 alias de tier restent inchangés. Voir le mapping
 stable dans
 [`docs/TOOL_MAPPING.md`](docs/TOOL_MAPPING.md)
@@ -736,12 +782,12 @@ pour la spécification complète.
 | `space_create`       | `space_id`, `description`, `rules?`, `owner?` | **manage** : crée un space ; `_meta.json` commité en dernier et manager persistant auto-invité |
 | `space_update`       | `space_id`, `description?`, `owner?`         | Met à jour la description et/ou l'owner                      |
 | `space_update_rules` | `space_id`, `rules`                          | Met à jour les rules du space (manage)                        |
-| `space_list`         | `include_counts` (bool, défaut `true`)        | Liste les spaces accessibles et leurs métadonnées ; `false` évite les comptages SHORT/MID |
+| `space_list`         | `include_counts` (bool, défaut `true`), `limit?`, `cursor?`, `query?`, `owners?`, `sort?`, `order?`, `include_long?` | Liste les spaces accessibles et leurs métadonnées ; `false` évite les comptages SHORT/MID |
 | `space_info`         | `space_id`                                   | Infos détaillées (notes, bank, consolidation)                |
 | `space_rules`        | `space_id`                                   | Lit les rules courantes du space                             |
 | `space_summary`      | `space_id`                                   | Résumé complet : rules + bank + stats (démarrage agent)      |
 | `space_export`       | `space_id`                                   | Export tar.gz en base64                                      |
-| `space_delete`       | `space_id`, `confirm`, `unsafe_recovery?`, `recover_access_grants?` | Supprime le space et ses grants d'allowlist token (⚠️ irréversible, manage ; flags avancés pour recovery Hivemind partagé/unsafe classifiable ou nettoyage des grants d'un space dont la suppression antérieure est connue) |
+| `space_delete`       | `space_id`, `confirm`, `unsafe_recovery?`, `recover_access_grants?` | Supprime le space et ses grants d'allowlist token (irréversible, manage ; flags avancés pour recovery Hivemind partagé/unsafe classifiable ou nettoyage des grants d'un space dont la suppression antérieure est connue) |
 | `space_invite_token` | `space_id`, `token_hash`                     | **manage + accès** : hash canonique exact, add-only/idempotent ; distinct de l'enrollment Project Mesh |
 
 `space_list` retourne aussi `last_consolidation`, `consolidation_count` et
@@ -749,6 +795,35 @@ pour la spécification complète.
 cumulatifs ; ils ne décrivent pas la dernière consolidation. Avec
 `include_counts=false`, les comptages de notes SHORT et de fichiers MID sont
 omis, tout en conservant les métadonnées et le filtrage du token courant.
+
+La pagination est optionnelle : fournir `limit` (1–100, défaut 50), `cursor`,
+`query`, `owners` (jusqu’à 20 valeurs exactes), `sort` (`name`, `owner`,
+`created_at`, `last_consolidation`) ou `order` (`asc`, `desc`) l’active.
+La recherche porte sur nom, description et owner sans distinction de casse.
+Les permissions sont filtrées avant `total` et la page. `owner_options` donne
+les owners visibles correspondant à la recherche, avec leurs nombres, sans
+appliquer le filtre `owners` (plafond 200, `owner_options_truncated`).
+Seuls les spaces de la page sont comptés en SHORT/MID ; toutes les métadonnées
+autorisées restent lues. `next_cursor` vaut `null` en fin de liste. Le curseur
+signé expire après une heure ou un redémarrage ; autre jeton, portée ou filtres,
+ancre modifiée/supprimée ou curseur altéré donnent `cursor_invalid` : recommencer
+au début. La liste reste courante, sans instantané entre les pages.
+Sans ces nouveaux paramètres, le contrat historique reste inchangé.
+
+Avec `include_long=true` et au moins une option de pagination, chaque space
+renvoyé contient `long` : `state`, `documents`, `as_of` (heure UTC de lecture ou
+de tentative) et `reason`. Les états sont `known` (zéro compris), `unknown`
+(compteur absent ou invalide), `not_connected` et `unavailable`. Seul `known`
+porte un nombre ; les autres portent `null`. La lecture Graph reste bornée à
+la page, regroupée par destination et identité, avec au plus quatre sessions
+simultanées et un budget LONG global de trois secondes. Une panne conserve les
+autres colonnes. Le compte inclut les miroirs MID et documents ingérés dans la
+mémoire principale, mais pas les archives MID séparées. Graph ne distingue pas
+une mémoire supprimée d’une mémoire vide. Le champ `reason` reste diagnostique :
+`error` peut aussi couvrir une panne réseau ou un timeout retourné par le client Graph ; il ne prouve pas la
+joignabilité du service. Cette donnée dérivée sert uniquement
+à l’affichage, jamais au protocole. Sans cette option (défaut `false`), aucun
+champ ni appel LONG n’est ajouté. Voir le [contrat API](docs/MCP_TOOLS_SPEC.md#space_list-).
 
 ### Token
 
@@ -812,20 +887,29 @@ indépendants sont chargés au démarrage. L'action manuelle `bank_compact` rest
 disponible avec la permission `manage`. Les routes partagées ou non sûres restent
 exclues. Une écriture MID directe ou un job sans notes ne déclenche pas de passe.
 La consolidation elle-même doit encore être demandée via `mid_consolidate` :
-l'accumulation de notes ne la déclenche pas. `CONSOLIDATION_MAX_NOTES` borne les
-notes sélectionnées par job (défaut `200`), tandis que
-`CONSOLIDATION_BATCH_SIZE` borne chaque requête LLM. Le reliquat reste en SHORT
-pour un job ultérieur ; l'enchaînement automatique de cycles bornés n'est pas livré.
+l'accumulation de notes ne la déclenche pas. Un run normal sélectionne toutes
+les notes éligibles de la portée de l'appelant et traite cette sélection fixe
+par petits lots. `CONSOLIDATION_BATCH_SIZE` borne chaque requête LLM ; les
+bornes techniques de stockage et d'inférence restent en place.
+`CONSOLIDATION_MAX_NOTES` (défaut `200`) ne borne plus que les sélections exactes
+du GC, dont le reliquat reste en SHORT. Aucun ordonnanceur de cycles n'est ajouté.
 
 La compaction manuelle apparaît dans **Consolidation → In progress**, dans
-**Space → Active work** et sur le Dashboard pour les espaces affichés. Le Portal
+**Space → Active work** et dans **Operator tools → Operations**. Le Portal
 montre son heure de début, son état en cours sans pourcentage, puis son dernier
 résultat avec les éventuelles consignes de récupération. L'appel `bank_compact`
 attend toujours la fin ; les simulations et appels refusés ne créent pas de job.
 Le suivi est borné, en mémoire du serveur, perdu au redémarrage et distinct de
 la file de consolidation et de sa compaction automatique.
 
-`/admin` et `scripts/mcp_cli.py` affichent ces réglages, les captures en attente
+La consolidation SHORT reste déclenchée explicitement. Dans la CLI Python,
+`space status <id>` correspond à **Space → Active work** dans `/` :
+consolidation, phase de compaction automatique, captures MID en attente de LONG
+et ingestion documentaire ; `/` affiche aussi la compaction manuelle en
+cours et son dernier résultat. Les états restent distincts ; un succès de
+consolidation ne prouve pas que LONG est indexé.
+
+`/` et `scripts/mcp_cli.py` affichent ces réglages, les captures en attente
 et les erreurs via `long_status`. Le résultat horodaté `auto_compaction` reste
 distinct de la consolidation réussie ; cet historique de jobs reste en mémoire
 du processus. Une file vide ne prouve pas que tous les fichiers MID courants sont
@@ -917,7 +1001,7 @@ bank importante. Le contrat détaillé est dans la
 | ------------------ | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `graph_connect`    | `space_id`, `url`, `token`, `memory_id`, `ontology?` | Attache le moteur du tier `long` à un space. Teste la connexion, crée la mémoire de connaissances si besoin. Alias cible `long_connect`. |
 | `graph_push`       | `space_id`, `include_volatile?`                      | Ingère le contenu canonique `mid` dans le graphe `long`. Delete + re-ingest, nettoyage orphelins. **Pas un canal bidirectionnel de routine** — voir plus bas. |
-| `graph_status`     | `space_id`, `include_graph?`                         | Statut de connexion + stats du graphe (documents, entités, relations, top entités) ; détail du graphe optionnel |
+| `graph_status`     | `space_id`, `include_graph?`, `archive?`             | Statut et stats du graphe ; `archive=true` lit le Memory Vault existant sans le créer (défaut : mémoire documentaire) ; détail du graphe optionnel. Alias `long_status`. |
 | `graph_disconnect` | `space_id`, `use_embedded?`                          | Détache le moteur `long`, ou revient au runtime embarqué avec `use_embedded=true` (**manage**) ; les données restent intactes. Alias `long_disconnect`. |
 | `long_ingest`      | `space_id`, `documents`, `mode?`, `include_volatile?` | Planifie l'ingestion de documents canoniques ; `apply` reste différé en V1. Outil direct, sans jumeau `graph_*`. |
 | `long_query`       | `space_id`, `query`, `limit?`                        | Requête sémantique read-only sur le moteur long dérivé. Outil direct, sans jumeau `graph_*`.                |
@@ -938,6 +1022,12 @@ L'ontologie automatique pour l'ingestion documentaire est prévue en **1.7.0**.
 Son implémentation est déjà présente pour la qualification expérimentale, mais
 ne fait pas partie du support documentaire 1.6.0. Ce calendrier est distinct
 des captures historiques MID, qui utilisent une ontologie automatique en 1.6.0.
+
+Le client Go autonome 1.7.0 est préparé séparément du serveur. Sa distribution
+publique est limitée aux binaires Linux/macOS AMD64/ARM64 ; ces nouveaux
+binaires ne sont pas encore publiés. La copie du client conservée ici est figée
+pour les qualifications historiques du serveur ; le guide ci-dessus documente
+ce parcours 1.6. Cette copie n'est pas la source de maintenance du nouveau client.
 Le [contrat d'ingestion](docs/MCP_TOOLS_SPEC.md) décrit le parcours expérimental
 `options={"ontology": "auto"}`, les formats, les limites de reprise et les
 diagnostics. `Other` et `RELATED_TO` mesurent les résidus, pas la justesse
@@ -993,7 +1083,7 @@ ce raccordement ne constitue pas une qualification des gros volumes ou du parsin
 | `admin_create_token` | `name`, `permissions`, `space_ids?`, `expires_in_days?`, `email?` | Création globale admin/bootstrap ; scopes initiaux seulement pour une cible non-admin, cible admin persistée avec `[]` ; secret + hash complet affichés une fois |
 | `admin_list_tokens`  | —                                                                 | Liste les tokens actifs                                                                                        |
 | `admin_revoke_token` | `token_hash`                                                      | Révoque un token (le rend inutilisable)                                                                        |
-| `admin_delete_token` | `token_hash`                                                      | Supprime physiquement un token du registre (⚠️ irréversible)                                                  |
+| `admin_delete_token` | `token_hash`                                                      | Supprime physiquement un token du registre (irréversible)                                                  |
 | `admin_purge_tokens` | `revoked_only?`, `confirm?=False`                                 | Purge en masse : révoqués seuls par défaut ; tous les tokens exigent une confirmation explicite               |
 | `admin_update_token` | `token_hash`, `permissions?`, `email?`, `space_ids?` ou `space_ids_add?` / `space_ids_remove?` | Mise à jour unitaire ; remplacement et delta des scopes sont exclusifs ; promotion efface les scopes et downgrade repart vide |
 | `admin_bulk_update_tokens` | `names?`, `name_contains?`, `has_space?`, `permissions?`, `email?`, `space_ids_add?`, `space_ids_remove?`, `include_revoked?` | Mise à jour de masse filtrée ; scopes en delta add/remove uniquement                                          |
@@ -1111,36 +1201,11 @@ avec le contenu à jour.
 
 ## 🖥️ Interface web
 
-> **Note** : le viewer temps réel `/live` décrit en premier est la surface de
-> visualisation **héritée** livrée avec le moteur importé — documentée ici
-> parce qu'elle accompagne le moteur, son avenir étant une décision
-> d'observabilité distincte. La console opérateur `/admin` ci-dessous a été
-> refondue au langage de design Hivemind et **constitue** la surface
-> produit cible.
-
-Hivemind expose une interface web sur `/live` pour visualiser les
-spaces mémoire en temps réel.
-
-### Accès
-
-```
-http://localhost:8080/live
-```
-
-### Fonctionnalités
-
-| Zone                               | Contenu                                                                                                                       |
-| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| **Dashboard** (gauche)             | Infos space, consolidation (date + compteurs), stats short/mid, agents colorés, catégories avec %, rules Markdown, statut tier long |
-| **Live Timeline** (haut-droite)    | Notes `short` groupées par date (Aujourd'hui/Hier/date), cartes avec agent + catégorie + Markdown                            |
-| **Bank Viewer** (bas-droite)       | Onglets de fichiers `mid` consolidés, rendu Markdown                                                                          |
-
-### Auto-refresh intelligent
-
-- Configurable : 3s / 5s / 10s / 30s / manuel
-- **Anti-flicker** : ne re-render le DOM que si les données ont changé
-- Point d'état avec timestamp du dernier refresh
-- Sélection d'un space → chargement immédiat
+Ouvrez le Portal à l’adresse `http://localhost:8080/`, puis sélectionnez un space.
+Son en-tête contient deux raccourcis pour la Live View. Le mode **Superviseur**
+donne accès au fil SHORT, aux filtres et aux tiroirs de détail. Le mode **TV**
+présente le fil, les statistiques et les consolidations sur un écran 16:9.
+Les favoris `/live?space=…` ouvrent le mode Superviseur du space.
 
 ### API REST (5 endpoints)
 
@@ -1152,21 +1217,21 @@ http://localhost:8080/live
 | `GET /api/bank/{id}`            | Liste des fichiers bank `mid`                            |
 | `GET /api/bank/{id}/{filename}` | Contenu d'un fichier bank `mid`                          |
 
-Les endpoints `/api/*` nécessitent un Bearer Token. La page `/live` et
-les fichiers `/static/*` sont publics.
+Ces endpoints de lecture acceptent un Bearer Token. Le Portal utilise sa session authentifiée.
 
-### Hivemind Portal (`/admin`)
+### Hivemind Portal (`/`)
 
-Le Portal à routes hash est disponible sur `/admin` et
+Le Portal à routes hash est disponible sur `/` et
 utilise le proxy authentifié `/api/tool` pour ses workflows opérateur :
 
 ```
-http://localhost:8080/admin
+http://localhost:8080/
 ```
 
 | Section | Fonctionnalités |
 | --- | --- |
-| **Dashboard** | Activité de consolidation sur une page de 20 spaces maximum, résultats récents et détails ; dernières notes de trois spaces choisis au maximum ; dernier contrôle explicite des services |
+| **Dashboard** | Spaces consolidés le plus récemment (12 au maximum selon l'écran) avec leurs totaux cumulés, puis les statistiques de leur activité ; états vides sur une ligne |
+| **Operations** (Operator tools) | Liste des opérations (actives et en échec signalées) filtrée par space, période, famille, résultat et origine, avec leurs détails et le travail actif ; les administrateurs y trouvent aussi les diagnostics du service. Le périmètre est conservé dans l'URL et les drill-downs du Dashboard l'ouvrent avec le périmètre exact |
 | **Spaces** | Index des spaces avec compteurs short/mid/long et labels d'état ; point d'entrée vers Space Detail (création visible seulement pour manage/admin) |
 | **Space Detail** | Onglets Memory (Short / Mid), Consolidation, Long memory, Rules, Access, Backups et Maintenance selon les permissions ; lien Global audit vers l'audit de l'instance |
 | **Consolidation** | Lanes/jobs de consolidation (queued / running / succeeded / failed) et le filtre de planification stale-banks |
@@ -1174,11 +1239,11 @@ http://localhost:8080/admin
 | **Access** | Gestion des tokens et de l'accès aux spaces : création (manager-safe vs admin), invitation par hash exact, update / révocation / suppression / purge avec confirmations typées |
 | **Outils opérateur** | Backups (création / restauration / suppression) et Maintenance (compact, repair, GC, purge) derrière des confirmations explicites |
 
-- **Auth** : nécessite un token opérateur (`write` ou supérieur), session via cookie HttpOnly ; les tokens `read` utilisent le viewer `/live`, accessible depuis la connexion.
-- **Barre commune** : instance, contrôle explicite Check services et Refresh. Le rafraîchissement des données ne déclenche aucun contrôle de santé du modèle. Les anciens liens vers les tiers d'un space restent valides.
+- **Auth** : chaque personne se connecte avec son propre compte, un compte Hivemind local ou le fournisseur d'identité de l'organisation ; la session est portée par un cookie HttpOnly et chacun voit ce que ses droits permettent. Les tokens d'agent servent aux clients MCP et à la CLI : ils n'ouvrent pas de session Portal.
+- **Barre commune** : un heartbeat partagé de Core contrôle le stockage, Chat et Embedding toutes les 30 secondes. Le Portal lit automatiquement ce résultat en cache, indépendamment du rafraîchissement optionnel des vues, et affiche l’heure du dernier contrôle serveur. Les résultats expirés ou indisponibles ne conservent pas un état vert. Le survol ou le focus clavier de l’indicateur ouvre l’aperçu sans requête : états, latences de disponibilité, bucket quand il est fourni, modèles/fournisseurs et dimensions d’embedding selon les droits existants du backend. Les identités modèles restent absentes de la réponse anonyme. Ces temps mesurent le contrôle de disponibilité, pas une génération ou un calcul d’embedding. Il n’y a plus de contrôle manuel Check services ni de modale de santé. Le pied de navigation affiche l’instance et la version. Les anciens liens vers les tiers d’un space restent valides.
 - **Rafraîchissement** : le contrôle commun Auto-refresh est désactivé par défaut et propose 15/30/60 secondes aux vues qui l'intègrent. Les autres vues gardent leur fonctionnement actuel jusqu'à leur intégration Portal. Seule cette préférence est mémorisée dans le navigateur ; la déconnexion la désactive.
-- **Activité du Dashboard** : le suivi reste actif au repos lorsqu'il est activé, sur la page affichée. Les nouveaux spaces apparaissent après un rafraîchissement manuel. Les sélections de notes restent dans la session ; afficher 20 notes lit encore tout le préfixe SHORT du space, donc seuls les trois spaces choisis au maximum sont interrogés.
-- **Lecture dans Memory** : SHORT regroupe les notes en attente par jour local du navigateur. Les filtres agent, catégorie et Since… ne changent qu'après Apply filters. MID présente tous les fichiers par onglets et relit le fichier sélectionné sans perdre la position de lecture. Modification du fichier, dernière consolidation et dernier rafraîchissement ont des dates distinctes. Le viewer `/live` et ses accès en lecture seule restent disponibles.
+- **Activité du Dashboard** : le suivi reste actif au repos lorsqu'il est activé, pour les spaces affichés. Les nouveaux spaces apparaissent après un rafraîchissement manuel. Le Dashboard ne lit plus de notes : elles se lisent dans l'onglet Memory du space ou dans la Live View du space.
+- **Lecture dans Memory** : SHORT regroupe les notes en attente par jour local du navigateur. Les filtres agent, catégorie et Since… ne changent qu'après Apply filters. MID présente tous les fichiers par onglets et relit le fichier sélectionné sans perdre la position de lecture. Modification du fichier, dernière consolidation et dernier rafraîchissement ont des dates distinctes.
 - **Long memory** : cinq panneaux distincts, Overview, Ontology, Documents,
   Ingestion jobs et Graph. Consultez et validez les définitions YAML disponibles
   sans changer l'ontologie configurée. Filtrez les documents et chargez leur
@@ -1316,7 +1381,7 @@ Autocomplétion, historique, affichage Rich. Voir
 Script de tests unifié avec suites sélectionnables via `--suite` :
 
 ```bash
-docker compose --profile dev up -d --wait   # Prérequis
+docker compose up -d --wait   # Prérequis (S3 externe configuré dans .env)
 
 # Toutes les suites
 uv run python scripts/test_recette.py --url http://localhost:8080
@@ -1407,7 +1472,7 @@ hivemind/
 │   ├── server.py              # Serveur MCPServer (SDK 2) + middlewares
 │   ├── config.py              # Configuration pydantic-settings
 │   ├── auth/                  # Authentification (check_access = isolation allowlist)
-│   ├── static/                # /live (viewer hérité) + /admin (console opérateur)
+│   ├── static/                # Portal et Live View intégrée
 │   ├── core/                  # Services métier
 │   │   ├── storage.py         #   Stockage S3 durable
 │   │   ├── space.py           #   CRUD des spaces mémoire
@@ -1436,7 +1501,7 @@ hivemind/
 └── uv.lock
 ```
 
-> **Note** : le package source et plusieurs noms de modules portent
+> Le package source et plusieurs noms de modules portent
 > encore l'identité importée `live_mem` / `graph_bridge`. La grammaire
 > publique est une couche additive ; les renommages de source sont des
 > travaux ultérieurs, pas des changements de comportement.

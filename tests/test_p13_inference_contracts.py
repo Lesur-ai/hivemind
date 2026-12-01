@@ -644,6 +644,19 @@ class TestInferenceError:
         payload = self._error().safe_payload()
         assert set(payload) == {"category", "role", "provider_id", "adapter_id", "retryable", "correlation_id"}
 
+    def test_optional_diagnostic_is_closed_and_does_not_change_legacy_message(self):
+        error = self._error(category="invalid_response", diagnostic="reasoning_only")
+        assert error.safe_payload()["diagnostic"] == "reasoning_only"
+        assert str(error) == str(self._error(category="invalid_response"))
+        with pytest.raises(AttributeError):
+            error.diagnostic = "invalid_content"
+
+    @pytest.mark.parametrize("bad", ["synthetic-secret", {"body": "synthetic-secret"}, 42])
+    def test_unknown_diagnostic_is_rejected_without_its_value(self, bad):
+        with pytest.raises(ValueError) as exc:
+            self._error(category="invalid_response", diagnostic=bad)
+        assert "synthetic-secret" not in str(exc.value)
+
     def test_str_is_built_only_from_safe_fields(self):
         error = self._error(correlation_id="corr-42")
         rendered = str(error)
@@ -655,17 +668,17 @@ class TestInferenceError:
         assert "corr-42" in rendered
 
     def test_no_channel_for_provider_text(self):
-        # The constructor accepts ONLY the six safe keyword fields — there is no
+        # Only six safe fields and an optional closed diagnostic are accepted; no
         # parameter through which a raw provider message/response/URL/key could
         # enter the envelope.
         import inspect
 
         params = set(inspect.signature(InferenceError.__init__).parameters) - {"self"}
-        assert params == {"category", "role", "provider_id", "adapter_id", "retryable", "correlation_id"}
+        assert params == {"category", "role", "provider_id", "adapter_id", "retryable", "correlation_id", "diagnostic"}
         for leak_channel in ("message", "detail", "response", "body", "exception", "cause", "url", "headers"):
             assert leak_channel not in params
-        # Persisted state is exactly those six fields — no hidden attribute.
-        assert set(InferenceError.__slots__) == {"category", "role", "provider_id", "adapter_id", "retryable", "correlation_id"}
+        # No extra hidden payload field; the default payload remains six fields.
+        assert set(InferenceError.__slots__) == {"category", "role", "provider_id", "adapter_id", "retryable", "correlation_id", "diagnostic"}
 
     def test_immutable(self):
         error = self._error()

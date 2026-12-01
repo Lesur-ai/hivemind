@@ -36,7 +36,11 @@ from .ingest_pipeline import IngestCancelled, resolve_ingestion, run_ingest_pipe
 logger = logging.getLogger("mcp_memory.ingest_queue")
 
 QUEUE_GUARANTEE = "in_memory_best_effort"
-TERMINAL_STATUSES = {"succeeded", "failed", "cancelled", "skipped", "changed_skipped"}
+# ``held`` is terminal for scheduling, not proof that no effect ran. Mode
+# refusals precede execution; a missing Core receipt may follow durable work.
+# Inspect the retained outcome before explicitly resubmitting uncertain work.
+TERMINAL_STATUSES = {"succeeded", "failed", "cancelled", "skipped", "changed_skipped", "held"}
+HOLD_CODES = frozenset({"mode_changed", "mode_unverifiable", "local_submission_invalid", "auth17_ticket_unavailable"})
 NO_AUTO_POLLING_CONTRACT = {
     "recommended": False,
     "mode": "manual_only",
@@ -59,6 +63,23 @@ class AutomaticBatchAdmittedError(RuntimeError):
         self.batch_id = batch_id
         self.results = results
         super().__init__("automatic_batch_admitted_release_failed")
+
+
+def _own_registration(method):
+    """Keep accepted producers owned until they publish their final workers."""
+    @wraps(method)
+    async def guarded(self, *args, **kwargs):
+        task = asyncio.current_task()
+        nested = task in self._registrations
+        if self._sealed and not nested:
+            raise RuntimeError('maintenance_queue_closed')
+        self._registrations.add(task)
+        try:
+            return await method(self, *args, **kwargs)
+        finally:
+            if not nested:
+                self._registrations.discard(task)
+    return guarded
 
 
 def _guard_queue_admission(method):
@@ -104,8 +125,6 @@ class IngestJob:
     finished_at: Optional[str] = None
     cancel_requested: bool = False
     result: Optional[dict] = None
-    # #1420: selective-maintenance ownership held from acceptance to settlement.
-    _ticket: Any = field(default=None, repr=False, compare=False)
     # Payload d'entrée (libéré dès consommation par le worker)
     _content: Optional[bytes] = None
     _metadata: Optional[dict] = None
@@ -113,6 +132,23 @@ class IngestJob:
     _content_size: int = 0
     _automatic_ontology: Any = field(default=None, repr=False)
     ontology_diagnostics: Optional[dict] = None
+    inference_error: Optional[dict] = None
+    # #1281: the bound managed caller of a bridged submission. The worker
+    # commits this job only under that caller's Core ticket, never under
+    # another request's context.
+    commit_caller: Optional[dict] = field(default=None, repr=False)
+    maintenance_ticket: object = field(default=None, repr=False)
+    # Hivemind #1433: the machine bearer of the submitting request (local
+    # backend only). Memory only, never in a payload; cleared when finished.
+    authority_credential: Optional[str] = field(default=None, repr=False)
+
+
+def _job_commit(job):
+    """The Core commit ticket of a bridged job's final flip, or ``None``."""
+    if job.commit_caller is None:
+        return None
+    from ..auth.native_reader import caller_commit
+    return caller_commit(job.commit_caller)
 
 
 class IngestQueueService:
@@ -120,6 +156,8 @@ class IngestQueueService:
 
     def __init__(self):
         settings = get_settings()
+        self._sealed = False
+        self._registrations: set[asyncio.Task] = set()
         self._state_lock = asyncio.Lock()
         self._queues: dict[str, deque[str]] = defaultdict(deque)
         self._active_jobs: dict[str, str] = {}
@@ -131,6 +169,7 @@ class IngestQueueService:
         self._max_queued_bytes = settings.ingest_max_queued_bytes
 
     # ------------------------------------------------------------------ submit
+    @_own_registration
     @_guard_queue_admission
     async def submit(
         self,
@@ -149,6 +188,7 @@ class IngestQueueService:
         ontology: Optional[str] = None,
         _automatic_ontology=None,
         _defer_worker: bool = False,
+        commit_caller: Optional[dict] = None,
     ) -> dict:
         """
         Résout l'idempotence puis met le job en file si nécessaire.
@@ -179,7 +219,7 @@ class IngestQueueService:
                 return self._job_payload(self._jobs[jid])
 
             # 3. Coalescing : un job identique (même source_path + sha) déjà en cours/attente ?
-            dup = self._find_pending_job(memory_id, sp_key, sha256)
+            dup = self._find_pending_job(memory_id, sp_key, sha256, requested_by=requested_by)
             if dup:
                 return {**self._job_payload(self._jobs[dup]), "coalesced": True}
 
@@ -209,6 +249,7 @@ class IngestQueueService:
                         memory_id=memory_id, source_path=sp_key, sha256=sha256,
                         filename=filename, status=status, batch_id=batch_id,
                         document_id=existing.get("id"),
+                        requested_by=requested_by,
                     )
                 return payload
 
@@ -225,12 +266,6 @@ class IngestQueueService:
                 }
 
             # 7. Création du job (le worker rejouera resolve_ingestion avant le pipeline)
-            from .selective_maintenance import get_controller
-
-            # Ownership starts at acceptance (after every refusal above, before
-            # any state exists): a closed barrier refuses cleanly, an accepted
-            # job keeps its right to finish through the pause.
-            ticket = get_controller().hold("mutation", memory_id)
             job = IngestJob(
                 job_id=jid,
                 memory_id=memory_id,
@@ -246,10 +281,14 @@ class IngestQueueService:
                 _source_modified_at=source_modified_at,
                 _content_size=content_size,
                 _automatic_ontology=_automatic_ontology,
-                _ticket=ticket,
+                commit_caller=commit_caller,
             )
             # On mémorise la décision/replace_doc_id pour le worker
             job.result = {"_replace_doc_id": replace_doc_id}
+            from hivemind_inference.selective_maintenance import retain_current
+            job.maintenance_ticket = retain_current()
+            from ..auth.core_authority import credential as authority_credential
+            job.authority_credential = authority_credential.get()
             self._jobs[jid] = job
             self._queued_bytes += content_size
 
@@ -265,9 +304,10 @@ class IngestQueueService:
                 self._ensure_worker_locked(memory_id)
             return self._job_payload(job)
 
+    @_own_registration
     async def submit_automatic_batch(
         self, *, memory_id: str, documents: list[dict], batch_id: str,
-        replace_existing: bool, requested_by: str,
+        replace_existing: bool, requested_by: str, commit_caller: Optional[dict] = None,
     ) -> list[dict]:
         """Admit the whole bootstrap batch before starting its existing worker.
 
@@ -307,7 +347,7 @@ class IngestQueueService:
                             source_path=doc["source_path"], replace_existing=replace_existing,
                             metadata=doc.get("metadata"), source_modified_at=doc.get("source_modified_at"),
                             requested_by=requested_by, batch_id=batch_id,
-                            _automatic_ontology=batch, _defer_worker=True,
+                            _automatic_ontology=batch, _defer_worker=True, commit_caller=commit_caller,
                         ))
                         if results[-1]["status"] == "queue_full":
                             raise OntologyConstructionError("automatic_ontology_queue_full")
@@ -320,9 +360,10 @@ class IngestQueueService:
                         owned = {jid for jid, job in self._jobs.items()
                                  if job.memory_id == memory_id and job.batch_id == batch_id}
                         for jid in owned:
-                            undone = self._jobs.pop(jid)
-                            self._release_content_locked(undone)
-                            self._settle_ticket(undone)
+                            rolled_back = self._jobs.pop(jid)
+                            from hivemind_inference.selective_maintenance import finish_job
+                            finish_job(rolled_back.maintenance_ticket)
+                            self._release_content_locked(rolled_back)
                         if self._active_jobs.get(memory_id) in owned:
                             self._active_jobs.pop(memory_id)
                         if memory_id in self._queues:
@@ -346,7 +387,7 @@ class IngestQueueService:
         return results
 
     async def _record_terminal_locked(
-        self, *, memory_id, source_path, sha256, filename, status, batch_id, document_id
+        self, *, memory_id, source_path, sha256, filename, status, batch_id, document_id, requested_by=""
     ) -> str:
         """Crée un job déjà terminal (skipped/changed_skipped) pour la traçabilité d'un lot."""
         jid = f"ing_{uuid.uuid4().hex}"
@@ -356,6 +397,7 @@ class IngestQueueService:
             filename=filename, batch_id=batch_id, status=status, current_step=status,
             progress_percent=100 if status == "skipped" else 0, document_id=document_id,
             started_at=now, finished_at=now,
+            requested_by=requested_by,
         )
         self._jobs[jid] = job
         self._trim_history_locked()
@@ -369,6 +411,12 @@ class IngestQueueService:
                 return {"status": "not_found", "message": f"Job '{job_id}' not found"}
             return self._job_payload(job)
 
+    async def job_owner(self, job_id: str) -> Optional[str]:
+        """The submitter recorded on a job (#1281 cancellation ownership), never exposed."""
+        async with self._state_lock:
+            job = self._jobs.get(job_id)
+            return None if job is None else job.requested_by
+
     async def list_jobs(
         self,
         memory_id: str,
@@ -377,6 +425,7 @@ class IngestQueueService:
         batch_id: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
+        requested_by: Optional[str] = None,
     ) -> dict:
         if type(limit) is not int or limit < 1 or limit > 100:
             return {"status": "error", "message": "limit must be an integer between 1 and 100"}
@@ -385,6 +434,8 @@ class IngestQueueService:
 
         async with self._state_lock:
             jobs = [j for j in self._jobs.values() if j.memory_id == memory_id]
+            if requested_by is not None:
+                jobs = [j for j in jobs if j.requested_by == requested_by]
             if status:
                 jobs = [j for j in jobs if j.status == status]
             if source_path:
@@ -418,6 +469,14 @@ class IngestQueueService:
             # queue bookkeeping cannot admit maintenance over future work.
             return not bool(self._queues.get(memory_id))
 
+    async def has_automatic_preparation(self, memory_id: str, created_at: str) -> bool:
+        """Read admitted automatic work for this exact memory incarnation."""
+        async with self._state_lock:
+            return any(job.memory_id == memory_id and job.status not in TERMINAL_STATUSES
+                       and job._automatic_ontology is not None
+                       and job._automatic_ontology.created_at == created_at
+                       for job in self._jobs.values())
+
     async def batch_summary(self, batch_id: str) -> dict:
         async with self._state_lock:
             jobs = [j for j in self._jobs.values() if j.batch_id == batch_id]
@@ -450,12 +509,12 @@ class IngestQueueService:
                 except (KeyError, ValueError):
                     pass
                 self._release_content_locked(job)
+                job.authority_credential = None
                 job.status = "cancelled"
                 job.current_step = "cancelled"
                 job.finished_at = _now()
                 job.updated_at = _now()
                 self._release_automatic_batch_if_terminal_locked(job)
-                self._settle_ticket(job)
                 return {"status": "cancelled", "job_id": job_id, "message": "Queued job cancelled"}
             # running : annulation coopérative (le pipeline s'arrête à la prochaine frontière)
             job.cancel_requested = True
@@ -466,14 +525,36 @@ class IngestQueueService:
                 "message": "Cancellation requested (best effort at the next phase boundary).",
             }
 
+    async def close(self):
+        async with self._state_lock:
+            self._sealed = True
+            registrations = tuple(self._registrations)
+        # A failed producer may have refused before enqueue; storage owns any
+        # actual SDK effects. All producers must finish before the worker drain.
+        await asyncio.gather(*(asyncio.shield(t) for t in registrations), return_exceptions=True)
+        drained, failure = set(), None
+        while workers := set(self._workers.values()) - drained:
+            results = await asyncio.gather(*(asyncio.shield(t) for t in workers), return_exceptions=True)
+            drained.update(workers)
+            for result in results:
+                if isinstance(result, BaseException) and failure is None:
+                    failure = result
+        if failure is not None:
+            raise failure
+
     # ------------------------------------------------------------------ worker
     def _ensure_worker_locked(self, memory_id: str) -> None:
         worker = self._workers.get(memory_id)
         if worker and not worker.done():
             return
-        self._workers[memory_id] = asyncio.create_task(self._worker(memory_id))
+        # A fresh context: the worker serves many jobs and must never inherit
+        # the first submitter's request identity (#1281).
+        import contextvars
+        self._workers[memory_id] = asyncio.create_task(self._worker(memory_id), context=contextvars.Context())
 
     async def _worker(self, memory_id: str) -> None:
+        from .ontology_construction import OntologyConstructionError
+
         while True:
             async with self._state_lock:
                 active_id = self._active_jobs.get(memory_id)
@@ -484,6 +565,10 @@ class IngestQueueService:
                         return
                     active_id = next_id
                 job = self._jobs[active_id]
+                from hivemind_inference.selective_maintenance import CURRENT
+                CURRENT.set(job.maintenance_ticket)
+                from ..auth.core_authority import credential as authority_credential
+                authority_credential.set(job.authority_credential)
                 # Consommer le contenu (libère la comptabilité d'octets)
                 content = job._content
                 metadata = job._metadata
@@ -492,18 +577,57 @@ class IngestQueueService:
                 self._release_content_locked(job)
                 job.result = None
 
-            if job._ticket is not None:
-                # The worker predates any later barrier closure: run under the
-                # ownership taken at acceptance, never a fresh admission.
-                from .selective_maintenance import get_controller
-
-                get_controller().bind(job._ticket)
-
             # Annulation demandée avant démarrage effectif
             if job.cancel_requested:
                 async with self._state_lock:
                     job.status = "cancelled"
                     job.current_step = "cancelled"
+                    job.finished_at = _now()
+                    job.updated_at = _now()
+                    self._finish_active_locked(memory_id, job.job_id)
+                continue
+
+            # LOCAL-2 (§7.5): a job submitted by an ``off`` Core starts only
+            # while Core's durable mode record is still at the job's epoch.
+            from ..auth.local_mode_gate import ModeEpochTicket, job_submission, refusal
+            from ..auth.native_reader import get_native_reader
+            from hivemind_identity.local_mode_values import job_mode, LocalModeValueError
+            submission = job_submission(metadata)
+            reader, hold = get_native_reader(), None
+            if reader is not None and reader.started:
+                # Pin comparison also refuses old on/zero inputs when a later
+                # window observes a missing/rolled-back durable record. Within
+                # an on/zero window, unmarked work keeps its historical no-read
+                # path: a transition must stop and drain that process first.
+                from ..auth.core_authority import AuthorityUnavailable
+                try:
+                    pinned = getattr(reader, 'mode_context', None)
+                    if getattr(reader, 'store', False):
+                        # #1777: a store reader re-reads Core's window, never the mode record.
+                        pinned = await reader.store_window()
+                    elif getattr(reader, 'local', False):
+                        # #1433: every local start observes Core; the first
+                        # observation pins the window, a later one must match it.
+                        await reader.observe('mode')
+                        pinned = reader.mode_context
+                    if pinned is None:
+                        hold = 'mode_unverifiable'
+                    elif job_mode(submission) != pinned:
+                        hold = 'mode_changed'
+                except LocalModeValueError:
+                    hold = 'local_submission_invalid'
+                except AuthorityUnavailable as error:
+                    hold = 'mode_changed' if str(error) == 'mode_changed' else 'mode_unverifiable'
+            # #1433: locally every promotion is fenced, unmarked work as on/0.
+            from ..auth.local_mode_gate import local_fence
+            fenced = local_fence(submission)
+            if hold is None and fenced is not None:
+                hold = await refusal(fenced)
+            if hold is not None:
+                async with self._state_lock:
+                    job.status = "held"
+                    job.current_step = "held"
+                    job.error = hold
                     job.finished_at = _now()
                     job.updated_at = _now()
                     self._finish_active_locked(memory_id, job.job_id)
@@ -517,9 +641,6 @@ class IngestQueueService:
                 decision = await resolve_ingestion(
                     memory_id, job.source_path, job.sha256, job.replace_existing
                 )
-            except asyncio.CancelledError:
-                await self._on_worker_cancelled(memory_id, job)
-                raise
             except Exception as e:
                 # Ne JAMAIS ingérer à l'aveugle si l'idempotence ne peut pas être
                 # re-résolue (Neo4j indisponible, etc.) → échec explicite du job.
@@ -562,8 +683,14 @@ class IngestQueueService:
 
                 if job._automatic_ontology is not None:
                     await progress_cb("ontology_construction", 1, {})
-                    job.ontology = await job._automatic_ontology.prepare(memory_id, cancel_check=cancel_check)
+                    job.ontology = await job._automatic_ontology.prepare(
+                        memory_id, cancel_check=cancel_check,
+                        **({'commit_factory': lambda: _job_commit(job)}
+                           if job.commit_caller is not None else {}),
+                        # LOCAL-2: every durable construction effect re-proves the epoch.
+                        **({} if fenced is None else {"effect_guard": lambda: refusal(fenced)}))
                 async with self._automatic_identity_guard(job):
+                    commit = _job_commit(job)
                     result = await run_ingest_pipeline(
                         memory_id=memory_id,
                         content=content if content is not None else b"",
@@ -577,7 +704,16 @@ class IngestQueueService:
                         ontology=job.ontology,
                         progress_cb=progress_cb,
                         cancel_check=cancel_check,
+                        # The promotion re-proves the submission's epoch (§7.5).
+                        commit_ticket=(commit if fenced is None else ModeEpochTicket(fenced, commit)),
                     )
+                if (job.commit_caller is not None
+                        and result.get('status') == 'ok' and not getattr(commit, 'confirmed', False)):
+                    # The active document is preserved. Missing Core report
+                    # acknowledgement is visible uncertainty, never a completed
+                    # bridged job or permission to replay/clean up that effect.
+                    result = {**result, 'status': 'error', 'code': 'auth17_ticket_unavailable',
+                              'committed': True}
                 async with self._state_lock:
                     self._apply_result_locked(job, result)
                     self._finish_active_locked(memory_id, job.job_id)
@@ -585,9 +721,18 @@ class IngestQueueService:
                 async with self._state_lock:
                     self._apply_result_locked(job, {"status": "cancelled"})
                     self._finish_active_locked(memory_id, job.job_id)
-            except asyncio.CancelledError:
-                await self._on_worker_cancelled(memory_id, job)
-                raise
+            except OntologyConstructionError as e:
+                # Shared automatic preparation or identity refusal: its value-free
+                # code and batch diagnostic suffice; no traceback per document.
+                logger.warning("Ingest job failed by automatic ontology batch — job=%s code=%s", job.job_id, e)
+                async with self._state_lock:
+                    # A construction refused by the epoch gate is held, not failed.
+                    job.status = "held" if str(e) in HOLD_CODES else "failed"
+                    job.error = str(e)
+                    job.current_step = job.status
+                    job.finished_at = _now()
+                    job.updated_at = _now()
+                    self._finish_active_locked(memory_id, job.job_id)
             except Exception as e:  # pragma: no cover - défensif
                 logger.exception("Ingest job failed — job=%s", job.job_id)
                 async with self._state_lock:
@@ -613,6 +758,11 @@ class IngestQueueService:
         status = result.get("status")
         job.updated_at = _now()
         job.finished_at = _now()
+        if result.get('committed') is True and result.get('code') == 'auth17_ticket_unavailable':
+            job.status = job.current_step = 'held'
+            job.document_id = result.get('document_id')
+            job.error = 'auth17_ticket_unavailable'
+            return
         if status == "ok":
             job.status = "succeeded"
             job.current_step = "done"
@@ -633,10 +783,22 @@ class IngestQueueService:
         elif status == "warning":
             job.status = "failed"
             job.error = result.get("message", "Text extraction failed")
+        elif result.get("code") in HOLD_CODES:
+            # Refused at the final-commit gate: rolled back, never promoted.
+            job.status = "held"
+            job.current_step = "held"
+            job.error = result["code"]
         else:
             job.status = "failed"
+            job.ontology_diagnostics = result.get("ontology_diagnostics")
+            if isinstance(result.get("inference_error"), dict):
+                from hivemind_inference import InferenceError
+                try:
+                    job.inference_error = InferenceError(**result["inference_error"]).safe_payload()
+                except (TypeError, ValueError):
+                    pass  # Unknown metadata never becomes an outward payload.
             code = result.get("code")
-            job.error = (code if code in ("invalid_output", "inference_timeout",
+            job.error = (code if code in ("invalid_output", "unresolved_relation_endpoints", "inference_timeout",
                                          "inference_rate_limited", "inference_unavailable")
                          else result.get("message", "Ingestion failed"))
             if result.get("cleanup", {}).get("errors"):
@@ -660,7 +822,8 @@ class IngestQueueService:
                 return jid
         return None
 
-    def _find_pending_job(self, memory_id: str, norm_source_path: str, sha256: str) -> Optional[str]:
+    def _find_pending_job(self, memory_id: str, norm_source_path: str, sha256: str,
+                          *, requested_by: str = "") -> Optional[str]:
         active_id = self._active_jobs.get(memory_id)
         candidates = list(self._queues.get(memory_id, ()))
         if active_id:
@@ -669,7 +832,9 @@ class IngestQueueService:
             j = self._jobs.get(jid)
             if not j or j.status in TERMINAL_STATUSES:
                 continue
-            if (j.source_path or "") == norm_source_path and j.sha256 == sha256:
+            if ((j.source_path or "") == norm_source_path and j.sha256 == sha256
+                    and (not requested_by.startswith('user:') and not j.requested_by.startswith('user:')
+                         or j.requested_by == requested_by)):
                 return jid
         return None
 
@@ -687,40 +852,14 @@ class IngestQueueService:
         self._active_jobs[memory_id] = job_id
         return job_id
 
-    @staticmethod
-    def _settle_ticket(job: IngestJob, *, unknown: bool = False) -> None:
-        """Retire a job's selective-maintenance ownership exactly once (#1420)."""
-        if job._ticket is not None:
-            from .selective_maintenance import get_controller
-
-            ticket, job._ticket = job._ticket, None
-            get_controller().finish(ticket, unknown=unknown)
-
-    async def _on_worker_cancelled(self, memory_id: str, job: IngestJob) -> None:
-        """Settle a job whose worker task was cancelled mid-flight (#1420).
-
-        Its physical effects are unknown, so the ticket settles as unknown
-        (durable, blocks capture and resume). Accepted queued siblings keep
-        their own tickets and content: hand them to a replacement worker.
-        """
-        async with self._state_lock:
-            job.status = "failed"
-            job.current_step = "failed"
-            job.error = "Ingestion was cancelled; its effects are unknown."
-            job.finished_at = _now()
-            job.updated_at = _now()
-            self._finish_active_locked(memory_id, job.job_id, unknown=True)
-            task = asyncio.current_task()
-            if self._workers.get(memory_id) is task:
-                self._workers.pop(memory_id, None)
-                if self._queues.get(memory_id):
-                    self._ensure_worker_locked(memory_id)
-
-    def _finish_active_locked(self, memory_id: str, job_id: str, *, unknown: bool = False) -> None:
+    def _finish_active_locked(self, memory_id: str, job_id: str) -> None:
+        from hivemind_inference.selective_maintenance import finish_job
+        job = self._jobs[job_id]
+        finish_job(job.maintenance_ticket)
+        job.authority_credential = None
         if self._active_jobs.get(memory_id) == job_id:
             self._active_jobs.pop(memory_id, None)
         self._release_automatic_batch_if_terminal_locked(self._jobs[job_id])
-        self._settle_ticket(self._jobs[job_id], unknown=unknown)
         self._trim_history_locked()
 
     def _release_automatic_batch_if_terminal_locked(self, job: IngestJob) -> None:
@@ -770,6 +909,8 @@ class IngestQueueService:
         }
         if job.error:
             payload["error"] = job.error
+        if job.inference_error is not None:
+            payload["inference_error"] = job.inference_error
         if job.purge_status:
             payload["purge_status"] = job.purge_status
         if job.purge_errors:

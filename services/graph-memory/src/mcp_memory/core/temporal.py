@@ -311,8 +311,7 @@ class SourceSlice:
                 required.append(span)
                 # Keep the bounded prefix and explicit partial state. A large
                 # single-newline converter output must not abort ingestion.
-                limit = min(span.end, span.start + 2048) if role == "introduction" else span.end
-                for a, b in list(gaps(span.start, limit)):
+                for a, b in list(gaps(span.start, span.end)):
                     if remaining <= 0:
                         break
                     stop = min(b, a + remaining)
@@ -659,6 +658,29 @@ def load_record(record_json, memory_id, doc_id, occurrence_id):
 
 
 
+def _lifecycle(doc):
+    """A document's durable lifecycle fields, type-checked (backup 1.0 and 1.1)."""
+    status, chunks, job = (doc.get("ingestion_status"), doc.get("chunk_count"),
+                           doc.get("last_ingest_job_id"))
+    if (type(doc.get("id")) is not str or status is not None and type(status) is not str
+            or chunks is not None and type(chunks) is not int
+            or job is not None and type(job) is not str):
+        raise ValueError("backup document lifecycle state is invalid")
+    return {"id": doc["id"], "ingestion_status": status, "chunk_count": chunks, "last_ingest_job_id": job}
+
+
+def legacy_document_lifecycle(data):
+    """Lifecycle fields of a legacy (backup 1.0) export, restored like 1.1 ones (#1434).
+
+    A 1.0 export still carries each Document's ingestion status, chunk count and
+    job; only retained text and temporal occurrences are absent from it.
+    """
+    listed = data.get("documents", [])
+    if type(listed) is not list or any(type(doc) is not dict for doc in listed):
+        raise ValueError("backup graph data is invalid")
+    return [_lifecycle(doc) for doc in listed]
+
+
 def import_temporal_state(data, memory_id):
     """Validate a temporal (backup 1.1) graph export before any import write.
 
@@ -673,6 +695,7 @@ def import_temporal_state(data, memory_id):
         listed = data.get("documents", [])
         if type(listed) is list and any(type(d) is dict and "extracted_text_json" in d for d in listed):
             raise ValueError("unsupported temporal schema in backup")  # smuggled into legacy
+        legacy_document_lifecycle(data)  # validated before any import write
         return None
     version = data.get("temporal_schema_version")
     records = data.get("occurrences")
@@ -686,19 +709,12 @@ def import_temporal_state(data, memory_id):
     documents = {doc.get("id"): doc for doc in listed}
     states = []
     for doc in documents.values():
-        status, chunks, job = (doc.get("ingestion_status"), doc.get("chunk_count"),
-                               doc.get("last_ingest_job_id"))
-        if (type(doc.get("id")) is not str or status is not None and type(status) is not str
-                or chunks is not None and type(chunks) is not int
-                or job is not None and type(job) is not str):
-            raise ValueError("backup document lifecycle state is invalid")
+        state = _lifecycle(doc)
         try:
             text_record = load_text_record(doc.get("extracted_text_json"), memory_id, doc["id"])
         except TemporalOutputError:
             raise ValueError("backup retained extracted text record is invalid") from None
-        states.append({"id": doc["id"], "ingestion_status": status,
-                       "chunk_count": chunks, "last_ingest_job_id": job,
-                       "extracted_text_json": doc.get("extracted_text_json") if text_record else None})
+        states.append(dict(state, extracted_text_json=doc.get("extracted_text_json") if text_record else None))
     rows = {}
     for raw in records:
         try:
@@ -965,8 +981,7 @@ def _legacy_context(source, span):
             for start, end in intervals:
                 if not source.text[start:end].strip():
                     continue
-                limit = evidence.start + 2048 if role == 'introduction' else evidence.end
-                stop = min(end, limit, start + remaining)
+                stop = min(end, start + remaining)
                 if stop > start:
                     kept.append(Span(start=start, end=stop, quote=source.text[start:stop]).model_dump())
                     remaining -= stop - start
@@ -1014,7 +1029,7 @@ class LegacyContextReader:
         if row not in self.warnings:
             self.warnings.append(row)
 
-    async def _source(self, chunk, metadata):
+    async def _source(self, chunk, metadata, *, retained=False):
         import asyncio
         import time
         doc_id = chunk.doc_id
@@ -1022,7 +1037,8 @@ class LegacyContextReader:
         if (not isinstance(doc_id, str) or not doc_id
                 or digest is not None and not isinstance(digest, str)):
             return None, None, None, 'source_version_mismatch'
-        key = (self.memory_id, doc_id, digest)
+        key = (self.memory_id, doc_id, digest, retained,
+               chunk.annotation['annotation_origin'] if retained else None)
         if getattr(chunk, 'memory_id', self.memory_id) not in (None, self.memory_id):
             return None, None, None, 'source_version_mismatch'
         if key in self.cache:
@@ -1032,7 +1048,7 @@ class LegacyContextReader:
         read_started = read_finished = preparing = False
         try:
             filename = metadata.get('filename')
-            if isinstance(filename, str) and filename.rsplit('.', 1)[-1].lower() not in ('txt', 'md'):
+            if not retained and isinstance(filename, str) and filename.rsplit('.', 1)[-1].lower() not in ('txt', 'md'):
                 raise LegacySourceError('source_unavailable')
             remaining = self.deadline - time.monotonic()
             if remaining <= 0:
@@ -1050,19 +1066,32 @@ class LegacyContextReader:
                     raise LegacySourceError('source_version_mismatch')
                 # Namespace/bucket authorization MUST precede every object read.
                 storage = self.storage() if callable(self.storage) else self.storage
-                storage.document_key(self.memory_id, doc.get('uri'))
+                if not retained:
+                    storage.document_key(self.memory_id, doc.get('uri'))
                 filename = doc.get('filename', '')
                 ext = filename.rsplit('.', 1)[-1].lower()
-                if ext not in ('txt', 'md'):
+                if not retained and ext not in ('txt', 'md'):
                     raise LegacySourceError('source_unavailable')
+                record = None
+                if retained:
+                    record = await self.graph.get_extracted_text_record(self.memory_id, doc_id)
+                    check_text_record(record, self.memory_id, doc_id)
+                    ref = chunk.annotation['source_ref']
+                    if (ref['sha256'] != actual_hash or ref['text_sha256'] != record['sha256']
+                            or chunk.annotation['annotation_origin'] != annotation_origin_for(record)):
+                        raise LegacySourceError('source_version_mismatch')
                 allowance = LEGACY_SOURCE_BYTES - self.source_bytes
                 if allowance <= 0 or self.text_codepoints >= LEGACY_TEXT_CODEPOINTS:
                     raise LegacySourceError('context_budget_exceeded')
                 self.source_reads += 1
                 read_started = True
                 try:
-                    content = await storage.read_legacy_document(
-                        self.memory_id, doc['uri'], actual_hash, allowance, self.deadline)
+                    if retained:
+                        content = await storage.read_context_text(
+                            self.memory_id, doc_id, record, allowance, self.deadline)
+                    else:
+                        content = await storage.read_legacy_document(
+                            self.memory_id, doc['uri'], actual_hash, allowance, self.deadline)
                 except LegacySourceError as error:
                     self.source_bytes += error.bytes_read
                     read_finished = True  # explicit, measured refusal
@@ -1083,6 +1112,8 @@ class LegacyContextReader:
                 current = await self.graph.get_document_details(memory_id=self.memory_id, doc_id=doc_id)
                 if not current or any(current.get(k) != doc.get(k) for k in
                         ('id', 'document_id', 'memory_id', 'sha256', 'hash', 'uri', 'filename', 'ingestion_status', 'status')):
+                    raise LegacySourceError('source_version_mismatch')
+                if retained and await self.graph.get_extracted_text_record(self.memory_id, doc_id) != record:
                     raise LegacySourceError('source_version_mismatch')
                 if time.monotonic() >= self.deadline:
                     raise LegacySourceError('context_budget_exceeded')
@@ -1105,6 +1136,29 @@ class LegacyContextReader:
             pass
         self.cache[key] = value
         return value
+
+    async def read_annotation(self, chunk, budget, metadata):
+        """Complete a historical clipped context without changing its stored proof.
+
+        Complete annotations need no source IO. Failed completion keeps the
+        original partial evidence; malformed annotations never become legacy.
+        Retained source reads share the request's existing bounds and cache.
+        """
+        import time
+        from .chunk_annotation import check_fragment, read_chunk
+        source = None
+        try:
+            check_fragment(chunk.annotation, self.memory_id, chunk.doc_id, indexed_text=chunk.text)
+            if 'context_budget_exceeded' in chunk.annotation['temporal_warnings']:
+                source, _mapping, ref, reason = await self._source(chunk, metadata, retained=True)
+                if source is not None and ref != chunk.annotation['source_ref']:
+                    source, reason = None, 'source_version_mismatch'
+                if reason:
+                    self._warning(chunk.doc_id, reason)
+        except TemporalOutputError:
+            source = None
+        self.finished = time.monotonic()
+        return read_chunk(chunk, self.memory_id, budget, source=source)
 
     async def enrich(self, chunk, metadata):
         import asyncio

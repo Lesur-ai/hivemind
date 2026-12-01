@@ -15,10 +15,13 @@ import pytest
 ROOT = Path(__file__).parent.parent
 VIEW_PATH = ROOT / "src/live_mem/static/js/admin/views-space-detail.js"
 CSS_PATH = ROOT / "src/live_mem/static/css/admin.css"
-APP_PATH = ROOT / "src/live_mem/static/js/admin-app.js"
+# #1195: the Markdown boundary and shared modals moved from admin-app.js to the legacy host.
+HOST_PATH = ROOT / "src/live_mem/static/js/admin/legacy-host.js"
 API_PATH = ROOT / "src/live_mem/static/js/admin-api.js"
-HTML_PATH = ROOT / "src/live_mem/static/admin.html"
-DELETE_RUNTIME_PATH = ROOT / "tests/js/admin_space_delete_runtime.mjs"
+HTML_PATH = ROOT / "src/live_mem/static/admin-react.html"
+RECOVERY_RUNTIME_PATH = ROOT / "tests/js/space_recovery_runtime.mjs"
+RECOVERY_PATH = ROOT / "frontend/portal/src/shell/space-base/recovery.js"
+SPACE_RECOVERY_PATH = ROOT / "frontend/portal/src/shell/space-base/SpaceRecovery.jsx"
 PRELOAD_RUNTIME_PATH = ROOT / "tests/js/admin_space_detail_preload_runtime.mjs"
 COMPACTION_RUNTIME_PATH = ROOT / "tests/js/admin_space_detail_compaction_runtime.mjs"
 MESH_RUNTIME_PATH = ROOT / "tests/js/admin_space_detail_mesh_runtime.mjs"
@@ -62,10 +65,11 @@ def _assert_initial_preload_contract(source: str) -> None:
     for loader in ("startMemory(view)", "startLong(view)", "loadRules(view)"):
         assert loader in preload
     assert "if (view.tab === 'memory')" in preload
-    assert "view.tab === 'long'" in preload
+    assert "longFamily(view)" in preload  # LONG and Documents read through the same loaders (#1693)
     assert "view.tab === 'rules'" in preload
     assert "loadBackups(view)" not in preload  # The scoped Operator owns this read.
-    assert "view.tab === 'access' && hasPermission(view, 'admin')" in preload
+    # #1874: access, backups and maintenance are Settings sections; no legacy read remains.
+    assert "'access'" not in preload
 
 
 def test_route_entry_preloads_only_the_active_permitted_section_once() -> None:
@@ -82,17 +86,21 @@ def test_route_entry_preloads_only_the_active_permitted_section_once() -> None:
 
 def test_long_panels_choose_status_or_graph_without_invisible_hydration() -> None:
     source = _source()
-    assert source.count("callTool('graph_status'") == 1
+    # One status read per panel, plus the documentary binding read that only the empty Memory Vault state
+    # performs (#1693, readLongBinding) to tell "No Memory Vault yet" from "LONG is not bound".
+    assert source.count("callTool('graph_status'") == 2
+    assert "include_graph: false" in _function("readLongBinding", source)
     loader = _function("loadLong", source)
     assert "include_graph: includeGraph" in loader
     assert "loadLong(view, true)" not in loader
-    assert "view.tab === 'long') startLong(view)" in _function("startPreload", source)
+    assert "longFamily(view)) startLong(view)" in _function("startPreload", source)
     assert "loadLong(view, view.longPanel === 'graph')" in _function("refreshLongPanel", source)
     select_start = source.index("registerAction('sd-select-tier'")
     tier_action = source[select_start:source.index("registerAction('sd-select-tab'", select_start)]
     assert "view.tab !== 'memory'" in tier_action
     assert "loadLong" not in tier_action
-    assert "requestMemoryRefresh(view)" in tier_action
+    # #781: both Memory panels belong to the section; the switch never reads.
+    assert "requestMemoryRefresh" not in tier_action
     assert "loadShort" not in tier_action and "loadMid" not in tier_action
 
 
@@ -153,7 +161,6 @@ def test_payload_heavy_and_out_of_scope_tools_never_appear() -> None:
         "backup_restore",
         "backup_download",
         "backup_list",
-        "backup_create",
         "backup_delete",
         "bank_consolidation_status",
         "marked",
@@ -161,6 +168,10 @@ def test_payload_heavy_and_out_of_scope_tools_never_appear() -> None:
         "prompt(",
     ):
         assert forbidden not in source
+    # #603 (§17.9): the rules review creates one space-scoped backup before
+    # saving; no other Space Detail path calls backup_create.
+    assert source.count("backup_create") == 1
+    assert "callTool('backup_create', { space_id: view.spaceId," in _function("backUpBeforeRules", source)
 
 
 def test_graph_push_never_opts_volatile_bank_files_in() -> None:
@@ -226,13 +237,17 @@ def test_fail_closed_copy_is_pinned_while_long_doctrine_slop_is_removed() -> Non
         assert removed not in source
 
 
-def test_access_query_is_admin_gated_and_unfiltered() -> None:
-    body = _function("loadAccess")
-    assert body.index("hasPermission(view, 'admin')") < body.index(
-        "callTool('admin_list_tokens'"
-    )
-    assert "{ include_revoked: true }" in body
-    assert "has_space" not in body
+def test_access_backups_and_maintenance_have_one_home_in_settings() -> None:
+    # #1874: the old frame's Access, Backups and Maintenance tabs are retired;
+    # their routes open Space Settings, which owns the token read summary.
+    source = _source()
+    for retired in ("function loadAccess(", "function renderAccess(", "sdAccessPanel", "sd-retry-access",
+                    "tabs.push(['access'", "tabs.push(['backups'", "tabs.push(['maintenance'",
+                    "renderOperator(", "#/access", "operator/maintenance"):
+        assert retired not in source, retired
+    settings = (ROOT / "frontend/portal/src/shell/space-base/settings-data.js").read_text(encoding="utf-8")
+    reader = settings[settings.index("settingsAccess:"):settings.index("export function createRulesStore")]
+    assert reader.index("if (!canReadAccess(session()))") < reader.index("readTokens(ctx.signal)")
 
 
 def test_initial_manual_load_ctas_are_replaced_by_preloaded_states() -> None:
@@ -253,6 +268,7 @@ def test_initial_manual_load_ctas_are_replaced_by_preloaded_states() -> None:
         "sd-load-rules",
         "sd-load-access",
         "sd-load-backups",
+        "sd-retry-access",
     ):
         assert retired_action not in source
     for retry in (
@@ -260,7 +276,6 @@ def test_initial_manual_load_ctas_are_replaced_by_preloaded_states() -> None:
         "sd-retry-mid",
         "sd-retry-long",
         "sd-retry-rules",
-        "sd-retry-access",
     ):
         assert retry in source
     assert "sd-apply-short-filters" in source
@@ -286,7 +301,7 @@ def test_consolidation_and_mid_to_long_push_are_confirmed_and_scoped() -> None:
     assert "Volatile bank files are not included." in graph_confirm
     assert "callTool('graph_push', { space_id: view.spaceId })" in graph_push
     assert "include_volatile" not in graph_push
-    assert "if (view.tab === 'long') await loadLong(view, view.longPanel === 'graph')" in graph_push
+    assert "if (longFamily(view)) await loadLong(view, view.longPanel === 'graph')" in graph_push
 
 
 def test_preload_and_tier_actions_runtime_are_single_flight_and_confirmed() -> None:
@@ -307,11 +322,8 @@ def test_preload_and_tier_actions_runtime_are_single_flight_and_confirmed() -> N
 
 @pytest.mark.parametrize("old,new", [
     ("function startPreload(view) {", "function startPreload(view) { void loadRules(view);"),
-    ("else if (view.tab === 'access' && hasPermission(view, 'admin'))", "else if (hasPermission(view, 'admin'))"),
-    ("else if (view.tab === 'backups' && hasPermission(view, 'write')) {", "else if (view.tab === 'backups') {"),
-    ("view.memoryReadRevision !== view.memoryRevision", "true"),
+    ("view.memoryPending.size && PortalRefresh.state().available", "PortalRefresh.state().available"),
     ("if (view.consolidationMounted) return;", ""),
-    ("if (view.backupsMounted) return;", ""),
     ("spaceId: view.spaceId, embedded: true", "spaceId: 'wrong-space', embedded: true"),
     ("        if (view.tab === 'consolidation') {", "        if (false) {"),
     ("AdminViews.register('space-detail', render);", "registerAction('sd-load-job', () => {}); AdminViews.register('space-detail', render);"),
@@ -338,10 +350,19 @@ def test_section_loading_guards_are_mutation_proven(tmp_path, old, new):
     ("view.midSelectedFilename === null && result.files.length", "result.files.length"),
     ("if (view.midSelectedFilename) await readBankFile", "if (view.midSelectedFilename && !view.midFileData) await readBankFile"),
     ("view.midSelectedFilename !== filename || !isCurrent()", "view.midSelectedFilename !== filename"),
-    ("if (!initial) reads.push(readMemoryMetadata(view, current))", "reads.push(readMemoryMetadata(view, current))"),
-    ("data.has_more === true", "notes.length === view.shortFilters.limit"),
-    ("return current() ? { follow: true } : { skipped: true };", "return { follow: true };"),
-    ("        } catch (error) {\n            if (!current()) return { skipped: true };", "        } catch (error) {"),
+    ("if (!targeted && !initial) reads.push(['metadata', readMemoryMetadata(view, live)])", "reads.push(['metadata', readMemoryMetadata(view, live)])"),
+    ("if (!targeted && !initial) reads.push(['metadata', readMemoryMetadata(view, live)])", "if (!initial) reads.push(['metadata', readMemoryMetadata(view, live)])"),
+    ("const targeted = !initial && requested !== null && requested.length > 0;", "const targeted = false;"),
+    ("view.shortRevision++; view.shortSeq++;", "view.shortRevision++; view.midRevision++; view.shortSeq++;"),
+    ("document.getElementById('sdMemoryGrid')?.setAttribute('data-focus', view.tier);", "document.getElementById('sdMemoryGrid')?.setAttribute('data-focus', view.tier); requestMemoryRefresh(view);"),
+    ("${data.has_more === true ? ' · more notes are available' : ''}", "${notes.length === view.shortFilters.limit ? ' · more notes are available' : ''}"),
+    ("${data.has_more === true ? ' · partial: more notes match these filters' : ''}", ""),
+    ("if (stillCurrent.length !== reads.length) return { skipped: true };", ""),
+    ("result.status === 'rejected' && stillCurrent.includes(reads[index])", "result.status === 'rejected'"),
+    ("if (!known || (data.facet === 'category' && !CATEGORIES.includes(data.value))) return;", "if (data.facet === 'category' && !CATEGORIES.includes(data.value)) return;"),
+    ("['sdFrameAlert', hiveStatus(view.info.hive_status_label).banner]", "['sdFrameAlert', '']"),
+    ("if (!node || view.framePainted[id] === html) continue;", "if (!node) continue;"),
+    ("paintFrame(view);\n        renderTier(view);", "renderTier(view);"),
     ("memoryHtml(document.getElementById('sdMidGraphPushActions'), renderGraphPushAction(view));", ""),
     ("if (!sessionGenerationIsCurrent(view.ctx.sessionGeneration)) return;", ""),
     ("view.midFileData = null; view.midPreviewHtml = ''; view.midFileSuccess = null;\n            view.midRenderedContent = null; view.midRenderedFilename = null;", "view.midFileData = null; view.midPreviewHtml = ''; view.midFileSuccess = null;"),
@@ -350,7 +371,7 @@ def test_memory_reader_guards_are_mutation_proven(tmp_path, old, new):
     node = shutil.which("node") or shutil.which("nodejs")
     assert node is not None, "Node.js is required for the Memory-reader proof"
     source = _source()
-    target = _function("refreshMemory", source) if "return current() ?" in old else source
+    target = source
     assert target.count(old) == 1
     mutant = tmp_path / "views-space-detail.js"
     mutant.write_text(source.replace(target, target.replace(old, new, 1), 1), encoding="utf-8")
@@ -443,37 +464,28 @@ def test_manual_compaction_runtime_and_mutation_guards(tmp_path: Path) -> None:
 
 
 def test_space_delete_uses_typed_exact_identifier_and_server_confirm() -> None:
+    # #1874: whole-space deletion has one home, the Settings danger zone. The
+    # legacy maintenance-tab duplicate is retired with its disclosures moved here.
     source = _source()
-    space = _function("confirmSpaceDelete", source)
-    actions = _function("renderDeleteAction", source)
-    assert "confirmBankDelete" not in source
-    assert "callTool('bank_delete'" not in source
-    assert "sd-confirm-bank-delete" not in source
-    # Scoped backups use Operator; its real confirmation and server arguments
-    # are exercised in admin_gc_runtime, not in a parallel Space implementation.
-    assert "typedConfirmation: view.spaceId" in space
-    assert "space_id: view.spaceId, confirm: true" in space
-    assert "label !== 'not_a_space' && label !== 'local_only'" in space
-    assert "Normal deletion is refused by the server" in space
-    assert "Advanced unsafe recovery is MCP-only" in space
-    assert "unsafe_recovery" not in space
-    assert (
-        "callTool('space_delete', { space_id: view.spaceId, confirm: true })"
-        in space
-    )
-    assert "recover_access_grants:" not in space
-    assert "If grant recovery is required, it is MCP/CLI-only" in space
-    assert "this console never sends recover_access_grants" in space
-    assert "Quiescence required before deletion" not in space
-    assert "removes the space from every token allowlist" in space
-    assert "never restores previous access" in space
-    assert "Existing token grants must be removed" not in actions
-    assert "removes the space from every token allowlist" in actions
-    assert "never restores previous access" in actions
-    assert "result.files_deleted" in space
-    assert "result.access_grants_removed" in space
-    assert "result.status === 'grants_cleaned'" in space
-    assert "The space was not deleted by this result." in space
+    for retired in ("function confirmSpaceDelete(", "function renderDeleteAction(", "sd-confirm-space-delete", "callTool('space_delete'"):
+        assert retired not in source, retired
+    assert "confirmBankDelete" not in source and "callTool('bank_delete'" not in source
+    recovery = RECOVERY_PATH.read_text(encoding="utf-8")
+    view = SPACE_RECOVERY_PATH.read_text(encoding="utf-8")
+    assert "ctx.call('space_delete', { confirm: true })" in recovery
+    assert "if (confirmation !== undefined && confirmation !== ctx.identity.spaceId) return blocked(" in recovery
+    assert "const TYPED = new Set(['delete', 'space']);" in view
+    # #2118 R1 (PD decision): a backup restores only into a deleted space, from Create space.
+    assert "recoveryRestore" not in view and "backup_restore" not in view
+    assert "Delete this space, then restore it with Spaces › Create space › A backup of a deleted space" in view
+    assert "unsafe_recovery" not in recovery + view and "recover_access_grants:" not in recovery + view
+    assert "The server refuses ordinary deletion; unsafe recovery is not available from this page." in view
+    assert "Reusing the same ID never restores previous access." in view
+    assert "If grant recovery is required, it runs through MCP or the CLI only. This page never sends it." in view
+    for field in ("files_deleted", "access_grants_removed", "files_total", "failed_keys", "marker_preserved",
+                  "access_grants_pending", "retry_safe", "recovery?.action"):
+        assert field in view, field
+    assert "Access grants cleaned · the space was not deleted" in view
 
 
 def test_rules_and_mid_are_sanitized_markdown_readers() -> None:
@@ -491,7 +503,7 @@ def test_rules_and_mid_are_sanitized_markdown_readers() -> None:
 
 def test_admin_markdown_boundary_is_vendored_sanitized_and_fail_closed() -> None:
     html = HTML_PATH.read_text(encoding="utf-8")
-    app = APP_PATH.read_text(encoding="utf-8")
+    app = HOST_PATH.read_text(encoding="utf-8")
     renderer = app[
         app.index("function renderMarkdown(") : app.index("\nfunction fmtSize(")
     ]
@@ -500,7 +512,7 @@ def test_admin_markdown_boundary_is_vendored_sanitized_and_fail_closed() -> None
     ]
     assert html.index("/static/vendor/marked.min.js") < html.index(
         "/static/vendor/purify.min.js"
-    ) < html.index("/static/js/admin-app.js")
+    ) < html.index("/static/js/admin/legacy-host.js")
     assert "marked.parse" in renderer
     assert "DOMPurify.sanitize" in renderer
     assert "ALLOWED_TAGS" in renderer
@@ -511,7 +523,7 @@ def test_admin_markdown_boundary_is_vendored_sanitized_and_fail_closed() -> None
 
 
 def test_typed_delete_challenge_is_quoted_without_case_transform() -> None:
-    app = APP_PATH.read_text(encoding="utf-8")
+    app = HOST_PATH.read_text(encoding="utf-8")
     css = CSS_PATH.read_text(encoding="utf-8")
     destructive = app[
         app.index("function showDestructiveModal(") : app.index("\n// ═══════════════ TOASTS")
@@ -521,85 +533,57 @@ def test_typed_delete_challenge_is_quoted_without_case_transform() -> None:
 
 
 def test_space_delete_partial_is_a_typed_non_success_branch() -> None:
-    source = _source()
-    confirm = _function("confirmSpaceDelete", source)
-    renderer = _function("renderSpaceDeleteRecovery", source)
-    partial_start = confirm.index("result.status === 'partial'")
-    success_start = confirm.index("result.status === 'deleted'")
-    partial_branch = confirm[partial_start:success_start]
-
-    assert partial_start < success_start
-    assert "result.recovery_required === true" in partial_branch
-    assert "showSpaceDeleteRecovery(result)" in partial_branch
-    assert "return false" in partial_branch
-    assert "showToast('ok'" not in partial_branch
-    assert "AdminRouter.go(" not in partial_branch
-    for field in (
-        "result.files_total",
-        "result.files_deleted",
-        "result.failed_keys",
-        "result.marker_preserved",
-        "result.access_grants_pending",
-        "recovery.retry_safe",
-        "recovery.action",
-    ):
-        assert field in renderer
-    assert 'data-recovery-required="true"' in renderer
-    assert "No automatic retry" in renderer
-    assert "Grant-recovery retry is MCP/CLI-only" in renderer
-    assert "This console never sends recover_access_grants" in renderer
+    recovery = RECOVERY_PATH.read_text(encoding="utf-8")
+    classify = recovery[recovery.index("export function classify("):recovery.index("// Bound when the dialog opens")]
+    assert "if (SUCCESS[kind]?.has(result.status)) return Object.freeze({ outcome: 'confirmed', result });" in classify
+    assert "(result.status === 'partial' && result.recovery_required === true) || result.status === 'grants_cleaned'" in classify
+    # Leave only after a positively confirmed deletion, and only from this mount.
+    assert "if (view.outcome === 'confirmed' && ctx.isCurrent()) {" in recovery
+    view = SPACE_RECOVERY_PATH.read_text(encoding="utf-8")
+    assert "Nothing was retried and the page did not navigate away." in view
+    assert 'data-recovery-required={grants ? undefined : \'true\'}' in view
 
 
 def test_space_delete_partial_runtime_keeps_modal_and_never_auto_retries(
     tmp_path: Path,
 ) -> None:
     node = shutil.which("node") or shutil.which("nodejs")
-    if node is None:
-        pytest.skip("Node.js runtime unavailable; source contract remains pinned")
+    assert node is not None, "Node.js is required for the Space recovery runtime"
 
     def run(subject: Path) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [node, str(DELETE_RUNTIME_PATH), str(subject)],
-            cwd=ROOT,
-            check=False,
-            capture_output=True,
-            text=True,
+            [node, str(RECOVERY_RUNTIME_PATH)],
+            cwd=ROOT, check=False, capture_output=True, text=True,
+            env={**__import__("os").environ, "RECOVERY_MODULE": subject.as_uri()},
         )
 
-    completed = run(VIEW_PATH)
+    completed = run(RECOVERY_PATH)
     assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert "admin space delete recovery runtime: ok" in completed.stdout
+    assert "space recovery runtime: ok" in completed.stdout
 
-    branch = """                if (result.status === 'partial' && result.recovery_required === true) {
-                    showSpaceDeleteRecovery(result);
-                    return false;
-                }
-"""
-    source = _source()
-    assert source.count(branch) == 1
-    mutant_path = tmp_path / "views-space-detail-without-partial-branch.js"
-    mutant_path.write_text(source.replace(branch, "", 1), encoding="utf-8")
-    mutant = run(mutant_path)
-    assert mutant.returncode != 0, "runtime must kill removal of the partial branch"
-
-    deleted_branch = """                if (result.status === 'deleted' || result.status === 'ok') {
-                    const filesDeleted = Number(result.files_deleted || 0);
-                    const grantsRemoved = Number(result.access_grants_removed || 0);
-                    showToast('ok', `Space deleted (${filesDeleted} files, ${grantsRemoved} token grants removed).`);
-                    AdminRouter.go('/spaces');
-                    return true;
-                }
-"""
-    assert source.count(deleted_branch) == 1
-    deleted_mutant_path = tmp_path / "views-space-detail-without-deleted-branch.js"
-    deleted_mutant_path.write_text(
-        source.replace(deleted_branch, "", 1),
-        encoding="utf-8",
-    )
-    deleted_mutant = run(deleted_mutant_path)
-    assert deleted_mutant.returncode != 0, (
-        "runtime must kill removal of the successful deletion branch"
-    )
+    source = RECOVERY_PATH.read_text(encoding="utf-8")
+    for old, new in (
+        ("(result.status === 'partial' && result.recovery_required === true) || result.status === 'grants_cleaned'", "false"),
+        ("if (view.outcome === 'confirmed' && ctx.isCurrent()) {", "if (ctx.isCurrent()) {"),
+        ("space: new Set(['deleted', 'ok']),", "space: new Set(['deleted', 'ok', 'partial']),"),
+        ("if (confirmation !== undefined && confirmation !== ctx.identity.spaceId) return blocked(", "if (false) return blocked("),
+        # #2118: complete backup creation retains its admin/operator guard; restore in place is historical only.
+        ("identity?.operator_scope === 'deployment_operator' && permitted(identity, 'write');", "identity?.operator_scope === 'deployment_operator';"),
+        (": permitted(identity, 'admin') || identity?.auth_mode === 'browser'", ": permitted(identity, 'manage') || identity?.auth_mode === 'browser'"),
+        ("row?.state === 'legacy' && (!browser || row.browser_actions?.restore === true);", "(!browser || row.browser_actions?.restore === true);"),
+        ("row?.state === 'legacy' && (!browser || row.browser_actions?.restore === true);", "row?.state === 'legacy';"),
+        # #2915: a local caller deletes through its profile only, and nothing else gains that branch.
+        ("localCaller(identity) ? localAllows(identity, 'space_delete')", "localCaller(identity) ? false"),
+        ("localCaller(identity) ? localAllows(identity, 'space_delete')", "true ? localAllows(identity, 'space_delete')"),
+    ):
+        assert source.count(old) == 1, old
+        # #2915: the mutant keeps its sibling import of the shared local-caller rule.
+        shutil.copyfile(RECOVERY_PATH.with_name("local-caller.js"), tmp_path / "local-caller.js")
+        mutant_path = tmp_path / f"recovery-{len(old)}.mjs"
+        mutant_path.write_text(source.replace(old, new, 1), encoding="utf-8")
+        mutant = run(mutant_path)
+        assert mutant.returncode != 0, "recovery mutation survived: " + old
+        assert "AssertionError" in mutant.stderr, mutant.stderr
 
 
 def test_every_tool_await_has_a_captured_epoch_guard() -> None:

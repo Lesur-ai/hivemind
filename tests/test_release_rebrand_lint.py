@@ -316,22 +316,24 @@ def _service_has_any_profile(block: str) -> bool:
 # Tests
 # ---------------------------------------------------------------------------
 
-_LOCKED_TAGLINE = "The open memory layer for collective agent awareness."
+_LOCKED_TAGLINE = "A second brain for you, a meta-brain for your teams."
 _LOCKED_SUPPORTING = (
     "Agents notice what others are doing, inherit what others have learned, "
     "and\nunderstand complex projects together."
 )
 
 
-def test_public_readme_preserves_locked_brand_hero_and_language_authority():
-    """The canonical README must not paraphrase the locked public identity."""
+def test_public_readme_preserves_locked_brand_hero():
+    """The canonical README must not paraphrase the locked public identity.
+
+    The language-authority sentence ("English is the canonical contract",
+    "French README ... may trail") was dropped at the owner's request (#2656).
+    """
 
     readme = _read(REPO_ROOT / "README.md")
     assert "# hivemind" in readme
     assert readme.count(_LOCKED_TAGLINE) >= 2
     assert _LOCKED_SUPPORTING in readme
-    assert "English is the canonical contract." in readme
-    assert "French README" in readme and "may trail" in readme
 
 @pytest.mark.parametrize("rel_path,denylist", _RELEASE_SURFACES_WITH_DENYLIST)
 def test_no_stale_live_mem_branding_in_release_surfaces(rel_path, denylist):
@@ -508,21 +510,23 @@ def test_compose_default_profile_brings_full_embedded_stack():
     """
     The set of services without ANY `profiles` key (i.e. the services that run
     under the default `docker compose up -d`) must be exactly
-    `{waf, hivemind-secrets-init, hivemind, graph-memory, neo4j, qdrant}`
+    `{waf, hivemind-secrets-init, hivemind, hivemind-worker, graph-memory, neo4j, qdrant}`
     (ADR-0019 / issue #183). The embedded long
-    runtime and its datastores are mandatory; MinIO stays dev-profile-only.
+    runtime and its datastores are mandatory. The bundled dev MinIO was removed
+    and storage is external S3 (#823); the only profile-gated service is the
+    explicit one-shot operational volume initialization (#1487).
     """
 
     compose = _read(REPO_ROOT / "docker-compose.yml")
+    services = dict(_iter_top_level_services(compose))
     default_services = {
-        name
-        for name, block in _iter_top_level_services(compose)
-        if not _service_has_any_profile(block)
+        name for name, block in services.items() if not _service_has_any_profile(block)
     }
     expected = {
         "waf",
         "hivemind-secrets-init",
         "hivemind",
+        "hivemind-worker",
         "graph-memory",
         "neo4j",
         "qdrant",
@@ -531,6 +535,16 @@ def test_compose_default_profile_brings_full_embedded_stack():
         f"default compose profile must be exactly {sorted(expected)}; "
         f"got {sorted(default_services)}"
     )
+    # OP1 (#1487): the operational volume is provisioned only by an explicit
+    # one-shot run (docs/OPERATIONAL_STORE.md); it is the sole gated service.
+    explicit_only = {"hivemind-operational-init"}
+    assert set(services) == expected | explicit_only, (
+        f"no other optional/profile-gated service may be packaged; got {sorted(services)}"
+    )
+    init = services["hivemind-operational-init"]
+    assert re.search(r'(?m)^\s+profiles:\s*\["operational-init"\]\s*$', init), init
+    assert re.search(r'(?m)^\s+network_mode:\s*none\s*$', init), init
+    assert re.search(r'(?m)^\s+restart:\s*"no"\s*$', init), init
 
 
 def test_compose_internal_services_have_no_host_ports():

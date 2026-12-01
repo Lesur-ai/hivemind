@@ -491,6 +491,13 @@ class _FakeStorage:
         self.list_calls = 0
         self.read_calls: list[str] = []
 
+    def document_key(self, memory_id: str, reference: str) -> str:
+        # The real StorageService authorizes references through its resolver
+        # (LS2, #1432); reindex now matches graph and inventory rows by key.
+        from mcp_memory.core.validators import validate_document_key
+
+        return validate_document_key(memory_id, reference, "test-bucket")
+
     async def list_reindex_objects(self, memory_id: str):
         assert memory_id == self.memory_id
         self.list_calls += 1
@@ -509,7 +516,7 @@ class _FakeStorage:
 
 
 class _FakeChunker:
-    def __init__(self, *, signatures=((128, 16),)):
+    def __init__(self, *, signatures=((128, 16, None),)):
         self.signatures = tuple(signatures)
         self.signature_calls = 0
         self.inputs: list[tuple[str, str]] = []
@@ -1661,7 +1668,7 @@ async def test_inventory_failure_cancels_and_drains_sibling_reads(
     assert storage_cancelled.is_set()
 
 
-@pytest.mark.parametrize("race", ["source", "chunking"])
+@pytest.mark.parametrize("race", ["source", "chunking", "capacity"])
 async def test_source_and_chunking_races_keep_the_validated_shadow_unactivated(
     local_qdrant,
     monkeypatch,
@@ -1675,9 +1682,10 @@ async def test_source_and_chunking_races_keep_the_validated_shadow_unactivated(
     changed[0]["chunk_count"] += 1
     graph = _FakeGraph([documents, changed] if race == "source" else documents)
     chunker = _FakeChunker(
-        signatures=((128, 16), (129, 16))
+        signatures=((128, 16, None), (129, 16, None))
         if race == "chunking"
-        else ((128, 16),)
+        else ((128, 16, 4096), (128, 16, 2048)) if race == "capacity"
+        else ((128, 16, None),)
     )
     store = VectorStoreService(
         client=local_qdrant,
@@ -2886,3 +2894,71 @@ async def test_cloud_temple_named_profile_migration_reindexes_then_ingests_and_q
         ("write", None),
         ("access", memory_id),
     ]
+
+
+@pytest.mark.parametrize("deny", [False, True])
+@pytest.mark.parametrize("archive", [False, True])
+async def test_bridged_reindex_activates_only_under_an_allowed_core_ticket(
+    tmp_path,
+    monkeypatch,
+    profile,
+    deny,
+    archive,
+) -> None:
+    """#1281: the managed caller's switch is ticketed right before activation."""
+    from mcp_memory.auth.native_reader import TicketDenied
+
+    memory_id = "mid_" + "a" * 40 if archive else _MEMORY_ID
+
+    class Ticket:
+        def __init__(self):
+            self.calls = []
+
+        async def open(self):
+            assert reindex.running_rebuild_since(memory_id)
+            self.calls.append("open")
+            if deny:
+                raise TicketDenied()
+            return self
+
+        async def settled(self, outcome):
+            self.calls.append(("settled", outcome))
+
+        async def fenced(self, outcome=None):
+            self.calls.append("fenced")
+
+    _fix_operation_id(monkeypatch)
+    raw = QdrantClient(path=str(tmp_path / "bridged"))
+    legacy_name = _seed_legacy(raw, memory_id)
+    store = VectorStoreService(client=_NoLegacyVectorReadClient(raw, legacy_name), profile=profile,
+                               legacy_prefix="memory_")
+    documents, objects, content_by_key = _source_bundle(memory_id)
+    service = _service(graph=_FakeGraph(documents, memory_id=memory_id),
+                       storage=_FakeStorage(objects, content_by_key, memory_id=memory_id),
+                       chunker=_FakeChunker(), embedder=_FakeEmbedder(), vectors=store)
+    from mcp_memory.core import reindex
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(reindex, '_reindex_service', service)
+    observed = AsyncMock()
+    monkeypatch.setattr(service._graph, 'observe_rebuild_result', observed, raising=False)
+    ticket = Ticket()
+    try:
+        result = await service.reindex(memory_id, commit_ticket=ticket)
+        assert reindex.running_rebuild_since(memory_id) is None
+        observed.assert_awaited_once()
+        target, start, end, status, reason = observed.await_args.args
+        assert target == memory_id and start <= end
+        assert (status, reason) == (result['status'], result.get('reason'))
+        if deny:
+            assert result["status"] == "error" and result["reason"] == "auth17_ticket_denied"
+            assert result["activated"] is False and ticket.calls == ["open"]
+            assert store._active_alias_name(memory_id) not in _alias_map(raw)
+        else:
+            assert result["status"] == "ok" and result["activated"] is True
+            assert ticket.calls == ["open", ("settled", {"memory_id": memory_id,
+                "reindex_operation_id": _OPERATION_ID, "activated_chunks": 8})]
+            repeated = await service.reindex(memory_id, commit_ticket=ticket)
+            assert repeated['reason'] == 'initial_state_invalid'
+            observed.assert_awaited_once()
+    finally:
+        raw.close()

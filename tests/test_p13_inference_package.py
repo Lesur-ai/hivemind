@@ -83,7 +83,9 @@ EXPECTED_PUBLIC_SURFACE = {
 
 # The foundation slice modules (#274), the shared process-lifecycle guard
 # (#306), and the consumer runtime plus its holder (#276). Adapters (#275) live
-# in their own subpackage, asserted separately below.
+# in their own subpackage, asserted separately below. Deployment maintenance, its
+# backend-exclusion seam and migration sealing (#776), and SDK ownership share
+# this lifecycle home; they add no root public API exports.
 #
 # `finalize.py` is deliberately ABSENT: #276 carried a `run_finalizers` of its
 # own until #306 landed a strictly wider one in `asgi_lifespan.py` (it also
@@ -98,12 +100,22 @@ EXPECTED_PUBLIC_MODULES = {
     "egress.py",
     "errors.py",
     "holder.py",
+    "maintenance.py",
+    "migration_crypto.py",
+    "operator_config.py",
+    "owned_calls.py",
     "process_window.py",
     "profiles.py",
     "records.py",
     "registry.py",
     "retry.py",
     "runtime.py",
+    "selective_maintenance.py",
+    "space_archive.py",
+    "space_archive_files.py",
+    # Core-Graph framing of one LONG namespace for complete archives on the
+    # SQLite profile (#2914); shared by both services like the codec above.
+    "space_archive_frames.py",
 }
 PRIVATE_OVERLAY_MODULES = {
     "certification.py",

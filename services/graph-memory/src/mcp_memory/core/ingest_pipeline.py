@@ -23,17 +23,26 @@ Conception (cf. DESIGN/INGESTION_ASYNCHRONE.md) :
 
 from __future__ import annotations
 
+import asyncio
 import gc
+import hashlib
+import json
 import sys
 import time as _time
 import uuid
 from functools import partial, wraps
 from typing import Any, Awaitable, Callable, Dict, Optional
+from weakref import WeakValueDictionary
 
 from hivemind_inference import EmbeddingResult, InferenceError
 
 from ..config import get_settings
 from .ontology import is_automatic_ontology_name
+
+
+# The supported Graph runtime admits ordinary ingestions concurrently. A stale
+# second admission must never roll back the first one's stable candidate.
+_active_archive_generations: dict[str, asyncio.Task] = {}
 
 
 class IngestCancelled(Exception):
@@ -171,7 +180,22 @@ def _vector_store():
 # Suppression multi-backend ordonnée (Qdrant → Neo4j → S3)
 # =============================================================================
 
+_document_cleanup_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+def _serialize_document_cleanup(method):
+    @wraps(method)
+    async def guarded(memory_id, *args, **kwargs):
+        # Historical documents can refer to one original. Decide last ownership
+        # and delete together, so parallel deletes do not both retain the object.
+        async with _document_cleanup_locks.setdefault(memory_id, asyncio.Lock()):
+            return await method(memory_id, *args, **kwargs)
+
+    return guarded
+
+
 @_guard_namespace_mutation
+@_serialize_document_cleanup
 async def delete_document_everywhere(
     memory_id: str,
     doc_id: str,
@@ -185,8 +209,9 @@ async def delete_document_everywhere(
     Ordre : Qdrant (chunks) → Neo4j (graphe + entités orphelines) → S3 (objet).
     L'objet S3 est retiré EN DERNIER : tant que le nœud Neo4j existe encore et
     pointe dessus, storage_check ne le considère pas comme orphelin.
-    Best-effort compensable : chaque étape est isolée ; si une étape échoue, on
-    poursuit les suivantes et on renvoie le détail dans `errors`.
+    Une référence incertaine bloque la suppression avant toute mutation.
+    Une erreur Neo4j préserve les objets. Les échecs partiels sont renvoyés dans
+    `errors` pour permettre leur traitement.
 
     Args:
         memory_id: ID de la mémoire
@@ -204,14 +229,28 @@ async def delete_document_everywhere(
         "errors": [],
     }
 
-    # Récupérer l'URI avant suppression du graphe si non fourni
-    if uri is None:
-        try:
+    publisher = _active_archive_generations.get(doc_id)
+    if publisher is not None and publisher is not asyncio.current_task():
+        result["errors"].append("archive generation still in progress")
+        return result
+
+    # Resolve and check ownership before deleting any backend state. A failed
+    # lookup leaves the document and its reference available for a retry.
+    remove_original = False
+    try:
+        if uri is None:
             info = await _graph().get_document(memory_id, doc_id)
             if info:
                 uri = info.get("uri")
-        except Exception as e:  # pragma: no cover - défensif
-            result["errors"].append(f"get_document: {e}")
+        if uri:
+            storage = _storage()
+            aliases = storage.references.aliases(memory_id, uri)
+            remove_original = not await _graph().has_other_original_reference(
+                memory_id, doc_id, aliases,
+            )
+    except Exception:
+        result["errors"].append("s3: original ownership could not be verified")
+        return result
 
     # 1. Qdrant (chunks vectoriels)
     if delete_vectors:
@@ -250,15 +289,12 @@ async def delete_document_everywhere(
             result["errors"].append(f"s3: {e}")
             print(f"⚠️ [delete_everywhere] S3 retained text: {e}", file=sys.stderr)
 
-    # 3. S3 (objet original) — en dernier : tant que Neo4j pointe encore dessus,
-    #    storage_check ne le considère pas comme orphelin.
-    if uri:
+    # 3. Remove the original only after graph deletion is confirmed.
+    if remove_original and not graph_failed:
         try:
-            deleted = await _storage().delete_document(memory_id, uri)
-            result["s3_deleted"] = deleted
-            # delete_document() renvoie False sur ClientError → considérer comme erreur
-            if not deleted:
-                result["errors"].append(f"s3: deletion not confirmed for {uri}")
+            result["s3_deleted"] = await storage.delete_document(memory_id, uri)
+            if not result["s3_deleted"]:
+                result["errors"].append("s3: original deletion not confirmed")
         except Exception as e:
             result["errors"].append(f"s3: {e}")
             print(f"⚠️ [delete_everywhere] S3: {e}", file=sys.stderr)
@@ -343,6 +379,7 @@ async def run_ingest_pipeline(
     ontology: Optional[str] = None,
     progress_cb: Optional[ProgressCallback] = None,
     cancel_check: Optional[CancelCheck] = None,
+    commit_ticket: Any = None,
 ) -> Dict[str, Any]:
     """
     Exécute le pipeline d'ingestion complet pour un document déjà décodé.
@@ -392,17 +429,29 @@ async def run_ingest_pipeline(
     doc_id: Optional[str] = None
     vector_write_attempted = False
     is_promoted = False
+    archive_generation = None
+    endpoint_correction = None  # #2743 counts, set once extraction completes
+    ticket_state = "none"  # #1281: none | open | reported
 
     try:
         # Vérifier la mémoire + ontologie (nécessaire pour l'extraction)
         memory = await _graph().get_memory(memory_id)
         if not memory:
             return {"status": "error", "message": f"Memory '{memory_id}' not found"}
-        ontology_to_use = ontology or memory.ontology
-        if ontology is None and is_automatic_ontology_name(memory.ontology):
+        from .ontology_setup import chosen_definition
+        chosen = chosen_definition(memory)
+        mode = getattr(memory, "ontology_setup_mode", None)
+        if mode == "named" and ontology is not None and ontology != chosen:
+            raise ValueError("ontology is fixed at creation")
+        if mode == "automatic" and not is_automatic_ontology_name(memory.ontology):
+            raise ValueError("automatic ontology requires the complete initial batch")
+        ontology_to_use = chosen or ontology or memory.ontology
+        if (ontology is None or mode == "automatic") and is_automatic_ontology_name(memory.ontology):
             automatic = await _graph().load_automatic_ontology(memory_id)
             if not automatic or not automatic.get("ontology_yaml"):
                 raise ValueError("automatic ontology default is unavailable")
+            if mode == "automatic" and ontology is not None and ontology != automatic["ontology_yaml"]:
+                raise ValueError("ontology is fixed at creation")
             ontology_to_use = automatic["ontology_yaml"]
         if not ontology_to_use:
             return {
@@ -420,8 +469,33 @@ async def run_ingest_pipeline(
         # --- S3 ---
         _check_cancel("before_s3")
         await _report("s3_upload", 10, f"📤 Upload S3 ({content_size} bytes)...")
-        s3_result = await _storage().upload_document(
-            memory_id=memory_id, filename=filename, content=content, metadata=metadata
+        storage = _storage()
+        upload_options = {}
+        if source_path and metadata and metadata.get("provenance") == "mid_archive":
+            identity = json.dumps(
+                [memory_id, _graph().normalize_source_path(source_path), doc_hash, replace_doc_id],
+                ensure_ascii=True, separators=(",", ":"),
+            )
+            token = hashlib.sha256(identity.encode("ascii")).hexdigest()
+            generation_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "hivemind:mid-archive:" + token))
+            if generation_id in _active_archive_generations:
+                raise RuntimeError("Archive generation already in progress")
+            _active_archive_generations[generation_id] = asyncio.current_task()
+            archive_generation = generation_id
+            key = storage.generation_key(memory_id, generation_id)
+            aliases = storage.references.aliases(memory_id, key)
+            # Drain a deletion that may already have removed the catalogue row
+            # but still owns the final object DELETE. Later deletes see our task.
+            async with _document_cleanup_locks.setdefault(memory_id, asyncio.Lock()):
+                if (await _graph().get_document(memory_id, generation_id) is not None
+                        or await _graph().has_other_original_reference(memory_id, generation_id, aliases)):
+                    raise RuntimeError("Archive generation already has a catalogue owner")
+            upload_options["archive_token"] = token
+        else:
+            generation_id = str(uuid.uuid4())
+        s3_result = await storage.upload_document(
+            memory_id=memory_id, filename=filename, content=content, metadata=metadata,
+            document_id=generation_id, **upload_options,
         )
         s3_uploaded_uri = s3_result["uri"]
         await _report("s3_upload", 12, "✅ S3 upload complete")
@@ -433,12 +507,11 @@ async def run_ingest_pipeline(
         text = _extract_text(content, filename)
         if not text:
             # Rien d'exploitable : on nettoie l'objet S3 pour ne pas créer d'orphelin
-            if s3_uploaded_uri:
-                try:
-                    await _storage().delete_document(memory_id, s3_uploaded_uri)
-                except Exception:
-                    pass
-            return {"status": "warning", "message": "Document uploaded, but text extraction failed"}
+            cleanup = await _rollback(memory_id, None, s3_uploaded_uri)
+            result = {"status": "warning", "message": "Document uploaded, but text extraction failed"}
+            if cleanup["errors"]:
+                result["cleanup"] = cleanup
+            return result
 
         await _report("text_extract", 15, f"📄 Extracted {len(text)} characters")
         del content
@@ -455,9 +528,14 @@ async def run_ingest_pipeline(
                 chunk = data.get("chunk", 0)
                 total = max(1, data.get("chunks_total", 1))
                 pct = 15 + int(45 * chunk / total)  # 15 → 60
+                # #2743: extra provider calls stay visible per chunk (counts only).
+                corrections = data.get("endpoint_corrections", 0)
+                correction = (f" (endpoint corrections: {corrections}, relations withdrawn: "
+                              f"{data.get('relations_withdrawn', 0)})" if corrections else "")
                 await _report(
                     "llm_extract", pct,
-                    f"🔍 Chunk {chunk}/{total} : +{data.get('entities_new', 0)}E +{data.get('relations_new', 0)}R",
+                    f"🔍 Chunk {chunk}/{total} : +{data.get('entities_new', 0)}E +{data.get('relations_new', 0)}R"
+                    + correction,
                     chunk=chunk, chunks_total=total,
                 )
 
@@ -480,13 +558,15 @@ async def run_ingest_pipeline(
                 text, ontology_to_use, progress_callback=_extraction_progress,
                 discard_temporal_output=True,
             )
+        endpoint_correction = {"calls": extraction.endpoint_corrections,
+                               "relations_withdrawn": extraction.relations_withdrawn}
         await _report(
             "llm_extract", 60,
             f"✅ Extraction: {len(extraction.entities)} entities, {len(extraction.relations)} relations",
         )
 
         # --- RAG : chunking + embeddings en mémoire (avant toute mutation graphe/vecteur) ---
-        doc_id = str(uuid.uuid4())
+        doc_id = generation_id
         if occurrences_requested:
             extraction = bind_source(
                 extraction, source_context, memory_id, doc_id, doc_hash,
@@ -508,7 +588,6 @@ async def run_ingest_pipeline(
 
         try:
             await _report("chunking", 65, "🧩 Semantic chunking...")
-            import asyncio
             loop = asyncio.get_event_loop()
             chunks = await loop.run_in_executor(None, _chunker().chunk_document, text, filename)
             await _report("chunking", 70, f"🧩 Created {len(chunks)} chunks")
@@ -553,7 +632,7 @@ async def run_ingest_pipeline(
                     batch_results.append(batch_result)
 
                 embedding_result = _merge_embedding_results(batch_results)
-        except IngestCancelled:
+        except (IngestCancelled, InferenceError):
             raise
         except Exception as e:
             print(f"❌ [Ingest] Embedding preparation error: {e}", file=sys.stderr)
@@ -600,6 +679,12 @@ async def run_ingest_pipeline(
         # --- Commutation / Activation atomique ---
         purge_errors = []
         purge_status = None
+        if commit_ticket is not None:
+            # #1281: a bridged managed caller's flip runs only under an allowed
+            # Core ticket; a denial raises before the flip and rolls back below.
+            _check_cancel("before_promote")
+            await commit_ticket.open()
+            ticket_state = "open"
         if replace_doc_id:
             _check_cancel("before_promote")
             await _report("promote", 97, f"🔄 Atomic activation: promoting candidate version to replace {replace_doc_id}")
@@ -612,6 +697,8 @@ async def run_ingest_pipeline(
                 last_ingest_job_id=last_ingest_job_id,
             )
             if not promoted:
+                # Fenced only by the error path, after a confirmed clean rollback of
+                # the candidate: an ambiguous cleanup leaves the ticket pending.
                 raise RuntimeError(f"Atomic document promotion failed for candidate {doc_id}")
             is_promoted = True
 
@@ -629,6 +716,11 @@ async def run_ingest_pipeline(
                 purge_errors.append(str(e))
                 purge_status = "cleanup_pending"
                 print(f"⚠️ [Ingest] Purge error for {replace_doc_id}: {e}", file=sys.stderr)
+            # The superseded version's purge belongs to this ticketed replace: settled
+            # only once it is confirmed; an ambiguous purge leaves the ticket pending.
+            if ticket_state == "open" and not purge_errors:
+                ticket_state = "reported"
+                await commit_ticket.settled(_commit_outcome(memory_id, doc_id, replace_doc_id))
         else:
             # Nouveau document ordinaire : finalisation directe
             await _graph().update_document_ingestion(
@@ -637,6 +729,9 @@ async def run_ingest_pipeline(
                 last_ingest_job_id=last_ingest_job_id,
             )
             is_promoted = True
+            if ticket_state == "open":
+                ticket_state = "reported"
+                await commit_ticket.settled(_commit_outcome(memory_id, doc_id, None))
 
         from collections import Counter
         relation_types = Counter(r.type for r in extraction.relations)
@@ -675,6 +770,7 @@ async def run_ingest_pipeline(
                     "denominator": len(extraction.relations),
                     "rate": relation_types.get("RELATED_TO", 0) / len(extraction.relations) if extraction.relations else None,
                 },
+                "endpoint_correction": endpoint_correction,
             },
             "chunks_stored": chunks_stored,
             "summary": extraction.summary,
@@ -701,6 +797,10 @@ async def run_ingest_pipeline(
             s3_uploaded_uri,
             delete_vectors=vector_write_attempted,
         )
+        if ticket_state == "open" and not cleanup.get("errors"):
+            # Cancelled after the ticket opened, before any flip, candidate gone.
+            ticket_state = "reported"
+            await commit_ticket.fenced()
         out = {"status": "cancelled", "message": f"Cancelled ({c})", "steps": _steps_log}
         if cleanup.get("errors"):
             out["cleanup"] = cleanup
@@ -725,6 +825,9 @@ async def run_ingest_pipeline(
                 active_doc = await _graph().get_document_by_source_path(memory_id, source_path)
                 if active_doc and active_doc.get("id") == doc_id and active_doc.get("ingestion_status") == "succeeded":
                     print(f"⚠️ [Ingest] Ambiguous promotion exception for {doc_id}, but document is active in Neo4j (preserving active doc)", file=sys.stderr)
+                    if ticket_state == "open":
+                        ticket_state = "reported"
+                        await commit_ticket.settled(_commit_outcome(memory_id, doc_id, replace_doc_id))
                     return {
                         "status": "ok",
                         "document_id": doc_id,
@@ -742,12 +845,28 @@ async def run_ingest_pipeline(
             s3_uploaded_uri,
             delete_vectors=vector_write_attempted,
         )
+        if ticket_state == "open" and not cleanup.get("errors"):
+            # The candidate is gone: the flip definitely did not take effect.
+            ticket_state = "reported"
+            await commit_ticket.fenced()
         print(f"❌ [Ingest] Error: {e}", file=sys.stderr)
         out = {"status": "error", "message": str(e), "steps": _steps_log}
+        if isinstance(e, InferenceError):
+            out["inference_error"] = e.safe_payload()
         from .extractor import FrozenOntologyOutputError
-        if isinstance(e, FrozenOntologyOutputError):
+        from .graph import UnresolvedRelationEndpoints
+        from ..auth.native_reader import TicketDenied
+        if isinstance(e, TicketDenied):
+            out["code"] = str(e)
+        elif isinstance(e, UnresolvedRelationEndpoints):
+            out["code"] = "unresolved_relation_endpoints"
+            if endpoint_correction is not None:
+                # Counts only: never the unresolved names or provider output.
+                out["ontology_diagnostics"] = {"endpoint_correction": endpoint_correction}
+        elif isinstance(e, FrozenOntologyOutputError):
             # Keep validation distinct even when cleanup adds diagnostic text.
             out["code"] = "invalid_output"
+            out["ontology_diagnostics"] = {"extraction_failure": e.safe_payload()}
         elif isinstance(e, InferenceError) and e.category in ("timeout", "rate_limited", "unavailable"):
             # Keep normalized transport failures distinct through queue/cleanup.
             out["code"] = "inference_" + e.category
@@ -755,6 +874,14 @@ async def run_ingest_pipeline(
             out["cleanup"] = cleanup
             out["message"] += f" | incomplete rollback: {cleanup['errors']}"
         return out
+    finally:
+        if archive_generation is not None:
+            del _active_archive_generations[archive_generation]
+
+
+def _commit_outcome(memory_id, doc_id, replaced):
+    """The settled report's digest input: what this flip made current."""
+    return {"memory_id": memory_id, "document_id": doc_id, "replaced_document_id": replaced}
 
 
 async def _rollback(
@@ -790,8 +917,9 @@ async def _rollback(
                 except Exception as e:
                     result["errors"].append(f"mark_cleanup_pending: {e}")
         elif s3_uri:
-            # Seul l'objet S3 a été uploadé → le retirer
-            await _storage().delete_document(memory_id, s3_uri)
+            # The original belongs to this fresh generation and has no graph row.
+            if not await _storage().delete_document(memory_id, s3_uri):
+                result["errors"].append("s3: original deletion not confirmed")
     except Exception as e:  # pragma: no cover - défensif
         print(f"⚠️ [Ingest] Partial rollback: {e}", file=sys.stderr)
         result.setdefault("errors", []).append(str(e))

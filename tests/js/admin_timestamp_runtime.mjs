@@ -25,6 +25,7 @@ assert.deepEqual(
 );
 assert.equal(context.fmtTimestamp('2026-07-15T12:00:00+00:00').text, '2026-07-15 14:00');
 assert.equal(context.fmtTimestamp('2026-07-15T12:00:00+00:00').zone, 'UTC+02:00');
+assert.equal(context.fmtTimestamp('2026-07-15T12:00:00+00:00', { readable: true }).text, '15 Jul 2026, 14:00');
 assert.equal(context.fmtTimestamp('2026-01-15T23:30:00').text, '2026-01-16 00:30');
 assert.equal(context.fmtTimestamp('2026-01-15T12:00:00-05:00').text, '2026-01-15 18:00');
 assert.equal(context.fmtTimestamp('2026-01-15T12-00-00').text, '2026-01-15 13:00');

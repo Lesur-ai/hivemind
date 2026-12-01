@@ -158,6 +158,10 @@ def show_health_result(result: dict):
 
 def show_whoami_result(result: dict):
     """Displays the system_whoami result."""
+    if result.get("auth_mode") == "browser":
+        show_json(result)
+        console.print("User account session. Space rights are checked per operation; inspect access inventory for current access.", markup=False)
+        return
     auth_type = result.get("auth_type", "?")
     type_icon = "🔑" if auth_type == "bootstrap" else "🏷️"
     perms = result.get("permissions", [])
@@ -371,8 +375,6 @@ def show_space_updated(result: dict):
     panel_content = f"[bold]{result.get('space_id', '?')}[/bold]\n"
     if "description" in updated:
         panel_content += f"Description → {result.get('description', '')}\n"
-    if "owner" in updated:
-        panel_content += f"Owner → {result.get('owner', '')}\n"
     panel_content += f"Updated fields: {', '.join(updated)}"
     console.print(
         Panel(panel_content, title="✏️ Space Updated", border_style="green")
@@ -396,18 +398,34 @@ def show_space_list(result: dict):
     table = Table(title=f"📂 {result.get('total', 0)} spaces", show_header=True)
     table.add_column("Space ID", style="cyan bold")
     table.add_column("Description")
-    table.add_column("Owner", style="dim")
     table.add_column("Notes", justify="right")
     table.add_column("Bank", justify="right")
     for s in spaces:
         table.add_row(
             s.get("space_id", "?"),
             s.get("description", ""),
-            s.get("owner", ""),
             str(s.get("live_notes_count", 0)),
             str(s.get("bank_files_count", 0)),
         )
     console.print(table)
+
+
+def created_by_text(value: dict) -> str:
+    """#2810: "Created by" with its provenance, as Rich markup."""
+    name = value.get('name') if isinstance(value.get('name'), str) else None
+    source, kind, ident = value.get('source'), value.get('kind'), value.get('id')
+    shown = escape_markup(name) if name else '[dim](no name)[/dim]'
+    reference = (f" [dim]({escape_markup(str(kind))} {escape_markup(str(ident))})[/dim]"
+                 if isinstance(ident, str) else "")
+    if source == 'recorded':
+        return shown + reference
+    if source == 'legacy_owner':
+        return f"{escape_markup(name or '')} [dim](from legacy Owner field)[/dim]"
+    if source == 'restored':
+        return ("Restored from an archive" + (f" — {shown}{reference}" if kind else ""))
+    if source == 'default':
+        return f"{shown}{reference} [dim](default attribution)[/dim]"
+    return "—"
 
 
 def show_space_info(result: dict):
@@ -418,8 +436,9 @@ def show_space_info(result: dict):
         Panel.fit(
             f"[bold]Space ID :[/bold] [cyan]{result.get('space_id', '?')}[/cyan]\n"
             f"[bold]Description :[/bold] {result.get('description', '')}\n"
-            f"[bold]Owner :[/bold] {result.get('owner', '') or '[dim]—[/dim]'}\n"
-            f"[bold]Live notes :[/bold] {live.get('notes_count', 0)} ({live.get('total_size', 0)} bytes)\n"
+            + (f"[bold]Created by :[/bold] {created_by_text(result['created_by'])}\n"
+               if isinstance(result.get('created_by'), dict) else "")
+            + f"[bold]Live notes :[/bold] {live.get('notes_count', 0)} ({live.get('total_size', 0)} bytes)\n"
             f"[bold]Bank files :[/bold] {bank.get('files_count', 0)} ({bank.get('total_size', 0)} bytes)\n"
             f"[bold]Consolidations :[/bold] {result.get('consolidation_count', 0)}\n"
             f"[bold]Last:[/bold] {_format_local_timestamp(result.get('last_consolidation')) or 'never'}",
@@ -427,6 +446,33 @@ def show_space_info(result: dict):
             border_style="blue",
         )
     )
+    automatic = result.get('automatic_consolidation')
+    if isinstance(automatic, dict):
+        console.print(escape_markup(_automatic_consolidation_text(automatic)))
+
+
+def _automatic_consolidation_text(policy):
+    threshold = policy.get('threshold')
+    source = 'space override' if policy.get('source') == 'space' else 'instance default'
+    setting = f'{threshold} eligible notes ({source})' if type(threshold) is int else 'threshold unavailable'
+    state = policy.get('state', 'unknown')
+    reason = policy.get('reason', 'unknown')
+    detail = {'automatic_run_needs_attention': 'paused; inspect the last job, then apply manual compaction or complete a global consolidation that processes notes without a maintenance error',
+              'native_maintenance_unqualified': 'unavailable with native authentication',
+              'direct_local_route_required': 'requires a local space',
+              'disabled_by_policy': 'disabled', 'below_threshold': 'waiting for the threshold',
+              'note_threshold': 'note threshold reached', 'cooldown': 'waiting for cooldown',
+              'eligibility_not_checked': 'waiting for the next eligibility check',
+              'lane_busy': 'waiting for the current job'}.get(reason, 'state could not be verified')
+    check = policy.get('last_check')
+    recent = ''
+    if isinstance(check, dict) and check.get('checked_at'):
+        recent = f" · Last check: {_format_local_timestamp(check['checked_at'])}"
+        if type(check.get('eligible_notes')) is int:
+            recent += f" · {check['eligible_notes']} eligible notes"
+        elif type(check.get('pending_notes')) is int:
+            recent += f" · {check['pending_notes']} pending notes (eligibility not evaluated)"
+    return f'Automatic consolidation: {state} · {setting} · {detail}{recent}'
 
 
 def show_rules(result: dict):
@@ -901,6 +947,33 @@ def show_bank_compact_result(result: dict):
         )
 
 
+_STOP_CATEGORY_TEXT = {
+    "transient": "temporary condition",
+    "permanent": "repeats until its cause is fixed",
+    "intervention": "operator action required",
+    "unknown": "not established",
+}
+
+
+def _stop_diagnostic_lines(job) -> list[str]:
+    """Server-reported stop cause of a job. Describes the past; grants no retry."""
+    stop = job.get("diagnostic") if isinstance(job, dict) else None
+    if not isinstance(stop, dict) or not isinstance(stop.get("cause"), str):
+        return []
+    category = stop.get("category")
+    lines = [
+        f"Stop cause: {escape_markup(stop['cause'])}"
+        f" · phase {escape_markup(str(stop.get('phase', 'unknown')))}"
+        f" · {escape_markup(_STOP_CATEGORY_TEXT.get(category, str(category)))}"
+    ]
+    for label, key in (("Attempts", "attempts"), ("Acquired", "acquired"), ("Remaining", "remaining")):
+        counts = stop.get(key)
+        if isinstance(counts, dict) and counts:
+            lines.append(f"{label}: " + " ".join(
+                f"{escape_markup(str(name))}={value}" for name, value in counts.items() if type(value) is int))
+    return lines
+
+
 def show_consolidation_job(result: dict):
     """Displays a consolidation job status."""
     status = result.get("status", "?")
@@ -921,6 +994,9 @@ def show_consolidation_job(result: dict):
         f"[bold]Requested  :[/bold] {escape_markup(str(result.get('requested_by', '?')))}",
         f"[bold]Position   :[/bold] {escape_markup(str(result.get('queue_position', '?')))}",
     ]
+    trigger = result.get('trigger')
+    if isinstance(trigger, dict) and trigger.get('kind') == 'note_threshold':
+        lines.append(escape_markup(f"Automatic consolidation · {trigger.get('eligible_notes')} eligible notes · threshold {trigger.get('threshold')} ({trigger.get('source')})"))
     if progress:
         phase = progress.get("phase", "?")
         lines.append(f"[bold]Phase      :[/bold] {escape_markup(str(phase))}")
@@ -936,6 +1012,7 @@ def show_consolidation_job(result: dict):
             )
     if result.get("error"):
         lines.append(f"[bold]Error      :[/bold] [red]{escape_markup(str(result['error']))}[/red]")
+    lines.extend(_stop_diagnostic_lines(result))
     job_result = result.get("result")
     # The advisory is measured before consolidation; maintenance has its own outcome.
     advisory_lines = _bank_size_advisory_lines(
@@ -1059,6 +1136,25 @@ def _append_embedding_status(lines: list[str], label: str, status: dict):
         lines.append("Explicit reindex required before search; no model fallback")
 
 
+def _archive_hold_message(projection):
+    hold = projection.get("hold")
+    if isinstance(hold, dict) and hold.get("code") == "archive_reindex_required":
+        reason = escape_markup(str(hold.get("reason") or "unknown"))
+        return f"Memory Vault index needs rebuilding ({reason}). Captures remain pending. Run: graph archive-reindex SPACE"
+    return None
+
+
+def show_archive_reindex(result):
+    if (result.get("status"), result.get("phase"), result.get("active_state")) == ("ok", "verified", "ready"):
+        show_success("Memory Vault index ready. Check pending captures separately.")
+    elif result.get("activated") is False:
+        show_error(f"Rebuild did not complete: {result.get('reason', 'unknown')}. Check graph status.")
+    elif result.get("code") == "access_denied":
+        show_error("Rebuild requires manage access to the space.")
+    else:
+        show_error("Rebuild outcome unconfirmed. Check graph status before retrying.")
+
+
 def show_ingest_job(result: dict):
     """Display actual job fields; unknown progress remains unknown."""
     job = result.get("job") or result
@@ -1113,6 +1209,8 @@ def show_space_memory_status(
         f"[bold cyan]SHORT[/bold cyan]  {escape_markup(str(notes))} notes awaiting consolidation",
         f"[bold cyan]MID[/bold cyan]    {escape_markup(str(files))} files · {escape_markup(str(size))} bytes",
     ]
+    if isinstance(info.get('automatic_consolidation'), dict):
+        lines.append(escape_markup(_automatic_consolidation_text(info['automatic_consolidation'])))
     queued_count = queue.get("queued_count")
     if type(queued_count) is int and queued_count > 0:
         noun = "job" if queued_count == 1 else "jobs"
@@ -1140,6 +1238,8 @@ def show_space_memory_status(
                     lines.append(f"         {done}/{total} {label}")
             if phase == "compacting":
                 lines.append("         MID compaction in progress; no per-file percentage")
+        # A running job that cannot be closed (unsettled effect) says why.
+        lines.extend(f"         {line}" for line in _stop_diagnostic_lines(active))
     if terminal:
         status = escape_markup(str(terminal.get("status", "unknown")))
         finished = terminal.get("finished_at") or terminal.get("started_at")
@@ -1147,6 +1247,7 @@ def show_space_memory_status(
         lines.append(f"         Last result: {status} · {escape_markup(when)}")
         if terminal.get("error"):
             lines.append(f"         Error: {escape_markup(str(terminal['error']))}")
+        lines.extend(f"         {line}" for line in _stop_diagnostic_lines(terminal))
         result = terminal.get("result") if isinstance(terminal.get("result"), dict) else {}
         if type(result.get("notes_processed")) is int:
             lines.append(f"         {result['notes_processed']} notes processed")
@@ -1194,8 +1295,12 @@ def show_space_memory_status(
     else:
         archive = policy.get("archive_enabled")
         transfer = "enabled" if archive is True else "disabled" if archive is False else "unknown"
+        # #1993: an allowlist exclusion is not the instance-wide pause.
+        if archive is False and policy.get("archive_eligibility") == "not_allowlisted":
+            transfer = "not enabled for this space"
         pending = projection.get("pending")
-        if projection.get("error") == "projection_unavailable":
+        hold = _archive_hold_message(projection)
+        if projection.get("error") == "projection_unavailable" and not hold:
             pending_text = "capture backlog unknown"
         elif type(pending) is int and pending >= 0:
             noun = "capture" if pending == 1 else "captures"
@@ -1212,17 +1317,19 @@ def show_space_memory_status(
                 hours, remainder = divmod(int(age), 3600)
                 minutes = remainder // 60
                 lines.append(f"         Age: {hours}h {minutes}m")
-        if projection.get("error"):
+        if hold:
+            lines.append(f"         {hold}")
+        elif projection.get("error"):
             lines.append(f"         Indexing problem: {escape_markup(str(projection['error']))}")
         blocked = projection.get("blocked")
-        if type(blocked) is int and blocked > 0:
+        if not hold and type(blocked) is int and blocked > 0:
             lines.append(f"         [bold yellow]PAUSED[/bold yellow] · {blocked} capture(s) after repeated failures")
             lines.append("         Inspect the cause, then: bank archive-retry SPACE PREIMAGE_ID")
-        elif projection.get("error") and type(projection.get("next_attempt_at")) in (int, float):
+        elif not hold and projection.get("error") and type(projection.get("next_attempt_at")) in (int, float):
             retry_at = projection["next_attempt_at"]
             lines.append(f"         Next automatic retry: {escape_markup(_format_local_timestamp(retry_at))}")
         if projection.get("rejection_reason"):
-            lines.append(f"         Rejection: {escape_markup(str(projection['rejection_reason']))}")
+            lines.append(f"         Rejection: {escape_markup('Unresolved relation endpoints (unresolved_relation_endpoints)' if projection['rejection_reason'] == 'unresolved_relation_endpoints' else str(projection['rejection_reason']))}")
         if long_status.get("connected") is False:
             if long_status.get("embedded") is True or long_status.get("bound") is False:
                 lines.append("         Waiting for first ingestion; LONG binds automatically")
@@ -1526,7 +1633,10 @@ def show_bulk_update_result(result: dict):
 
 
 def show_backup_created(result: dict):
-    """Displays a created backup."""
+    """Displays a created backup, or the actual asynchronous attempt state."""
+    if result.get("status") == "accepted" or "state" in result:
+        show_json(result)
+        return
     show_success(
         f"Backup '{result.get('backup_id', '?')}' — "
         f"{result.get('files_backed_up', 0)} files, "
@@ -1615,6 +1725,10 @@ def show_graph_status(result: dict):
     if isinstance(policy, dict):
         def mode(key):
             value = policy.get(key)
+            if (key == "archive_enabled" and value is False
+                    and policy.get("archive_eligibility") == "not_allowlisted"):
+                # #1993: the instance transfers other spaces; this one is not listed.
+                return "Not enabled for this space (MID_AUTO_ARCHIVE_SPACES)"
             return "Enabled" if value is True else "Disabled by configuration" if value is False else "Unknown"
         lines = [f"Automatic compaction: {mode('compaction_enabled')}",
                  f"Automatic transfer to LONG: {mode('archive_enabled')}",
@@ -1626,17 +1740,20 @@ def show_graph_status(result: dict):
                 lines.append(f"Captures pending indexing: {pending}")
             if backlog.get("oldest_at"):
                 lines.append(f"Oldest capture: {escape_markup(_format_local_timestamp(backlog['oldest_at']))}")
-            if backlog.get("error"):
+            hold = _archive_hold_message(backlog)
+            if hold:
+                lines.append(hold)
+            elif backlog.get("error"):
                 lines.append(f"Indexing problem: {escape_markup(str(backlog['error']))}")
             blocked = backlog.get("blocked")
-            if type(blocked) is int and blocked > 0:
+            if not hold and type(blocked) is int and blocked > 0:
                 lines.append(f"[bold yellow]PAUSED[/bold yellow]: {blocked} capture(s) after repeated failures")
                 lines.append("Inspect the cause, then: bank archive-retry SPACE PREIMAGE_ID")
-            elif backlog.get("error") and type(backlog.get("next_attempt_at")) in (int, float):
+            elif not hold and backlog.get("error") and type(backlog.get("next_attempt_at")) in (int, float):
                 retry_at = backlog["next_attempt_at"]
                 lines.append(f"Next automatic retry: {escape_markup(_format_local_timestamp(retry_at))}")
             if backlog.get("rejection_reason"):
-                lines.append(f"Rejection: {escape_markup(str(backlog['rejection_reason']))}")
+                lines.append(f"Rejection: {escape_markup('Unresolved relation endpoints (unresolved_relation_endpoints)' if backlog['rejection_reason'] == 'unresolved_relation_endpoints' else str(backlog['rejection_reason']))}")
             lines.append("A zero backlog does not mean every current MID file is indexed.")
         console.print(Panel.fit("\n".join(lines), title="MID → LONG automation", border_style="blue"))
     connected = result.get("connected", False)
@@ -1786,10 +1903,14 @@ def show_backup_list(result: dict):
     table.add_column("Backup ID", style="cyan bold")
     table.add_column("Space", style="dim")
     table.add_column("Timestamp (local)")
+    table.add_column("State")
+    table.add_column("Coverage")
     for b in backups:
         table.add_row(
             b.get("backup_id", "?"),
             b.get("space_id", "?"),
             _format_local_timestamp(b.get("timestamp")) or "?",
+            b.get("state") or "not reported",
+            b.get("coverage") or "not reported",
         )
     console.print(table)

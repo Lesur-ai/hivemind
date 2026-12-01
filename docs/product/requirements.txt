@@ -1,0 +1,10 @@
+# Isolated documentation toolchain for docs/product (EPIC #1156).
+# This file never enters uv.lock or the product runtime. Build with:
+#   uv run --isolated --no-project --with-requirements docs/product/requirements.txt \
+#     mkdocs build --strict
+# The published site is built from requirements.lock, the hash-locked closure
+# of these pins. Regenerate it after any change here:
+#   uv pip compile docs/product/requirements.txt --universal --generate-hashes \
+#     --python-version 3.14 -o docs/product/requirements.lock
+mkdocs==1.6.1
+mkdocs-material==9.8.0

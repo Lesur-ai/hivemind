@@ -59,7 +59,7 @@ function context() {
     vm.createContext(ctx);
     // Load the actual shared renderer, as the browser shell does. Keep this
     // seam present even in fixtures with no automatic-maintenance outcome.
-    const appSource = fs.readFileSync(new URL('../../src/live_mem/static/js/admin-app.js', import.meta.url), 'utf8');
+    const appSource = fs.readFileSync(new URL('../../src/live_mem/static/js/admin/legacy-host.js', import.meta.url), 'utf8');
     const helperStart = appSource.indexOf('function renderAutoCompaction(');
     const helperEnd = appSource.indexOf('\nfunction ', helperStart + 1);
     assert.ok(helperStart >= 0 && helperEnd > helperStart, 'shared maintenance renderer is missing');

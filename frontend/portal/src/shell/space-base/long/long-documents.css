@@ -1,0 +1,100 @@
+/* LONG documents module (#1517). It sits in the Memory composition (memory.css owns the
+   body padding, the toolbar band and the pointer regions of buttons and tabs): one toolbar
+   under the tabs, then a full-bleed table on the raised surface. Layout around public DS
+   components only; every color is a DS token and no DS text is restyled. All classes use
+   the unique `hm-ldocs` prefix (the legacy LONG screens own `hm-long-*`). */
+.hm-ldocs { display: flex; flex-direction: column; min-width: 0; color: var(--hm-color-text-default); }
+.hm-ldocs :is(h3, p, dl, ul) { margin: 0; }
+.hm-ldocs-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.hm-ldocs-mono { font-family: var(--hm-font-code-family, monospace); font-size: var(--hm-font-body-small-size); overflow-wrap: anywhere; }
+.hm-ldocs-muted { color: var(--hm-color-text-subtle); }
+.hm-ldocs-line { display: block; }
+/* Coverage and Upload/Reindex stay together at the end of the single toolbar, also when it wraps (#1946);
+   the row gap keeps the buttons' 44px pointer regions apart. */
+.hm-ldocs-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-150) var(--hm-space-200); margin-inline-start: auto; min-width: 0; }
+.hm-ldocs-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-150) var(--hm-space-100); }
+.hm-ldocs-job-footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--hm-space-100); }
+.hm-ldocs-actions button::after,
+.hm-ldocs [data-slot="banner"] button::after,
+[data-slot="dialog-popup"]:has(.hm-ldocs-job-footer) button::after {
+  content: ""; position: absolute; min-width: 44px; min-height: 44px;
+  inset: 50% auto auto 50%; transform: translate(-50%, -50%);
+}
+.hm-ldocs-state { display: flex; align-items: center; gap: var(--hm-space-100); padding: var(--hm-space-300); color: var(--hm-color-text-subtle); }
+/* Full-width DS blocks keep the page gutter without overflowing it. */
+.hm-ldocs > :is([data-slot="banner"], [data-slot="empty-state"]) { margin: var(--hm-space-300); width: auto; min-width: 0; }
+
+.hm-ldocs-search { flex: 0 1 18rem; min-width: 12rem; }
+.hm-ldocs-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-100); min-width: 0; outline: none; }
+.hm-ldocs-filters:focus-visible { outline: 2px solid var(--hm-color-border-focused, currentColor); outline-offset: 2px; border-radius: var(--hm-radius-medium); }
+
+.hm-ldocs-updating { display: inline-flex; align-items: center; gap: var(--hm-space-050); }
+
+.hm-ldocs > [data-slot="table-container"] { background: var(--hm-elevation-surface-raised-default); border-radius: 0; }
+.hm-ldocs [data-slot="table"] { width: 100%; min-width: 44rem; border-collapse: separate; border-spacing: 0; }
+.hm-ldocs :is([data-slot="table-head"], [data-slot="table-cell"]) { border-block-end: 1px solid var(--hm-color-border-default); background: var(--hm-elevation-surface-raised-default); }
+.hm-ldocs [data-slot="table-head"] { height: 44px; }
+.hm-ldocs [data-slot="table-cell"] { padding-block: var(--hm-space-150); vertical-align: top; }
+.hm-ldocs [data-slot="table-row"] > :first-child { padding-inline-start: var(--hm-space-300); }
+.hm-ldocs [data-slot="table-row"] > :last-child { padding-inline-end: var(--hm-space-300); }
+.hm-ldocs [data-slot="table-row"]:hover > [data-slot="table-cell"] { background: var(--hm-elevation-surface-row-hovered); }
+.hm-ldocs [data-ldocs-end] > td { height: 56px; border-block-end: 0; vertical-align: middle; }
+.hm-ldocs [data-ldocs-end]:hover > td { background: var(--hm-elevation-surface-raised-default); }
+.hm-ldocs-origin { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--hm-space-075); }
+.hm-ldocs-count { display: inline-flex; align-items: center; gap: var(--hm-space-100); font-size: var(--hm-font-body-small-size); }
+.hm-ldocs-doc { display: flex; flex-direction: column; gap: var(--hm-space-025, 2px); min-width: 0; max-width: 56ch; }
+.hm-ldocs-doc-name { font-weight: var(--hm-font-weight-medium); overflow-wrap: anywhere; }
+.hm-ldocs-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--hm-font-code-family); font-size: var(--hm-font-code-size); }
+.hm-ldocs-end { display: inline-flex; align-items: center; gap: var(--hm-space-100); }
+.hm-ldocs-sort { display: inline-flex; align-items: center; gap: var(--hm-space-050); border: 0; border-radius: var(--hm-radius-small); padding: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.hm-ldocs-sort:hover { color: var(--hm-color-text-default); }
+.hm-ldocs-sort [data-sort-hint] { opacity: 0; transition: opacity .1s; }
+.hm-ldocs-sort:is(:hover, :focus-visible) [data-sort-hint] { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .hm-ldocs-sort [data-sort-hint] { transition: none; } }
+/* The reader keeps the mock's width. */
+[data-slot="dialog-popup"]:has(.hm-ldocs-reader) { width: min(1000px, 94vw); max-width: none; }
+
+/* Reader (a DS Dialog: portalled, so it carries its own pointer-region rule) */
+[role="dialog"] .hm-ldocs-reader button { position: relative; }
+[role="dialog"] .hm-ldocs-reader button::after {
+  content: ""; position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%);
+  width: 100%; height: 100%; min-width: 44px; min-height: 44px;
+}
+.hm-ldocs-reader { display: flex; flex-direction: column; gap: var(--hm-space-200); min-width: 0; }
+.hm-ldocs-reader :is(h3, p, dl, ul) { margin: 0; }
+.hm-ldocs-reader-head { display: flex; flex-direction: column; gap: var(--hm-space-075); }
+.hm-ldocs-reader-origin { display: flex; align-items: center; flex-wrap: wrap; gap: var(--hm-space-100); }
+.hm-ldocs-body { border-top: 1px solid var(--hm-color-border-default); padding-top: var(--hm-space-150); min-width: 0; }
+.hm-ldocs-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: var(--hm-space-150) var(--hm-space-200); }
+.hm-ldocs-facts > div { min-width: 0; display: flex; flex-direction: column; gap: var(--hm-space-025, 2px); }
+.hm-ldocs-facts dt { color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); }
+.hm-ldocs-facts dd { margin: 0; overflow-wrap: anywhere; }
+.hm-ldocs-section { display: flex; flex-direction: column; gap: var(--hm-space-100); padding-top: var(--hm-space-150); border-top: 1px solid var(--hm-color-border-default); min-width: 0; }
+.hm-ldocs-section > h3 { margin: 0; font-size: var(--hm-font-body-large-size); font-weight: var(--hm-font-weight-semibold, 600); color: var(--hm-color-text-default); }
+.hm-ldocs-stack { display: flex; flex-direction: column; gap: var(--hm-space-100); }
+.hm-ldocs-loading { display: flex; align-items: center; gap: var(--hm-space-100); color: var(--hm-color-text-subtle); }
+.hm-ldocs-pre {
+  margin: 0; padding: var(--hm-space-150); max-height: 28rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  border-radius: var(--hm-radius-medium); background: var(--hm-elevation-surface-sunken); font-family: var(--hm-font-code-family, monospace); font-size: var(--hm-font-body-small-size);
+}
+.hm-ldocs-markdown { max-height: 28rem; overflow: auto; }
+.hm-ldocs-unsupported { display: flex; flex-direction: column; gap: var(--hm-space-075); padding: var(--hm-space-150); border-radius: var(--hm-radius-medium); background: var(--hm-elevation-surface-sunken); }
+.hm-ldocs-learned-head { display: flex; align-items: center; flex-wrap: wrap; gap: var(--hm-space-150) var(--hm-space-100); }
+.hm-ldocs-learned-head > h3 { flex: 1 1 auto; }
+/* Same label type as the Space header counters ("Live notes"): small, secondary text (Product Designer, 2026-11-17). */
+.hm-ldocs-section.hm-ldocs-learned .hm-ldocs-learned-head > h3 {
+  font-size: var(--hm-font-body-small-size); font-weight: var(--hm-font-weight-regular); color: var(--hm-color-text-subtle);
+}
+/* The Long archive list (#2699): its table paint lives in this stylesheet, as the Mid list's does in space-frame.css.
+   The cells keep the shelf's gutter at both ends (../shelf.css) and each compaction heads its rows as a sunken band. */
+.hm-archive-shelf-list .hm-archive-list [data-slot="table-row"] > :first-child { padding-inline-start: var(--hm-space-gutter); }
+.hm-archive-shelf-list .hm-archive-list [data-slot="table-row"] > :last-child { padding-inline-end: var(--hm-space-gutter); }
+.hm-archive-shelf-list [data-archive-group] > th { padding-block: var(--hm-space-150) var(--hm-space-075); background: var(--hm-elevation-surface-sunken); }
+/* Each chip is a button with a 44px pointer region (.hm-space-base-hit): the row gap is that region's height less the chip's,
+   so regions of wrapped rows touch without overlapping. One row looks as before. */
+.hm-ldocs-chips { list-style: none; padding: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-300) var(--hm-space-075); }
+
+@media (max-width: 600px) {
+  .hm-ldocs-search { flex-basis: 100%; }
+    .hm-ldocs-name, .hm-ldocs-path { max-width: 56vw; }
+}

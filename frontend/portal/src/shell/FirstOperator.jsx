@@ -1,0 +1,89 @@
+import React, { useRef, useState } from 'react';
+import { Banner, Button, Collapsible, Field, Input, Lozenge } from '@lesur-ai/hivemind-ui';
+import { uuid4 } from './requestId.js';
+
+const NATIVE = '/api/auth17/native/';
+
+async function post(route, token, body) {
+  const response = await fetch(NATIVE + route, {
+    method: 'POST', credentials: 'omit', cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(body),
+  });
+  const payload = await response.json().catch(() => null);
+  return { ok: response.ok, status: response.status, payload };
+}
+
+function lookupFailure({ status, payload }) {
+  if (status === 404) return 'No user has this email. The person must sign in once (through the identity provider) or have a local user created for them in Users, then look again.';
+  if (status === 409) return `Several users share this email in different trust domains. Enter the trust domain ID of the intended one. Candidates: ${(payload?.trust_domain_ids || []).join(', ')}.`;
+  if (status === 400) return 'Enter a valid email address (and a valid trust domain ID when you give one).';
+  if (status === 401 || status === 403) return 'The bootstrap credential was refused. It is finite: check that it is still valid.';
+  return 'The lookup was not confirmed. Check the operator configuration and try again.';
+}
+
+// Find an existing user by email, show the exact identity, then explicitly grant the
+// existing deployment_operator capability to that user through the unchanged
+// server-issued operation envelope. The lookup grants nothing.
+export function FirstOperator() {
+  const [token, setToken] = useState('');
+  const [email, setEmail] = useState('');
+  const [domain, setDomain] = useState('');
+  const [user, setUser] = useState(null);
+  const [pending, setPending] = useState(false);
+  const [notice, setNotice] = useState(null);
+  const grant = useRef(null);
+  // The grant is bound to the user shown. Editing what identifies that user drops both; the
+  // token is not part of the request, so changing it keeps an unconfirmed grant retryable.
+  function identify(setter) { return event => { grant.current = null; setUser(null); setNotice(null); setter(event.target.value.trim()); }; }
+  async function find(event) {
+    event.preventDefault();
+    if (pending || !token || !email) return;
+    setPending(true); setNotice(null); setUser(null); grant.current = null;
+    try {
+      const result = await post('user-lookups', token, domain ? { email, trust_domain_id: domain } : { email });
+      if (result.ok && result.payload?.user) setUser(result.payload.user);
+      else setNotice({ status: 'warning', message: lookupFailure(result) });
+    } catch (_) { setNotice({ status: 'warning', message: lookupFailure({}) }); }
+    finally { setPending(false); }
+  }
+  async function assign() {
+    if (pending || !user) return;
+    setPending(true); setNotice(null);
+    try {
+      if (!grant.current) {
+        const action = { target_kind: 'user', target_id: user.user_id, purpose: 'first deployment operator' };
+        grant.current = { parent_request_id: uuid4(), action };
+      }
+      const result = await post('deployment-grants', token, grant.current);
+      if (!result.ok) throw new Error();
+      setUser({ ...user, deployment_operator: true }); setToken(''); grant.current = null;
+      setNotice({ status: 'success', message: 'Operator grant recorded. Sign in with that account.' });
+    } catch (_) {
+      setNotice({ status: 'warning', message: 'The grant was not confirmed. Retry to reuse the same request, or look the user up again to see its current state.' });
+    } finally { setPending(false); }
+  }
+  return <Collapsible title="Assign the first operator">
+    <form className="hm-shell-login-form" onSubmit={find} aria-label="Assign the first operator">
+      <p className="hm-shell-muted">After the person has signed in once, find their account by email, check that it is the intended one, then grant the operator capability. The lookup grants nothing.</p>
+      <Field label="Bootstrap credential" description="The still-valid initial operator capability. It is sent only to this server over HTTPS and is never stored.">
+        <Input type="password" autoComplete="off" value={token} disabled={pending} onChange={event => setToken(event.target.value)} />
+      </Field>
+      <Field label="User email"><Input type="email" autoComplete="off" maxLength={254} value={email} disabled={pending} onChange={identify(setEmail)} /></Field>
+      <Field label="Trust domain ID" description="Only needed when several users share this email.">
+        <Input type="text" autoComplete="off" spellCheck={false} value={domain} disabled={pending} onChange={identify(setDomain)} />
+      </Field>
+      <Button type="submit" variant="secondary" disabled={pending || !token || !email}>{pending && !user ? 'Looking up…' : 'Find user'}</Button>
+      {user && <dl className="hm-shell-muted" aria-label="Matching user">
+        <dt>Email</dt><dd>{user.display_email}</dd>
+        <dt>User ID</dt><dd><code className="hm-shell-code">{user.user_id}</code></dd>
+        <dt>Trust domain</dt><dd><code className="hm-shell-code">{user.trust_domain_id}</code></dd>
+        <dt>Status</dt><dd><Lozenge status={user.eligible ? 'success' : 'neutral'}>{user.user_status}</Lozenge></dd>
+      </dl>}
+      {user && !user.eligible && <Banner status="warning" title="No grant possible" announce>This user is not active, so no grant is possible.</Banner>}
+      {user && user.eligible && user.deployment_operator && <Banner status="information" title="Already an operator" announce>This user already holds the operator capability.</Banner>}
+      {user && user.eligible && !user.deployment_operator && <Button type="button" variant="primary" disabled={pending || !token} onClick={() => void assign()}>{pending ? 'Granting…' : `Grant operator to ${user.display_email}`}</Button>}
+      {notice && <Banner status={notice.status} title={notice.status === 'success' ? 'Operator granted' : 'Not completed'} announce>{notice.message}</Banner>}
+    </form>
+  </Collapsible>;
+}

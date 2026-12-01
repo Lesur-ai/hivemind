@@ -23,12 +23,34 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
+from . import analytics
+from .core_catalog import catalog_mutation
+from .analytics import records as analytics_records
 from .storage import get_storage
 from .reservation_guard import assert_space_not_reserved
 from .live_note_format import (
+    MAX_NOTE_BYTES,
     decode_live_note_string,
+    normalize_note_tags,
     split_live_note_front_matter,
 )
+
+
+def _admission_record(*, authored_content=None, **fields):
+    """Capture native observed names inside analytics' no-raise boundary.
+
+    Native client_name is an identity UUID. The already labelled note carries
+    the name from the exact authority snapshot used for the confirmed write;
+    no directory read or content enters the analytics record.
+    """
+    if authored_content is not None:
+        from .auth_authorship import read_author
+        author = read_author(authored_content)
+        fields["agent_display_name"] = author.agent if author else None
+        fields["agent_id"] = author.agent_id if author else None
+    else:
+        fields["agent_display_name"] = fields.get("agent")
+    return analytics_records.admission(**fields)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -59,6 +81,12 @@ class LiveService:
     avec un champ "status" conforme à la convention MCP.
     """
 
+    def __init__(self, *, read_storage=None):
+        # Browser-owned personal reads bind to the prepared runtime's storage,
+        # avoiding a stale legacy singleton during coordinated AUTH17 startup.
+        self._read_storage = read_storage
+
+    @catalog_mutation()
     async def write_note(
         self,
         space_id: str,
@@ -105,6 +133,11 @@ class LiveService:
                 ),
             }
 
+        try:
+            tag_list = normalize_note_tags(tags)
+        except ValueError as error:
+            return {"status": "error", "message": str(error)}
+
         storage = get_storage()
 
         # Vérifier que l'espace existe
@@ -128,13 +161,16 @@ class LiveService:
         # Format : {YYYYMMDD}T{HHMMSS}_{agent}_{category}_{uuid8}.md
         now = datetime.now(timezone.utc)
         timestamp_str = now.strftime("%Y%m%dT%H%M%S")
-        uuid8 = uuid.uuid4().hex[:8]
+        from ..auth.context import get_effective_token_info, get_local_caller
+        info = get_effective_token_info()
+        local_caller = get_local_caller()
+        # Stable-authorship notes (AUTH17, LOCAL-2) carry a full unique note ID,
+        # which also keeps them out of the legacy name-based GC selection.
+        uuid8 = (str(uuid.uuid4()) if local_caller is not None
+                 or (info is not None and info.get('type') == 'auth17') else uuid.uuid4().hex[:8])
         # Nettoyer le nom d'agent (garder uniquement alphanum + tirets)
         safe_agent = re.sub(r"[^a-zA-Z0-9_-]", "", agent) or "agent"
         filename = f"{timestamp_str}_{safe_agent}_{category}_{uuid8}.md"
-
-        # Parser les tags depuis la chaîne CSV
-        tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
 
         # Construire le front-matter YAML + contenu Markdown
         front_matter = (
@@ -147,6 +183,12 @@ class LiveService:
             f"---\n\n"
         )
         full_content = front_matter + content
+        try:
+            encoded_size = len(full_content.encode("utf-8"))
+        except UnicodeError:
+            return {"status": "error", "message": "The note must be valid UTF-8"}
+        if encoded_size > MAX_NOTE_BYTES:
+            return {"status": "error", "message": f"The encoded note exceeds {MAX_NOTE_BYTES} bytes"}
 
         # Re-prove the local route at the real mutation boundary.  The SHORT
         # engine's registry-resolved sink is deliberately inert: a caller may
@@ -176,7 +218,60 @@ class LiveService:
         # has no transaction spanning the route check and PUT; Project Mesh
         # source preparation therefore still requires operator quiescence.
         key = f"{space_id}/live/{filename}"
-        await storage.put(key, full_content)
+        from ..auth.context import get_effective_token_info
+        from .auth_runtime import get_auth_runtime
+        info = get_effective_token_info()
+        if local_caller is not None:
+            # LOCAL-2 (§4.4, §8): closed declared authorship written by the
+            # server; the final check is the durable mode epoch and the common
+            # status of the space, with no principal barrier or ticket.
+            from .auth_authorship import label_local_note
+            from .local_mode import LocalModeError, local_effect, prove_local_effect, space_unavailable
+            from .store_effect_guard import MaintenanceRefusal
+            full_content = label_local_note(full_content, local_caller.submission())
+
+            async def write():
+                await prove_local_effect(local_caller.mode_epoch, space_id, storage=storage)
+                await storage.put(key, full_content)
+            try:
+                # #2962: the proof and the write are one effect behind the
+                # maintenance pause a complete backup or restore holds.
+                await local_effect(space_id, "short", write)
+            except LocalModeError as error:
+                if str(error) == "space_unavailable":
+                    return space_unavailable()
+                return {"status": "error", "code": str(error),
+                        "message": "The note was not written: the local mode epoch could not be proved"}
+            except MaintenanceRefusal as error:
+                if str(error) == "space_unavailable":
+                    return space_unavailable()
+                return {"status": "error", "code": str(error),
+                        "message": ("The note was not written: this space is paused for maintenance, "
+                                    "such as a backup. Retry shortly." if str(error) == "maintenance_paused"
+                                    else "The note was not written: the maintenance state could not be read.")}
+        elif info is not None and info.get('type') == 'auth17':
+            runtime = get_auth_runtime()
+            if runtime is None:
+                from .auth_policy import RuntimeRefusal
+                raise RuntimeRefusal('auth_runtime_authority')
+            identity = runtime.short.identity(info)
+            full_content = runtime.short.label(identity, key, full_content)
+            await runtime.short.commit(identity, space_id, key, full_content)
+        else:
+            await storage.put(key, full_content)
+
+        # #2243: the space's roster keeps this agent even if a consolidation
+        # takes the note before any roster read. In memory, never raises.
+        from .space_agents import note_written
+        note_written(space_id, key, full_content)
+
+        analytics.emit(_admission_record, space=space_id, note_key=key,
+                       admitted_at=datetime.now(timezone.utc),
+                       size=len(full_content.encode("utf-8")), agent=agent, category=category,
+                       agent_id=(info.get("agent_id") if isinstance(info, dict)
+                                 and info.get("type") == "auth17" else None),
+                       authored_content=(full_content if isinstance(info, dict)
+                                         and info.get("type") == "auth17" else None))
 
         return {
             "status": "created",
@@ -211,10 +306,17 @@ class LiveService:
         Returns:
             {"status": "ok", "notes": [...], "total": N, "has_more": bool}
         """
+        return await self._read_notes(space_id, limit, category, agent, since)
+
+    async def read_agent_notes(self, space_id: str, agent_id: str, limit: int, offset: int = 0) -> dict:
+        """Read or count current notes with stable authorship for the Portal."""
+        return await self._read_notes(space_id, limit, agent_id=agent_id, offset=offset)
+
+    async def _read_notes(self, space_id, limit, category='', agent='', since='', *, agent_id=None, offset=0):
         # VULN-10 fix : borner le limit
         limit = min(limit, MAX_LIVE_READ_LIMIT)
 
-        storage = get_storage()
+        storage = self._read_storage if self._read_storage is not None else get_storage()
         if not await storage.exists(f"{space_id}/_meta.json"):
             return {
                 "status": "not_found",
@@ -244,27 +346,34 @@ class LiveService:
                 continue
             if agent and note["agent"] != agent:
                 continue
+            if agent_id is not None and note.get("agent_id") != agent_id:
+                continue
             if since and note["timestamp"] < since:
                 continue
 
             parsed.append(note)
 
-        # Trier par timestamp décroissant (plus récent d'abord)
-        parsed.sort(key=lambda n: n["timestamp"], reverse=True)
+        # Count-only Portal reads do not return or enrich note bodies.
+        if agent_id is None:
+            parsed.sort(key=lambda n: n["timestamp"], reverse=True)
+        elif limit:
+            parsed.sort(key=lambda n: (n['timestamp'], n['filename']), reverse=True)
 
         # Appliquer la limite
         total = len(parsed)
-        notes = parsed[:limit]
+        notes = parsed[offset:offset + limit]
 
         # Enrichissement provenance (Hivemind-only, byte-préservant — P5-7).
-        await _enrich_provenance(storage, space_id, notes, is_hive=is_hive)
+        if agent_id is None or limit:
+            await _enrich_provenance(storage, space_id, notes, is_hive=is_hive)
 
         return {
             "status": "ok",
             "space_id": space_id,
             "notes": notes,
             "total": len(notes),
-            "has_more": total > limit,
+            "has_more": total > offset + limit,
+            **({"matching_total": total} if agent_id is not None else {}),
         }
 
     async def search_notes(
@@ -407,7 +516,13 @@ def _parse_note(key: str, raw_content: str) -> Optional[dict]:
         except json.JSONDecodeError:
             tags = []
 
+    from .auth_authorship import read_any_author
+    from dataclasses import asdict
+    # Declared (LOCAL-2) and AUTH17 provenance are both exposed as read-only
+    # fields; the display ``agent`` below stays the front-matter label.
+    author = read_any_author(raw_content)
     return {
+        **(asdict(author) if author is not None else {}),
         "filename": filename,
         "timestamp": fm.get("timestamp", ""),
         "agent": fm.get("agent", ""),

@@ -32,6 +32,8 @@ from __future__ import annotations
 import ast
 import base64
 import inspect
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -563,6 +565,11 @@ _COMMIT_MODULE_MARKERS = (
     "mid_engine",
 )
 
+_BRIDGE_INFERENCE_IMPORTS = frozenset({
+    "from hivemind_inference.registry import EMBEDDING_PROVIDER_IDS",
+    "from hivemind_inference.selective_maintenance import CURRENT, PARENT_HEADER",
+})
+
 
 def test_long_engine_still_imports_only_graph_bridge() -> None:
     imports = _imports_of(_LONG_TREE)
@@ -595,13 +602,25 @@ def test_graph_bridge_no_commit_path_import_ast() -> None:
     # graph_bridge legitimately imports mcp (transport) — assert ONLY against
     # commit-path modules, never mcp.
     for imp in _imports_of(_BRIDGE_TREE):
-        # Pure frozen provider IDs belong to the independent inference package,
-        # not live_mem.core.hivemind (whose import loads commit authority).
-        if imp == "from hivemind_inference.registry import EMBEDDING_PROVIDER_IDS":
+        # Pure frozen provider IDs and the selective-maintenance parent context
+        # (#1419) belong to the independent inference package, not
+        # live_mem.core.hivemind (whose import loads commit authority).
+        if imp in _BRIDGE_INFERENCE_IMPORTS:
             continue
         low = imp.lower()
         for marker in _COMMIT_MODULE_MARKERS:
             assert marker not in low, f"forbidden commit-path import: {imp}"
+    # The exemption holds only while those modules stay outside commit authority.
+    modules = sorted({imp.split()[1] for imp in _BRIDGE_INFERENCE_IMPORTS})
+    probe = (
+        "import importlib, sys\n"
+        f"for name in {modules!r}: importlib.import_module(name)\n"
+        "print('\\n'.join(sorted(m for m in sys.modules if m.split('.')[0] == 'live_mem')))"
+    )
+    loaded = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, check=True,
+    ).stdout.split()
+    assert loaded == [], loaded
     # The new methods add no assert_commit_allowed name/attr (AST, so the
     # docstring/comment prose that *names* it as a forbidden symbol is ignored).
     for node in ast.walk(_BRIDGE_TREE):
@@ -609,6 +628,33 @@ def test_graph_bridge_no_commit_path_import_ast() -> None:
             assert node.id != "assert_commit_allowed"
         if isinstance(node, ast.Attribute):
             assert node.attr != "assert_commit_allowed"
+
+
+def test_managed_ingest_binding_is_the_only_write_through_its_adapter() -> None:
+    from live_mem.core import auth_long_ingest
+
+    adapter = ast.parse(Path(auth_long_ingest.__file__).read_text(encoding="utf-8"))
+    writer_name = "put_managed_ingest_binding"
+    writer = next(node for node in adapter.body if isinstance(node, ast.AsyncFunctionDef)
+                  and node.name == writer_name)
+    sink_import = "from .write_sink import DirectLocalWriteSink"
+    commit_imports = [imp for imp in _imports_of(adapter)
+                      if any(marker in imp.lower() for marker in (*_COMMIT_MODULE_MARKERS, "auth_mid"))]
+    assert commit_imports == [sink_import]
+    assert sink_import in _imports_of(writer), "the sink must be local to the binding writer"
+
+    bridge_imports = [imp for imp in _imports_of(_BRIDGE_TREE) if "auth_long_ingest" in imp]
+    assert bridge_imports == [
+        "from .auth_long_ingest import managed_ingest_caller, put_managed_ingest_binding"
+    ]
+    uses = [node for node in ast.walk(_BRIDGE_TREE) if isinstance(node, ast.Name) and node.id == writer_name]
+    load_config = next(node for node in ast.walk(_BRIDGE_TREE) if isinstance(node, ast.AsyncFunctionDef)
+                       and node.name == "_load_gm_config")
+    awaited = [node.value.value for node in ast.walk(load_config)
+               if isinstance(node, ast.Expr) and isinstance(node.value, ast.Await)]
+    assert len(uses) == 1 and any(isinstance(call, ast.Call) and call.func is uses[0] for call in awaited), (
+        "only the binding setup may await the writer"
+    )
 
 
 def test_long_engine_public_async_surface_is_canonical() -> None:
@@ -627,10 +673,15 @@ def test_long_engine_public_async_surface_is_canonical() -> None:
         "ingest",
         "list_ontologies",
         "get_ontology",
+        "get_effective_ontology",
         "validate_ontology",
         "query",
+        "answer_graph",
         "search",
         "reindex",
+        "reindex_archive",
+        "archive_index_status",
+        "set_ontology",
         "plan_ingest",
         "prepare_ingest",
         "prepare_archive_ingest",

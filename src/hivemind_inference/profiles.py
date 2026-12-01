@@ -248,12 +248,15 @@ class ResolvedEmbeddingProfile:
     configured_model: str
     expected_dimensions: int
     source: str = "inference"
+    max_input_bytes: int | None = None
 
     role: str = field(default="embedding", init=False)
 
     def __post_init__(self) -> None:
         if self.source not in PROFILE_SOURCES:
             raise ValueError(f"profile source must be one of {PROFILE_SOURCES}")
+        if self.max_input_bytes is not None and not _is_bounded_int(self.max_input_bytes, minimum=1):
+            raise ValueError("profile max_input_bytes must be a positive integer")
         # Embeddings are role-restricted: anthropic (registry adapter
         # "anthropic") has no embedding model and is excluded here. Validate the
         # provider first, then the provider-aware endpoint policy.
@@ -269,6 +272,22 @@ class ResolvedEmbeddingProfile:
             raise ValueError("profile expected_dimensions must be a positive integer")
 
     @property
+    def input_max_bytes(self) -> int | None:
+        """Qualified wire ceiling, never inferred from an endpoint URL.
+
+        OpenAI's named byte-BPE models have at most one token per UTF-8 byte.
+        A gateway using another model must supply its own qualified ceiling.
+        """
+        known = None
+        if self.provider_id == "openai" and self.configured_model in {
+            "text-embedding-3-large", "text-embedding-3-small", "text-embedding-ada-002"
+        }:
+            known = 8192
+        if known is not None and self.max_input_bytes is not None:
+            return min(known, self.max_input_bytes)
+        return self.max_input_bytes if self.max_input_bytes is not None else known
+
+    @property
     def endpoint_sha256(self) -> str:
         return endpoint_sha256(self.endpoint)
 
@@ -280,6 +299,7 @@ class ResolvedEmbeddingProfile:
             "adapter_id": self.adapter_id,
             "configured_model": self.configured_model,
             "expected_dimensions": self.expected_dimensions,
+            "max_input_bytes": self.input_max_bytes,
             "source": self.source,
         }
 

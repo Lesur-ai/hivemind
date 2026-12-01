@@ -196,8 +196,8 @@ def _assert_embedded_secret_initializer(compose_text: str) -> None:
     for required in (
         "x-hivemind-image: &hivemind-image",
         "  build:\n    context: .",
-        "  image: hivemind:latest",
-        "  pull_policy: build",
+        "  image: ${HIVEMIND_IMAGE:-hivemind:latest}",
+        "  pull_policy: ${HIVEMIND_PULL_POLICY:-build}",
     ):
         assert required in anchor
 
@@ -454,10 +454,11 @@ def test_sentinel_prose_comment_stays_legal():
 
 
 def test_public_runtime_images_are_immutable_multiarch_inputs() -> None:
-    """Every registry-supplied runtime/build image is tag+digest pinned.
+    """Fixed external runtime/build images are tag+digest pinned.
 
-    Local ``hivemind:*`` images are deliberately excluded: Compose builds them
-    from the pinned Dockerfiles in this repository.
+    The exact Core override is excluded: its default is built from the pinned
+    Dockerfile and deployments may select an explicitly supplied image. This
+    check does not verify whether an operator-provided override is immutable.
     """
     digest = re.compile(r"@sha256:[0-9a-f]{64}(?:\s|$)")
     compose = _compose()
@@ -467,7 +468,7 @@ def test_public_runtime_images_are_immutable_multiarch_inputs() -> None:
         if not line.startswith("image:"):
             continue
         image = line.split(":", 1)[1].strip()
-        if image.startswith("hivemind:") or image.startswith("hivemind-graph-memory:"):
+        if image in {"${HIVEMIND_IMAGE:-hivemind:latest}"} or image.startswith("hivemind-graph-memory:"):
             continue
         external_images.append(image)
     assert external_images
@@ -488,3 +489,112 @@ def test_public_runtime_images_are_immutable_multiarch_inputs() -> None:
         assert all(digest.search(line) for line in from_lines), (
             f"{path} has a mutable base image: {from_lines}"
         )
+
+
+# --------------------------------------------------------------------------- #
+# #2740 — the Core runtime image ships only the scripts it runs                #
+# --------------------------------------------------------------------------- #
+
+# The secret-volume initializer (Compose ``hivemind-secrets-init``) and the
+# Portal delivery check the Dockerfile runs. CI, release, review and test
+# tooling stays in the repository and never enters the runtime image.
+_RUNTIME_IMAGE_SCRIPTS = frozenset({"init_embedded_secret_volume.py", "portal_delivery.py"})
+
+
+def _dockerfile() -> str:
+    return _read(REPO_ROOT / "Dockerfile")
+
+
+def _dockerfile_instructions(text: str) -> list[str]:
+    """Logical Dockerfile instructions, continuation lines joined, comments dropped."""
+    instructions: list[str] = []
+    pending = ""
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not pending and (not stripped or stripped.startswith("#")):
+            continue
+        if stripped.endswith("\\"):
+            pending += stripped[:-1] + " "
+            continue
+        instructions.append(pending + stripped)
+        pending = ""
+    if pending:
+        instructions.append(pending)
+    return instructions
+
+
+def _assert_runtime_image_scripts(dockerfile: str, compose_text: str) -> None:
+    copied: set[str] = set()
+    for instruction in _dockerfile_instructions(dockerfile):
+        command, _, remainder = instruction.partition(" ")
+        if command.upper() not in {"COPY", "ADD"}:
+            continue
+        tokens = [token for token in remainder.split() if not token.startswith("--")]
+        if any(token.startswith("--from=") for token in remainder.split()):
+            continue  # a stage copy reads no build-context file
+        sources, destination = tokens[:-1], tokens[-1]
+        for source in sources:
+            path = source.removeprefix("./").rstrip("/")
+            assert path not in {"", "."}, (
+                f"a build-context-root copy would ship the whole scripts/ tree: {instruction!r}"
+            )
+            if path != "scripts" and not path.startswith("scripts/"):
+                continue
+            assert path != "scripts", f"scripts/ must not be copied as a directory: {instruction!r}"
+            assert not any(character in path for character in "*?["), (
+                f"wildcard copy from scripts/: {instruction!r}"
+            )
+            assert destination in {"scripts/", "/app/scripts/"}, (
+                f"runtime scripts keep their /app/scripts path: {instruction!r}"
+            )
+            copied.add(path.removeprefix("scripts/"))
+    assert copied == _RUNTIME_IMAGE_SCRIPTS, (
+        f"the runtime image must copy exactly {sorted(_RUNTIME_IMAGE_SCRIPTS)} from scripts/, got {sorted(copied)}"
+    )
+    run_lines = " ".join(
+        instruction for instruction in _dockerfile_instructions(dockerfile)
+        if instruction.split(" ", 1)[0].upper() == "RUN"
+    )
+    used = set(re.findall(r"(?<![\w/.-])scripts/([\w.-]+)", run_lines))
+    used |= set(re.findall(r"/app/scripts/([\w.-]+)", compose_text))
+    assert used, "the image is expected to run at least one of its scripts"
+    assert used <= copied, f"the image runs scripts it does not ship: {sorted(used - copied)}"
+
+
+def test_runtime_image_ships_only_the_scripts_it_runs() -> None:
+    _assert_runtime_image_scripts(_dockerfile(), _compose())
+
+
+_RUNTIME_SCRIPTS_COPY = (
+    "COPY --chown=mcp:mcp scripts/init_embedded_secret_volume.py scripts/portal_delivery.py scripts/"
+)
+
+
+@pytest.mark.parametrize(
+    "new",
+    [
+        "COPY --chown=mcp:mcp scripts/ scripts/",
+        "COPY --chown=mcp:mcp scripts scripts",
+        "COPY --chown=mcp:mcp scripts/*.py scripts/",
+        _RUNTIME_SCRIPTS_COPY.replace(" scripts/portal_delivery.py", " scripts/portal_delivery.py scripts/ci_s3_artifacts.py"),
+        _RUNTIME_SCRIPTS_COPY.replace(" scripts/portal_delivery.py", ""),
+        _RUNTIME_SCRIPTS_COPY + "\nCOPY --chown=mcp:mcp . /app/",
+    ],
+    ids=["directory", "directory-no-slash", "wildcard", "extra-script", "missing-run-script", "context-root"],
+)
+def test_mutation_red_runtime_image_scripts(new: str) -> None:
+    dockerfile = _dockerfile()
+    assert _RUNTIME_SCRIPTS_COPY in dockerfile, "mutation anchor missing from Dockerfile"
+    mutated = dockerfile.replace(_RUNTIME_SCRIPTS_COPY, new)
+    with pytest.raises(AssertionError):
+        _assert_runtime_image_scripts(mutated, _compose())
+
+
+def test_mutation_red_compose_runs_an_unshipped_script() -> None:
+    mutated = _mutate(
+        _compose(),
+        "/app/scripts/init_embedded_secret_volume.py",
+        "/app/scripts/verify_embedded_secret_container.py",
+    )
+    with pytest.raises(AssertionError):
+        _assert_runtime_image_scripts(_dockerfile(), mutated)

@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "space": "nightly-memory-1913",
+  "rules": "# Memory rules\n\nKeep facts.md with a ## Status section. Integrate every source note and preserve dated facts, authors and provenance.\n",
+  "initial_bank": "# Facts\n\n## Status\n\nBeacon is a synthetic nightly qualification project.\n",
+  "padding": "The source records a verified synthetic operational observation for this project. ",
+  "padding_repetitions": 180,
+  "cycles": [
+    [
+      "Beacon uses backup version 7.42.0, effective 2026-10-01. Source: project owner.",
+      "Beacon stores encrypted recovery points. Source: infrastructure author.",
+      "Beacon verifies restoration checksums. Source: project owner.",
+      "Beacon keeps a dated deployment journal. Source: infrastructure author.",
+      "Beacon has two availability zones. Source: project owner.",
+      "Beacon tests automatic maintenance after sign-out. Source: infrastructure author."
+    ],
+    [
+      "Beacon still uses backup version 7.42.0, verified 2026-11-01. Source: project owner.",
+      "Beacon now permits nine recovery attempts, effective 2026-11-01. Source: infrastructure author.",
+      "Beacon's earlier limit was six recovery attempts until 2026-10-31. Source: project owner.",
+      "Beacon retains the earlier six-attempt limit as dated history. Source: infrastructure author.",
+      "Beacon preserves both authors through repeated maintenance. Source: project owner.",
+      "Beacon verifies the second automatic consolidation after compaction. Source: infrastructure author."
+    ]
+  ],
+  "query": "Which backup version does Beacon use?",
+  "expected_fact": "7.42.0"
+}

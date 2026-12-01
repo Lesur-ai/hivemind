@@ -67,7 +67,7 @@ DOCUMENT_KEYS = [
         "filename": "document.txt",
         "uri": "s3://test-bucket/memory-one/documents/document.txt",
         "key": "memory-one/documents/document.txt",
-        "hash": "sha256",
+        "hash": hashlib.sha256(b"document").hexdigest(),
         "size_bytes": 8,
     }
 ]
@@ -87,7 +87,14 @@ def _artifact_set(
     *,
     document_keys: object = DOCUMENT_KEYS,
 ) -> dict[str, bytes]:
-    graph_bytes = _json_bytes(GRAPH_DATA, indent=2)
+    documents = [
+        {"id": entry["doc_id"], **{
+            field: entry[field] for field in ("filename", "uri", "hash", "size_bytes")
+        }}
+        for entry in document_keys
+        if isinstance(entry, dict) and {"doc_id", "filename", "uri", "hash", "size_bytes"} <= entry.keys()
+    ] if isinstance(document_keys, list) else []
+    graph_bytes = _json_bytes(dict(GRAPH_DATA, documents=documents), indent=2)
     qdrant_bytes = "\n".join(
         json.dumps(point, ensure_ascii=False) for point in POINTS
     ).encode("utf-8")
@@ -136,6 +143,11 @@ def _archive_bytes(
     document_keys: object = DOCUMENT_KEYS,
 ) -> bytes:
     artifacts = _artifact_set(identity, document_keys=document_keys)
+    valid_graph = _artifact_set()["graph_data.json"]
+    manifest = json.loads(artifacts["manifest.json"])
+    manifest["checksums"]["graph_data"] = hashlib.sha256(valid_graph).hexdigest()
+    artifacts["graph_data.json"] = valid_graph
+    artifacts["manifest.json"] = _json_bytes(manifest)
     artifacts["documents/document.txt"] = b"document"
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w:gz") as archive:
@@ -149,9 +161,14 @@ def _archive_bytes(
 class _Body:
     def __init__(self, content: bytes):
         self._content = content
+        self.closed = False
 
     def read(self) -> bytes:
+        assert not self.closed
         return self._content
+
+    def close(self):
+        self.closed = True
 
 
 class _StorageClient:
@@ -159,9 +176,12 @@ class _StorageClient:
         self.objects = objects
         self.operations = operations
         self.metadata = {}
+        self.bodies = []
 
     def get_object(self, *, Bucket, Key):
-        return {"Body": _Body(self.objects[Key])}
+        body = _Body(self.objects[Key])
+        self.bodies.append(body)
+        return {"Body": body}
 
     def put_object(self, *, Bucket, Key, Body, **kwargs):
         self.operations.append("storage.put")
@@ -170,6 +190,9 @@ class _StorageClient:
 
     def head_object(self, *, Bucket, Key):
         return {}
+
+    def close(self):
+        assert all(body.closed for body in self.bodies)
 
 
 class _Graph:
@@ -255,7 +278,7 @@ def _service(
     storage = StorageService.__new__(StorageService)
     storage._bucket = "test-bucket"
     storage._client = _StorageClient(objects, operations)
-    storage._client_v4 = storage._client
+    storage._client_v2 = storage._client_v4 = storage._client
     service = backup_module.BackupService(
         _Graph(operations, exists=memory_exists),
         _Vectors(operations, accepted_identity=identity),

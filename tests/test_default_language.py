@@ -95,7 +95,6 @@ PYTHON_RUNTIME_SURFACES = tuple(
 )
 STATIC_CLIENT_ROOTS = (
     ROOT / "src/live_mem/static",
-    ROOT / "services/graph-memory/src/mcp_memory/static",
 )
 STATIC_CLIENT_SURFACES = tuple(
     sorted(
@@ -148,6 +147,11 @@ def _normalized_words(text: str) -> list[str]:
 def _looks_french(text: str) -> bool:
     """Detect ordinary French copy without classifying English loanwords."""
 
+    # Sans is English typography in this font name and CSS utility, but
+    # remains French elsewhere. Keep scanning all surrounding product copy.
+    text = re.sub(r"\bInstrument Sans\b|\bfont-sans\b", "font", text)
+    # Keep the English prefix attached so it cannot look like French "de".
+    text = re.sub(r"\bde-identified\b", "deidentified", text, flags=re.IGNORECASE)
     if re.fullmatch(r"[a-z][a-z0-9+.-]*://\S+", text, re.IGNORECASE):
         return False
 
@@ -931,7 +935,8 @@ def test_french_compatibility_allowlist_is_the_historical_marker_only() -> None:
 
 def test_operator_ui_uses_english_locale_and_language_tag() -> None:
     config = _read("src/live_mem/static/js/config.js")
-    admin = _read("src/live_mem/static/js/admin-app.js")
+    # #1195: shared shell copy (serverMessage) is owned by the legacy host.
+    admin = _read("src/live_mem/static/js/admin/legacy-host.js") + _read("src/live_mem/static/js/admin-app.js")
 
     assert "fr-FR" not in config
     assert "lang=\"fr\"" not in admin
@@ -939,25 +944,6 @@ def test_operator_ui_uses_english_locale_and_language_tag() -> None:
     assert "lang=\"en\"" in admin
 
 
-def test_graph_ui_defaults_to_english() -> None:
-    graph_html = _read(
-        "services/graph-memory/src/mcp_memory/static/graph.html"
-    )
-    graph_js = "\n".join(
-        path.read_text(encoding="utf-8")
-        for path in (
-            ROOT / "services/graph-memory/src/mcp_memory/static/js"
-        ).glob("*.js")
-    )
-    assert '<html lang="en">' in graph_html
-    assert '<html lang="fr">' not in graph_html
-    assert "fr-FR" not in graph_js
-    for misplaced_label in (
-        "Se connecter", "-- Mémoire --", "Réflexion en cours",
-        "Isoler le sujet", "Token invalide",
-    ):
-        assert misplaced_label not in graph_html
-        assert misplaced_label not in graph_js
 
 
 def test_graph_mcp_metadata_has_english_defaults() -> None:
@@ -1291,6 +1277,11 @@ def test_language_guard_detects_short_and_single_accent_french_labels() -> None:
         "Outils MCP", "Service cloud (IaaS)",
         'English example: space update -d "Nouvelle description"',
         "Rôle requis",
+        "Instrument Sans — Données corrompues",
+        "hm:font-sans — Réessayez plus tard",
+        "Sans sauvegarde",
+        "Utilisez des données anonymisées. Excluez les soins aux patients.",
+        "Plan de migration",
     ):
         assert _looks_french(french_copy), french_copy
 
@@ -1302,6 +1293,9 @@ def test_language_guard_accepts_english_shared_words_and_loanwords() -> None:
         "This token will expire soon",
         "The reindex façade keeps the public contract stable",
         "A managed as-a-service cloud service is available",
+        "Instrument Sans, normal and italic.",
+        "hm-coss hm:font-sans hm:text-body",
+        "Synthetic or de-identified demonstrations only. Exclude patient care.",
     ):
         assert not _looks_french(english_copy)
 
@@ -1338,10 +1332,14 @@ def test_python_runtime_surface_rule_covers_all_shipped_runtime_roots() -> None:
         path.relative_to(ROOT).as_posix() for path in CLI_RUNTIME_SURFACES
     } == {
         "scripts/cli/__init__.py",
+        "scripts/cli/admin_commands.py",
+        "scripts/cli/agents.py",
         "scripts/cli/client.py",
         "scripts/cli/commands.py",
         "scripts/cli/display.py",
+        "scripts/cli/loopback.py",
         "scripts/cli/shell.py",
+        "scripts/cli/user_session.py",
         "scripts/mcp_cli.py",
     }
     static_surfaces = {
@@ -1349,12 +1347,7 @@ def test_python_runtime_surface_rule_covers_all_shipped_runtime_roots() -> None:
         for path in STATIC_CLIENT_SURFACES
     }
     assert "src/live_mem/static/img/hivemind-favicon.svg" in static_surfaces
-    assert (
-        "services/graph-memory/src/mcp_memory/static/img/logo-cloudtemple.svg"
-        in static_surfaces
-    )
     assert "src/live_mem/static/js/app.js" in static_surfaces
-    assert "services/graph-memory/src/mcp_memory/static/js/graph.js" in static_surfaces
     assert not any("vendor" in path.relative_to(ROOT).parts for path in STATIC_CLIENT_SURFACES)
 
 
@@ -1427,16 +1420,7 @@ def test_static_guard_scans_rendered_css_content_not_comments() -> None:
     assert _looks_french(product_copy[0])
 
 
-def test_static_guard_mutation_proves_graph_search_and_cloud_ontology_copy() -> None:
-    graph_path = ROOT / "services/graph-memory/src/mcp_memory/static/graph.html"
-    graph_source = graph_path.read_text(encoding="utf-8")
-    graph_mutation = graph_source.replace("🔍 Search", "🔍 Recherche", 1)
-    assert graph_mutation != graph_source
-    assert any(
-        _looks_french(candidate)
-        for candidate in _static_product_copy(graph_mutation, html=True)
-    )
-
+def test_static_guard_mutation_proves_cloud_ontology_copy() -> None:
     ontology_path = ROOT / "services/graph-memory/ONTOLOGIES/cloud.yaml"
     ontology_source = ontology_path.read_text(encoding="utf-8")
     ontology_mutation = ontology_source.replace(

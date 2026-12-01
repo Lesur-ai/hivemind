@@ -8,7 +8,7 @@ the product UI (`src/live_mem/static/`); do not recolour the centre node.
 | --- | --- | --- |
 | `hivemind-mark.svg` | Primary mark | Light / paper |
 | `hivemind-mark-dark.svg` | Primary mark | Dark / `#0E141F` |
-| `hivemind-favicon.svg` | Favicon, ≤24px (5-node reduction) | Light |
+| `hivemind-favicon.svg` | Favicon, ≤24px (7-node small-size mark) | Adapts to light / dark theme |
 | `hivemind-avatar.svg` | GitHub org / app icon (rounded ink tile) | Any |
 | `hivemind-lockup.svg` | Mark + `hivemind` wordmark | Light |
 | `hivemind-lockup-dark.svg` | Mark + `hivemind` wordmark | Dark |
@@ -40,7 +40,7 @@ SHA-256 of each file at the time this table was last updated:
 | --- | --- |
 | `hivemind-mark.svg` | `5d9bfc19715689c64efe86c0fb7ebb6452f095ab5a4d0e6613995125567c3a99` |
 | `hivemind-mark-dark.svg` | `bfbfa9b4cbf0c16198d64a7eef3df10c0db5857bfaf1ad49ce0636d55056833f` |
-| `hivemind-favicon.svg` | `c4fd622d33601c4ebb9aab6b83bede8018239083f1feb0a233682a7c4c48a5c6` |
+| `hivemind-favicon.svg` | `0b7661d585442876dc3fc1da3ae721c6a0d35dc87dc412372c5ee68c0b5fc417` |
 | `hivemind-avatar.svg` | `85cb7cb664c8db2b370b32f00310bd0f19f5ed8439b74e91fe80bfba3d792121` |
 | `hivemind-lockup.svg` | `cb95cc77533ae9a0c6370ac5879c011127ba29d84400346e8509fea87b870f9f` |
 | `hivemind-lockup-dark.svg` | `a17374c20c3f6afc653f2985c48d31846b3ca551a8713ffdbeef7d2c0e21f8f4` |

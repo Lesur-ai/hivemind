@@ -1,0 +1,25 @@
+/* List-and-reader shelf (Product Designer, 2026-11-17): the list on the left, the open item on the right, one vertical
+   rule between them. Shared by the LONG archives and the MID bank files; see useShelfFill (shelf.js). */
+.hm-archive-shelf {
+  display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  /* The shelf reaches at least the bottom of the window (Product Designer, 2026-11-17); --hm-archive-shelf-top is
+     its distance from the top of the page, measured by useShelfFill. */
+  min-height: calc(100svh - var(--hm-archive-shelf-top, 0px));
+}
+/* The list and the open item take their full height: the page scrolls, not the columns (Product Designer, 2026-11-17). */
+.hm-archive-shelf-list, .hm-archive-shelf-reader { min-width: 0; padding: var(--hm-space-200) var(--hm-space-gutter); }
+/* The table runs edge to edge in its column: its row rules meet the vertical rule, its text keeps the gutter. */
+.hm-archive-shelf-list { padding: 0; }
+.hm-archive-shelf-list :is([data-slot="table-head"], [data-slot="table-cell"]):first-child { padding-inline-start: var(--hm-space-gutter); }
+.hm-archive-shelf-list :is([data-slot="table-head"], [data-slot="table-cell"]):last-child { padding-inline-end: var(--hm-space-gutter); }
+.hm-archive-shelf-reader { border-inline-start: 1px solid var(--hm-color-border-default); display: flex; flex-direction: column; gap: var(--hm-space-150); }
+/* The list stays in view while the page scrolls through the open item. */
+.hm-archive-shelf-list {
+  position: sticky; top: var(--hm-archive-shelf-covered, 0px); align-self: start;
+  max-height: calc(100svh - var(--hm-archive-shelf-covered, 0px)); overflow-y: auto;
+}
+@media (max-width: 900px) {
+  .hm-archive-shelf { grid-template-columns: minmax(0, 1fr); height: auto; }
+  .hm-archive-shelf-list { position: static; max-height: none; }
+  .hm-archive-shelf-reader { border-inline-start: 0; border-top: 1px solid var(--hm-color-border-default); }
+}

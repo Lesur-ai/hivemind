@@ -57,6 +57,14 @@ class LockManager:
             asyncio.Lock
         )
 
+        # One lock per space for ordinary (timestamp-only) backups. Held from
+        # the timestamp choice through the last copy so two backups started in
+        # the same second never share, and overwrite, one ``_backups`` prefix
+        # (#603). Leaf lock: never acquire another lock while holding it.
+        self._public_backup_locks: dict[str, asyncio.Lock] = defaultdict(
+            asyncio.Lock
+        )
+
         # Lock unique pour le fichier _system/tokens.json.
         # Protège les opérations read-modify-write sur le registre de tokens.
         self._tokens_lock = asyncio.Lock()
@@ -78,6 +86,10 @@ class LockManager:
         avant :attr:`tokens` et les garde dans cet ordre jusqu'au commit.
         """
         return self._space_lifecycle_locks[space_id]
+
+    def public_backup(self, space_id: str) -> asyncio.Lock:
+        """Serialise ordinary backups of one space within this process."""
+        return self._public_backup_locks[space_id]
 
     @property
     def tokens(self) -> asyncio.Lock:

@@ -8,10 +8,44 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { analyticsFor } from './fixtures/dashboard-698.mjs';
+import { spaceListResponse } from './fixtures/portal-634.mjs';
+import { PORTAL_ENTRY, REACT_ENTRY, TOKEN_SIGN_IN_TEXT, autoRefreshControl, refreshIntervalControl, selectRefreshInterval, signInFocus, smallTouchTargets } from './fixtures/portal-entry.mjs';
+import { spaceContrast } from './fixtures/space-frame-781.mjs';
+import { ACCESS_DIALOG, accessDialog, accessRefresh, configError, dialogCard, dialogCloseButton, dialogFooter, dismissToast, expectPermissionProfile, grantBox, grantBoxes, rowAction, snippetText, toastRegion } from './fixtures/access-ui.mjs';
+import { FILTERS_TOGGLE, KV, MEMORY_BAR, META_ROW, METRICS, METRIC_VALUE, MID_ACTIONS, MID_TIER_LABEL, NOTE_CONTENT, PAGE_TITLE, SPACES_STATUS, SPACE_DETAILS, TIMESTAMP, expectSpaceDetailsClosed, openSpaceDetails, selectShortCategory, tierToggle, toggleSpaceDetails, MARKDOWN, inputHitBox, launcher, notifications } from './fixtures/space-hooks.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const STATIC = path.resolve(HERE, '../../src/live_mem/static');
 const ORIGIN = 'http://admin-visual-qa.e2e';
+// Hosted modals keep #adminModal; React content closes it with a DS icon button.
+const MODAL_CLOSE = REACT_ENTRY ? '#adminModal :is(.modal-close, button[aria-label="Close"][data-action="close-modal"])' : '#adminModal .modal-close';
+// The shared host modal (#adminModal) and the control that opened it. Space V2
+// (#1584) edits React rules inline, so React opens the host modal from the
+// hosted Maintenance compaction confirmation, which still uses it.
+async function openHostedModal(page) {
+    if (!REACT_ENTRY) {
+        await page.goto(`${ORIGIN}/#/spaces/demo/rules`);
+        const opener = page.getByRole('button', { name: 'Edit rules' });
+        await opener.click();
+        return opener;
+    }
+    // #1874 retired the legacy Maintenance page and #1876 moved Create space to a DS
+    // dialog: no React-entry journey opens the shared host modal any more. It still
+    // ships (legacy entry), so it is opened through its own global from a real,
+    // focused control, exactly as a legacy action handler does.
+    await page.goto(`${ORIGIN}/#/spaces`);
+    const opener = page.locator('#portalRefresh');
+    // This oracle starts from an available opener. Cookie boot/Space loading
+    // can still disable Refresh after navigation; focusing a disabled button
+    // silently leaves focus elsewhere and cannot establish a return target.
+    await expect(opener).toBeEnabled();
+    await opener.focus();
+    await expect(opener).toBeFocused();
+    await page.evaluate(() => showModal('Visual QA modal', '<p>Shared host modal.</p><label>Note <input id="qaModalNote"></label>', 'Confirm', () => true));
+    await expect(page.locator('#adminModal .modal-card')).toBeVisible();
+    return opener;
+}
 
 function compactReport(dryRun, overrides = {}) {
     return {
@@ -62,7 +96,7 @@ function spaceInfo() {
         live: { notes_count: 0, total_size: 0 },
         bank: { files_count: 2, total_size: 160 },
         consolidation_count: 0, synthesis_exists: false,
-        consolidation_queue: { lane_state: 'idle', latest_jobs: [], queued_job_ids: [] },
+        consolidation_queue: { space_id: 'demo', lane_state: 'idle', latest_jobs: [], queued_job_ids: [] },
     };
 }
 
@@ -91,13 +125,20 @@ function graphStatus(includeGraph) {
     };
 }
 
+const heartbeatWindow = () => ({ freshness: 'fresh', checked_at: new Date().toISOString(), expires_at: new Date(Date.now() + 3600000).toISOString() });
+// #804: the shell reads the shared, cached service heartbeat (system_health) when a session starts, on
+// Refresh and every 30 s while the page is visible, whatever the view auto-refresh preference. A view's
+// read budget counts that view's own reads, so it leaves this shell-owned cache read out.
+const viewCalls = state => state.calls.filter(call => call.tool !== 'system_health');
+
 async function routeConsole(page, { createToken = false, meshSource = null, compactResponse = null, graphResponse = null, permissions = ['read', 'write', 'manage', 'admin'], spaceData = null, accessTokens = null, rules = null, midContent = null } = {}) {
-    const state = { calls: [], meshCalls: [] };
+    const state = { calls: [], meshCalls: [], healthReads: 0 };
     await page.addInitScript(() => { window.__visualQaXss = 0; });
     await page.route('**/*', async route => {
         const url = new URL(route.request().url());
         const p = url.pathname;
-        if (p === '/health') return json(route, { version: 'visual-qa' });
+        // #804: both health reads answer the shared heartbeat cache (fresh for an hour of page clock).
+        if (p === '/health') { state.healthReads += 1; return json(route, { status: 'healthy', version: 'visual-qa', ...heartbeatWindow(), services: { s3: { status: 'ok' }, llmaas: { status: 'ok' } } }); }
         if (p === '/api/spaces') return json(route, { status: 'ok', spaces: [{ space_id: 'demo' }] });
         if (p === '/api/admin/mesh/availability') {
             state.meshCalls.push({ method: route.request().method(), path: p });
@@ -123,9 +164,11 @@ async function routeConsole(page, { createToken = false, meshSource = null, comp
             state.calls.push(body);
             switch (body.tool) {
             case 'system_health': return json(route, {
-                status: 'healthy', version: 'visual-qa', spaces_count: 1, uptime_seconds: 3600,
+                status: 'healthy', version: 'visual-qa', spaces_count: 1, uptime_seconds: 3600, ...heartbeatWindow(),
                 services: { s3: { status: 'ok' }, llmaas: { status: 'ok' } },
             });
+            // #698: the statistics of the Dashboard; this console has no active work.
+            case 'space_activity_summary': case 'space_activity_operations': return json(route, analyticsFor(body, []));
             case 'bank_consolidation_queues': return json(route, {
                 status: 'ok', total_spaces: 1, active_spaces: 0, running_spaces: 0, queued_jobs: 0, failed_recent: 0,
                 parallelism_model: 'one_worker_per_space', service_config: { batch_size: 3 },
@@ -204,7 +247,7 @@ async function routeConsole(page, { createToken = false, meshSource = null, comp
             default: return json(route, { status: 'error', message: 'unexpected tool ' + body.tool });
             }
         }
-        if (p === '/admin.html' || p === '/') return serveStatic(route, 'admin.html');
+        if (p === '/' || p === '/') return serveStatic(route, PORTAL_ENTRY);
         if (p.startsWith('/static/')) return serveStatic(route, p.slice('/static/'.length));
         return route.fulfill({ status: 404, body: '' });
     });
@@ -213,6 +256,7 @@ async function routeConsole(page, { createToken = false, meshSource = null, comp
 
 for (const width of [1934, 1440, 1024, 768, 390]) {
 test(`space sections keep their panels inside the content frame at ${width}px`, async ({ page }, testInfo) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
     await page.setViewportSize({ width, height: 900 });
     const state = await routeConsole(page, {
         rules: '## Consolidation rules\n\nKeep file hierarchy visible.\n\n```text\nprojectbrief.md ' + 'long-code-line-'.repeat(32) + '\n```',
@@ -222,16 +266,19 @@ test(`space sections keep their panels inside the content frame at ${width}px`, 
             space_ids: ['demo'], revoked: index === 2,
         })),
     });
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
+    await page.goto(`${ORIGIN}/#/spaces/demo/mid`);
     await expect(page).toHaveURL(/#\/spaces\/demo\/memory\/mid$/);
-    await expect(page.locator('#sdBankPreview h1')).toHaveText('Current focus');
-    expect(state.calls.filter(call => !['system_whoami'].includes(call.tool)).map(call => call.tool)).toEqual(['space_info', 'bank_list', 'bank_read']);
-    const audit = await page.getByRole('link', { name: 'Global audit', exact: true }).boundingBox();
-    expect(audit.height).toBeGreaterThanOrEqual(44);
+    await expect(page.locator(REACT_ENTRY ? '[data-space-base] h1' : '#sdBankPreview h1')).toHaveText(REACT_ENTRY ? 'demo' : 'Current focus');
+    // #781: Memory reads its joint SHORT/MID composition once on entry.
+    expect(state.calls.filter(call => !['system_whoami'].includes(call.tool)).map(call => call.tool).sort()).toEqual(['bank_list', 'bank_read', 'live_read', 'space_info']);
+    // 44px pointer region: the link box, or a DS link's transparent region.
+    await expect(page.getByRole('link', { name: 'Global audit', exact: true })).toBeVisible();
+    expect(await smallTouchTargets(page, 'a[href="#/audit"]:not([data-nav])')).toEqual([]);
     for (const [section, selector, expectedTools] of [
         ['Rules', '#sdRulesPanel pre', ['space_info', 'space_rules']],
         ['Access', '#sdAccessPanel .table-scroll', ['space_info', 'admin_list_tokens']],
-        ['Backups', '#opBackupsList', ['space_info', 'backup_list']],
+        // React Backups also reads the Space catalogue for its filter (BackupsView.jsx:33).
+        ['Backups', REACT_ENTRY ? '#backupsPage' : '#opBackupsList', REACT_ENTRY ? ['space_info', 'backup_list', 'space_list'] : ['space_info', 'backup_list']],
         ['Maintenance', '#sdMaintenanceTools', ['space_info']],
     ]) {
         const beforeSection = state.calls.length;
@@ -244,7 +291,8 @@ test(`space sections keep their panels inside the content frame at ${width}px`, 
             await expect(page.locator('#opMaintSpace')).toHaveValue('demo');
             await expect(page.locator('#opMaintSpace')).toBeDisabled();
             await expect(page.locator('#opMaintSpace option')).toHaveText(['— select a space —', 'demo']);
-            expect(state.calls.filter(call => call.tool === 'space_list')).toHaveLength(0);
+            // Maintenance itself never lists spaces (React Backups, opened before, does).
+            expect(state.calls.slice(beforeSection).filter(call => call.tool === 'space_list')).toHaveLength(0);
         }
         await page.evaluate(() => document.fonts.ready);
         const layout = await page.evaluate(() => {
@@ -254,7 +302,8 @@ test(`space sections keep their panels inside the content frame at ${width}px`, 
                 viewport: innerWidth, document: document.documentElement.scrollWidth,
                 content: content.clientWidth, contentScroll: content.scrollWidth,
                 left: frame.left, right: frame.right,
-                panels: [...document.querySelectorAll('#sdAuxiliary .panel')].map(panel => {
+                // React hosts Rules and Backups as DS cards, the others as legacy panels.
+                panels: [...document.querySelectorAll('#sdAuxiliary :is(.panel, [data-slot="card"])')].map(panel => {
                     const rect = panel.getBoundingClientRect(); return { left: rect.left, right: rect.right };
                 }),
             };
@@ -276,11 +325,12 @@ test(`space sections keep their panels inside the content frame at ${width}px`, 
 }
 
 test('space detail is a clean Markdown reader with lazy graph exploration and simplified deletion', async ({ page }) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
     const state = await routeConsole(page);
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
+    await page.goto(`${ORIGIN}/#/spaces/demo/mid`);
 
     await expect(page.getByRole('heading', { name: 'Memory Bank' })).toBeVisible();
-    await expect(page.locator('#sdBankPreview h1')).toHaveText('Current focus');
+    await expect(page.locator(REACT_ENTRY ? '[data-space-base] h1' : '#sdBankPreview h1')).toHaveText(REACT_ENTRY ? 'demo' : 'Current focus');
     await page.getByRole('button', { name: 'Check files for compaction' }).click();
     await expect(page.getByRole('heading', { name: 'Files eligible for compaction' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Compact files…' })).toBeVisible();
@@ -289,7 +339,7 @@ test('space detail is a clean Markdown reader with lazy graph exploration and si
     await expect(page.locator('#adminModal')).toContainText('demo');
     expect(state.calls.some(call => call.tool === 'bank_compact' && call.arguments.dry_run === false)).toBe(false);
     await page.locator('#modalConfirmBtn').click();
-    await expect(page.getByRole('heading', { name: 'Compaction applied' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Compaction applied', exact: true })).toBeVisible();
     await expect(page.locator('#sdCompactionResults')).toContainText('Preimage reference');
     expect(state.calls.some(call => call.tool === 'bank_compact' && call.arguments.dry_run === true)).toBe(true);
     expect(state.calls.some(call => call.tool === 'bank_compact' && call.arguments.dry_run === false)).toBe(true);
@@ -300,7 +350,7 @@ test('space detail is a clean Markdown reader with lazy graph exploration and si
     await page.getByRole('tablist', { name: 'Memory Bank files', exact: true }).getByRole('tab', { name: 'progress.md', exact: true }).click();
     await expect(page.locator('#sdBankPreview h1')).toHaveText('Progress');
     await page.getByRole('tab', { name: 'Rules', exact: true }).click();
-    await expect(page.locator('#sdRulesPanel h2')).toHaveText('Consolidation rules');
+    await expect(page.locator('#sdRulesPanel .markdown-body h2')).toHaveText('Consolidation rules');
     await expect(page.locator('#sdRulesPanel img')).toHaveCount(0);
     expect(await page.evaluate(() => window.__visualQaXss)).toBe(0);
     await page.getByRole('button', { name: 'Edit rules' }).click();
@@ -333,15 +383,16 @@ test('space detail is a clean Markdown reader with lazy graph exploration and si
 });
 
 test('timestamps follow the browser timezone with a visible offset', async ({ browser }, testInfo) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
     const context = await browser.newContext({ timezoneId: 'Europe/Paris' });
     const page = await context.newPage();
     try {
         await routeConsole(page);
-        await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
-        await page.locator('.sd-metadata summary').click();
-        const created = page.locator('.sd-kv').filter({ hasText: 'Created' });
+        await page.goto(`${ORIGIN}/#/spaces/demo/mid`);
+        await openSpaceDetails(page);
+        const created = page.locator(KV).filter({ hasText: 'Created' });
         await expect(created).toContainText('2026-07-17 12:00 UTC+02:00');
-        await expect(created.locator('.mono-data')).toHaveAttribute(
+        await expect(created.locator(TIMESTAMP)).toHaveAttribute(
             'title',
             '2026-07-17T10:00:00Z · Europe/Paris (UTC+02:00)',
         );
@@ -357,11 +408,12 @@ const DOCUMENT_COMMAND = `<a href="#/spaces/demo/memory/mid" title="Document lin
 
 for (const [surface, panel] of [['Rules', '#sdRulesPanel'], ['MID', '#sdBankPreview']]) {
     test(`Markdown ${surface} strips console commands and preserves ordinary links`, async ({ page }) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
         const route = surface === 'Rules' ? 'rules' : 'memory/mid';
         const content = DOCUMENT_COMMAND.replace('memory/mid', route);
         const state = await routeConsole(page, { rules: content, midContent: content });
-        await page.goto(`${ORIGIN}/admin.html#/spaces/demo/${route}`);
-        const document = page.locator(`${panel} .markdown-body`);
+        await page.goto(`${ORIGIN}/#/spaces/demo/${route}`);
+        const document = page.locator(`${panel} ${MARKDOWN}`);
         const link = document.getByRole('link', { name: 'Read document' });
         await expect(link).toBeVisible();
         await expect(document.locator('[data-action], [data-tool], [data-args]')).toHaveCount(0);
@@ -381,11 +433,12 @@ for (const [surface, panel] of [['Rules', '#sdRulesPanel'], ['MID', '#sdBankPrev
     });
 
     test(`Markdown ${surface} cannot dispatch console commands even with restored data attributes`, async ({ page }) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
         const route = surface === 'Rules' ? 'rules' : 'memory/mid';
         const content = DOCUMENT_COMMAND.replace('memory/mid', route);
         const state = await routeConsole(page, { rules: content, midContent: content });
-        await page.goto(`${ORIGIN}/admin.html#/spaces/demo/${route}`);
-        const link = page.locator(`${panel} .markdown-body`).getByRole('link', { name: 'Read document' });
+        await page.goto(`${ORIGIN}/#/spaces/demo/${route}`);
+        const link = page.locator(`${panel} ${MARKDOWN}`).getByRole('link', { name: 'Read document' });
         await expect(link).toBeVisible();
         // Bypass only the sanitizer to test the independent event boundary.
         await link.evaluate(el => {
@@ -410,7 +463,7 @@ for (const [surface, panel] of [['Rules', '#sdRulesPanel'], ['MID', '#sdBankPrev
         // The actual console-created control remains usable with a confirmation
         // surface; document-origin rejection is not a blanket action shutdown.
         if (surface === 'MID') await page.getByRole('tab', { name: 'Rules', exact: true }).click();
-        await expect(page.getByRole('button', { name: 'Edit rules' })).toBeVisible();
+        await expect(page.getByRole('button', { name: REACT_ENTRY ? 'Edit' : 'Edit rules', exact: true })).toBeVisible();
         await page.waitForLoadState('networkidle');
         const beforeControl = state.calls.length;
         await page.getByRole('button', { name: 'Edit rules' }).click();
@@ -422,6 +475,7 @@ for (const [surface, panel] of [['Rules', '#sdRulesPanel'], ['MID', '#sdBankPrev
 }
 
 test('vendored sanitizer preserves admin Markdown formatting and rejects active content', async ({ page }) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
     const content = '# Safe document\n\n[Guide](https://docs.example.invalid/guide "Guide title")\n\n'
         + '| Name | Value |\n| --- | --- |\n| Example | 42 |\n\n'
         + '```html\n<img src=x onerror="window.__visualQaXss = 1">\n```\n\n'
@@ -431,10 +485,10 @@ test('vendored sanitizer preserves admin Markdown formatting and rejects active 
         + '<iframe srcdoc="<script>parent.__visualQaXss = 1</script>"></iframe>'
         + '<a href="javascript:window.__visualQaXss=1" onclick="window.__visualQaXss=1">Unsafe link</a>';
     await routeConsole(page, { rules: content, midContent: content });
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
+    await page.goto(`${ORIGIN}/#/spaces/demo/mid`);
     for (const panel of ['#sdBankPreview', '#sdRulesPanel']) {
         if (panel === '#sdRulesPanel') await page.getByRole('tab', { name: 'Rules', exact: true }).click();
-        const document = page.locator(`${panel} .markdown-body`);
+        const document = page.locator(`${panel} ${MARKDOWN}`);
         await expect(document.getByRole('heading', { name: 'Safe document' })).toBeVisible();
         await expect(document.locator('table tbody td')).toHaveText(['Example', '42']);
         await expect(document.locator('pre code')).toHaveText('<img src=x onerror="window.__visualQaXss = 1">\n');
@@ -447,21 +501,53 @@ test('vendored sanitizer preserves admin Markdown formatting and rejects active 
 });
 
 test('space detail hides manual compaction from a write-only session', async ({ page }) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
     await routeConsole(page, { permissions: ['read', 'write'] });
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
+    await page.goto(`${ORIGIN}/#/spaces/demo/mid`);
 
     await expect(page.getByRole('heading', { name: 'Memory Bank' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Check files for compaction' })).toHaveCount(0);
     await expect(page.locator('[data-action="sd-compact-dry"]')).toHaveCount(0);
 });
 
-test('Space management tabs stay hidden from write-only sessions and direct Maintenance remains read-only', async ({ page }) => {
-    const state = await routeConsole(page, { permissions: ['read', 'write'] });
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/memory/mid`);
-    await expect(page.getByRole('heading', { name: 'Memory Bank' })).toBeVisible();
-    for (const name of ['Access', 'Maintenance']) await expect(page.getByRole('tab', { name, exact: true })).toHaveCount(0);
-    await expect(page.getByRole('tab', { name: 'Backups', exact: true })).toBeVisible();
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/maintenance`);
+test('Space Access is informational for write tokens and direct Maintenance remains read-only', async ({ page }) => {
+    const state = await routeConsole(page, { permissions: ['read', 'write'], spaceData: { ...spaceInfo(), kind: 'common' } });
+    const accessRequests = [];
+    page.on('request', request => {
+        const pathname = new URL(request.url()).pathname;
+        if (pathname.startsWith('/api/auth17/browser/access/')) accessRequests.push(pathname);
+    });
+    await page.goto(`${ORIGIN}/#/spaces/demo/memory/mid`);
+    if (REACT_ENTRY) {
+        // #2122 exposes Access to readable spaces. A write token sees sign-in
+        // guidance there and cannot read or change browser-session grants.
+        await expect(page.locator('[data-space-base] h1')).toHaveText('demo');
+        await expect(page.getByRole('tab', { name: 'Maintenance', exact: true })).toHaveCount(0);
+        await page.getByRole('tab', { name: 'Access', exact: true }).click();
+        await expect(page.getByRole('heading', { name: 'Sign in to view space access', exact: true })).toBeVisible();
+        const access = page.getByRole('tabpanel');
+        await expect(access.locator('button, a[href], input, select, textarea, [role="button"], [role="link"], [role="switch"]')).toHaveCount(0);
+        expect(accessRequests).toEqual([]);
+        expect(state.calls.filter(call => call.tool === 'admin_list_tokens' || call.tool.startsWith('space_grant_'))).toHaveLength(0);
+        await page.getByRole('tab', { name: 'Settings', exact: true }).click();
+        const settings = page.locator('[data-space-base]');
+        await expect(settings.getByRole('heading', { name: 'Backups', exact: true })).toBeVisible();
+        await expect(settings).toContainText('Token metadata requires an admin session.');
+        for (const name of ['Edit', 'Check size', 'Delete space']) await expect(settings.getByRole('button', { name, exact: true })).toHaveCount(0);
+        expect(state.calls.filter(call => call.tool === 'admin_list_tokens')).toHaveLength(0);
+    } else {
+        await expect(page.getByRole('heading', { name: 'Memory Bank' })).toBeVisible();
+        for (const name of ['Access', 'Maintenance']) await expect(page.getByRole('tab', { name, exact: true })).toHaveCount(0);
+        await expect(page.getByRole('tab', { name: 'Backups', exact: true })).toBeVisible();
+    }
+    await page.goto(`${ORIGIN}/#/spaces/demo/maintenance`);
+    if (REACT_ENTRY) {
+        // #1874: the route opens Settings, which explains what this session cannot run.
+        await expect(page.locator('.hm-space-settings-notice')).toContainText('Maintenance needs manage rights on this space.');
+        await expect(page.locator('[data-settings-section="maintenance"]')).toHaveCount(0);
+        expect(state.calls.filter(call => ['admin_gc_notes', 'bank_repair', 'bank_compact'].includes(call.tool))).toHaveLength(0);
+        return;
+    }
     await expect(page.locator('#sdSpacePanel')).toContainText('This section requires additional permission.');
     await expect(page.locator('#opMaintSpace')).toHaveCount(0);
     const reachable = page.getByRole('tablist', { name: 'Space sections' }).locator('[role="tab"][tabindex="0"]');
@@ -473,6 +559,7 @@ test('Space management tabs stay hidden from write-only sessions and direct Main
 });
 
 test('space detail offers preparation only from targeted Mesh readiness and delegates without mutating', async ({ page }) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
     const meshSource = {
         space_id: 'demo', state: 'local_only_can_prepare', source_ready: false,
         source_initializable: true, can_create_invitation: false, resumable: false,
@@ -481,10 +568,12 @@ test('space detail offers preparation only from targeted Mesh readiness and dele
         state_token: 'a'.repeat(64),
     };
     const state = await routeConsole(page, { meshSource });
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo`);
+    await page.goto(`${ORIGIN}/#/spaces/demo`);
 
     const entry = page.locator('[data-mesh-source-action="prepare"]');
     await expect(entry).toHaveText('Prepare for Project Mesh');
+    // #781: non-urgent Project Mesh readiness lives in the Space details disclosure.
+    await openSpaceDetails(page);
     await expect(page.locator('#sdMeshReadiness')).toContainText(meshSource.message);
     await expect.poll(() => state.meshCalls.filter(
         call => call.path === '/api/admin/mesh/source-readiness/demo',
@@ -497,122 +586,14 @@ test('space detail offers preparation only from targeted Mesh readiness and dele
     expect(state.meshCalls.some(call => call.method === 'POST')).toBe(false);
 });
 
-test('Access row menus target the selected token and expose honest lifecycle capabilities', async ({ page }) => {
-    const state = await routeConsole(page, { createToken: true });
-    await page.goto(`${ORIGIN}/admin.html#/access`);
-
-    await expect(page.locator('#accessTable')).not.toContainText('internal-long');
-    await expect(page.locator('#accessTable')).toContainText('+3 more');
-    await expect(page.locator('#accessCount')).toHaveText('3');
-
-    const wideRow = page.locator('#accessTable tbody tr').filter({ hasText: 'wide-agent' });
-    const wideMenu = wideRow.locator('.row-action-menu');
-    const wideTrigger = wideRow.getByLabel('Actions for token wide-agent');
-    const actionPanel = page.locator('.row-action-menu[open] .row-action-menu-panel');
-    const bodyPanels = page.locator('body > .row-action-menu-panel');
-    await wideTrigger.focus();
-    expect(await wideTrigger.evaluate(el => getComputedStyle(el).outlineStyle)).not.toBe('none');
-    await wideTrigger.press('Enter');
-    await page.keyboard.press('Tab');
-    const editAction = actionPanel.getByRole('button', { name: /^Edit token/ });
-    await expect(editAction).toBeFocused();
-    expect(await editAction.evaluate(el => getComputedStyle(el).outlineStyle)).not.toBe('none');
-    await page.keyboard.press('Escape');
-    await expect(wideMenu).not.toHaveAttribute('open', '');
-    await expect(wideTrigger).toBeFocused();
-    await wideTrigger.click();
-    await page.getByRole('heading', { name: 'Access' }).click();
-    await expect(wideMenu).not.toHaveAttribute('open', '');
-
-    await wideTrigger.click();
-    await page.locator('#content').getByRole('button', { name: 'Refresh', exact: true }).click();
-    await expect(page.locator('#accessCount')).toHaveText('3');
-    await expect(bodyPanels).toHaveCount(0);
-    await expect(page.locator('.row-action-menu-panel:visible')).toHaveCount(0);
-
-    await wideTrigger.click();
-    await page.evaluate(() => { location.hash = '#/dashboard'; });
-    await expect(page.locator('#dashLanesPanel')).toBeVisible();
-    await expect(bodyPanels).toHaveCount(0);
-    await expect(page.locator('.row-action-menu-panel:visible')).toHaveCount(0);
-    await page.evaluate(() => { location.hash = '#/access'; });
-    await expect(page.locator('#accessCount')).toHaveText('3');
-
-    await page.setViewportSize({ width: 1150, height: 800 });
-    expect(await page.locator('.access-token-table .table-scroll').evaluate(el => getComputedStyle(el).overflowX)).toBe('auto');
-    await wideTrigger.click();
-    await expect(bodyPanels).toHaveCount(0);
-    await expect.poll(() => actionPanel.evaluate(
-        el => el.getBoundingClientRect().right,
-    )).toBeLessThanOrEqual(1150);
-    const desktopPanel = await actionPanel.boundingBox();
-    expect(desktopPanel).not.toBeNull();
-    expect(desktopPanel.x).toBeGreaterThanOrEqual(0);
-    expect(desktopPanel.x + desktopPanel.width).toBeLessThanOrEqual(1150);
-    await page.keyboard.press('Escape');
-
-    await page.setViewportSize({ width: 1000, height: 800 });
-    await wideTrigger.click();
-    await actionPanel.getByRole('button', { name: /^Close menu/ }).click();
-    await expect(wideMenu).not.toHaveAttribute('open', '');
-    await page.setViewportSize({ width: 1280, height: 800 });
-
-    await wideTrigger.click();
-    await actionPanel.getByRole('button', { name: /^Edit token/ }).click();
-    await expect(page.getByRole('heading', { name: 'Edit token' })).toBeVisible();
-    await expect(page.locator('.mono-block')).toContainText('wide-agent');
-    await page.getByRole('button', { name: 'Cancel' }).click();
-
-    await wideTrigger.click();
-    await actionPanel.getByRole('button', { name: /^Create replacement/ }).click();
-    await expect(page.getByRole('heading', { name: 'Replace token safely' })).toBeVisible();
-    await expect(page.locator('#adminModal')).toContainText('The existing secret cannot be shown again');
-    await page.locator('#modalConfirmBtn').click();
-    await expect(page.locator('#ctName')).toHaveValue('wide-agent-replacement');
-    await expect(page.locator('#ctPerms')).toHaveValue('write,read');
-    await expect(page.locator('#ctSpaces')).toHaveValue('demo, bravo, charlie, delta, echo, foxtrot');
-    await page.getByRole('button', { name: 'Cancel' }).click();
-
-    const revokedRow = page.locator('#accessTable tbody tr').filter({ hasText: 'revoked-agent' });
-    await revokedRow.getByLabel('Actions for token revoked-agent').click();
-    await expect(actionPanel.getByRole('button', { name: /^Reactivate token/ })).toHaveCount(0);
-    await expect(actionPanel).toContainText('Revoked permanently');
-    await actionPanel.getByRole('button', { name: /^Delete permanently/ }).click();
-    await expect(page.getByRole('heading', { name: 'Delete token permanently' })).toBeVisible();
-    await expect(page.locator('#adminModal')).toContainText('permanently deletes the revoked token');
-    await page.getByRole('button', { name: 'Cancel' }).click();
-
-    await wideTrigger.click();
-    await actionPanel.getByRole('button', { name: /^Delete permanently/ }).click();
-    await expect(page.locator('#adminModal')).toContainText('immediately invalidates');
-    expect(state.calls.some(call => call.tool === 'admin_delete_token')).toBe(false);
-    await page.locator('#adminModal').getByRole('button', { name: 'Delete permanently' }).click();
-    await expect.poll(() => state.calls.find(call => call.tool === 'admin_delete_token')).toEqual({
-        tool: 'admin_delete_token',
-        arguments: { token_hash: 'sha256:' + '2'.repeat(64) },
-    });
-
-    await page.getByRole('button', { name: 'Create token' }).click();
-    await expect(page.locator('#ctSpacesHint')).toContainText('New spaces are not added automatically.');
-    await page.fill('#ctName', 'snapshot-agent');
-    await page.locator('#modalConfirmBtn').click();
-
-    await expect(page.locator('#ctSecret')).toHaveText('ONE-TIME-PLAINTEXT');
-    await expect(page.getByText('Token ID (full hash)')).toBeVisible();
-    await expect(page.getByText('A manager needs this ID')).toBeVisible();
-    await expect(page.getByText('Access granted to 2 existing spaces.')).toBeVisible();
-    await expect(page.locator('#adminModal')).not.toContainText('Avertissement serveur');
-    await expect(page.locator('#adminModal')).not.toContainText('Instantané');
-});
-
-
 for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024 }, { width: 390, height: 844 }]) {
     test(`memory-first hierarchy remains readable at ${viewport.width}px`, async ({ page }, testInfo) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
         await page.setViewportSize(viewport);
         const state = await routeConsole(page);
-        await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
+        await page.goto(`${ORIGIN}/#/spaces/demo/mid`);
         await expect(page.locator('#loginOverlay')).toHaveCSS('opacity', '0');
-        await expect(page.locator('#sdBankPreview h1')).toHaveText('Current focus');
+        await expect(page.locator(REACT_ENTRY ? '[data-space-base] h1' : '#sdBankPreview h1')).toHaveText(REACT_ENTRY ? 'demo' : 'Current focus');
         await page.evaluate(() => document.fonts.ready);
         const tier = await page.locator('#sdTierPanel').boundingBox();
         await expect(page.getByRole('heading', { name: 'Consolidation', exact: true })).toHaveCount(0);
@@ -620,32 +601,38 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024
         expect(tier.y).toBeGreaterThan(sections.y);
         if (viewport.width === 1440) expect(tier.y).toBeLessThan(viewport.height); // reader starts within the first screen
         if (viewport.width === 390) {
-            const title = await page.getByRole('heading', { name: 'Memory Bank', exact: true }).boundingBox();
-            const actions = await page.locator('.tier-mid .sd-tier-actions').boundingBox();
+            const title = await page.getByRole('heading', { name: REACT_ENTRY ? 'MID Memory Bank' : 'Memory Bank', exact: true }).boundingBox();
+            const actions = await page.locator(MID_ACTIONS).boundingBox();
             expect(title.y + title.height).toBeLessThanOrEqual(actions.y);
         }
         expect(state.calls.some(call => call.tool === 'graph_status' && call.arguments.include_graph)).toBe(false);
-        await expect(page.locator('.sd-metadata')).not.toHaveAttribute('open', '');
-        await page.locator('.sd-metadata summary').click();
-        await expect(page.locator('.sd-metadata')).toContainText('qa');
-        await expect(page.locator('.sd-metadata')).toContainText('local_only');
-        await page.locator('.sd-metadata summary').click();
+        await expectSpaceDetailsClosed(page);
+        await openSpaceDetails(page);
+        await expect(page.locator(SPACE_DETAILS)).toContainText('qa');
+        await expect(page.locator(SPACE_DETAILS)).toContainText('local_only');
+        await toggleSpaceDetails(page);
+
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
         await page.screenshot({ path: testInfo.outputPath(`space-mid-${viewport.width}.png`), fullPage: true });
 
-        await page.goto(`${ORIGIN}/admin.html#/dashboard`);
+        await page.goto(`${ORIGIN}/#/dashboard`);
         await expect(page.locator('#loginOverlay')).toHaveCSS('opacity', '0');
-        await expect(page.locator('#portalHealth')).toHaveText('Services not checked');
-        await expect(page.locator('#dashHealthCard')).toContainText('Services not checked');
-        await expect(page.locator('#dashHealthCard')).not.toContainText("Couldn't load system health");
+        // #699: GET /health feeds the header; system_health is the admin's explicit check.
+        await expect(page.locator('#portalHealth')).toContainText('Storage · Inference healthy');
+        await expect(page.locator('#dashHealthCard')).toHaveCount(0);
         expect(state.calls.filter(call => call.tool === 'system_health')).toHaveLength(0);
         await page.locator('#portalCheckServices').click();
-        await expect(page.locator('#dashHealthCard')).toContainText('Healthy');
+        await expect(page.getByRole('dialog', { name: 'System health' })).toContainText('Healthy');
+        await page.keyboard.press('Escape');
         await expect(page.locator('#dashIdentityCard')).toHaveCount(0);
+        // The React shell renders the identity inside the mobile drawer.
+        const drawer = REACT_ENTRY && viewport.width === 390;
+        if (drawer) await page.getByRole('button', { name: 'Menu', exact: true }).click();
         await expect(page.locator('#identityBlock')).toContainText('visual-qa-admin');
+        if (drawer) await page.keyboard.press('Escape');
         await page.screenshot({ path: testInfo.outputPath(`dashboard-${viewport.width}.png`), fullPage: true });
 
-        await page.goto(`${ORIGIN}/admin.html#/consolidation`);
+        await page.goto(`${ORIGIN}/#/consolidation`);
         await expect(page.locator('#loginOverlay')).toHaveCSS('opacity', '0');
         await expect(page.getByRole('heading', { name: 'In progress', exact: true })).toBeVisible();
         await expect(page.getByRole('heading', { name: 'Recent history', exact: true })).toBeVisible();
@@ -656,37 +643,199 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024
 }
 
 test('compact space overview keeps unknowns and safety warnings visible with long names and zoom', async ({ page }, testInfo) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
     const spaceData = { ...spaceInfo(), owner: 'operator-with-a-long-name'.repeat(4), description: 'A-long-unbroken-space-description'.repeat(12), hive_status_label: 'resync_required', live: null, bank: null, consolidation_count: undefined, synthesis_exists: undefined, consolidation_queue: {} };
     await routeConsole(page, { spaceData });
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
+    await page.goto(`${ORIGIN}/#/spaces/demo/mid`);
     await expect(page.locator('#loginOverlay')).toHaveCSS('opacity', '0');
-    await expect(page.locator('#sdBankPreview h1')).toHaveText('Current focus');
+    await expect(page.locator(REACT_ENTRY ? '[data-space-base] h1' : '#sdBankPreview h1')).toHaveText(REACT_ENTRY ? 'demo' : 'Current focus');
     await expect(page.getByRole('alert').filter({ hasText: 'RESYNC REQUIRED' })).toBeVisible();
-    await expect(page.locator('.sd-metrics')).toContainText('not recorded');
-    await expect(page.locator('.sd-metrics .summary-stats__value')).toHaveText(['—', '—', '—']);
+    await openSpaceDetails(page);
+    await expect(page.locator(METRICS)).toContainText('not recorded');
+    await expect(page.locator(METRIC_VALUE)).toHaveText(['—', '—', '—']);
     await expect(page.locator('.sd-lane--idle')).toHaveCount(0);
-    await page.locator('.sd-metadata summary').click();
-    await expect(page.locator('.sd-meta-row')).toContainText(spaceData.owner);
+    await expect(page.locator(META_ROW)).toContainText(spaceData.owner);
     await page.evaluate(() => { document.documentElement.style.zoom = '2'; });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.screenshot({ path: testInfo.outputPath('space-unknown-zoom-200.png'), fullPage: true });
 });
 
+// #3123: people sign in with their own account; agent tokens are for MCP clients and
+// the CLI. The card an authenticated deployment serves offers local sign-in and its
+// providers, no token form, and keeps the reference composition, contrast and keyboard flow.
+test('login: reference composition, contrast, keyboard flow, and failure states', async ({ page }, testInfo) => {
+    const viewports = [
+        { name: 'desktop', width: 1440, height: 900 },
+        { name: 'tablet', width: 768, height: 1024 },
+        { name: 'mobile', width: 390, height: 844 },
+        // At 200% browser zoom a 1440×900 display has a 720×450 CSS viewport.
+        { name: 'zoom-200', width: 720, height: 450 },
+        // Include the tighter 390×844 mobile layout at the same zoom factor.
+        { name: 'zoom-200-mobile', width: 195, height: 422 },
+    ];
+    await routeConsole(page);
+    let providersStatus = 200;
+    await page.route('**/api/spaces', route => json(route, { status: 'error' }, 401));
+    await page.route('**/api/auth17/browser/providers', route => providersStatus === 200
+        ? json(route, { providers: [{ connection_id: '00000000-0000-4000-8000-000000000006', issuer: 'https://accounts.google.com' }] })
+        : json(route, { error: 'auth_runtime_state' }, providersStatus));
+    await page.route('**/api/auth17/browser/session', route => json(route, { error: 'browser_auth_refused' }, 403));
+    const observedRequests = [];
+    page.on('request', request => observedRequests.push(new URL(request.url()).pathname));
+    const email = page.locator('#loginOverlay').getByRole('textbox', { name: 'Email', exact: true });
+    const focusedInputBorderContrast = () => email.evaluate(input => {
+        const components = color => color.match(/[\d.]+/g).map(Number);
+        // The DS Input draws its keyboard indicator as its wrapper's outline,
+        // offset over the surface behind it, instead of the input's border.
+        const ring = input.parentElement;
+        if (getComputedStyle(ring).outlineStyle === 'none') return 0;
+        let surface = ring.parentElement;
+        while (surface.parentElement && components(getComputedStyle(surface).backgroundColor)[3] === 0) surface = surface.parentElement;
+        const foreground = components(getComputedStyle(ring).outlineColor);
+        const background = components(getComputedStyle(surface).backgroundColor).slice(0, 3);
+        const alpha = foreground[3] ?? 1;
+        const blended = foreground.slice(0, 3).map((channel, index) =>
+            Math.round(channel * alpha + background[index] * (1 - alpha)));
+        const luminance = channels => channels.map(channel => channel / 255)
+            .map(channel => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4)
+            .reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0);
+        const first = luminance(blended), second = luminance(background);
+        return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
+    });
+    const LOGIN = { card: '.hm-shell-login-panel', intro: '.hm-shell-login-panel > p.hm-shell-muted', footer: '.hm-shell-login-footer' };
+
+    for (const viewport of viewports) {
+        await page.setViewportSize({ width: viewport.width, height: viewport.height });
+        // A new document each time: a same-hash goto keeps the page, and the focus a
+        // person left on a control of the card is rightly kept (#3076).
+        await page.goto('about:blank');
+        await page.goto(`${ORIGIN}/#/dashboard`);
+        await expect(page.locator('#loginOverlay')).toBeVisible();
+        await expect(email).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Continue with Google', exact: true })).toBeVisible();
+        await expect.poll(() => signInFocus(page)).toBe('deliberate');
+        await page.keyboard.press('Tab');
+        await expect(email).toBeFocused();
+        expect(await focusedInputBorderContrast(), 'keyboard input focus indicator contrast').toBeGreaterThanOrEqual(3);
+        await page.keyboard.press('Shift+Tab');
+        expect(await page.evaluate(() => !!document.activeElement.closest('#loginOverlay'))).toBe(true);
+        await expect(page.locator('#loginVersion')).toHaveText('vvisual-qa');
+        await expect(page.locator('#loginOverlay')).toContainText('Your shared memory, in one place.');
+        await expect(page.locator('#loginOverlay')).not.toContainText(TOKEN_SIGN_IN_TEXT);
+        await expect(page.locator('#loginToken, #loginBtn')).toHaveCount(0);
+        await expect(page.locator('#loginOverlay a[href="/live"]')).toHaveCount(0);
+        // The painted controls take their 44px regions from transparent bands.
+        expect(await smallTouchTargets(page, '#loginOverlay :is(button, a, [data-slot="input-control"])')).toEqual([]);
+        const layout = await page.evaluate(LOGIN => {
+            const box = selector => {
+                const rect = document.querySelector(selector).getBoundingClientRect();
+                return { x: rect.x, y: rect.y, width: rect.width, height: rect.height, centerX: rect.x + rect.width / 2 };
+            };
+            const card = document.querySelector(LOGIN.card);
+            const email = document.querySelector('#loginOverlay input[name="email"]');
+            const label = document.getElementById(email.getAttribute('aria-labelledby'));
+            const submit = [...card.querySelectorAll('button')].find(button => button.textContent.trim() === 'Sign in with email');
+            const provider = [...card.querySelectorAll('button')].find(button => button.textContent.trim() === 'Continue with Google');
+            const error = document.querySelector('#loginError');
+            const rgb = color => color.match(/[\d.]+/g).map(Number).slice(0, 3);
+            const luminance = color => rgb(color).map(value => value / 255)
+                .map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4)
+                .reduce((sum, value, index) => sum + value * [0.2126, 0.7152, 0.0722][index], 0);
+            const ratio = (foreground, background) => {
+                const first = luminance(foreground), second = luminance(background);
+                return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
+            };
+            const cardBackground = getComputedStyle(card).backgroundColor;
+            const colorPairs = {
+                intro: [getComputedStyle(document.querySelector(LOGIN.intro)).color, cardBackground],
+                label: [getComputedStyle(label).color, cardBackground],
+                error: [getComputedStyle(error).color, cardBackground],
+                version: [getComputedStyle(document.querySelector('#loginVersion')).color, cardBackground],
+                button: [getComputedStyle(submit).color, getComputedStyle(submit).backgroundColor],
+            };
+            const top = element => element.getBoundingClientRect().top;
+            return {
+                card: box(LOGIN.card), footer: box(LOGIN.footer),
+                versionFontSize: getComputedStyle(document.querySelector('#loginVersion')).fontSize,
+                // The DS code size token, resolved the way the version label resolves it.
+                codeFontSize: (() => {
+                    const probe = document.createElement('span');
+                    probe.style.fontSize = 'var(--hm-font-code-size)';
+                    card.append(probe);
+                    const size = getComputedStyle(probe).fontSize;
+                    probe.remove();
+                    return size;
+                })(),
+                scrollWidth: document.documentElement.scrollWidth,
+                viewportWidth: innerWidth,
+                overlayScrollHeight: document.querySelector('#loginOverlay').scrollHeight,
+                overlayClientHeight: document.querySelector('#loginOverlay').clientHeight,
+                textOrder: [document.querySelector(LOGIN.intro), email, submit, provider, error, document.querySelector(LOGIN.footer)].map(top),
+                contrast: Object.fromEntries(Object.entries(colorPairs).map(([name, pair]) => [name, ratio(...pair)])),
+            };
+        }, LOGIN);
+        // #1627: the React panel is min(28rem, 100%) inside the 16px login padding at every viewport.
+        expect(layout.card.width).toBeCloseTo(Math.min(448, viewport.width - 32), 0);
+        expect(layout.card.x).toBeGreaterThanOrEqual(0);
+        expect(layout.card.x + layout.card.width).toBeLessThanOrEqual(viewport.width + 0.5);
+        expect(layout.scrollWidth).toBeLessThanOrEqual(layout.viewportWidth);
+        expect(layout.versionFontSize).toBe(layout.codeFontSize);
+        expect(layout.textOrder).toEqual([...layout.textOrder].sort((a, b) => a - b));
+        for (const [text, contrast] of Object.entries(layout.contrast)) {
+            expect(contrast, `${text} contrast`).toBeGreaterThanOrEqual(4.5);
+        }
+        if (viewport.name.startsWith('zoom-200')) {
+            expect(layout.overlayScrollHeight).toBeGreaterThan(layout.overlayClientHeight);
+        }
+        await page.screenshot({ path: testInfo.outputPath(`login-${viewport.name}.png`), animations: 'disabled' });
+    }
+
+    await page.locator('#loginVersion').scrollIntoViewIfNeeded();
+    await expect(page.locator('#loginVersion')).toBeInViewport();
+    await page.screenshot({ path: testInfo.outputPath('login-zoom-200-mobile-footer.png'), animations: 'disabled' });
+
+    // The identity service cannot list its providers: the card says so and offers no token instead.
+    await page.setViewportSize({ width: 390, height: 844 });
+    providersStatus = 503;
+    await page.goto('about:blank');
+    await page.goto(`${ORIGIN}/#/dashboard`);
+    await expect(page.locator('#loginOverlay')).toContainText('Hivemind could not load the sign-in options. Retry in a moment.');
+    await expect(page.locator('#loginOverlay')).not.toContainText(TOKEN_SIGN_IN_TEXT);
+    await page.screenshot({ path: testInfo.outputPath('login-providers-unavailable.png'), animations: 'disabled' });
+
+    // A session that ends shows the card again with its reason and holds focus there.
+    providersStatus = 200;
+    await page.unroute('**/api/spaces');
+    await page.route('**/api/spaces', route => json(route, { status: 'ok', spaces: [{ space_id: 'demo' }] }));
+    await page.goto('about:blank');
+    await page.goto(`${ORIGIN}/#/dashboard`);
+    await expect(page.locator('#loginOverlay')).toBeHidden();
+    await page.route('**/api/tool', route => {
+        const body = route.request().postDataJSON();
+        return body.tool === 'space_list' ? json(route, { error: 'Session expired.' }, 401) : route.fallback();
+    });
+    await page.evaluate(() => callTool('space_list').catch(() => {}));
+    await expect(page.locator('#loginError')).toHaveText('Session expired.');
+    await expect(page.locator('#loginError')).toHaveAttribute('role', 'alert');
+    await expect.poll(() => signInFocus(page)).toBe('deliberate');
+    await page.screenshot({ path: testInfo.outputPath('login-session-expired.png'), animations: 'disabled' });
+    expect(observedRequests.filter(pathname => pathname === '/api/login')).toEqual([]);
+});
+
 // #523: failure-proving checks against the real browser and shell.
 test('accessibility: modal contains both Tab directions and isolates hidden login', async ({ page }) => {
     await routeConsole(page);
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/rules`);
-    const edit = page.getByRole('button', { name: 'Edit rules' });
-    await edit.click();
-    const close = page.locator('#adminModal .modal-close');
+    const edit = await openHostedModal(page);
+    const close = page.locator(MODAL_CLOSE);
     const confirm = page.locator('#modalConfirmBtn');
     await confirm.focus();
     await page.keyboard.press('Tab');
     await expect(close).toBeFocused();
     await page.keyboard.press('Shift+Tab');
     await expect(confirm).toBeFocused();
-    await page.locator('#loginToken').evaluate(el => el.focus());
+    // The hidden sign-in card (no token input since #3123) cannot take focus either.
+    await page.locator('#loginOverlay .hm-shell-login-panel').evaluate(el => el.focus());
     await expect(confirm).toBeFocused();
     await edit.evaluate(el => el.focus());
     await expect(confirm).toBeFocused();
@@ -700,26 +849,25 @@ test('accessibility: modal contains both Tab directions and isolates hidden logi
 });
 
 test('accessibility: both Space tablists activate manually and normalize deep links without speculative Long reads', async ({ page }) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
     const state = await routeConsole(page);
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
+    await page.goto(`${ORIGIN}/#/spaces/demo/mid`);
     await expect(page).toHaveURL(/#\/spaces\/demo\/memory\/mid$/);
     const memory = page.getByRole('tab', { name: 'Memory', exact: true });
-    const mid = page.getByRole('tab', { name: 'mid', exact: true });
-    const short = page.getByRole('tab', { name: 'short', exact: true });
     const long = page.getByRole('tab', { name: 'Long memory', exact: true });
-    await expect(page.getByRole('tablist', { name: 'Memory tier' }).getByRole('tab')).toHaveCount(2);
-    await mid.focus(); await page.keyboard.press('Enter');
-    await expect(mid).toBeFocused();
-    await expect(mid).toHaveAttribute('aria-controls', 'sdTierPanel');
-    await expect(page.locator('#sdTierPanel')).toHaveAttribute('aria-labelledby', await mid.getAttribute('id'));
-    await page.keyboard.press('Home'); await expect(short).toBeFocused();
-    await expect(mid).toHaveAttribute('aria-selected', 'true');
-    await page.keyboard.press('ArrowLeft'); await expect(mid).toBeFocused();
-    await page.keyboard.press('ArrowRight'); await expect(short).toBeFocused();
-    await page.keyboard.press(' ');
-    await expect(short).toBeFocused(); await expect(short).toHaveAttribute('aria-selected', 'true');
+    // #781: the wide Memory composition shows both panels as labelled regions;
+    // the narrow SHORT/MID switch is a button group, not a tablist.
+    await expect(page.getByRole('tablist', { name: 'Memory tier' })).toHaveCount(0);
+    await expect(page.getByRole('region', { name: 'Live notes' })).toBeVisible();
+    await expect(page.getByRole('region', { name: 'Memory Bank' })).toBeVisible();
+    await expect(page.locator(MEMORY_BAR)).toBeHidden();
+    await page.setViewportSize({ width: 390, height: 844 });
+    const short = page.getByRole('button', { name: 'SHORT Live notes', exact: true });
+    await expect(page.getByRole('button', { name: 'MID Memory Bank', exact: true })).toHaveAttribute('aria-pressed', 'true');
+    await short.focus(); await page.keyboard.press('Enter');
+    await expect(short).toBeFocused(); await expect(short).toHaveAttribute('aria-pressed', 'true');
     await expect(page).toHaveURL(/#\/spaces\/demo\/memory\/short$/);
-    await expect(page.locator('.sd-tier-tab[tabindex="0"]')).toHaveCount(1);
+    await page.setViewportSize({ width: 1280, height: 720 });
 
     await memory.focus(); await page.keyboard.press('End');
     await expect(page.getByRole('tab', { name: 'Maintenance', exact: true })).toBeFocused();
@@ -733,13 +881,14 @@ test('accessibility: both Space tablists activate manually and normalize deep li
     expect(state.calls.filter(call => call.tool === 'graph_status' && call.arguments.include_graph === true)).toHaveLength(0);
     await page.keyboard.press(' ');
     await expect(long).toBeFocused(); await expect(long).toHaveAttribute('aria-selected', 'true');
-    await expect(page.locator('#sdSpacePanel')).toHaveAttribute('aria-labelledby', await long.getAttribute('id'));
+    // The panel is named by the selected tab (React regenerates tab ids on activation).
+    await expect(page.locator('#sdSpacePanel')).toHaveAccessibleName('Long memory');
     await expect(page).toHaveURL(/#\/spaces\/demo\/long\/overview$/);
     await expect(page.getByRole('tablist', { name: 'Long memory panels' })).toBeVisible();
     await expect(page.locator('.sd-graph-node')).toHaveCount(0);
     expect(state.calls.filter(call => call.tool === 'graph_status' && call.arguments.include_graph === true)).toHaveLength(0);
     await expect(page.getByRole('tablist', { name: 'Memory tier' })).toHaveCount(0);
-    await expect(page.locator('.sd-space-tab[tabindex="0"]')).toHaveCount(1);
+    await expect(page.getByRole('tablist', { name: 'Space sections', exact: true }).locator('[role="tab"][tabindex="0"]')).toHaveCount(1);
     await page.keyboard.press('Home'); await expect(memory).toBeFocused();
     await page.keyboard.press('Enter'); await expect(memory).toBeFocused();
     await expect(page).toHaveURL(/#\/spaces\/demo\/memory\/short$/);
@@ -748,15 +897,72 @@ test('accessibility: both Space tablists activate manually and normalize deep li
 test('accessibility: drawer navigation, breakpoint and session changes preserve the active focus surface', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await routeConsole(page);
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
+    await page.goto(`${ORIGIN}/#/spaces/demo/mid`);
+    if (REACT_ENTRY) {
+        // The DS drawer is a modal dialog outside the Menu button; it contains
+        // focus itself, and its Sign out button follows the last destination.
+        const toggle = page.locator('#sidebarMenuToggle button');
+        const drawer = page.getByRole('dialog', { name: 'Primary' });
+        const inDrawer = () => page.evaluate(() => !!document.activeElement.closest('[data-slot="drawer-popup"]'));
+        await toggle.click();
+        const last = drawer.locator('a[data-nav="maintenance"]');
+        await last.focus();
+        await page.keyboard.press('Tab');
+        expect(await inDrawer()).toBe(true);
+        await page.keyboard.press('Shift+Tab');
+        await expect(last).toBeFocused();
+        await page.keyboard.press('Escape');
+        await expect(toggle).toBeFocused();
+        await toggle.click();
+        await drawer.locator('a[data-nav="spaces"]').click();
+        await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+        await expect(page.locator('#content')).toBeFocused();
+        await toggle.click();
+        await expect(drawer).toBeVisible();
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await expect(drawer).toHaveCount(0);
+        // #1629: the drawer's open state does not survive the breakpoint. In the
+        // wide layout Menu is the DS sidebar toggle, so it reports the expanded
+        // sidebar, and focus lands on the current destination that replaced the drawer.
+        await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+        await expect(page.locator('[data-slot="sidebar"] a[aria-current="page"]')).toBeFocused();
+        await page.setViewportSize({ width: 390, height: 844 });
+        await expect(drawer).toHaveCount(0);
+        await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+        await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+        await toggle.click();
+        await expect(drawer).toBeVisible();
+        await page.evaluate(() => showLogin('Session expired.'));
+        // #3123: no token input; the card itself takes focus.
+        const card = page.locator('#loginOverlay .hm-shell-login-panel');
+        await expect(page.locator('#loginOverlay a[href="/live"]')).toHaveCount(0);
+        await expect.poll(() => signInFocus(page)).toBe('deliberate');
+        await expect(drawer).toHaveCount(0);
+        await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+        // The login surface contains focus in both directions, across its wrap.
+        const inLogin = () => page.evaluate(() => !!document.activeElement.closest('#loginOverlay'));
+        await page.keyboard.press('Shift+Tab');
+        expect(await inLogin()).toBe(true);
+        await page.keyboard.press('Tab');
+        expect(await inLogin()).toBe(true);
+        for (let step = 0; step < 5; step += 1) {
+            await page.keyboard.press('Tab');
+            expect(await inLogin()).toBe(true);
+        }
+        await card.focus();
+        await toggle.evaluate(el => el.focus());
+        await expect(card).toBeFocused();
+        return;
+    }
     const toggle = page.locator('#sidebarMenuToggle');
     await toggle.click();
-    const live = page.locator('.nav-live');
-    await live.focus();
+    // #699: Maintenance is the drawer's last stop since the Live viewer entry left navigation.
+    const last = page.locator('#sidebarNavOperator a[data-nav="maintenance"]');
+    await last.focus();
     await page.keyboard.press('Tab');
     await expect(toggle).toBeFocused();
     await page.keyboard.press('Shift+Tab');
-    await expect(live).toBeFocused();
+    await expect(last).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(toggle).toBeFocused();
     await toggle.click();
@@ -772,50 +978,37 @@ test('accessibility: drawer navigation, breakpoint and session changes preserve 
     await toggle.click();
     await page.evaluate(() => showLogin('Session expired.'));
     const token = page.locator('#loginToken');
-    const viewer = page.locator('#loginOverlay a[href="/live"]');
-    await expect(viewer).toBeVisible();
-    expect((await viewer.boundingBox()).height).toBeGreaterThanOrEqual(44);
+    await expect(page.locator('#loginOverlay a[href="/live"]')).toHaveCount(0);
     await expect(token).toBeFocused();
     await expect(toggle).toHaveAttribute('aria-expanded', 'false');
     await page.keyboard.press('Shift+Tab');
-    await expect(viewer).toBeFocused();
+    expect(await page.evaluate(() => !!document.activeElement.closest('#loginOverlay'))).toBe(true);
     await page.keyboard.press('Tab');
     await expect(token).toBeFocused();
     await toggle.evaluate(el => el.focus());
     await expect(token).toBeFocused();
 });
 
-test('accessibility: mobile filters and token menus expose 44px targets', async ({ page }) => {
+// #1740: the token row menus left with legacy token administration; the mobile filter keeps its 44px target.
+test('accessibility: mobile filters expose 44px targets', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await routeConsole(page);
-    await page.goto(`${ORIGIN}/admin.html#/access`);
-    const trigger = page.locator('.row-action-trigger').first();
-    await expect(trigger).toBeVisible();
-    const triggerBox = await trigger.boundingBox();
-    expect(triggerBox.width).toBeGreaterThanOrEqual(44);
-    expect(triggerBox.height).toBeGreaterThanOrEqual(44);
-    await trigger.click();
-    for (const item of await page.locator('.row-action-menu[open] .row-action-item:visible').all()) {
-        const box = await item.boundingBox();
-        expect(box.height).toBeGreaterThanOrEqual(44);
-        expect(box.x).toBeGreaterThanOrEqual(0);
-        expect(box.x + box.width).toBeLessThanOrEqual(390.5);
-    }
-    await page.goto(`${ORIGIN}/admin.html#/spaces`);
+    await page.goto(`${ORIGIN}/#/spaces`);
     const search = page.getByRole('searchbox', { name: 'Search spaces' });
     await expect(search).toBeVisible();
-    const box = await search.boundingBox();
+    const box = await inputHitBox(page, search);
     expect(box.height).toBeGreaterThanOrEqual(44);
     expect(box.x + box.width).toBeLessThanOrEqual(390.5);
 });
 
+// #1740: hosted in the Audit table since the Access token table is removed; same pill and composition.
 test('accessibility: attention text has at least 4.5 rendered contrast', async ({ page }) => {
     await routeConsole(page);
-    await page.goto(`${ORIGIN}/admin.html#/access`);
-    await expect(page.locator('#accessTable')).toBeVisible();
-    await expect(page.locator('#accessTable td').first()).toBeVisible();
+    await routeLabelProof(page);
+    await page.goto(`${ORIGIN}/#/audit`);
+    await expect(page.locator('#content table td').first()).toBeVisible();
     const contrast = await page.evaluate(() => {
-        const cell = document.querySelector('#accessTable td');
+        const cell = document.querySelector('#content table td');
         cell.insertAdjacentHTML('beforeend', pill('warn', 'Expired'));
         const element = cell.querySelector('.pill-warn');
         const rgba = text => text.match(/[\d.]+/g).map(Number);
@@ -835,10 +1028,13 @@ test('accessibility: attention text has at least 4.5 rendered contrast', async (
 
 test('accessibility: a dialog with every control disabled keeps a focusable fallback', async ({ page }) => {
     await routeConsole(page);
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/rules`);
-    await page.getByRole('button', { name: 'Edit rules' }).click();
+    await openHostedModal(page);
     await page.evaluate(() => {
-        document.querySelectorAll('#adminModal button, #adminModal textarea').forEach(el => { el.disabled = true; });
+        document.querySelectorAll('#adminModal button, #adminModal textarea, #adminModal input, #adminModal select').forEach(el => { el.disabled = true; });
+        // The Create space dialog also carries links and focusable regions; take them out of the tab order too.
+        document.querySelectorAll('#adminModal a[href], #adminModal summary, #adminModal [tabindex]:not(.modal-card)').forEach(el => { el.removeAttribute('href'); el.tabIndex = -1; });
+        // A DS Checkbox is a span; disabled, it renders aria-disabled outside the tab order.
+        document.querySelectorAll('#adminModal [role="checkbox"]').forEach(el => { el.setAttribute('aria-disabled', 'true'); el.tabIndex = -1; });
     });
     for (const key of ['Tab', 'Shift+Tab']) {
         await page.keyboard.press(key);
@@ -852,11 +1048,10 @@ test('accessibility: dialog output stays usable at desktop tablet and mobile wid
     await routeConsole(page);
     for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024 }, { width: 390, height: 844 }]) {
         await page.setViewportSize(viewport);
-        await page.goto(`${ORIGIN}/admin.html#/spaces/demo/rules`);
-        await page.getByRole('button', { name: 'Edit rules' }).click();
+        await openHostedModal(page);
         await page.locator('#modalConfirmBtn').focus();
         await page.keyboard.press('Tab');
-        await expect(page.locator('#adminModal .modal-close')).toBeFocused();
+        await expect(page.locator(MODAL_CLOSE)).toBeFocused();
         const box = await page.locator('#adminModal .modal-card').boundingBox();
         expect(box.x).toBeGreaterThanOrEqual(0);
         expect(box.x + box.width).toBeLessThanOrEqual(viewport.width);
@@ -865,139 +1060,69 @@ test('accessibility: dialog output stays usable at desktop tablet and mobile wid
     }
 });
 
-test('accessibility: session expiry clears the modal and keyboard re-login focuses the restored view', async ({ page }) => {
+// #3123: agent tokens no longer open a Portal session, so these journeys end at the
+// sign-in card instead of a keyboard token sign-in. Restoring the requested view after
+// a person signs in is covered by admin_single_login_portal_1593 ('the requested
+// destination is restored once after sign-in').
+test('accessibility: session expiry clears the modal and contains focus in the sign-in card', async ({ page }) => {
     await routeConsole(page);
-    await page.route('**/api/login', route => json(route, { status: 'ok' }));
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/rules`);
-    await page.getByRole('button', { name: 'Edit rules' }).click();
+    await openHostedModal(page);
     await page.route('**/api/tool', route => {
         const body = route.request().postDataJSON();
         return body.tool === 'space_list' ? json(route, {}, 401) : route.fallback();
     });
     await page.evaluate(() => callTool('space_list').catch(() => {}));
     await expect(page.locator('#adminModal')).toHaveCount(0);
-    await expect(page.locator('#loginToken')).toBeFocused();
+    await expect.poll(() => signInFocus(page)).toBe('deliberate');
     await page.evaluate(() => {
-        document.getElementById('loginToken').disabled = true;
-        document.getElementById('loginBtn').disabled = true;
+        // #1572: the React login's unavailable identity API shows a Retry; it is a control too.
+        document.querySelectorAll('#loginOverlay :is(button, input)').forEach(control => { control.disabled = true; });
     });
     await page.keyboard.press('Tab');
-    await expect(page.locator('#loginOverlay a[href="/live"]')).toBeFocused();
+    await expect(page.locator('#loginOverlay')).toBeFocused();
     await page.keyboard.press('Shift+Tab');
-    await expect(page.locator('#loginOverlay a[href="/live"]')).toBeFocused();
-    await page.locator('#loginOverlay a[href="/live"]').evaluate(el => el.removeAttribute('href'));
-    await page.keyboard.press('Tab');
-    await expect(page.locator('.login-card')).toBeFocused();
-    await page.keyboard.press('Shift+Tab');
-    await expect(page.locator('.login-card')).toBeFocused();
+    await expect(page.locator('#loginOverlay')).toBeFocused();
     await page.evaluate(() => {
-        document.getElementById('loginToken').disabled = false;
-        document.getElementById('loginBtn').disabled = false;
-        document.querySelector('#loginOverlay .login-footer a').setAttribute('href', '/live');
+        document.querySelectorAll('#loginOverlay :is(button, input)').forEach(control => { control.disabled = false; });
     });
     await page.keyboard.press('Tab');
-    await expect(page.locator('#loginToken')).toBeFocused();
-    await page.keyboard.type('E2E-OPERATOR-TOKEN');
-    await page.keyboard.press('Tab');
-    await expect(page.locator('#loginBtn')).toBeFocused();
-    await page.keyboard.press('Enter');
-    await expect(page.locator('#loginOverlay')).toBeHidden();
-    await expect(page.getByRole('button', { name: 'Edit rules' })).toBeVisible();
-    await expect(page.locator('#content')).toBeFocused();
-    await expect(page.locator('.app')).not.toHaveAttribute('inert', '');
-    await page.keyboard.press('Tab');
-    await expect(page.getByRole('link', { name: 'Back to spaces' })).toBeFocused();
+    expect(await page.evaluate(() => !!document.activeElement.closest('#loginOverlay button'))).toBe(true);
+    await expect(page.locator('.app')).toHaveAttribute('inert', '');
 });
 
-test('accessibility: successful keyboard sign-in focuses the requested view', async ({ page }) => {
+test('accessibility: a session found at startup focuses the requested view', async ({ page }) => {
     await routeConsole(page);
-    await page.route('**/api/spaces', route => json(route, {}, 401));
-    await page.route('**/api/login', route => json(route, { status: 'ok' }));
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
-    await expect(page.locator('#loginToken')).toBeFocused();
-    await page.keyboard.type('E2E-OPERATOR-TOKEN');
-    await page.keyboard.press('Tab');
-    await expect(page.locator('#loginBtn')).toBeFocused();
-    await page.keyboard.press('Enter');
-    await expect(page.locator('#sdBankPreview h1')).toHaveText('Current focus');
+    await page.goto(`${ORIGIN}/#/spaces/demo/mid`);
+    await expect(page.locator('[data-space-base] h1')).toHaveText('demo');
     await expect(page.locator('#content')).toBeFocused();
     await expect(page.locator('#loginOverlay')).toBeHidden();
     await expect(page.locator('#loginOverlay')).toHaveAttribute('inert', '');
     await page.keyboard.press('Tab');
-    await expect(page.getByRole('link', { name: 'Back to spaces' })).toBeFocused();
+    await expect(page.getByRole('button', { name: 'Back', exact: true })).toBeFocused();
 });
 
-for (const restoredCookie of [false, true]) {
-    test(`accessibility: authenticated blocked boot focuses its explanation (${restoredCookie ? 'restored cookie' : 'keyboard sign-in'})`, async ({ page }) => {
-        await routeConsole(page);
-        if (!restoredCookie) await page.route('**/api/spaces', route => json(route, {}, 401));
-        await page.route('**/api/login', route => json(route, { status: 'ok' }));
-        await page.route('**/api/tool', route => {
-            const body = route.request().postDataJSON();
-            return body.tool === 'system_whoami'
-                ? json(route, { status: 'read_only', message: 'This token is read-only.' })
-                : route.fallback();
-        });
-        await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
-        if (!restoredCookie) {
-            await expect(page.locator('#loginToken')).toBeFocused();
-            await page.keyboard.type('E2E-READ-ONLY-TOKEN');
-            await page.keyboard.press('Tab');
-            await expect(page.locator('#loginBtn')).toBeFocused();
-            await page.keyboard.press('Enter');
-        }
-        await expect(page.getByRole('heading', { name: 'Access blocked' })).toBeVisible();
-        await expect.poll(() => page.evaluate(() => document.activeElement.id || document.activeElement.tagName)).toBe('content');
-        await expect(page.locator('#loginOverlay')).toBeHidden();
-        await expect(page.locator('.app')).not.toHaveAttribute('inert', '');
-        await expect(page.locator('#content')).toContainText('This token is read-only.');
-    });
-}
-
-test('accessibility: a current 401 during sign-in initialization retains login focus and allows keyboard retry', async ({ page }) => {
+test('accessibility: authenticated blocked boot focuses its explanation (restored cookie)', async ({ page }) => {
     await routeConsole(page);
-    await page.route('**/api/spaces', route => json(route, {}, 401));
-    await page.route('**/api/login', route => json(route, { status: 'ok' }));
-    let releaseWhoami;
-    const firstWhoami = new Promise(resolve => { releaseWhoami = resolve; });
-    let whoamiCalls = 0;
-    await page.route('**/api/tool', async route => {
+    await page.route('**/api/tool', route => {
         const body = route.request().postDataJSON();
-        if (body.tool === 'space_list') return json(route, {}, 401);
-        if (body.tool === 'system_whoami' && ++whoamiCalls === 1) {
-            await firstWhoami;
-            return json(route, { status: 'ok', client_name: 'expired-session', permissions: ['admin'] });
-        }
-        return route.fallback();
+        return body.tool === 'system_whoami'
+            ? json(route, { status: 'read_only', message: 'This token is read-only.' })
+            : route.fallback();
     });
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
-    const token = page.locator('#loginToken');
-    const login = page.locator('#loginBtn');
-    await expect(token).toBeFocused();
-    await page.keyboard.type('E2E-OPERATOR-TOKEN');
-    await page.keyboard.press('Tab');
-    await page.keyboard.press('Enter');
-    await expect.poll(() => whoamiCalls).toBe(1);
-    await page.evaluate(() => callTool('space_list').catch(() => {}));
-    await expect(token).toBeFocused();
-    await expect(login).toBeDisabled();
-    await expect(page.locator('.app')).toHaveAttribute('inert', '');
-    releaseWhoami();
-    await expect(login).toBeEnabled();
-    await expect(token).toBeFocused();
-    await expect(page.locator('#identityBlock')).toBeEmpty();
-    await page.keyboard.type('E2E-RETRY-TOKEN');
-    await page.keyboard.press('Tab');
-    await page.keyboard.press('Enter');
-    await expect(page.locator('#sdBankPreview h1')).toHaveText('Current focus');
-    await expect(page.locator('#content')).toBeFocused();
-    await page.keyboard.press('Tab');
-    await expect(page.getByRole('link', { name: 'Back to spaces' })).toBeFocused();
+    await page.goto(`${ORIGIN}/#/spaces/demo/mid`);
+    const explanation = page.locator('#content').getByRole('alert');
+    await expect(explanation).toBeVisible();
+    await expect(explanation).toContainText('Access blocked');
+    await expect.poll(() => page.evaluate(() => document.activeElement.id || document.activeElement.tagName)).toBe('content');
+    await expect(page.locator('#loginOverlay')).toBeHidden();
+    await expect(page.locator('.app')).not.toHaveAttribute('inert', '');
+    await expect(page.locator('#content')).toContainText('This token is read-only.');
 });
 
-test('accessibility: stale cookie initialization cannot steal focus from a newer keyboard login', async ({ page }) => {
+// Also the oracle of the former 'stale cookie initialization cannot steal focus from a
+// newer keyboard login': the stale start-up identity never boots nor moves focus.
+test('accessibility: a current 401 during startup initialization keeps the sign-in card focused', async ({ page }) => {
     await routeConsole(page);
-    await page.route('**/api/login', route => json(route, { status: 'ok' }));
     let releaseWhoami;
     const firstWhoami = new Promise(resolve => { releaseWhoami = resolve; });
     let whoamiCalls = 0;
@@ -1010,30 +1135,24 @@ test('accessibility: stale cookie initialization cannot steal focus from a newer
         }
         return route.fallback();
     });
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
+    await page.goto(`${ORIGIN}/#/spaces/demo/mid`);
     await expect.poll(() => whoamiCalls).toBe(1);
     await page.evaluate(() => callTool('space_list').catch(() => {}));
-    await expect(page.locator('#loginToken')).toBeFocused();
-    await page.keyboard.type('E2E-NEWER-TOKEN');
-    await page.keyboard.press('Tab');
-    await page.keyboard.press('Enter');
-    await expect(page.locator('#sdBankPreview h1')).toHaveText('Current focus');
-    await expect(page.locator('#content')).toBeFocused();
-    await page.keyboard.press('Tab');
-    const back = page.getByRole('link', { name: 'Back to spaces' });
-    await expect(back).toBeFocused();
+    await expect.poll(() => signInFocus(page)).toBe('deliberate');
+    await expect(page.locator('.app')).toHaveAttribute('inert', '');
     const oldResponse = page.waitForResponse(response => response.url().endsWith('/api/tool')
         && response.request().postDataJSON().tool === 'system_whoami');
     releaseWhoami();
     await (await oldResponse).finished();
     // Let the response body's promise and its UI continuation finish.
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await expect(back).toBeFocused();
-    await expect(page.locator('#identityBlock')).toContainText('visual-qa-admin');
-    await expect(page.locator('#loginOverlay')).toBeHidden();
+    await expect.poll(() => signInFocus(page)).toBe('deliberate');
+    await expect(page.locator('#identityBlock')).toBeEmpty();
+    await expect(page.locator('#loginOverlay')).toBeVisible();
+    await expect(page.locator('.app')).toHaveAttribute('inert', '');
 });
 
-test('accessibility: keyboard logout retains login focus through cookie cleanup and re-login', async ({ page }) => {
+test('accessibility: keyboard logout keeps focus in the sign-in card through cookie cleanup', async ({ page }) => {
     const state = await routeConsole(page);
     let releaseLogout;
     const logout = new Promise(resolve => { releaseLogout = resolve; });
@@ -1041,40 +1160,31 @@ test('accessibility: keyboard logout retains login focus through cookie cleanup 
         await logout;
         return json(route, { status: 'ok' });
     });
-    let loginCalls = 0;
-    await page.route('**/api/login', route => {
-        loginCalls += 1;
-        return json(route, { status: 'ok' });
-    });
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
-    await expect(page.locator('#sdBankPreview h1')).toHaveText('Current focus');
-    await page.locator('#portalCheckServices').click();
-    await expect(page.locator('#portalHealth')).toHaveText('Services healthy');
+    const logins = [];
+    page.on('request', request => { if (new URL(request.url()).pathname === '/api/login') logins.push(request.url()); });
+    await page.goto(`${ORIGIN}/#/spaces/demo/mid`);
+    await expect(page.locator('[data-space-base] h1')).toHaveText('demo');
+    // #804 retired the manual service check this journey used to open first.
+    await expect(page.locator('#portalCheckServices')).toHaveCount(0);
+    // One heartbeat read per session start.
+    await expect.poll(() => state.calls.filter(call => call.tool === 'system_health').length).toBe(1);
     await page.getByRole('button', { name: 'Sign out' }).focus();
     await page.keyboard.press('Enter');
-    const token = page.locator('#loginToken');
-    const login = page.locator('#loginBtn');
-    await expect(token).toBeFocused();
-    await expect(login).toBeDisabled();
+    const locked = () => page.evaluate(() => HivemindLegacyHost.session.cookieMutationPending());
+    await expect.poll(() => signInFocus(page)).toBe('deliberate');
+    expect(await locked()).toBe(true);
+    await expect(page.locator('#loginStatus')).toHaveText(/Signing out/);
     await expect(page.locator('#identityBlock')).toBeEmpty();
     await expect(page.locator('#sdTierPanel')).toHaveCount(0);
     await expect(page.locator('.app')).toHaveAttribute('inert', '');
     await expect(page).toHaveURL(/#\/spaces\/demo\/memory\/mid$/);
-    await page.keyboard.type('E2E-NEW-SESSION-TOKEN');
+    await page.keyboard.type('E2E-TYPED-WHILE-SIGNING-OUT');
     await page.keyboard.press('Enter');
-    expect(loginCalls).toBe(0);
     releaseLogout();
-    await expect(login).toBeEnabled();
-    await expect(token).toBeFocused();
-    await page.keyboard.press('Tab');
-    await page.keyboard.press('Enter');
-    await expect(page.locator('#sdBankPreview h1')).toHaveText('Current focus');
-    await expect(page.locator('#content')).toBeFocused();
-    expect(loginCalls).toBe(1);
-    await page.evaluate(() => { location.hash = '#/dashboard'; });
-    await expect(page.locator('#dashHealthCard')).toContainText('Services not checked');
-    await expect(page.locator('#dashHealthCard')).not.toContainText("Couldn't load system health");
-    await expect(page.locator('#portalHealth')).toHaveText('Services not checked');
+    await expect.poll(locked).toBe(false);
+    await expect(page.locator('#loginStatus')).toBeEmpty();
+    await expect.poll(() => signInFocus(page)).toBe('deliberate');
+    expect(logins).toEqual([]);
     expect(state.calls.filter(call => call.tool === 'system_health')).toHaveLength(1);
 });
 
@@ -1090,8 +1200,27 @@ test('accessibility: completing authentication retains focus in an open mobile d
         await whoami;
         return json(route, { status: 'read_only', message: 'This token is read-only.' });
     });
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
+    await page.goto(`${ORIGIN}/#/spaces/demo/mid`);
     await expect.poll(() => whoamiPending).toBe(true);
+    if (REACT_ENTRY) {
+        // The DS drawer takes initial focus on its popup and hides the page
+        // behind it (aria-hidden) instead of making #content inert.
+        const toggle = page.locator('#sidebarMenuToggle button');
+        const inDrawer = () => page.evaluate(() => !!document.activeElement.closest('[data-slot="drawer-popup"]'));
+        const contentHidden = () => page.evaluate(() => document.querySelector('#content').closest('[aria-hidden="true"], [inert]') !== null);
+        await toggle.focus();
+        await page.keyboard.press('Enter');
+        await expect.poll(inDrawer).toBe(true);
+        releaseWhoami();
+        await expect(page.locator('#content').getByRole('alert', { includeHidden: true })).toContainText('Access blocked');
+        // #1630: the settled route leaves focus in the open drawer, behind which the page stays hidden.
+        expect(await inDrawer(), 'focus stays in the open drawer').toBe(true);
+        expect(await contentHidden()).toBe(true);
+        await page.keyboard.press('Escape');
+        await expect(toggle).toBeFocused();
+        expect(await contentHidden()).toBe(false);
+        return;
+    }
     const toggle = page.locator('#sidebarMenuToggle');
     await toggle.focus();
     await page.keyboard.press('Enter');
@@ -1108,6 +1237,7 @@ test('accessibility: completing authentication retains focus in an open mobile d
 
 for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024 }, { width: 390, height: 844 }]) {
     test(`compaction separates checking from rewriting and keeps exact evidence at ${viewport.width}px`, async ({ page }) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
         await page.setViewportSize(viewport);
         await page.addInitScript(() => {
             Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.__copiedValue = text; } } });
@@ -1115,7 +1245,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024
         let finishScan;
         const scan = new Promise(resolve => { finishScan = resolve; });
         const state = await routeConsole(page, { compactResponse: args => args.dry_run ? scan : compactReport(false) });
-        await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
+        await page.goto(`${ORIGIN}/#/spaces/demo/mid`);
         await page.getByRole('button', { name: 'Check files for compaction' }).click();
         await expect(page.locator('#sdCompactionResults')).toContainText('Checking bank files…');
         expect(state.calls.filter(call => call.tool === 'bank_compact').map(call => call.arguments.dry_run)).toEqual([true]);
@@ -1152,6 +1282,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024
 
 for (const outcome of ['conflict', 'unknown', 'recovery']) {
     test(`compaction ${outcome} stays honest without opening technical details`, async ({ page }) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
         await page.setViewportSize({ width: 390, height: 844 });
         const response = outcome === 'conflict'
             ? { status: 'conflict', message: 'A consolidation is already running.' }
@@ -1166,7 +1297,7 @@ for (const outcome of ['conflict', 'unknown', 'recovery']) {
                     files: [{ filename: 'activeContext.md', error: 'compaction_apply_failed', source_sha256: 'a'.repeat(64) }],
                 });
         const state = await routeConsole(page, { compactResponse: args => args.dry_run ? compactReport(true) : response });
-        await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
+        await page.goto(`${ORIGIN}/#/spaces/demo/mid`);
         await page.getByRole('button', { name: 'Check files for compaction' }).click();
         await page.getByRole('button', { name: 'Compact files…' }).click();
         await page.locator('#modalConfirmBtn').click();
@@ -1192,38 +1323,48 @@ for (const outcome of ['conflict', 'unknown', 'recovery']) {
     });
 }
 
-test('dashboard labels the actual job data and keeps service probes separate from overview refreshes', async ({ page }) => {
+test('dashboard labels the actual statistics and keeps service probes separate from overview refreshes', async ({ page }) => {
     const state = await routeConsole(page);
-    await page.goto(`${ORIGIN}/admin.html#/dashboard`);
-    await expect(page.getByRole('heading', { name: 'Recent jobs', exact: true })).toBeVisible();
-    await expect(page.locator('#dashCardScope')).toContainText('Latest 1 of 1');
-    await expect(page.locator('#dashLanesPanel')).toContainText('No jobs in progress');
-    await expect(page.locator('#dashActivityPanel article[data-job-id]')).toHaveCount(10);
-    await page.locator('#dashActivityPanel .diagnostic-details summary').click();
-    await expect(page.locator('#dashActivityPanel')).toContainText('Up to 10 recent jobs for these cards.');
-    await expect(page.locator('#dashTokensTile')).toHaveCount(0);
+    await page.goto(`${ORIGIN}/#/dashboard`);
+    // The #1560 Home renders four charts where the legacy Home listed recent spaces.
+    if (REACT_ENTRY) await expect(page.locator('[data-home-chart]')).toHaveCount(4);
+    else await expect(page.locator('#dashCardScope')).toContainText('Latest 1 of 1');
+    // #1458/#2118: the operation list is not a Home panel (each space's Activity lists its operations).
+    await expect(page.locator('#dashOperations')).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Operations', exact: true })).toHaveCount(0);
     const count = tool => state.calls.filter(call => call.tool === tool).length;
-    expect(count('system_health')).toBe(0);
-    await page.locator('#portalRefresh').click();
-    await expect.poll(() => count('bank_consolidation_queues')).toBe(2);
-    expect(count('system_health')).toBe(0);
-    await page.locator('#portalCheckServices').click();
-    await expect.poll(() => count('system_health')).toBe(1);
-    expect(count('bank_consolidation_queues')).toBe(2);
-    await page.locator('.dash-diagnostics > summary').click();
-    await page.getByRole('button', { name: 'System health — open details' }).click();
-    await expect(page.locator('#adminModal')).toContainText('System health');
+    // #1459: the statistics moved from Home to Analytics; the #1560 React Home
+    // reads one window summary for its charts (home_1460 owns that contract).
+    const home = REACT_ENTRY ? 1 : 0;
+    await expect.poll(() => count('space_activity_summary')).toBe(home);
+    const homeOperations = count('space_activity_operations');
+    await page.evaluate(() => { location.hash = '#/analytics'; });
+    await expect(page.getByRole('heading', { name: 'Activity and reliability', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Executed operations per day', exact: true })).toBeVisible();
+    await expect(page.locator('#dashOperations')).toHaveCount(0);
+    await expect(page.locator('#dashScope')).toContainText('Last 7 days');
+    await expect(page.locator('#dashTokensTile')).toHaveCount(0);
+    await expect.poll(() => count('space_activity_summary')).toBe(home + 1);
+    // #804: the session start read the shared heartbeat once; navigation never re-reads it.
     expect(count('system_health')).toBe(1);
-    await page.locator('#dashHealthModalRefreshBtn').click();
+    await page.locator('#portalRefresh').click();
+    await expect.poll(() => count('space_activity_summary')).toBe(home + 2);
+    // Refresh re-reads the cached heartbeat (never a dependency probe) beside the statistics.
     await expect.poll(() => count('system_health')).toBe(2);
-    expect(count('bank_consolidation_queues')).toBe(2);
+    expect(count('space_activity_summary')).toBe(home + 2);
+    await expect(page.locator('#portalCheckServices')).toHaveCount(0);
+    await expect(page.getByRole('dialog', { name: 'System health' })).toHaveCount(0);
+    await expect(page.locator('.dash-diagnostics, #dashHealthCard')).toHaveCount(0);
+    expect(count('space_activity_operations')).toBe(homeOperations);
+    // #2118: the Operations page that listed every operation is retired; each space's Activity lists its own.
 });
 
 
 test('polish: mobile compaction result title precedes its action', async ({ page }, testInfo) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
     await page.setViewportSize({ width: 390, height: 844 });
     await routeConsole(page);
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
+    await page.goto(`${ORIGIN}/#/spaces/demo/mid`);
     await page.getByRole('button', { name: 'Check files for compaction', exact: true }).click();
     const title = page.getByRole('heading', { name: 'Files eligible for compaction', exact: true });
     await expect(title).toBeVisible();
@@ -1236,149 +1377,125 @@ test('polish: mobile compaction result title precedes its action', async ({ page
     await page.screenshot({ path: testInfo.outputPath('mobile-compaction-result.png'), fullPage: true });
 });
 
-test('polish: consolidation explains only known worker configuration and keeps raw diagnostics', async ({ page }, testInfo) => {
+test('1995 the Consolidation page keeps work visible without global worker configuration', async ({ page }, testInfo) => {
     await routeConsole(page);
-    await page.goto(`${ORIGIN}/admin.html#/consolidation`);
-    const subtitle = page.locator('#consolSubtitle');
-    await expect(subtitle).toContainText('1 worker per space');
-    const details = subtitle.locator('details');
-    await expect(details).toHaveJSProperty('open', false);
-    await details.locator('summary').focus();
-    await page.keyboard.press('Enter');
-    await expect(details.getByText('one_worker_per_space', { exact: true })).toBeVisible();
-    await expect(subtitle).toContainText('batch size: 3 notes');
+    await page.goto(`${ORIGIN}/#/consolidation`);
+    const consolidation = page.locator('#consolPage');
     await expect(page.locator('#consolLanes a[href="#/spaces/demo"]').first()).toBeVisible();
-    await page.screenshot({ path: testInfo.outputPath('consolidation-known-worker.png'), fullPage: true });
+    await expect(consolidation.getByText('Technical details', { exact: true })).toHaveCount(0);
+    await expect(consolidation).not.toContainText(/one_worker_per_space|Worker configuration code|batch size: 3 notes/);
+    await page.screenshot({ path: testInfo.outputPath('consolidation-without-worker-details.png'), fullPage: true });
 
-    let workerModel = 'future_model<untrusted>';
     await page.route('**/api/tool', route => {
         const request = route.request().postDataJSON();
         if (request.tool !== 'bank_consolidation_queues') return route.fallback();
-        return json(route, { status: 'ok', parallelism_model: workerModel, lanes: [], total_spaces: 0 });
+        return json(route, { status: 'ok', parallelism_model: 'future_model<untrusted>', lanes: [], total_spaces: 0 });
     });
     await page.reload();
-    await expect(subtitle).toContainText('Worker configuration unavailable');
-    await expect(subtitle).not.toContainText('1 worker per space');
-    await details.locator('summary').focus();
-    await page.keyboard.press('Space');
-    await expect(details.getByText(workerModel, { exact: true })).toBeVisible();
-    await expect(subtitle.locator('untrusted')).toHaveCount(0);
-    await expect(subtitle).not.toContainText('batch size');
-    workerModel = undefined;
-    await page.reload();
-    await expect(subtitle).toContainText('Worker configuration unavailable');
-    await details.locator('summary').click();
-    await expect(details.getByText('Not reported', { exact: true })).toBeVisible();
+    await expect(consolidation.getByRole('heading', { name: 'Consolidation', exact: true })).toBeVisible();
+    await expect(consolidation.getByText('Technical details', { exact: true })).toHaveCount(0);
+    await expect(consolidation).not.toContainText('future_model');
 });
 
+for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
+    for (const theme of ['light', 'dark']) {
+        test(`2015 durable consolidation history at ${width}×${height} in ${theme}`, async ({ page }, info) => {
+            test.skip(!REACT_ENTRY, 'Production Portal uses the React entry');
+            await page.setViewportSize({ width, height });
+            await page.addInitScript(value => localStorage.setItem('hivemind.portal.theme', value), theme);
+            await routeConsole(page);
+            await page.route('**/api/tool', route => {
+                const request = route.request().postDataJSON();
+                if (request.tool !== 'bank_consolidation_queues') return route.fallback();
+                return json(route, { status: 'ok', parallelism_model: 'one_lane_per_space',
+                    worker_process_model: 'one_worker_per_deployment', service_config: { batch_size: 3 },
+                    lanes: [{ space_id: 'demo', lane_state: 'idle', queued_count: 0, guarantee: 'durable', latest_jobs: [{
+                        job_id: 'durable-2015', space_id: 'demo', status: 'succeeded', guarantee: 'durable', finished_at: '2026-11-07T11:00:00Z',
+                    }] }],
+                    total_spaces: 1, active_spaces: 0, running_spaces: 0, queued_jobs: 0 });
+            });
+            await page.goto(`${ORIGIN}/#/consolidation`);
+            await expect(page.locator('html')).toHaveAttribute('data-hm-theme', theme);
+            const consolidation = page.locator('#consolPage');
+            await expect(consolidation.getByRole('button', { name: 'Technical details', exact: true })).toHaveCount(0);
+            await expect(consolidation).not.toContainText(/one_lane_per_space|Worker configuration code|batch size: 3 notes/);
+            await expect(page.getByText('Showing recent jobs stored in the authority database.', { exact: true })).toBeVisible();
+            await expect(page.getByText('one worker per space', { exact: false })).toHaveCount(0);
+            expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width + 1);
+            await page.screenshot({ path: info.outputPath('consolidation-durable-worker.png'), fullPage: true, animations: 'disabled' });
+        });
+    }
+}
+
+// #1874: Space Settings is the one maintenance surface. The legacy operator
+// page's visible oracles are kept on its dialog: a fresh check on every open,
+// apply only from that check, exact evidence and recovery facts at every width.
+async function openSpaceMaintenance(page) {
+    await page.goto(`${ORIGIN}/#/operator/maintenance`);
+    const entry = page.locator('[data-maintenance-entry]');
+    await entry.getByRole('combobox', { name: 'Space', exact: true }).click();
+    await page.getByRole('option', { name: 'demo', exact: true }).click();
+    await entry.getByRole('button', { name: 'Open maintenance', exact: true }).click();
+    await expect(page.locator('[data-settings-section="maintenance"]')).toBeFocused();
+}
+
 test('Maintenance requires a fresh visible check after entering the same Space from global tools', async ({ page }) => {
+    test.skip(!REACT_ENTRY, 'the legacy entry has no Space Settings');
     const state = await routeConsole(page);
-    await page.goto(`${ORIGIN}/admin.html#/operator/maintenance`);
-    await page.locator('#opMaintSpace').selectOption('demo');
-    await page.getByRole('button', { name: 'Check files for compaction', exact: true }).click();
-    await expect(page.locator('#opCompactResults')).toContainText('Files eligible for compaction');
-    expect(state.calls.filter(call => call.tool === 'bank_compact').map(call => call.arguments.dry_run)).toEqual([true]);
-    const inventoryCalls = state.calls.filter(call => call.tool === 'space_list').length;
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/maintenance`);
-    await expect(page.locator('#opMaintSpace')).toHaveValue('demo');
-    await expect(page.locator('#opMaintSpace')).toBeDisabled();
-    expect(state.calls.filter(call => call.tool === 'space_list')).toHaveLength(inventoryCalls);
-    await page.getByRole('button', { name: 'Compact files…', exact: true }).click();
-    await expect(page.locator('#opCompactResults')).toContainText('Check files for demo before compaction.');
-    await expect(page.locator('#adminModal')).toHaveCount(0);
-    expect(state.calls.filter(call => call.tool === 'bank_compact')).toHaveLength(1);
-    await page.getByRole('button', { name: 'Check files for compaction', exact: true }).click();
-    await expect(page.locator('#opCompactResults')).toContainText('Files eligible for compaction');
-    await page.getByRole('button', { name: 'Compact files…', exact: true }).click();
-    await expect(page.locator('#adminModal')).toContainText('A preimage is saved before changes are applied.');
+    await openSpaceMaintenance(page);
+    expect(state.calls.filter(call => call.tool === 'bank_compact')).toHaveLength(0);
+    const dialog = page.getByRole('dialog', { name: 'Memory Bank size' });
+    await page.getByRole('button', { name: 'Check size', exact: true }).click();
+    await expect(dialog).toContainText('1 files over the limit');
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'Check size', exact: true }).click();
+    await expect(dialog).toContainText('1 files over the limit');
+    await expect(dialog.getByRole('button', { name: 'Compact bank', exact: true })).toBeVisible();
     expect(state.calls.filter(call => call.tool === 'bank_compact').map(call => call.arguments.dry_run)).toEqual([true, true]);
 });
 
-// #522: Maintenance must use the real shell escaping contract.
 for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024 }, { width: 390, height: 844 }]) {
     test(`Maintenance check-confirm-apply and exact evidence at ${viewport.width}`, async ({ page }, testInfo) => {
+      test.skip(!REACT_ENTRY, 'the legacy entry has no Space Settings');
       const capture = name => testInfo.outputPath(name + '.png');
       await page.setViewportSize(viewport);
-      await page.addInitScript(() => {
-        Object.defineProperty(navigator, 'clipboard', {value: {writeText: async text => {window.__copiedValue = text;}}});
-      });
       let finishScan;
-      let checks = 0;
       const pending = new Promise(resolve => { finishScan = resolve; });
-      const state = await routeConsole(page, { compactResponse: args => {
-        if (!args.dry_run) return compactReport(false);
-        checks++;
-        return checks === 1 ? pending : compactReport(true, {
-          files_over_limit: 0, total_size_before: 40000, total_size_after: 40000,
-          files: [
-            { filename: 'activeContext.md', size: 30000, max_size: 35000, source_sha256: 'b'.repeat(64), over_limit: false, ratio: 0.86 },
-            { filename: 'progress.md', size: 10000, max_size: 35000, source_sha256: 'c'.repeat(64), over_limit: false, ratio: 0.29 },
-          ],
-        });
-      }});
-      await page.goto(`${ORIGIN}/admin.html#/operator/maintenance`);
-      await page.locator('#opMaintSpace').selectOption('demo');
-      const results = page.locator('#opCompactResults');
-      const panel = results.locator('..');
-      await page.getByRole('button',{ name: 'Compact files…', exact: true }).click();
-      await expect(results).toContainText('Check files for demo before compaction.');
-      expect(state.calls.filter(call => call.tool === 'bank_compact')).toHaveLength(0);
-      await expect(page.locator('#adminModal')).toHaveCount(0);
-      await page.getByRole('button',{ name: 'Check files for compaction', exact: true }).click();
-      await expect(results).toContainText('Checking bank files…');
-      expect(state.calls.filter(call => call.tool === 'bank_compact').map(call => call.arguments.dry_run)).toEqual([true]);
+      const state = await routeConsole(page, { compactResponse: args => args.dry_run ? pending : compactReport(false) });
+      await openSpaceMaintenance(page);
+      const dialog = page.getByRole('dialog', { name: 'Memory Bank size' });
+      await page.getByRole('button', { name: 'Check size', exact: true }).click();
+      await expect(dialog.getByRole('status')).toHaveText('Working…');
+      await expect(dialog.getByRole('button', { name: 'Compact bank', exact: true })).toHaveCount(0);
       finishScan(compactReport(true));
-      await expect(results.getByRole('heading',{ name: 'Files eligible for compaction' })).toBeVisible();
-      await expect(results).toContainText('1 of 2 files exceed the advisory size. No changes made.');
-      await expect(results).toContainText('does not generate rewritten content');
-      await expect(results.locator('table:visible thead th')).toHaveText(['File', 'Size', 'Advisory size', 'Result']);
-      await expect(results.locator('details')).toHaveJSProperty('open', false);
-      await panel.screenshot({path:capture(`maintenance-scan-${viewport.width}`)});
-      await results.locator('summary').click();
-      await expect(results.locator('details')).toContainText('70000 UTF-8 bytes');
-      await results.getByRole('button',{ name: /^Copy a{12}/ }).click();
-      expect(await page.evaluate(() => window.__copiedValue)).toBe('a'.repeat(64));
-      for (const dismiss of await page.locator('.toast-close').all()) await dismiss.click();
-      await panel.screenshot({path:capture(`maintenance-details-${viewport.width}`)});
-      await results.locator('summary').click();
-      await page.getByRole('button',{ name: 'Compact files…', exact: true }).click();
-      await expect(page.locator('#adminModal')).toContainText('secondary detail may be lost');
-      await expect(page.locator('#adminModal')).toContainText('A preimage is saved before changes are applied.');
-      expect(state.calls.filter(call => call.tool === 'bank_compact')).toHaveLength(1);
-      await page.locator('#adminModal').screenshot({path:capture(`maintenance-confirm-${viewport.width}`)});
-      await page.locator('#modalConfirmBtn').click();
-      await expect(results.getByRole('heading',{ name: 'Compaction applied' })).toBeVisible();
-      await expect(results.getByRole('heading',{ name: 'Files eligible for compaction' })).toBeVisible();
+      await expect(dialog).toContainText('2 files checked · 1 files over the limit · 80000 B in total.');
+      await expect(dialog.getByRole('table', { name: 'Memory Bank files' }).locator('thead th')).toHaveText(['File', 'Size', 'Limit', 'Result']);
+      const details = dialog.locator('details');
+      await expect(details).toHaveJSProperty('open', false);
+      await dialog.screenshot({ path: capture(`maintenance-scan-${viewport.width}`) });
+      await details.locator('summary').click();
+      await expect(details).toContainText('a'.repeat(64));
+      await details.locator('summary').click();
+      await dialog.getByRole('button', { name: 'Compact bank', exact: true }).click();
+      await expect(dialog).toContainText('Bank size: 80000 B → 40000 B.');
+      await expect(dialog.getByRole('table', { name: 'Memory Bank files' }).locator('thead th')).toHaveText(['File', 'Size', 'Limit', 'After', 'Result']);
+      await expect(dialog).toContainText('Reduced 57.14%');
+      await expect(dialog).toContainText('Retained preimage: demo/visual-qa-preimage');
+      await dialog.locator('details summary').click();
+      await expect(dialog.locator('details')).toContainText('b'.repeat(64));
+      // Apply is reached only from this dialog's own check; nothing is resent or rescanned by itself.
       expect(state.calls.filter(call => call.tool === 'bank_compact').map(call => call.arguments)).toEqual([
-        { space_id: 'demo', dry_run: true }, { space_id: 'demo', dry_run: false }, { space_id: 'demo', dry_run: true },
+        { space_id: 'demo', dry_run: true }, { space_id: 'demo', dry_run: false },
       ]);
-      await expect(results.locator('table').first().locator('thead th')).toHaveText(['File', 'Before', 'Advisory size', 'After', 'Result']);
-      await expect(results.locator('table').last().locator('thead th')).toHaveCount(4);
-      await expect(results.locator('details[open]')).toHaveCount(0);
-      await expect(results).toContainText('0 of 2 files exceed the advisory size.');
-      for (const dismiss of await page.locator('.toast-close').all()) await dismiss.click();
-      await panel.screenshot({path:capture(`maintenance-applied-${viewport.width}`)});
-      if (viewport.width === 390) {
-          const table = results.locator('table').first();
-          const header = await table.locator('thead').boundingBox();
-          expect(header.height, 'column labels must remain readable instead of wrapping letter by letter').toBeLessThan(80);
-          const scroll = await table.locator('..').evaluate(el => ({ width: el.clientWidth, content: el.scrollWidth }));
-          expect(scroll.content).toBeGreaterThan(scroll.width);
-          await table.locator('..').evaluate(el => { el.scrollLeft = el.scrollWidth; });
-          const lastColumn = await table.locator('th').last().boundingBox();
-          const scrollBox = await table.locator('..').boundingBox();
-          expect(lastColumn.x + lastColumn.width).toBeLessThanOrEqual(scrollBox.x + scrollBox.width + 1);
-          expect(lastColumn.x).toBeGreaterThanOrEqual(scrollBox.x);
-          await panel.screenshot({path:capture('maintenance-applied-scrolled-390')});
-      }
+      await dialog.screenshot({ path: capture(`maintenance-applied-${viewport.width}`) });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
-      fs.writeFileSync(testInfo.outputPath(`maintenance-requests-${viewport.width}.json`),JSON.stringify(state.calls, null, 2));
+      fs.writeFileSync(testInfo.outputPath(`maintenance-requests-${viewport.width}.json`), JSON.stringify(state.calls, null, 2));
     });
 }
 for (const flags of [{ recovery_required: true, apply_may_have_mutated: true }, { recovery_required: false, apply_may_have_mutated: true }]) {
     const scenario = flags.recovery_required ? 'recovery' : 'mutation-flag';
-    test(`Maintenance ${scenario} stays visible at 390px`,async ({ page }, testInfo) => {
-      const capture = name => testInfo.outputPath(name + '.png');
+    test(`Maintenance ${scenario} stays visible at 390px`, async ({ page }, testInfo) => {
+      test.skip(!REACT_ENTRY, 'the legacy entry has no Space Settings');
       await page.setViewportSize({ width: 390, height: 844 });
       const state = await routeConsole(page, { compactResponse: args => args.dry_run ? compactReport(true) : compactReport(false, {
         status: 'partial', ...flags, total_size_after: null, files_applied_before_failure: 1,
@@ -1387,65 +1504,38 @@ for (const flags of [{ recovery_required: true, apply_may_have_mutated: true }, 
         remediation: 'Inspect the retained preimage before manual recovery.',
         files: [{ filename: 'activeContext.md', error: 'compaction_apply_failed', source_sha256: 'a'.repeat(64) }],
       })});
-      await page.goto(`${ORIGIN}/admin.html#/operator/maintenance`);
-      await page.locator('#opMaintSpace').selectOption('demo');
-      await page.getByRole('button',{ name: 'Check files for compaction', exact: true }).click();
-      const results = page.locator('#opCompactResults');
-      await expect(results.getByRole('heading',{ name: 'Files eligible for compaction' })).toBeVisible();
-      await page.getByRole('button',{ name: 'Compact files…', exact: true }).click();
-      await page.locator('#modalConfirmBtn').click();
-      await expect(results.getByRole('heading',{ name: 'Compaction recovery required' })).toBeVisible();
-      await expect(results.locator('details')).toHaveJSProperty('open', false);
-      for (const label of ['Final size could not be verified.','Bank content may have changed.','Next step: Inspect the retained preimage before manual recovery.','Recovery is required. No automatic retry was attempted.','Rollback result: unverified','Failed during: apply','Files changed before failure: 1','activeContext.md: compaction_apply_failed']) {
-        await expect(results.getByText(label,{ exact: true })).toBeVisible();
+      await openSpaceMaintenance(page);
+      const dialog = page.getByRole('dialog', { name: 'Memory Bank size' });
+      await page.getByRole('button', { name: 'Check size', exact: true }).click();
+      await dialog.getByRole('button', { name: 'Compact bank', exact: true }).click();
+      await expect(dialog).toContainText('Operation incomplete');
+      await expect(dialog.getByText('Compaction recovery required', { exact: true })).toBeVisible();
+      await expect(dialog.locator('details')).toHaveJSProperty('open', false);
+      for (const label of ['Final size could not be verified.', 'Bank content may have changed.', 'Next step: Inspect the retained preimage before manual recovery.',
+        'Recovery is required. No automatic retry was attempted.', 'Recovery: unverified', 'Failed during: apply', 'Files changed before failure: 1']) {
+        await expect(dialog.getByText(label, { exact: true })).toBeVisible();
       }
+      await expect(dialog).not.toContainText('Maintenance complete');
       expect(state.calls.filter(call => call.tool === 'bank_compact').map(call => call.arguments.dry_run)).toEqual([true, false]);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
-      await results.screenshot({path:capture(`maintenance-${scenario}-390`)});
-      await page.screenshot({path:capture(`maintenance-${scenario}-page-390`),fullPage:true});
+      await dialog.screenshot({ path: testInfo.outputPath(`maintenance-${scenario}-390.png`) });
     });
 }
 
-// PR524 initial F3/F4/F5: diagnostics remain accessible and defensive.
-test.describe('advisory diagnostic disclosures on touch screens', () => {
-    test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
-    test('dashboard history diagnostics are reachable by touch and unknown worker metadata cannot run markup', async ({ page }, testInfo) => {
-        await routeConsole(page);
-        const rawModel = 'future_worker<untrusted>';
-        await page.route('**/api/tool', route => {
-            const request = route.request().postDataJSON();
-            if (request.tool !== 'bank_consolidation_queues') return route.fallback();
-            return json(route, { status: 'ok', parallelism_model: rawModel, total_spaces: 1, lanes: [{ space_id: 'demo', lane_state: 'idle', queued_count: 0, guarantee: 'in_memory_best_effort', latest_jobs: [
-                { job_id: 'job-1', space_id: 'demo', status: 'succeeded', finished_at: '2026-09-09T12:00:00Z' },
-            ] }] });
-        });
-        await page.goto(`${ORIGIN}/admin.html#/dashboard`);
-        const lanes = page.locator('#dashLanesPanel');
-        await expect(lanes).toContainText('No jobs in progress');
-        await expect(lanes.locator('untrusted')).toHaveCount(0);
-        const history = page.locator('#dashActivityPanel details');
-        await expect(history).toHaveJSProperty('open', false);
-        await history.screenshot({ path: testInfo.outputPath('mobile-history-details-closed.png') });
-        await history.locator('summary').tap();
-        await expect(history.getByText('in_memory_best_effort', { exact: true })).toBeVisible();
-        await expect(history).toContainText('does not survive a restart and history is trimmed');
-        await history.screenshot({ path: testInfo.outputPath('mobile-history-details-open.png') });
-        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
-        await page.screenshot({ path: testInfo.outputPath('touch-dashboard-diagnostics.png'), fullPage: true });
-    });
-});
-
-test('space heading navigation identifies the route space without duplicating its visible title', async ({ page }) => {
+test('space heading navigation identifies the route space with its full visible name', async ({ page }) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
     await routeConsole(page);
     for (const spaceId of ['demo', 'other-space']) {
-        await page.goto(`${ORIGIN}/admin.html#/spaces/${spaceId}/mid`);
+        await page.goto(`${ORIGIN}/#/spaces/${spaceId}/mid`);
         const heading = page.getByRole('heading', { level: 1, name: `Space ${spaceId}`, exact: true });
         await expect(heading).toBeVisible();
-        await expect(heading).toHaveText('Space');
+        // #781 compact frame: the visible title is the space name itself.
+        await expect(heading).toHaveText(spaceId);
     }
 });
 
 test('malformed Maintenance diagnostics retain visible recovery and escape server values', async ({ page }, testInfo) => {
+    test.skip(!REACT_ENTRY, 'the legacy entry has no Space Settings');
     await page.setViewportSize({ width: 390, height: 844 });
     await routeConsole(page, { compactResponse: args => args.dry_run ? compactReport(true) : compactReport(false, {
         status: 7, failure_reason: 42, failed_phase: ['<apply>'], rollback_outcome: true,
@@ -1453,23 +1543,20 @@ test('malformed Maintenance diagnostics retain visible recovery and escape serve
         files_applied_before_failure: 1, total_size_after: null,
         files: [{ filename: 23, error: ['<file-error>'], ratio: 2 }],
     }) });
-    await page.goto(`${ORIGIN}/admin.html#/operator/maintenance`);
-    await page.locator('#opMaintSpace').selectOption('demo');
-    await page.getByRole('button', { name: 'Check files for compaction', exact: true }).click();
-    const results = page.locator('#opCompactResults');
-    await expect(results.getByRole('heading', { name: 'Files eligible for compaction' })).toBeVisible();
-    await page.getByRole('button', { name: 'Compact files…', exact: true }).click();
-    await page.locator('#modalConfirmBtn').click();
-    await expect(results.getByRole('heading', { name: 'Compaction recovery required' })).toBeVisible();
-    await expect(results.locator('details')).toHaveJSProperty('open', false);
-    for (const label of ['Failure reason: 42', 'Failed during: <apply>', 'Rollback result: true', 'Next step: Inspect <preimage>', 'Bank content may have changed.', 'Final size could not be verified.']) {
-        await expect(results.getByText(label, { exact: true })).toBeVisible();
+    await openSpaceMaintenance(page);
+    const dialog = page.getByRole('dialog', { name: 'Memory Bank size' });
+    await page.getByRole('button', { name: 'Check size', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Compact bank', exact: true }).click();
+    await expect(dialog.getByText('Compaction recovery required', { exact: true })).toBeVisible();
+    await expect(dialog.locator('details')).toHaveJSProperty('open', false);
+    for (const label of ['Failure reason: 42', 'Failed during: <apply>', 'Recovery: true', 'Next step: Inspect <preimage>', 'Bank content may have changed.', 'Final size could not be verified.']) {
+        await expect(dialog.getByText(label, { exact: true })).toBeVisible();
     }
-    await expect(results.locator('apply, preimage, file-error')).toHaveCount(0);
-    await results.screenshot({ path: testInfo.outputPath('maintenance-malformed-recovery-closed.png') });
-    await results.locator('summary').click();
-    await expect(results.getByText('<file-error>', { exact: true })).toBeVisible();
-    await results.screenshot({ path: testInfo.outputPath('maintenance-malformed-recovery.png') });
+    await expect(dialog.locator('apply, preimage, file-error')).toHaveCount(0);
+    await dialog.locator('details summary').click();
+    await expect(dialog.locator('details')).toContainText('File failure: <file-error>');
+    expect(await page.evaluate(() => window.__visualQaXss)).toBe(0);
+    await dialog.screenshot({ path: testInfo.outputPath('maintenance-malformed-recovery.png') });
 });
 
 // PR #524 F1: ordinary labels follow the shared body typography; API values do not.
@@ -1511,34 +1598,63 @@ async function routeLabelProof(page) {
 }
 
 test('Space consolidation summary uses readable labels and preserves exact scope and guarantee', async ({ page }) => {
+
     const spaceData = spaceInfo();
     spaceData.consolidation_queue = {
-        lane_state: 'running', running_job: { job_id: 'job_RAW_17', status: 'running', scope_label: 'agent_RAW_17', progress: { notes_done: 3, notes_total: 8 } }, queued_count: 2,
+        space_id: 'demo', lane_state: 'running', running_job: { space_id: 'demo', job_id: 'job_RAW_17', status: 'running', scope_label: 'agent_RAW_17', progress: { phase: 'batch_running', batch_size: 3, notes_done: 3, notes_total: 8, batches_done: 1, batches_total: 3, current_batch: 2 } }, queued_count: 2,
         parallelism_model: 'one_worker_per_space', service_config: { batch_size: 3 },
         guarantee: 'in_memory_best_effort', latest_jobs: [],
     };
     const state = await routeConsole(page, { spaceData });
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/mid`);
-    await expect(page.locator('#sdTierPanel .panel-header .micro-label')).toHaveText('MID');
-    await expect(page.locator('#sdTierPanel .panel-header .micro-label')).toHaveCSS('font-family', /JetBrains Mono/);
-    await page.getByRole('tab', { name: 'Consolidation', exact: true }).click();
+    await page.goto(`${ORIGIN}/#/spaces/demo/mid`);
+    if (REACT_ENTRY) {
+        // Space V2 (#1584): MID is a DS badge on the Space properties, and the
+        // consolidation section keeps its own route (no Consolidation tab).
+        const mid = page.locator('[data-space-base] .hm-space-base-properties [data-slot="badge"]').filter({ hasText: /^MID$/ });
+        await expect(mid).toHaveText('MID');
+        await expect(mid).toHaveCSS('font-family', /Instrument Sans/);
+        await page.goto(`${ORIGIN}/#/spaces/demo/consolidation`);
+    } else {
+        await expect(page.locator(MID_TIER_LABEL)).toHaveText('MID');
+        // The legacy micro-label uses JetBrains Mono.
+        await expect(page.locator(MID_TIER_LABEL)).toHaveCSS('font-family', /JetBrains Mono/);
+        await page.getByRole('tab', { name: 'Consolidation', exact: true }).click();
+    }
+    if (REACT_ENTRY) {
+        const activity = page.locator('.hm-activity');
+        await expect(activity).toContainText('3 of 8 notes processed');
+        const queue = page.getByRole('region', { name: 'Space consolidation queue', exact: true });
+        await expect(queue).toContainText('2 queued');
+        await expect(queue).toContainText('One job per Space runs at a time');
+        await expect(queue.getByText(
+            'Queue guarantee: In-memory, best effort. Queued work is held in server memory and does not survive a restart.',
+            { exact: true },
+        )).toBeVisible();
+        await queue.getByText('Queue facts and configuration', { exact: true }).click();
+        await expect(queue).toContainText('in_memory_best_effort');
+        await expect(queue).toContainText('batch_size');
+        await activity.getByRole('button', { name: 'Details agent_RAW_17', exact: true }).click();
+        await expect(page.getByRole('dialog').getByRole('img', { name: 'Per-note progress as of last refresh: 8 notes in 3 batches of up to 3, 3 consolidated, 3 processing in batch 2, 2 waiting.' })).toBeVisible();
+        const label = page.getByRole('dialog').locator('.consol-tiles-counters');
+        await expect(label).toHaveCSS('font-family', /Instrument Sans/); await expect(label).toHaveCSS('text-transform', 'none');
+        expect(state.calls.filter(c => c.tool === 'bank_consolidation_queues')).toHaveLength(0);
+        return;
+    }
     await expect(page.locator('.consol-job-meta')).toContainText('agent_RAW_17');
-    await expect(page.getByRole('img', { name: 'Progress as of last refresh: 3/8 notes' })).toBeVisible();
+    await expect(page.getByRole('img', { name: 'Per-note progress as of last refresh: 8 notes in 3 batches of up to 3, 3 consolidated, 3 processing in batch 2, 2 waiting.' })).toBeVisible();
     await expect(page.locator('#consolLanes')).toContainText('2 queued; job details unavailable');
-    await expect(page.locator('#consolSubtitle')).toContainText('1 worker per space');
-    await expect(page.locator('#consolSubtitle')).toContainText('batch size: 3 notes');
-    await expect(page.locator('#consolSubtitle')).not.toContainText('Worker configuration unavailable');
+    await expect(page.locator('#consolSubtitle')).toContainText('Jobs are in progress');
+    await expect(page.locator('#consolSubtitle').getByText('Technical details', { exact: true })).toHaveCount(0);
     expect(state.calls.filter(call => call.tool === 'bank_consolidation_queues')).toHaveLength(0);
-    await page.locator('#consolSubtitle summary').click();
-    await expect(page.locator('#consolSubtitle')).toContainText('in_memory_best_effort');
     const label = page.locator('.consol-job-meta').first();
-    await expect(label).toHaveCSS('font-family', /Hanken Grotesk/);
+    // #1198: the React screen uses the DS body family (the accepted Dashboard's).
+    await expect(label).toHaveCSS('font-family', REACT_ENTRY ? /Instrument Sans/ : /Hanken Grotesk/);
     await expect(label).toHaveCSS('text-transform', 'none');
 });
 
 test('F1 labels: shell distinguishes unavailable and server messages without altering server text', async ({ page }) => {
     await routeConsole(page);
-    await page.goto(`${ORIGIN}/admin.html#/consolidation`);
+    await page.goto(`${ORIGIN}/#/consolidation`);
     await expect(page.getByRole('heading', { name: 'In progress', exact: true })).toBeVisible();
     const labels = await page.evaluate(() => {
         const host = document.createElement('div');
@@ -1554,17 +1670,20 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024
     test(`F1 labels: Mesh and Audit preserve raw diagnostics at ${viewport.width}px`, async ({ page }, testInfo) => {
         await page.setViewportSize(viewport);
         const calls = await routeLabelProof(page);
-        await page.goto(`${ORIGIN}/admin.html#/mesh`);
-        await expect(page.locator('#content .panel').first().locator('.micro-label')).toHaveText(['Display name', 'Fingerprint', 'Public URL']);
-        await expect(page.locator('#content .panel').first()).toContainText('QA_instance_RAW');
+        await page.goto(`${ORIGIN}/#/mesh`);
+        // #1875: the Mesh workspace (DS) keeps the same raw diagnostic labels.
+        const instance = page.locator('.hm-mesh-instance');
+        await expect(instance.locator('dt')).toHaveText(['Display name', 'Fingerprint', 'Public URL']);
+        await expect(instance).toContainText('QA_instance_RAW');
         await page.evaluate(async () => { await document.fonts.ready; });
         await page.screenshot({ path: testInfo.outputPath(`mesh-${viewport.width}.png`), fullPage: true });
 
-        await page.goto(`${ORIGIN}/admin.html#/mesh/demo`);
-        await expect(page.locator('#content .panel').first().locator('.sd-meta-row').first().locator(':scope > .sd-kv > .micro-label')).toHaveText(['Membership epoch', 'Active members', 'Pairing sessions']);
-        const diagnostics = page.locator('.mesh-diagnostics').first();
-        await diagnostics.locator('summary').click();
-        await expect(diagnostics.locator('.micro-label')).toHaveText([
+        await page.goto(`${ORIGIN}/#/mesh/demo`);
+        const drawer = page.getByRole('dialog', { name: 'demo' });
+        await expect(drawer.locator('.hm-mesh-facts > div > dt')).toHaveText(['Source readiness', 'Membership epoch', 'Active members', 'Pairing sessions']);
+        const diagnostics = drawer.locator('.hm-mesh-diagnostics').first();
+        await diagnostics.getByRole('button', { name: 'Diagnostics' }).click();
+        await expect(diagnostics.locator('dt')).toHaveText([
             'Pair ID', 'Base epoch', 'Source fingerprint', 'Source endpoint', 'Target fingerprint', 'Target endpoint',
             'Granted scopes', 'Invitation digest', 'Claim digest', 'Approval digest', 'Bootstrap manifest digest', 'Activation event ID', 'Last error',
         ]);
@@ -1575,13 +1694,16 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024
         await page.screenshot({ path: testInfo.outputPath(`mesh-diagnostics-${viewport.width}.png`), fullPage: true });
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(viewport.width);
 
-        await page.goto(`${ORIGIN}/admin.html#/audit`);
-        await expect(page.locator('.audit-view .micro-label')).toHaveText(['In-memory audit scope', 'Server scope note']);
-        await expect(page.locator('.audit-view .form-label')).toHaveText(['Event type', 'Requested tool', 'Client']);
-        await expect(page.locator('.audit-view tbody')).toContainText('admin_tool_call');
-        await expect(page.locator('.audit-tool')).toHaveText('bank_read');
-        await expect(page.locator('.audit-key-chip')).toHaveText(['space_id', 'filename']);
-        await expect(page.locator('.audit-server-scope p')).toHaveText('RAW_scope_note');
+        await page.goto(`${ORIGIN}/#/audit`);
+        // #1482: the design-system Audit draws the same labels and raw values.
+        const audit = page.locator('#auditPage [data-audit-presentation="design-system"]');
+        await expect(audit.getByText('In-memory audit scope', { exact: true })).toBeVisible();
+        await expect(audit.locator('.hm-audit-field .hm-audit-label')).toHaveText(['Event type', 'Requested tool', 'Client']);
+        await expect(audit.locator('tbody')).toContainText('admin_tool_call');
+        await expect(audit.locator('tbody td:nth-child(3) .hm-audit-code')).toHaveText('bank_read');
+        await expect(audit.locator('.hm-audit-keys [data-slot="badge"]')).toHaveText(['space_id', 'filename']);
+        await expect(audit.locator('.hm-audit-note .hm-audit-label')).toHaveText('Server scope note');
+        expect(await audit.locator('.hm-audit-note').evaluate(note => note.lastChild.textContent)).toBe('RAW_scope_note');
         await page.screenshot({ path: testInfo.outputPath(`audit-${viewport.width}.png`), fullPage: true });
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(viewport.width);
         expect(calls.calls.filter(call => call.tool === 'admin_audit_recent')).toHaveLength(1);
@@ -1596,23 +1718,30 @@ test('F1 labels: Consolidation job status headings preserve empty and failure me
         if (route.request().postDataJSON().tool === 'bank_consolidation_status') return json(route, job);
         return route.fallback();
     });
-    await page.goto(`${ORIGIN}/admin.html#/consolidation`);
+    await page.goto(`${ORIGIN}/#/consolidation`);
     const inspect = page.locator('[data-action="consol-job"]').first();
     await inspect.click();
     await expect(page.locator('.consol-nothing .micro-label')).toHaveText('Nothing to do');
-    await expect(page.locator('.consol-nothing .server-msg-text')).toHaveText('RAW_empty_message');
+    // #1198: the React document draws server text in DS Banners inside the job Drawer.
+    if (REACT_ENTRY) await expect(page.locator('.consol-nothing [data-slot="banner"]').getByText('RAW_empty_message', { exact: true })).toBeVisible();
+    else await expect(page.locator('.consol-nothing .server-msg-text')).toHaveText('RAW_empty_message');
     await page.keyboard.press('Escape');
     job = { status: 'failed', job_id: 'job-0', space_id: 'demo', error: 'RAW_failure_code: <retry>&' };
     await inspect.click();
-    await expect(page.locator('#adminModal .state-error .micro-label')).toHaveText('Failed');
-    await expect(page.locator('#adminModal .server-msg-text')).toHaveText('RAW_failure_code: <retry>&');
+    if (REACT_ENTRY) {
+        const failed = page.locator('#consolJobSnapshot [data-slot="banner"]').filter({ has: page.locator('[data-slot="banner-title"]', { hasText: 'Failed' }) });
+        await expect(failed.getByText('RAW_failure_code: <retry>&', { exact: true })).toBeVisible();
+    } else {
+        await expect(page.locator('#adminModal .state-error .micro-label')).toHaveText('Failed');
+        await expect(page.locator('#adminModal .server-msg-text')).toHaveText('RAW_failure_code: <retry>&');
+    }
 });
 
 
 const readableSpaceId = 'project-memory-' + 'x'.repeat(49);
 async function readableSpacesFixture(page) {
     const state = await routeConsole(page);
-    const running = { job_id: 'running-now', space_id: readableSpaceId, status: 'running', scope_label: "All agents' notes", started_at: '2026-09-09T12:00:00Z', progress: { notes_done: 12, notes_total: 22 } };
+    const running = { job_id: 'running-now', space_id: readableSpaceId, status: 'running', scope_label: "All agents' notes", started_at: '2026-09-09T12:00:00Z', progress: { phase: 'batch_running', batch_size: 3, notes_done: 12, notes_total: 22, batches_done: 4, batches_total: 8, current_batch: 5 } };
     const older = { job_id: 'older-finished', space_id: readableSpaceId, status: 'succeeded', scope_label: 'My notes', finished_at: '2026-09-08T12:00:00Z' };
     const latest = { job_id: 'latest-partial', space_id: readableSpaceId, status: 'failed', scope_label: "All agents' notes", finished_at: '2026-09-09T11:00:00Z', result: { status: 'partial', notes_processed: 4, notes_total: 9 }, error: 'Some notes remain.' };
     const lanes = [
@@ -1621,12 +1750,17 @@ async function readableSpacesFixture(page) {
     ];
     await page.route('**/api/tool', async route => {
         const req = route.request().postDataJSON();
+        if (req.tool === 'space_info') {
+            state.calls.push(req); return json(route, { ...spaceInfo(), space_id: req.arguments.space_id, consolidation_queue: lanes[0] });
+        }
         if (req.tool === 'space_list') {
             state.calls.push(req);
-            return json(route, { status: 'ok', spaces: [
-                { space_id: 'quiet-space', description: 'No recent jobs', owner: 'reader' },
-                { space_id: readableSpaceId, description: 'A clear description <img src=x onerror="window.__visualQaXss=1">', owner: 'maintainer', live_notes_count: 22, bank_files_count: 6 },
-            ] });
+            // #1429: the React entry reads server pages (search included); the
+            // legacy entry still reads the whole inventory once.
+            return json(route, spaceListResponse([
+                { space_id: 'quiet-space', description: 'No recent jobs', owner: 'reader', consolidation: lanes[1] },
+                { space_id: readableSpaceId, description: 'A clear description <img src=x onerror="window.__visualQaXss=1">', owner: 'maintainer', live_notes_count: 22, bank_files_count: 6, consolidation: lanes[0] },
+            ], req.arguments));
         }
         if (req.tool === 'bank_consolidation_queues') {
             state.calls.push(req);
@@ -1647,43 +1781,91 @@ for (const width of [1440, 768, 720, 390, 320]) {
             await cdp.send('Emulation.setDeviceMetricsOverride', { width: 720, height: 450, deviceScaleFactor: 2, mobile: false });
         }
         const state = await readableSpacesFixture(page);
-        await page.goto(`${ORIGIN}/admin.html#/spaces`);
+        await page.goto(`${ORIGIN}/#/spaces`);
         const search = page.getByRole('searchbox', { name: /Search spaces/ });
         await expect(search).toBeVisible();
-        await expect(page.locator('#spacesTableWrap th')).toHaveText(['Space', 'Memory', 'Consolidation']);
-        const space = page.getByRole('link', { name: readableSpaceId, exact: true });
+        // #1429: one fact per column in the React entry (Created is optional and hidden by default).
+        // #1446: writers' leading selection column has no visible title.
+        await expect(page.locator('#spacesTableWrap th:not([data-row-select])')).toHaveText(REACT_ENTRY
+            ? ['Space', 'Description', 'Created by', 'SHORT notes', 'MID files', 'LONG documents', 'Consolidation', 'Last consolidated', 'Action']  // #2810: no Owner
+            : ['Space', 'Memory', 'Consolidation']);
+        const rows = page.locator(REACT_ENTRY ? '#spacesTableWrap tbody tr:not([data-spaces-end])' : '#spacesTableWrap tbody tr');
+        // React: the whole row opens the Space (SpacesView.jsx:180); the name is its first fact.
+        const space = REACT_ENTRY
+            ? page.getByRole('row', { name: `Open ${readableSpaceId}`, exact: true }).locator('.hm-spaces-name')
+            : page.getByRole('link', { name: readableSpaceId, exact: true });
         await expect(space).toHaveText(readableSpaceId);
-        await expect(space).toHaveCSS('font-size', '16px');
         await expect(space).toHaveCSS('font-weight', '600');
-        await expect(space).toHaveCSS('font-family', /Hanken Grotesk/);
-        await expect(page.locator('.page-header h1')).toHaveCSS('font-weight', '600');
-        await expect(page.locator('#spacesTableWrap')).toContainText('12 / 22');
-        const status = page.locator('#spacesTableWrap .status-dot-label').filter({ hasText: /^Running$/ }).first();
-        await expect(status).toHaveCSS('font-family', /Hanken Grotesk/);
-        await expect(status).toHaveCSS('font-size', '13px');
-        await expect(status).toHaveCSS('line-height', '18px');
-        await expect(status).toHaveCSS('font-weight', '500');
+        // #1429: 12 of 22 notes reads as the compact bar and its percentage.
+        if (REACT_ENTRY) await expect(page.locator('#spacesTableWrap [role="progressbar"]')).toHaveAttribute('aria-valuenow', '55');
+        else await expect(page.locator('#spacesTableWrap')).toContainText('12 / 22');
+        const status = page.locator(`#spacesTableWrap ${SPACES_STATUS}`).filter({ hasText: /^Running$/ }).first();
+        await expect(status).toBeVisible();
+        if (REACT_ENTRY) {
+            // #1197 recovery: DS typography (Instrument Sans); the catalogue
+            // comparison in admin_space_ds_1197 checks the exact component paint.
+            await expect(space).toHaveCSS('font-family', /Instrument Sans/);
+            await expect(page.locator(PAGE_TITLE)).toHaveCSS('font-family', /Instrument Sans/);
+            await expect(status).toHaveCSS('font-family', /Instrument Sans/);
+        } else {
+            await expect(space).toHaveCSS('font-size', '16px');
+            await expect(space).toHaveCSS('font-family', /Hanken Grotesk/);
+            await expect(page.locator(PAGE_TITLE)).toHaveCSS('font-weight', '600');
+            await expect(status).toHaveCSS('font-family', /Hanken Grotesk/);
+            await expect(status).toHaveCSS('font-size', '13px');
+            await expect(status).toHaveCSS('line-height', '18px');
+            await expect(status).toHaveCSS('font-weight', '500');
+        }
         expect(state.calls.filter(c => c.tool === 'space_info' || c.tool === 'graph_status' || c.tool === 'bank_stale_spaces')).toHaveLength(0);
         expect(state.calls.filter(c => c.tool === 'space_list')).toHaveLength(1);
-        expect(state.calls.filter(c => c.tool === 'bank_consolidation_queues')).toHaveLength(1);
+        // The list returns consolidation metadata, so the table makes no separate queue call.
+        expect(state.calls.filter(c => c.tool === 'bank_consolidation_queues')).toHaveLength(0);
         const before = state.calls.length;
-        await search.fill('maintainer');
-        await expect(page.locator('#spacesTableWrap tbody tr')).toHaveCount(1);
+        await search.fill('clear description');
+        await expect(rows).toHaveCount(1);
         await expect(search).toBeFocused();
-        expect(state.calls.length).toBe(before);
+        // #1429: the React entry searches on the server, once after the typing pause.
+        if (REACT_ENTRY) {
+            expect(state.calls.filter(c => c.tool === 'space_list')).toHaveLength(2);
+            expect(state.calls.at(-1).arguments).toMatchObject({ query: 'clear description', limit: 50, include_long: true });
+        } else expect(state.calls.length).toBe(before);
         await search.fill('missing');
         await expect(page.locator('#spacesTableWrap')).toContainText('No spaces match');
         await search.fill('');
-        await expect(page.locator('#spacesTableWrap tbody tr')).toHaveCount(2);
+        await expect(rows).toHaveCount(2);
         expect(await page.evaluate(() => window.__visualQaXss)).toBe(0);
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
         await page.evaluate(() => document.fonts.ready);
         await page.screenshot({ path: testInfo.outputPath(`spaces-amendment-${width}.png`), fullPage: true, animations: 'disabled' });
         await page.locator(`a[href="#/consolidation/${readableSpaceId}"]`).first().focus();
         await page.keyboard.press('Enter');
+        if (REACT_ENTRY) {
+            const activity = page.locator('.hm-activity');
+            await expect(activity.locator('[data-activity-key^="consolidation:"]')).toHaveCount(3);
+            await expect(page).toHaveURL(new RegExp('/consolidation/' + readableSpaceId + '$'));
+            if (width < 768) await page.getByRole('button', { name: 'Menu', exact: true }).click();
+            await expect(page.locator('[data-nav="spaces"]')).toHaveAttribute('aria-current', 'page');
+            if (width < 768) await page.keyboard.press('Escape');
+            await expect(activity).not.toContainText('quiet-space');
+            await expect(activity).toContainText('Failed');
+            const jobIds = await activity.locator('[data-activity-key^="consolidation:"]').evaluateAll(nodes => nodes.map(n => n.dataset.activityKey));
+            expect(jobIds.indexOf('consolidation:primary:latest-partial')).toBeLessThan(jobIds.indexOf('consolidation:primary:older-finished'));
+            expect(jobIds.filter(id => id === 'consolidation:primary:running-now')).toHaveLength(1);
+            expect(state.calls.filter(c => c.tool === 'bank_consolidation_queues')).toHaveLength(0);
+            expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+            await page.screenshot({ path: testInfo.outputPath(`activity-amendment-${width}.png`), fullPage: true, animations: 'disabled' });
+            return;
+        }
         await expect(page.getByRole('heading', { name: 'In progress', exact: true })).toBeVisible();
+        // Below the tablet rail, the React shell renders its destinations in the drawer.
+        const drawer = REACT_ENTRY && width < 768;
+        if (drawer) await page.getByRole('button', { name: 'Menu', exact: true }).click();
         await expect(page.locator('[data-nav="consolidation"]')).toHaveAttribute('aria-current', 'page');
         await expect(page.locator('[data-nav="spaces"]')).not.toHaveAttribute('aria-current', 'page');
+        if (drawer) {
+            await page.keyboard.press('Escape');
+            await expect(page.getByRole('dialog', { name: 'Primary' })).toHaveCount(0);
+        }
         await expect(page.getByRole('heading', { name: 'Recent history', exact: true })).toBeVisible();
         await expect(page.locator('#consolLanes')).not.toContainText('quiet-space');
         await expect(page.locator('[data-action="consol-job"][data-job-id="latest-partial"]')).toHaveCount(1);
@@ -1698,7 +1880,7 @@ for (const width of [1440, 768, 720, 390, 320]) {
 
 test('spaces amendment: invalid scoped route makes no queue request', async ({ page }) => {
     const state = await routeConsole(page);
-    await page.goto(`${ORIGIN}/admin.html#/consolidation/invalid%2Fspace`);
+    await page.goto(`${ORIGIN}/#/consolidation/invalid%2Fspace`);
     await expect(page.locator('#content')).toContainText('Invalid space id');
     expect(state.calls.some(c => c.tool === 'bank_consolidation_queues')).toBe(false);
 });
@@ -1706,27 +1888,48 @@ test('spaces amendment: invalid scoped route makes no queue request', async ({ p
 // #526 / F3: ordinary status badges follow the same reading face as labels.
 test('typography: ordinary status pills use Hanken sentence case', async ({ page }) => {
     await routeConsole(page);
-    await page.goto(`${ORIGIN}/admin.html#/access`);
-    const active = page.locator('#content .pill').filter({ hasText: /^Active$/ }).first();
-    await expect(active).toBeVisible();
-    await expect(active).toHaveCSS('font-family', /Hanken Grotesk/);
-    await expect(active).toHaveCSS('font-size', '11px');
-    await expect(active).toHaveCSS('line-height', '14px');
-    await expect(active).toHaveCSS('font-weight', '500');
-    await expect(active).toHaveCSS('text-transform', 'none');
-    await expect(active).toHaveCSS('letter-spacing', 'normal');
-    const header = page.locator('#content .data-table th').first();
-    await expect(header).toHaveCSS('font-family', /Hanken Grotesk/);
-    await expect(header).toHaveCSS('font-weight', '500');
-    await expect(header).toHaveCSS('text-transform', 'none');
-    await expect(header).toHaveCSS('line-height', '18px');
-    await page.goto(`${ORIGIN}/admin.html#/spaces`);
-    const label = page.locator('label[for="spacesSearch"]');
-    await expect(label).toHaveCSS('font-family', /Hanken Grotesk/);
-    await expect(label).toHaveCSS('font-size', '13px');
-    await expect(label).toHaveCSS('line-height', '18px');
-    await expect(label).toHaveCSS('font-weight', '500');
-    await expect(label).toHaveCSS('text-transform', 'none');
+    // #1740: hosted on the DS Spaces list since the Access token table is removed.
+    await page.goto(`${ORIGIN}/#/spaces`);
+    if (REACT_ENTRY) {
+        // React statuses are DS lozenges in the DS reading face; their exact paint is the catalogue's.
+        const active = page.locator('#content [data-slot="lozenge"]').first();
+        await expect(active).toBeVisible();
+        await expect(active).toHaveCSS('font-family', /Instrument Sans/);
+        await expect(active).toHaveCSS('text-transform', 'none');
+        await expect(active).toHaveCSS('letter-spacing', 'normal');
+        const header = page.locator('#content [data-slot="table-head"]').first();
+        await expect(header).toHaveCSS('font-family', /Instrument Sans/);
+        await expect(header).toHaveCSS('font-weight', '500');
+        await expect(header).toHaveCSS('text-transform', 'none');
+    } else {
+        const active = page.locator('#content .pill').filter({ hasText: /^Active$/ }).first();
+        await expect(active).toBeVisible();
+        await expect(active).toHaveCSS('font-family', /Hanken Grotesk/);
+        await expect(active).toHaveCSS('font-size', '11px');
+        await expect(active).toHaveCSS('line-height', '14px');
+        await expect(active).toHaveCSS('font-weight', '500');
+        await expect(active).toHaveCSS('text-transform', 'none');
+        await expect(active).toHaveCSS('letter-spacing', 'normal');
+        const header = page.locator('#content .data-table th').first();
+        await expect(header).toHaveCSS('font-family', /Hanken Grotesk/);
+        await expect(header).toHaveCSS('font-weight', '500');
+        await expect(header).toHaveCSS('text-transform', 'none');
+        await expect(header).toHaveCSS('line-height', '18px');
+    }
+    await page.goto(`${ORIGIN}/#/spaces`);
+    if (REACT_ENTRY) {
+        // #1484 design review: the React search is named by aria-label, without a visible label.
+        const search = page.getByRole('searchbox', { name: 'Search spaces', exact: true });
+        await expect(search).toHaveCSS('text-transform', 'none');
+        await expect(search).toHaveCSS('font-family', /Instrument Sans/);
+    } else {
+        const label = page.locator('label[for="spacesSearch"]');
+        await expect(label).toHaveCSS('text-transform', 'none');
+        await expect(label).toHaveCSS('font-family', /Hanken Grotesk/);
+        await expect(label).toHaveCSS('font-size', '13px');
+        await expect(label).toHaveCSS('line-height', '18px');
+        await expect(label).toHaveCSS('font-weight', '500');
+    }
 });
 
 // F5/F6: absence of lane visibility and the explicit scan remain distinct.
@@ -1745,7 +1948,7 @@ test('Consolidation shows no visible spaces and lets the notes scan collapse', a
         }
         return route.fallback();
     });
-    await page.goto(`${ORIGIN}/admin.html#/consolidation`);
+    await page.goto(`${ORIGIN}/#/consolidation`);
     await expect(page.getByText('No spaces visible', { exact: true })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'In progress', exact: true })).toHaveCount(0);
     const open = page.getByRole('button', { name: 'Find notes', exact: true });
@@ -1761,34 +1964,6 @@ test('Consolidation shows no visible spaces and lets the notes scan collapse', a
     expect(scans).toBe(1);
     expect(state.calls.filter(c => c.tool === 'bank_consolidation_queues')).toHaveLength(1);
 });
-
-for (const width of [1440, 390]) {
-    test(`RC2 automation: unbound space exposes paused transfer and retained backlog at ${width}px`, async ({ page }, testInfo) => {
-        await page.setViewportSize({ width, height: 1000 });
-        const errors = [];
-        page.on('pageerror', error => errors.push(error.message));
-        await routeConsole(page, { graphResponse: {
-            status: 'ok', connected: false, embedded: true, bound: false,
-            mid_automation: { compaction_enabled: true, archive_enabled: false },
-            mid_archive_projection: { pending: 3, oldest_at: '2026-09-24T08:00:00Z',
-                error: '<img src=x onerror="window.__visualQaXss=1">' },
-        }});
-        await page.goto(`${ORIGIN}/admin.html#/spaces/demo/long`);
-        const automation = page.getByRole('region', { name: 'MID to LONG automation' });
-        await expect(automation).toContainText('Disabled by configuration');
-        await expect(automation).toContainText('Captures pending indexing');
-        await expect(automation).toContainText('3');
-        await expect(automation).toContainText('A zero backlog does not mean every current MID file is indexed.');
-        await expect(automation).toContainText('<img src=x');
-        await expect(automation.locator('img')).toHaveCount(0);
-        await expect(page.getByText('Waiting for the first ingestion')).toBeVisible();
-        expect(await page.evaluate(() => window.__visualQaXss)).toBe(0);
-        const overflow = await automation.evaluate(el => el.scrollWidth > el.clientWidth + 1);
-        expect(overflow).toBe(false);
-        expect(errors).toEqual([]);
-        await page.screenshot({ path: testInfo.outputPath(`rc2-automation-${width}.png`), fullPage: true });
-    });
-}
 
 test('RC2 automation: both job inspectors distinguish completed consolidation from failed maintenance', async ({ page }, testInfo) => {
     const errors = [];
@@ -1807,18 +1982,30 @@ test('RC2 automation: both job inspectors distinguish completed consolidation fr
         if (route.request().postDataJSON().tool === 'bank_consolidation_status') return json(route, job);
         return route.fallback();
     });
-    await page.goto(`${ORIGIN}/admin.html#/consolidation`);
+    await page.goto(`${ORIGIN}/#/consolidation`);
     await page.locator('[data-action="consol-job"]').first().click();
-    const modal = page.locator('#adminModal');
+    // #1198: the React document shows the job in the DS Drawer shared with the Dashboard.
+    const modal = REACT_ENTRY ? page.getByRole('dialog', { name: 'Consolidation in demo', exact: true }) : page.locator('#adminModal');
     await expect(modal).toContainText('Compaction incomplete');
+    if (REACT_ENTRY) await expect(page.locator('.consol-host')).toHaveCount(0);
     await expect(modal).toContainText('Recovery must be checked before retrying.');
     await expect(modal).not.toContainText('LONG indexing has its own status.');
     await expect(modal.locator('img')).toHaveCount(0);
     await page.screenshot({ path: testInfo.outputPath('rc2-job-consolidation.png'), fullPage: true });
     await page.keyboard.press('Escape');
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/consolidation`);
+    await page.goto(`${ORIGIN}/#/spaces/demo/consolidation`);
+    if (REACT_ENTRY) {
+        await page.locator('.hm-activity [data-activity-key="consolidation:primary:job-0"]').getByRole('button', { name: /^Details / }).click();
+        const inspector = page.getByRole('dialog', { name: 'Consolidation', exact: true });
+        await expect(inspector).toContainText('Compaction incomplete');
+        await expect(inspector).toContainText('Recovery must be checked before retrying.');
+        await expect(inspector).not.toContainText('LONG indexing has its own status.');
+        await expect(inspector.locator('img')).toHaveCount(0); expect(errors).toEqual([]);
+        await page.screenshot({ path: testInfo.outputPath('rc2-job-activity.png'), fullPage: true }); return;
+    }
     await page.locator('[data-action="consol-job"][data-job-id="job-0"]').first().click();
-    await expect(page.getByRole('heading', { name: 'Automatic MID compaction — Compaction incomplete' })).toBeVisible();
+    if (REACT_ENTRY) await expect(page.locator('#consolJobSnapshot [data-slot="banner-title"]').getByText('Automatic MID compaction — Compaction incomplete', { exact: true })).toBeVisible();
+    else await expect(page.getByRole('heading', { name: 'Automatic MID compaction — Compaction incomplete' })).toBeVisible();
     await expect(page.locator('#consolJobSnapshot').getByText('Recovery must be checked before retrying.')).toBeVisible();
     await expect(page.locator('#consolJobSnapshot')).not.toContainText('LONG indexing has its own status.');
     expect(await page.evaluate(() => window.__visualQaXss)).toBe(0);
@@ -1826,19 +2013,8 @@ test('RC2 automation: both job inspectors distinguish completed consolidation fr
     await page.screenshot({ path: testInfo.outputPath('rc2-job-space.png'), fullPage: true });
 });
 
-test('RC2 automation: current-file push is distinct and a partial response is not success', async ({ page }) => {
-    await routeConsole(page);
-    await page.route('**/api/tool', route => {
-        if (route.request().postDataJSON().tool === 'graph_push') return json(route, { status: 'ok', pushed: 1, errors: 2 });
-        return route.fallback();
-    });
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/long`);
-    await page.getByRole('button', { name: 'Index current MID files' }).click();
-    await expect(page.locator('#adminModal')).toContainText('separate from automatic archiving');
-    await page.locator('#modalConfirmBtn').click();
-    await expect(page.getByText('Indexing incomplete: 1 file(s) indexed, 2 error(s).')).toBeVisible();
-});
-
+// #1871: the Long tab's Manual transfer and the Memory Vault capture summary replace the legacy LONG page.
+// admin_space_switch_1520 covers the manual transfer and its partial outcomes.
 // #597: prove the shell/controller contract with an explicitly synthetic consumer.
 // Memory now registers its own reads; this case then substitutes a synthetic consumer
 // to isolate the shared shell/controller contract from its business requests.
@@ -1848,13 +2024,26 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
         await page.clock.install();
         const state = await routeConsole(page);
         await page.route('**/api/logout', route => json(route, { status: 'ok' }));
-        await page.goto(`${ORIGIN}/admin.html#/spaces/demo/memory/mid`);
-        await expect(page.locator('#sdBankPreview h1')).toHaveText('Current focus');
+        await page.goto(`${ORIGIN}/#/spaces/demo/memory/mid`);
+        await expect(page.locator(REACT_ENTRY ? '[data-space-base] h1' : '#sdBankPreview h1')).toHaveText(REACT_ENTRY ? 'demo' : 'Current focus');
+        // #699: instance and version share the navigation footer. #804: an admin's
+        // header shows the shared heartbeat, read through system_health at session
+        // start, on Refresh and on the 30 s heartbeat tick; GET /health is the page-load version read.
+        // Below the wide sidebar, the React shell renders that footer in its drawer.
+        const drawer = REACT_ENTRY && viewport.width < 1024;
+        if (drawer) await page.getByRole('button', { name: 'Menu', exact: true }).click();
         await expect(page.locator('#portalOrigin')).toHaveText(ORIGIN);
-        await expect(page.locator('#portalHealth')).toHaveText('Services not checked');
+        await expect(page.locator('#headerVersion')).toHaveText('vvisual-qa');
+        if (drawer) {
+            await page.keyboard.press('Escape');
+            await expect(page.getByRole('dialog', { name: 'Primary' })).toHaveCount(0);
+        }
+        await expect(page.locator('#portalHealth')).toContainText('Storage · Inference healthy');
+        const sessionHealthReads = state.healthReads;
+        const heartbeat = () => state.calls.filter(call => call.tool === 'system_health').length;
         await expect(page.locator('#portalAutoControl')).toBeVisible();
-        await expect(page.locator('#portalAutoEnabled')).not.toBeChecked();
-        expect(state.calls.filter(call => call.tool === 'system_health')).toHaveLength(0);
+        await expect(autoRefreshControl(page)).not.toBeChecked();
+        expect(heartbeat()).toBe(1);
         await page.evaluate(() => {
             window.__portalControllerProof = [];
             PortalRefresh.register({ refresh: async ({ automatic, isCurrent }) => {
@@ -1866,17 +2055,20 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
         await page.locator('#portalRefresh').click();
         await expect(page.locator('#portalFreshness')).toContainText('Updated');
         expect(await page.evaluate(() => window.__portalControllerProof)).toEqual([false]);
-        await page.locator('#portalAutoEnabled').check();
-        await page.locator('#portalInterval').selectOption('30');
-        await page.locator('#portalInterval').focus();
+        await expect.poll(heartbeat).toBe(2);
+        expect(state.healthReads, 'Refresh reads the heartbeat, not GET /health').toBe(sessionHealthReads);
+        await autoRefreshControl(page).check();
+        await selectRefreshInterval(page, '30');
+        await refreshIntervalControl(page).focus();
         await page.clock.runFor(30001);
         await expect.poll(() => page.evaluate(() => window.__portalControllerProof)).toEqual([false, true]);
-        await expect(page.locator('#portalInterval')).toBeFocused();
+        await expect(refreshIntervalControl(page)).toBeFocused();
         expect(await page.evaluate(() => JSON.parse(localStorage.getItem('hivemind.portal.autoRefresh')))).toEqual({ enabled: true, intervalSeconds: 30 });
-        expect(state.calls.filter(call => call.tool === 'system_health')).toHaveLength(0);
-        await page.locator('#portalCheckServices').click();
-        await expect(page.locator('#portalHealth')).toHaveText('Services healthy');
-        expect(state.calls.filter(call => call.tool === 'system_health')).toHaveLength(1);
+        expect(state.healthReads, 'an automatic cycle never reads GET /health').toBe(sessionHealthReads);
+        // The 30 s heartbeat tick is the shell's one automatic health read; no manual check remains.
+        await expect.poll(heartbeat).toBe(3);
+        await expect(page.locator('#portalCheckServices')).toHaveCount(0);
+        await expect(page.locator('#portalHealth')).toContainText('Storage · Inference healthy');
         const layout = await page.locator('#portalTopbar').evaluate(el => ({
             left: el.getBoundingClientRect().left, right: el.getBoundingClientRect().right,
             documentWidth: document.documentElement.scrollWidth, viewportWidth: innerWidth,
@@ -1884,21 +2076,41 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
         expect(layout.left).toBeGreaterThanOrEqual(0);
         expect(layout.right).toBeLessThanOrEqual(viewport.width + 1);
         expect(layout.documentWidth).toBeLessThanOrEqual(layout.viewportWidth + 1);
-        // 720 CSS pixels is the available layout at 200% zoom on a 1440px display.
         await page.screenshot({ path: testInfo.outputPath(`portal-topbar-controller-${viewport.width}.png`), fullPage: true });
         if (viewport.width === 1440) {
-            await page.evaluate(() => { document.documentElement.style.zoom = '2'; });
-            expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
-            await page.screenshot({ path: testInfo.outputPath('portal-topbar-zoom-200.png'), fullPage: true });
-            await page.evaluate(() => { document.documentElement.style.zoom = ''; });
+            // Model 200% browser zoom through viewport reflow and device scale.
+            // CSS zoom leaves media-query breakpoints at the unzoomed width.
+            const cdp = await page.context().newCDPSession(page);
+            await cdp.send('Emulation.setDeviceMetricsOverride', { width: 720, height: 450, deviceScaleFactor: 2, mobile: false });
+            try {
+                if (REACT_ENTRY) await expect(page.locator('[data-slot="sidebar"]')).toBeHidden();
+                const zoom = await page.locator('#portalTopbar').evaluate(el => ({
+                    width: innerWidth, height: innerHeight, scale: devicePixelRatio,
+                    left: el.getBoundingClientRect().left, right: el.getBoundingClientRect().right,
+                    documentWidth: document.documentElement.scrollWidth,
+                }));
+                expect(zoom).toMatchObject({ width: 720, height: 450, scale: 2 });
+                expect(zoom.left).toBeGreaterThanOrEqual(0);
+                expect(zoom.right).toBeLessThanOrEqual(zoom.width + 1);
+                expect(zoom.documentWidth).toBeLessThanOrEqual(zoom.width + 1);
+                // Use CDP so Playwright does not restore the configured viewport for the capture.
+                const { data } = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false,
+                    clip: { x: 0, y: 0, width: 720, height: 450, scale: 1 } });
+                fs.writeFileSync(testInfo.outputPath('portal-topbar-zoom-200.png'), Buffer.from(data, 'base64'));
+            } finally {
+                await cdp.send('Emulation.clearDeviceMetricsOverride');
+            }
         }
+        // #781: below 768px identity and Sign out live in the menu band's drawer.
+        if (viewport.width < 768) await page.locator('#sidebarMenuToggle').click();
+        const signedOutHeartbeat = heartbeat();
         await page.getByRole('button', { name: 'Sign out' }).click();
-        await expect(page.locator('#loginToken')).toBeFocused();
+        await expect.poll(() => signInFocus(page)).toBe('deliberate');
         await expect(page.locator('#portalAutoControl')).toBeHidden();
         expect(await page.evaluate(() => JSON.parse(localStorage.getItem('hivemind.portal.autoRefresh')))).toEqual({ enabled: false, intervalSeconds: 30 });
         await page.clock.runFor(60001);
         expect(await page.evaluate(() => window.__portalControllerProof)).toEqual([false, true]);
-        expect(state.calls.filter(call => call.tool === 'system_health')).toHaveLength(1);
+        expect(heartbeat(), 'a signed-out page reads no heartbeat').toBe(signedOutHeartbeat);
     });
 }
 
@@ -1908,7 +2120,7 @@ async function portalJobsFixture(page, options = {}) {
     const common = { space_id: 'demo', requested_by: 'visual-qa-admin', scope_label: 'Agent: visual-qa-admin',
         guarantee: 'in_memory_best_effort', requested_at: '2026-09-29T08:00:00Z', polling: { recommended: false } };
     const running = { ...common, job_id: 'portal-running', status: 'running', started_at: '2026-09-29T08:01:00Z',
-        progress: { phase: 'Processing notes', notes_done: 3, notes_total: 12, batches_done: 1, batches_total: 4 } };
+        progress: { phase: 'batch_running', batch_size: 3, notes_done: 3, notes_total: 12, batches_done: 1, batches_total: 4, current_batch: 2 } };
     const queued = { ...common, job_id: 'portal-queued', status: 'queued', queue_position: 2, queued_at: '2026-09-29T08:02:00Z' };
     const failed = { ...common, job_id: 'portal-failed', status: 'failed', finished_at: '2026-09-29T07:59:00Z',
         error: 'Retained failure: <img src=x onerror="window.__visualQaXss=1">' };
@@ -1920,6 +2132,11 @@ async function portalJobsFixture(page, options = {}) {
         if (req.tool === 'space_info') {
             state.calls.push(req);
             return json(route, { ...spaceInfo(), consolidation_queue: state.lane });
+        }
+        // #698: the Dashboard learns of active work from its statistics, so they follow the simulated lane.
+        if (req.tool === 'space_activity_summary' || req.tool === 'space_activity_operations') {
+            state.calls.push(req);
+            return json(route, analyticsFor(req, [state.lane]));
         }
         if (req.tool === 'bank_consolidation_queues') {
             state.calls.push(req);
@@ -1946,7 +2163,40 @@ for (const width of [1440, 768, 390]) {
         await page.setViewportSize({ width, height: 1000 });
         await page.clock.install();
         const state = await portalJobsFixture(page);
-        await page.goto(`${ORIGIN}/admin.html#/spaces/demo/consolidation`);
+        await page.goto(`${ORIGIN}/#/spaces/demo/consolidation`);
+        if (REACT_ENTRY) {
+            const activity = page.locator('.hm-activity');
+            const rows = activity.locator('[data-activity-key^="consolidation:"]');
+            await expect(rows).toHaveCount(3); await expect(activity).toContainText('Queue (position 2)');
+            await expect(activity).toContainText('3 of 12 notes processed');
+            await expect(autoRefreshControl(page)).not.toBeChecked();
+            const idle = viewCalls(state).length; await page.clock.fastForward(15001); expect(viewCalls(state)).toHaveLength(idle);
+            await activity.locator('[data-activity-key="consolidation:primary:portal-failed"]').getByRole('button', { name: /^Details / }).click();
+            await expect(page.getByRole('dialog')).toContainText('Retained failure: <img');
+            await expect(page.getByRole('dialog').locator('img')).toHaveCount(0); await page.keyboard.press('Escape');
+            await autoRefreshControl(page).check(); await selectRefreshInterval(page, '15');
+            await activity.locator('[data-activity-key="consolidation:primary:portal-running"]').getByRole('button', { name: /^Details / }).click();
+            const inspector = page.getByRole('dialog', { name: 'Consolidation', exact: true });
+            await expect(inspector).toContainText('3/12 notes'); await expect(inspector).toContainText('visual-qa-admin');
+            await inspector.evaluate(el => { window.__jobReader = el; });
+            const refreshJob = inspector.getByRole('button', { name: 'Refresh operation', exact: true }); await refreshJob.focus();
+            await refreshJob.focus();
+            state.lane.running_job = { ...state.lane.running_job, progress: { ...state.lane.running_job.progress, notes_done: 6, batches_done: 2, current_batch: 3 } };
+            await page.clock.fastForward(15001); await expect(inspector).toContainText('6/12 notes'); await expect(refreshJob).toBeFocused();
+            expect(await inspector.evaluate(el => window.__jobReader === el)).toBe(true);
+            const finished = { ...state.lane.running_job, status: 'succeeded', finished_at: '2026-09-29T08:05:00Z',
+                progress: { phase: 'done', batch_size: 3, notes_done: 12, notes_total: 12, batches_done: 4, batches_total: 4, current_batch: 4 }, result: { notes_total: 12, notes_processed: 12, batches_completed: 4 } };
+            state.lane = { ...state.lane, lane_state: 'idle', running_job: null, queued_count: 0, queued_jobs: [], latest_jobs: [finished, state.lane.latest_jobs[0]] };
+            await page.clock.fastForward(15001); await expect(inspector).toContainText('Notes processed'); await expect(refreshJob).toBeFocused();
+            expect(await inspector.evaluate(el => window.__jobReader === el)).toBe(true);
+            // The shared Space refresh is an explicit opt-in, independent of
+            // any one selected job. Turning it off must stop all reads.
+            await page.keyboard.press('Escape'); await autoRefreshControl(page).uncheck(); const terminal = viewCalls(state).length; await page.clock.fastForward(60001); expect(viewCalls(state)).toHaveLength(terminal);
+            expect(state.calls.filter(c => c.tool === 'bank_compact')).toHaveLength(0);
+            expect(state.accepted).toHaveLength(0); expect(await page.evaluate(() => window.__visualQaXss)).toBe(0);
+            expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+            await page.screenshot({ path: testInfo.outputPath(`portal-jobs-terminal-${width}.png`), fullPage: true }); return;
+        }
         await expect(page.locator('#consolLanes .consol-job-row')).toHaveCount(3);
         await expect(page.locator('#consolLanes')).toContainText('Running');
         await expect(page.locator('#consolLanes')).toContainText('Queued');
@@ -1955,14 +2205,14 @@ for (const width of [1440, 768, 390]) {
         await expect(page.locator('#consolLanes')).toContainText('Retained failure: <img');
         await expect(page.locator('#consolLanes img')).toHaveCount(0);
         await expect(page.locator('#consolLanes [title^="2026-09-29T08:01:00Z"]')).toBeVisible();
-        await expect(page.locator('#portalAutoEnabled')).not.toBeChecked();
+        await expect(autoRefreshControl(page)).not.toBeChecked();
         await page.clock.runFor(15001);
         expect(state.calls.filter(call => call.tool === 'bank_consolidation_queues')).toHaveLength(0);
         await page.getByRole('button', { name: 'Check files for compaction', exact: true }).click();
         await expect(page.locator('#sdConsolidationCompaction')).toContainText('Files eligible for compaction');
         await page.locator('#sdConsolidationCompaction').evaluate(el => { window.__reportNode = el; });
-        await page.locator('#portalAutoEnabled').check();
-        await page.locator('#portalInterval').selectOption('15');
+        await autoRefreshControl(page).check();
+        await selectRefreshInterval(page, '15');
         expect(await page.locator('#consolLanes').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
         expect(await page.locator('.content').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
         await page.locator('#consolLanes').screenshot({ path: testInfo.outputPath(`portal-jobs-active-${width}.png`) });
@@ -1971,7 +2221,7 @@ for (const width of [1440, 768, 390]) {
         await page.locator('#consolJobSnapshot').evaluate(el => { window.__jobReader = el; });
         const refreshJob = page.locator('[data-action="consol-job-refresh"]');
         await refreshJob.focus();
-        state.lane.running_job = { ...state.lane.running_job, progress: { ...state.lane.running_job.progress, notes_done: 6, batches_done: 2 } };
+        state.lane.running_job = { ...state.lane.running_job, progress: { ...state.lane.running_job.progress, notes_done: 6, batches_done: 2, current_batch: 3 } };
         await page.clock.runFor(15001);
         await expect(page.locator('#consolJobSnapshot')).toContainText('6/12 notes');
         await expect(refreshJob).toBeFocused();
@@ -1981,7 +2231,7 @@ for (const width of [1440, 768, 390]) {
         expect(state.calls.filter(call => call.tool === 'bank_consolidation_status')).toHaveLength(1);
         expect(state.calls.filter(call => call.tool === 'bank_consolidation_queues').every(call => call.arguments.space_ids === 'demo')).toBe(true);
         const finished = { ...state.lane.running_job, status: 'succeeded', finished_at: '2026-09-29T08:05:00Z',
-            progress: { notes_done: 12, notes_total: 12 }, result: { notes_total: 12, notes_processed: 12 } };
+            progress: { phase: 'done', batch_size: 3, notes_done: 12, notes_total: 12, batches_done: 4, batches_total: 4, current_batch: 4 }, result: { notes_total: 12, notes_processed: 12, batches_completed: 4 } };
         state.lane = { ...state.lane, lane_state: 'idle', running_job: null, queued_count: 0, queued_jobs: [], latest_jobs: [finished, state.lane.latest_jobs[0]] };
         await page.clock.runFor(15001);
         await expect(page.locator('#consolLanes')).toContainText('No jobs in progress');
@@ -1999,6 +2249,7 @@ for (const width of [1440, 768, 390]) {
 }
 
 test('Portal jobs: Home, Spaces and Space entries share explicit My notes and All agents confirmation', async ({ page }) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
     const state = await portalJobsFixture(page);
     for (const [route, selector, scope] of [
         ['dashboard', '#dashStartConsolidationBtn', 'mine'],
@@ -2006,21 +2257,31 @@ test('Portal jobs: Home, Spaces and Space entries share explicit My notes and Al
         ['spaces/demo/memory/short', '[data-action="sd-confirm-consolidate"]', 'mine'],
         ['spaces/demo/consolidation', '[data-action="consol-picker"]', 'all'],
     ]) {
-        await page.goto(`${ORIGIN}/admin.html#/${route}`);
+        await page.goto(`${ORIGIN}/#/${route}`);
         await expect(page.locator(selector)).toBeEnabled();
         const inventoryReads = state.calls.filter(call => call.tool === 'space_list').length;
         const accepted = state.accepted.length;
         await page.locator(selector).click();
-        await expect(page.locator('#portalConsolidationSpace')).toHaveValue('demo');
-        await expect(page.locator('#portalConsolidationScope')).toHaveValue('mine');
-        await page.locator('#portalConsolidationScope').selectOption(scope);
-        await expect(page.locator('#modalConfirmBtn')).toHaveText('Queue after current job');
+        // The DS screens present the DS launcher: Dashboard (#1199), Consolidation
+        // (#1198), and the Spaces list and Space Detail (#1197 recovery).
+        const ds = REACT_ENTRY;
+        await expect(page.locator(ds ? 'input[name="consolidation-space"]' : '#portalConsolidationSpace')).toHaveValue('demo');
+        await expect(page.locator(ds ? 'input[name="consolidation-scope"]' : '#portalConsolidationScope')).toHaveValue('mine');
+        if(ds){
+            await page.getByRole('dialog').getByRole('combobox',{name:'Notes to consolidate',exact:true}).click();
+            await page.getByRole('option',{name:scope==='all'?'All agents':'My notes',exact:true}).click();
+        }else await page.locator('#portalConsolidationScope').selectOption(scope);
+        // A previous entry's hidden native dialog keeps its own confirm button.
+        const confirm = ds ? page.getByRole('dialog').locator('#modalConfirmBtn') : page.locator('#modalConfirmBtn');
+        // #1458: the Dashboard no longer reads the live queues, so its launcher cannot know about the running job.
+        await expect(confirm).toHaveText(route === 'dashboard' ? 'Start a consolidation' : 'Queue after current job');
         expect(state.calls.filter(call => call.tool === 'space_list')).toHaveLength(inventoryReads);
         expect(state.accepted).toHaveLength(accepted);
-        await page.locator('#modalConfirmBtn').click();
+        await confirm.click();
         await expect.poll(() => state.accepted.length).toBe(accepted + 1);
         expect(state.accepted.at(-1)).toEqual({ space_id: 'demo', agent: scope === 'all' ? '' : 'visual-qa-admin' });
-        await expect(page.locator('#adminModal')).toBeHidden();
+        if(ds)await expect(page.locator('[data-slot="dialog-popup"]')).toHaveCount(0);
+        else await expect(page.locator('#adminModal')).toBeHidden();
         await expect(page).toHaveURL(/#\/spaces\/demo\/consolidation$/);
         expect(page.url()).not.toContain('portal-queued');
     }
@@ -2028,11 +2289,22 @@ test('Portal jobs: Home, Spaces and Space entries share explicit My notes and Al
 
 test('Portal jobs: write permission keeps All agents and privileged tools unavailable', async ({ page }) => {
     const state = await portalJobsFixture(page, { permissions: ['read', 'write'] });
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/consolidation`);
+    await page.goto(`${ORIGIN}/#/spaces/demo/consolidation`);
+    if (REACT_ENTRY) {
+        await expect(page.getByRole('button', { name: 'Garbage-collect notes', exact: true })).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Repair bank', exact: true })).toHaveCount(0);
+        await page.getByRole('button', { name: 'Start a consolidation', exact: true }).click();
+    } else {
     await expect(page.getByRole('button', { name: 'Garbage-collect notes', exact: true })).toBeDisabled();
     await expect(page.getByRole('button', { name: 'Repair bank', exact: true })).toBeDisabled();
     await page.locator('[data-action="consol-picker"]').click();
-    await expect(page.locator('#portalConsolidationScope option[value="all"]')).toBeDisabled();
+    }
+    if (REACT_ENTRY) {
+        // #1198: the DS launcher's scope Select offers All agents disabled.
+        await page.getByRole('dialog').getByRole('combobox', { name: 'Notes to consolidate', exact: true }).click();
+        await expect(page.getByRole('option', { name: 'All agents', exact: true })).toBeDisabled();
+        await page.getByRole('option', { name: 'My notes', exact: true }).click();
+    } else await expect(page.locator('#portalConsolidationScope option[value="all"]')).toBeDisabled();
     await expect(page.locator('#portalConsolidationForm')).toContainText('All agents requires manage or admin permission.');
     await page.locator('#modalConfirmBtn').click();
     await expect.poll(() => state.accepted.length).toBe(1);
@@ -2040,6 +2312,7 @@ test('Portal jobs: write permission keeps All agents and privileged tools unavai
 });
 
 test('Portal jobs: Restore a backup stays within its Space and requires the exact backup confirmation', async ({ page }) => {
+
     await page.setViewportSize({ width: 390, height: 1000 });
     const state = await portalJobsFixture(page);
     const restores = [];
@@ -2058,8 +2331,48 @@ test('Portal jobs: Restore a backup stays within its Space and requires the exac
         }
         return route.fallback();
     });
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/consolidation`);
-    await page.getByRole('link', { name: 'Restore a backup', exact: true }).click();
+    await page.goto(`${ORIGIN}/#/spaces/demo/consolidation`);
+    if (REACT_ENTRY) await page.evaluate(() => { location.hash = '#/spaces/demo/backups'; });
+    else await page.getByRole('link', { name: 'Restore a backup', exact: true }).click();
+    if (REACT_ENTRY) {
+        // #1874: the Space's backups have one home, its Settings card. It lists this
+        // Space's rows only and guards the historical restore with the Space name.
+        // #2118: the list opens in a drawer. R1 (PD decision): a backup is restored only into a
+        // deleted space, from Create space; the danger zone explains that path and sends nothing.
+        const card = page.locator('[data-settings-section="backups"]');
+        await expect(card).toBeFocused();
+        await card.getByRole('button', { name: 'View backups', exact: true }).click();
+        const drawer = page.getByRole('dialog', { name: 'Backups of demo', exact: true });
+        const table = drawer.getByRole('table', { name: 'Backups of demo', exact: true });
+        await expect(table.locator('tbody tr')).toHaveCount(1);
+        await expect(drawer).not.toContainText('unrelated');
+        await page.keyboard.press('Escape');
+        await expect(drawer).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Back up all spaces', exact: true })).toHaveCount(0);
+        expect(state.calls.filter(call => call.tool === 'backup_list').every(call => call.arguments.space_id === 'demo')).toBe(true);
+        await expect(page.locator('[data-danger-action="restore"]').getByRole('button')).toHaveCount(0);
+        await page.evaluate(() => { location.hash = '#/spaces'; });
+        await page.locator('[data-action="spaces-open-create"]').first().click();
+        const dialog = page.getByRole('dialog', { name: 'Create space' });
+        await dialog.getByRole('radio', { name: /A backup of a deleted space/ }).click();
+        await dialog.getByRole('textbox', { name: 'Deleted space ID', exact: true }).fill('demo');
+        await dialog.getByRole('button', { name: 'Find backups', exact: true }).click();
+        await dialog.getByRole('combobox', { name: 'Backup to restore' }).click();
+        await expect(page.getByRole('option')).toHaveCount(2);
+        await page.getByRole('option').nth(1).click();
+        const confirm = dialog.getByRole('button', { name: 'Restore space', exact: true });
+        await expect(confirm).toBeDisabled();
+        await dialog.getByLabel('Type demo to confirm').fill('dem');
+        await expect(confirm).toBeDisabled();
+        expect(restores).toHaveLength(0);
+        await dialog.getByLabel('Type demo to confirm').fill('demo');
+        await confirm.click();
+        await expect.poll(() => restores).toEqual([{ backup_id: 'demo/backup-601', confirm: true }]);
+        // #1631: the restore keeps the operator's access-recovery guidance.
+        await expect(dialog).toContainText('Access was not restored.');
+        await expect(dialog).toContainText('Never delete and recreate this space to repair access.');
+        return;
+    }
     await expect(page.locator('#opBackupsList tbody tr')).toHaveCount(1);
     await expect(page.locator('#opBackupsList')).not.toContainText('unrelated');
     await expect(page.getByRole('button', { name: 'Back up all spaces', exact: true })).toHaveCount(0);
@@ -2087,19 +2400,19 @@ test('Portal jobs F4: failed submission replaces confirmation with a working Vie
         state.calls.push(req);
         return json(route, { status: 'error', message: 'Request interrupted; its outcome is unknown.' });
     });
-    await page.goto(`${ORIGIN}/admin.html#/spaces`);
+    await page.goto(`${ORIGIN}/#/spaces`);
     await page.locator('[data-action="spaces-start-consolidation"]').click();
     await page.locator('#modalConfirmBtn').click();
     await expect(page.getByRole('heading', { name: 'Consolidation not confirmed', exact: true })).toBeVisible();
-    await expect(page.locator('#adminModal')).toContainText('Request interrupted; its outcome is unknown.');
+    await expect(launcher(page)).toContainText('Request interrupted; its outcome is unknown.');
     await expect(page.locator('#portalConsolidationForm')).toHaveCount(0);
     await expect(page.locator('#modalConfirmBtn')).toHaveCount(0);
     expect(state.calls.filter(call => call.tool === 'bank_consolidate')).toHaveLength(1);
-    await page.locator('#adminModal').screenshot({ path: testInfo.outputPath('consolidation-unconfirmed.png') });
+    await launcher(page).screenshot({ path: testInfo.outputPath('consolidation-unconfirmed.png') });
     await page.getByRole('link', { name: 'View jobs', exact: true }).click();
     await expect(page).toHaveURL(/#\/spaces\/demo\/consolidation$/);
-    await expect(page.locator('#adminModal')).toBeHidden();
-    await expect(page.getByRole('button', { name: 'Inspect job portal-running', exact: true })).toBeVisible();
+    await expect(launcher(page)).toBeHidden();
+    await expect(REACT_ENTRY ? page.locator('.hm-activity [data-activity-key="consolidation:primary:portal-running"]') : page.getByRole('button', { name: 'Inspect job portal-running', exact: true })).toBeVisible();
     expect(state.calls.filter(call => call.tool === 'bank_consolidate')).toHaveLength(1);
 });
 
@@ -2114,23 +2427,23 @@ test('Portal jobs F4: accepted submission stays visible after its launcher was d
         await pending;
         return json(route, { status: 'queued', space_id: 'demo', job_id: 'accepted-after-close' });
     });
-    await page.goto(`${ORIGIN}/admin.html#/spaces`);
+    await page.goto(`${ORIGIN}/#/spaces`);
     await page.locator('[data-action="spaces-start-consolidation"]').click();
     await page.locator('#modalConfirmBtn').click();
     await expect.poll(() => state.calls.filter(call => call.tool === 'bank_consolidate').length).toBe(1);
     await expect(page.locator('#modalConfirmBtn')).toBeDisabled();
-    await page.locator('#adminModal').getByRole('button', { name: 'Close', exact: true }).click();
-    await expect(page.locator('#adminModal')).toBeHidden();
+    await launcher(page).getByRole('button', { name: REACT_ENTRY ? 'Cancel' : 'Close', exact: true }).click();
+    await expect(launcher(page)).toBeHidden();
     finish();
-    await expect(page.locator('#toastStack')).toContainText('Consolidation queued');
-    await expect(page.locator('#adminModal')).toBeHidden();
+    await expect(notifications(page)).toContainText('Consolidation queued');
+    await expect(launcher(page)).toBeHidden();
     await expect(page).toHaveURL(/#\/spaces$/);
     expect(state.calls.filter(call => call.tool === 'bank_consolidate')).toHaveLength(1);
 });
 
 test('Portal jobs F2: missing refresh session offers sign-in recovery instead of an endless loader', async ({ page }, testInfo) => {
     const state = await portalJobsFixture(page);
-    await page.goto(`${ORIGIN}/admin.html#/spaces`);
+    await page.goto(`${ORIGIN}/#/spaces`);
     await expect(page.locator('[data-action="spaces-start-consolidation"]')).toBeVisible();
     await page.evaluate(() => {
         PortalRefresh.endSession();
@@ -2141,6 +2454,14 @@ test('Portal jobs F2: missing refresh session offers sign-in recovery instead of
     await page.locator('#consolLanes').screenshot({ path: testInfo.outputPath('consolidation-refresh-unavailable.png') });
     const queueReads = state.calls.filter(call => call.tool === 'bank_consolidation_queues').length;
     await page.evaluate(() => { location.hash = '#/spaces/demo/consolidation'; });
+    if (REACT_ENTRY) {
+        await expect(page.locator('[data-space-base]')).toContainText('Sign out and sign in again.');
+        await expect(page.locator('.hm-activity')).toHaveCount(0);
+        // Refresh still re-reads the shell's cached heartbeat; no view read follows.
+        const stopped = viewCalls(state).length; await page.locator('#portalRefresh').click();
+        expect(viewCalls(state)).toHaveLength(stopped);
+        expect(state.calls.filter(c => c.tool === 'bank_consolidation_queues')).toHaveLength(queueReads); return;
+    }
     await expect(page.locator('#consolFreshness')).toContainText('Sign out and sign in again.');
     await expect(page.getByRole('button', { name: 'Inspect job portal-running', exact: true })).toBeVisible();
     await expect(page.locator('#consolLanes')).not.toContainText('Loading consolidation jobs');
@@ -2154,86 +2475,90 @@ async function portalHomeFixture(page) {
         description: `Research space ${i + 1}`, last_consolidation: new Date(Date.UTC(2026, 8, 30, 8, 0, 21 - i)).toISOString(), consolidation_count: 4, total_notes_processed: 48, live_notes_count: 25, bank_files_count: 3 }));
     state.jobs = [];
     state.queueError = false;
-    state.noteErrors = new Set();
+    state.analyticsError = false;
+    const laneOf = space => {
+        const jobs = state.jobs.filter(job => job.space_id === space.space_id);
+        return { space_id: space.space_id, lane_state: jobs.some(job => job.status === 'running') ? 'running' : 'idle',
+            running_job: jobs.find(job => job.status === 'running') || null,
+            queued_count: jobs.filter(job => job.status === 'queued').length,
+            queued_jobs: jobs.filter(job => job.status === 'queued'),
+            latest_jobs: jobs.filter(job => ['succeeded', 'failed'].includes(job.status)), guarantee: 'in_memory_best_effort' };
+    };
     await page.route('**/api/tool', route => {
         const req = route.request().postDataJSON();
         if (req.tool === 'space_list') {
             state.calls.push(req);
             return json(route, { status: 'ok', total: spaces.length, spaces });
         }
+        // #698: the statistics follow the same jobs; active work is what the live queue read then fetches.
+        if (req.tool === 'space_activity_summary' || req.tool === 'space_activity_operations') {
+            state.calls.push(req);
+            if (state.analyticsError) return json(route, { status: 'error', code: 'internal', message: 'Activity temporarily unavailable' });
+            return json(route, analyticsFor(req, spaces.map(laneOf)));
+        }
         if (req.tool === 'bank_consolidation_queues') {
             state.calls.push(req);
             if (state.queueError) return json(route, { status: 'error', message: 'Activity temporarily unavailable' });
-            const ids = String(req.arguments.space_ids || '').split(',');
-            return json(route, { status: 'ok', polling: { recommended: false }, lanes: spaces.filter(space => ids.includes(space.space_id)).map(space => {
-                const jobs = state.jobs.filter(job => job.space_id === space.space_id);
-                return { space_id: space.space_id, lane_state: jobs.some(job => job.status === 'running') ? 'running' : 'idle',
-                    running_job: jobs.find(job => job.status === 'running') || null,
-                    queued_count: jobs.filter(job => job.status === 'queued').length,
-                    queued_jobs: jobs.filter(job => job.status === 'queued'),
-                    latest_jobs: jobs.filter(job => ['succeeded', 'failed'].includes(job.status)), guarantee: 'in_memory_best_effort' };
-            }) });
-        }
-        if (req.tool === 'live_read') {
-            state.calls.push(req);
-            const sid = req.arguments.space_id;
-            if (state.noteErrors.has(sid)) return json(route, { status: 'error', message: `Notes unavailable for ${sid}` });
-            return json(route, { status: 'ok', total: 20, has_more: true, notes: Array.from({ length: 20 }, (_, index) => ({
-                filename: `${sid}-note-${index}.md`, timestamp: '2026-09-29T08:00:00Z', agent: 'research-agent', category: 'observation',
-                content: index === 0 ? `Research marker ${sid}` : `Note ${index} in ${sid}: <img src=x onerror="window.__visualQaXss=1"> remains literal.`,
-            })) });
+            // An empty scope is every visible space (the Consolidation page asks so).
+            const ids = req.arguments.space_ids ? String(req.arguments.space_ids).split(',') : spaces.map(space => space.space_id);
+            return json(route, { status: 'ok', polling: { recommended: false }, lanes: spaces.filter(space => ids.includes(space.space_id)).map(laneOf) });
         }
         return route.fallback();
     });
+    // #698/#1458/#1459: an automatic Home cycle reads nothing (its statistics moved to Analytics); it never
+    // reads notes, re-reads the inventory or reads GET /health on a timer. (#2118 retired the Operations cycle.)
     state.advance = async (milliseconds = 15001) => {
-        const start = state.calls.length;
+        const start = state.calls.length, health = state.healthReads;
+        const expected = [];
         await page.clock.runFor(milliseconds);
-        await expect.poll(() => state.calls.slice(start).length).toBe(5);
+        await expect.poll(() => state.calls.slice(start).length).toBe(expected.length);
         await expect.poll(() => page.evaluate(() => PortalRefresh.state().busy)).toBe(false);
         const calls = state.calls.slice(start);
-        expect(calls.map(call => call.tool).sort()).toEqual(['bank_consolidation_queues', 'live_read', 'live_read', 'live_read', 'space_list']);
-        expect(calls.filter(call => call.tool === 'live_read').every(call => call.arguments.limit === 20)).toBe(true);
-        expect(new Set(calls.filter(call => call.tool === 'live_read').map(call => call.arguments.space_id)).size).toBe(3);
+        expect(calls.map(call => call.tool).sort()).toEqual(expected);
+        expect(state.healthReads).toBe(health);
         return calls;
     };
     return state;
 }
 
-test('Portal Home: keyboard focus survives job reorder and transition to history', async ({ page }) => {
+// #2118: the Operations live strip is retired; the Consolidation page lists the active jobs of every visible space.
+test('Portal Consolidation: keyboard focus survives job reorder', async ({ page }) => {
     await page.clock.install();
     const state = await portalHomeFixture(page);
     const job = { job_id: 'focus-job', space_id: 'space-01', status: 'queued', scope_label: 'My notes' };
-    state.jobs = [{ ...job, job_id: 'running-first', status: 'running' }, job];
-    await page.goto(`${ORIGIN}/admin.html#/dashboard`);
-    const details = page.locator('[data-action="dash-job"][data-job-id="focus-job"]');
+    state.jobs = [{ ...job, job_id: 'running-first', space_id: 'space-02', status: 'running' }, job];
+    await page.goto(`${ORIGIN}/#/consolidation`);
+    const details = page.locator('[data-action="consol-job"][data-job-id="focus-job"]');
     await expect(details).toBeVisible();
-    await page.locator('#portalAutoEnabled').check();
+    await autoRefreshControl(page).check();
     await details.focus();
-    state.jobs = [{ ...job, status: 'running' }, { ...job, job_id: 'running-first', status: 'queued' }];
+    state.jobs = [{ ...job, status: 'running' }, { ...job, job_id: 'running-first', space_id: 'space-02', status: 'queued' }];
     await page.clock.runFor(15001);
-    await expect(page.locator('#dashRunningJobs article').first()).toHaveAttribute('data-job-id', 'focus-job');
+    await expect(page.locator('#consolLanes .consol-job-row').first()).toHaveAttribute('data-job-id', 'focus-job');
     await expect(details).toBeFocused();
+    // The job ends: it leaves In progress for the history.
     state.jobs = [{ ...job, status: 'succeeded', finished_at: '2026-09-29T08:05:00Z' }];
     await page.clock.runFor(15001);
-    await expect(page.locator('#dashRecentJobs [data-action="dash-job"]')).toBeVisible();
-    await expect(details).toBeFocused();
+    await expect(page.locator('#consolLanes .consol-job-row[data-job-id="focus-job"]')).toContainText('Completed');
 });
 
-test('Portal Home: failed visible-card reads are not presented as empty history', async ({ page }) => {
+// #1459: the statistics Home used to read are read and refused on Analytics.
+test('Portal Home: failed statistics reads are not presented as empty activity', async ({ page }) => {
     const state = await portalHomeFixture(page);
-    state.queueError = true;
-    await page.goto(`${ORIGIN}/admin.html#/dashboard`);
-    await expect(page.locator('#dashLanesFreshness')).toContainText('Activity temporarily unavailable');
-    await expect(page.locator('#dashRecentEmpty')).toContainText('not loaded');
-    await expect(page.locator('#dashActivityEmpty')).toContainText('not loaded');
-    await expect(page.locator('#dashRecentEmpty')).not.toContainText('restart');
-    state.queueError = false;
+    state.analyticsError = true;
+    await page.goto(`${ORIGIN}/#/analytics`);
+    await expect(page.locator('#dashNotice')).toContainText('Activity temporarily unavailable');
+    await expect(page.locator('#dashKpis')).toBeEmpty();
+    state.analyticsError = false;
     await page.locator('#portalRefresh').click();
-    await expect(page.locator('#dashRecentEmpty')).toContainText('No completed jobs');
-    state.queueError = true;
+    await expect(page.locator('#dashKpis .dash-kpi')).toHaveCount(6);
+    await expect(page.locator('#dashNotice')).toBeEmpty();
+    const figures = await page.locator('#dashKpis').innerHTML();
+    state.analyticsError = true;
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect(page.locator('#dashLanesFreshness')).toContainText('Activity temporarily unavailable');
-    await expect(page.locator('#dashRecentEmpty')).toContainText('not loaded');
+    await page.locator('#portalRefresh').click();
+    await expect(page.locator('#dashScope')).toContainText('Refresh failed: showing the last data');
+    expect(await page.locator('#dashKpis').innerHTML()).toBe(figures);
 });
 
 for (const width of [1440, 768, 390]) {
@@ -2242,82 +2567,103 @@ for (const width of [1440, 768, 390]) {
         await page.emulateMedia({ reducedMotion: 'reduce' });
         await page.clock.install();
         const state = await portalHomeFixture(page);
-        await page.goto(`${ORIGIN}/admin.html#/dashboard`);
+        await page.goto(`${ORIGIN}/#/dashboard`);
+        if (REACT_ENTRY) {
+            // The #1560 Home shows four charts and the hourly feed instead of the
+            // recent-space tiles. Each automatic cycle reads the three
+            // aggregates and revalidates the visible space inventory (#2136).
+            await expect(page.locator('[data-home-chart]')).toHaveCount(4);
+            await expect(page.locator('#dashActive')).toHaveCount(0);
+            await expect(autoRefreshControl(page)).not.toBeChecked();
+            await expect(page.locator('#dashTokensTile')).toHaveCount(0);
+            const initialReads = viewCalls(state).length;
+            expect(state.calls.filter(call => call.tool === 'space_list')).toHaveLength(1);
+            expect(state.calls.filter(call => call.tool === 'bank_consolidation_queues'), 'no live read while nothing is active').toHaveLength(0);
+            await page.clock.runFor(30001);
+            expect(viewCalls(state)).toHaveLength(initialReads);
+            await autoRefreshControl(page).check();
+            const job = { job_id: 'home-live', space_id: 'space-01', status: 'running', scope_label: 'Agent: research-agent',
+                requested_by: 'research-agent', started_at: '2026-09-29T08:01:00Z', polling: { recommended: false },
+                progress: { phase: 'batch_running', batch_size: 3, notes_done: 3, notes_total: 12, batches_done: 1, batches_total: 4, current_batch: 2 } };
+            const cycle = async (milliseconds = 15001) => {
+                const start = viewCalls(state).length, health = state.healthReads;
+                await page.clock.runFor(milliseconds);
+                await expect.poll(() => viewCalls(state).slice(start).length).toBe(4);
+                await expect.poll(() => page.evaluate(() => PortalRefresh.state().busy)).toBe(false);
+                expect(viewCalls(state).slice(start).map(call => call.tool).sort()).toEqual(['space_activity_operations', 'space_activity_summary', 'space_hourly_summaries', 'space_list']);
+                expect(state.healthReads).toBe(health);
+            };
+            state.jobs = [job];
+            await cycle();
+            await expect(page.locator('#dashActive')).toHaveCount(0);
+            await expect(page.locator('[data-home-chart]')).toHaveCount(4);
+            await page.locator('.content').evaluate(el => { el.scrollTop = 0; });
+            expect(await page.locator('.content').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+            const link = page.getByRole('link', { name: 'Open Analytics', exact: true });
+            await link.focus();
+            const scrollTop = await page.locator('.content').evaluate(el => { el.scrollTop = Math.min(450, el.scrollHeight - el.clientHeight); return el.scrollTop; });
+            await page.evaluate(() => { window.__homeCard = document.querySelector('[data-home-chart]'); });
+            state.jobs = [{ ...job, progress: { ...job.progress, notes_done: 6, batches_done: 2, current_batch: 3 } }];
+            await cycle();
+            await expect(link).toBeFocused();
+            expect(await page.locator('.content').evaluate(el => el.scrollTop)).toBe(scrollTop);
+            expect(await page.evaluate(() => !!window.__homeCard && window.__homeCard === document.querySelector('[data-home-chart]'))).toBe(true);
+            state.jobs = [{ ...job, status: 'succeeded', finished_at: '2026-09-29T08:05:00Z', result: { notes_total: 12, notes_processed: 12 } }];
+            await cycle();
+            await page.locator('.content').evaluate(el => { el.scrollTop = 0; });
+            expect(await page.locator('.content').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+            await page.screenshot({ path: testInfo.outputPath(`portal-home-${width}.png`), fullPage: true });
+            expect(state.calls.filter(call => call.tool === 'bank_consolidation_queues'), 'Home never reads the live queues').toHaveLength(0);
+            expect(state.calls.filter(call => call.tool === 'space_list').every(call => call.arguments.include_counts === false)).toBe(true);
+            expect(state.calls.filter(call => call.tool === 'space_list'), 'one initial read and one inventory read per cycle').toHaveLength(4);
+            // system_health is the shell's cached heartbeat here (#804), not a Home read.
+            expect(state.calls.filter(call => ['admin_list_tokens', 'bank_consolidate'].includes(call.tool))).toHaveLength(0);
+            expect(await page.evaluate(() => window.__visualQaXss)).toBe(0);
+            return;
+        }
         const cardCount = width === 1440 ? 6 : width === 768 ? 4 : 2;
         await expect(page.locator('#dashRecentSpaces article')).toHaveCount(cardCount);
-        await expect(page.locator('#dashLanesPanel')).toContainText('No jobs in progress');
-        await expect(page.locator('#portalAutoEnabled')).not.toBeChecked();
+        await expect(page.locator('#dashActive')).toHaveCount(0);
+        await expect(autoRefreshControl(page)).not.toBeChecked();
         await expect(page.locator('#dashTokensTile')).toHaveCount(0);
         const initialReads = state.calls.length;
         expect(state.calls.filter(call => call.tool === 'space_list')).toHaveLength(1);
-        const firstQueue = state.calls.find(call => call.tool === 'bank_consolidation_queues');
-        expect(firstQueue.arguments.space_ids.split(',')).toEqual(Array.from({ length: cardCount }, (_, index) => `space-${String(index + 1).padStart(2, '0')}`));
+        expect(state.calls.filter(call => call.tool === 'bank_consolidation_queues'), 'no live read while nothing is active').toHaveLength(0);
         await page.clock.runFor(30001);
         expect(state.calls).toHaveLength(initialReads);
-        await page.locator('.dash-notes > summary').click();
-        for (const sid of ['space-01', 'space-02', 'space-03']) {
-            await page.locator('#dashNoteSpace').selectOption(sid);
-            await page.locator('#dashAddNotes').click();
-            await expect(page.locator('#dashNotesPanel').getByText(`Research marker ${sid}`, { exact: true })).toBeVisible();
-        }
-        await expect(page.locator('#dashNotesPanel section[data-space]')).toHaveCount(3);
-        await expect(page.locator('#dashAddNotes')).toBeDisabled();
-        await expect(page.locator('#dashNotesPanel img')).toHaveCount(0);
-        await page.locator('#portalAutoEnabled').check();
+        await expect(page.locator('.dash-notes, #dashNoteSpace, #dashNotesPanel')).toHaveCount(0);
+        await autoRefreshControl(page).check();
         const job = { job_id: 'home-live', space_id: 'space-01', status: 'running', scope_label: 'Agent: research-agent',
             requested_by: 'research-agent', started_at: '2026-09-29T08:01:00Z', polling: { recommended: false },
-            progress: { notes_done: 3, notes_total: 12, batches_done: 1, batches_total: 4 } };
+            progress: { phase: 'batch_running', batch_size: 3, notes_done: 3, notes_total: 12, batches_done: 1, batches_total: 4, current_batch: 2 } };
         state.jobs = [job];
-        await state.advance();
-        await expect(page.locator('#dashLanesPanel article[data-job-id="home-live"]')).toContainText('3/12 notes');
+        // #1458/#1459: even with active work the Home cycle reads nothing; no live lookup, no strip, no statistics.
+        await state.advance(15001);
+        await expect(page.locator('#dashActive')).toHaveCount(0);
+        await expect(page.locator('#dashKpis')).toHaveCount(0);
+        await expect(page.locator('#dashRecentSpaces article')).toHaveCount(cardCount);
         await page.locator('.content').evaluate(el => { el.scrollTop = 0; });
         expect(await page.locator('.content').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
-        await page.screenshot({ path: testInfo.outputPath(`portal-home-active-${width}.png`), fullPage: true });
-        const removeNotes = page.getByRole('button', { name: 'Remove notes for space-01', exact: true });
-        await removeNotes.focus();
-        const scrollTop = await page.locator('.content').evaluate(el => { el.scrollTop = 450; return el.scrollTop; });
-        expect(scrollTop).toBeGreaterThan(0);
-        await page.evaluate(() => {
-            window.__homeJob = document.querySelector('#dashLanesPanel article[data-job-id="home-live"]');
-            window.__homeNote = document.querySelector('#dashNotesPanel article[data-note-id="space-01-note-0.md"]');
-            window.__homeCard = document.querySelector('#dashRecentSpaces article');
-        });
-        state.jobs = [{ ...job, progress: { ...job.progress, notes_done: 6, batches_done: 2 } }];
-        await state.advance();
-        await expect(page.locator('#dashLanesPanel article[data-job-id="home-live"]')).toContainText('6/12 notes');
-        await expect(removeNotes).toBeFocused();
+        const tileLink = page.locator('#dashRecentSpaces article').first().getByRole('link', { name: 'space-01', exact: true });
+        await tileLink.focus();
+        const scrollTop = await page.locator('.content').evaluate(el => { el.scrollTop = Math.min(450, el.scrollHeight - el.clientHeight); return el.scrollTop; });
+        await page.evaluate(() => { window.__homeCard = document.querySelector('#dashRecentSpaces article'); });
+        state.jobs = [{ ...job, progress: { ...job.progress, notes_done: 6, batches_done: 2, current_batch: 3 } }];
+        await state.advance(15001);
+        await expect(tileLink).toBeFocused();
         expect(await page.locator('.content').evaluate(el => el.scrollTop)).toBe(scrollTop);
-        expect(await page.evaluate(() => !!window.__homeJob && window.__homeJob === document.querySelector('#dashLanesPanel article[data-job-id="home-live"]'))).toBe(true);
-        expect(await page.evaluate(() => !!window.__homeNote && window.__homeNote === document.querySelector('#dashNotesPanel article[data-note-id="space-01-note-0.md"]'))).toBe(true);
         expect(await page.evaluate(() => !!window.__homeCard && window.__homeCard === document.querySelector('#dashRecentSpaces article'))).toBe(true);
-        await page.locator('#dashLanesPanel [data-action="dash-job"][data-job-id="home-live"]').click();
-        await expect(page.locator('#dashJobSnapshot')).toContainText('6/12 notes');
-        await page.locator('#dashJobSnapshot').evaluate(el => { window.__homeReader = el; });
-        state.jobs = [{ ...job, progress: { ...job.progress, notes_done: 9, batches_done: 3 } }];
-        await state.advance();
-        await expect(page.locator('#dashJobSnapshot')).toContainText('9/12 notes');
-        expect(await page.evaluate(() => window.__homeReader === document.getElementById('dashJobSnapshot'))).toBe(true);
-        expect(state.calls.filter(call => call.tool === 'bank_consolidation_status')).toHaveLength(0);
-        await page.keyboard.press('Escape');
-        const priorFreshness = await page.locator('#dashLanesFreshness').textContent();
-        state.queueError = true;
-        await state.advance();
-        await expect(page.locator('#dashLanesFreshness')).toContainText('Activity temporarily unavailable');
-        await expect(page.locator('#dashLanesPanel article[data-job-id="home-live"]')).toContainText('9/12 notes');
-        expect(await page.locator('#dashLanesFreshness').textContent()).toContain(priorFreshness.trim());
-        state.queueError = false;
-        state.noteErrors.add('space-02');
         state.jobs = [{ ...job, status: 'succeeded', finished_at: '2026-09-29T08:05:00Z', result: { notes_total: 12, notes_processed: 12 } }];
-        await state.advance(30001);
-        await expect(page.locator('#dashLanesPanel')).toContainText('No jobs in progress');
-        await expect(page.locator('#dashActivityPanel article[data-job-id="home-live"]')).toBeVisible();
-        await expect(page.locator('#dashLanesFreshness')).not.toContainText('Activity temporarily unavailable');
-        await expect(page.locator('#dashNotesPanel section[data-space="space-02"]')).toContainText('Notes unavailable for space-02');
-        await expect(page.locator('#dashNotesPanel').getByText('Research marker space-02', { exact: true })).toBeVisible();
+        await state.advance(60001);
+        await expect(page.locator('#dashRecentSpaces article')).toHaveCount(cardCount);
         await page.locator('.content').evaluate(el => { el.scrollTop = 0; });
         expect(await page.locator('.content').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
         await page.screenshot({ path: testInfo.outputPath(`portal-home-${width}.png`), fullPage: true });
+        expect(state.calls.filter(call => call.tool === 'bank_consolidation_queues'), 'Home never reads the live queues').toHaveLength(0);
+        expect(state.calls.filter(call => call.tool === 'space_activity_operations'), 'Home never reads the operation page').toHaveLength(0);
+        expect(state.calls.filter(call => call.tool === 'space_activity_summary'), 'Home never reads the summary (#1459)').toHaveLength(0);
         expect(state.calls.filter(call => call.tool === 'space_list').every(call => call.arguments.include_counts === false)).toBe(true);
+        expect(state.calls.filter(call => call.tool === 'space_list'), 'timers never re-read the inventory').toHaveLength(1);
         await expect(page.locator('[data-action="dash-next-page"]')).toHaveCount(0);
         expect(state.calls.filter(call => ['admin_list_tokens', 'system_health', 'bank_consolidate'].includes(call.tool))).toHaveLength(0);
         expect(await page.evaluate(() => window.__visualQaXss)).toBe(0);
@@ -2326,9 +2672,16 @@ for (const width of [1440, 768, 390]) {
 
 // #600: the real shared controller owns only the Memory tier being read.
 for (const [path, tool, selector] of [
-    ['spaces/demo/memory/short', 'live_read', '#sdShortCount'],
-    ['spaces/demo/memory/mid', 'bank_read', '#sdBankMarkdown h1'],
-    ['dashboard', 'bank_consolidation_queues', '#dashCardScope'],
+    // Space V2 (#1584) reads React Memory through its own space-base controller,
+    // never the shared PortalRefresh controller these two rows prove (#600); it
+    // reads once on entry, even in a hidden tab (reported on #1600).
+    ...(REACT_ENTRY ? [] : [
+        ['spaces/demo/memory/short', 'live_read', '#sdShortCount'],
+        ['spaces/demo/memory/mid', 'bank_read', '#sdBankMarkdown h1'],
+    ]),
+    // The #1560 React Home paints its charts where the legacy Home had its recent-space card.
+    ['dashboard', 'space_list', REACT_ENTRY ? '.hm-home-charts' : '#dashCardScope'],
+    ['analytics', 'space_activity_summary', '#dashKpis'],
     ['consolidation', 'bank_consolidation_queues', '#consolLanes'],
 ]) {
     test(`Portal initial read survives hidden-to-visible with Auto-refresh off: ${path}`, async ({ page }) => {
@@ -2339,9 +2692,9 @@ for (const [path, tool, selector] of [
             Object.defineProperty(document, 'hidden', { get: () => window.__hidden612 });
         });
         const state = await routeConsole(page);
-        await page.goto(`${ORIGIN}/admin.html#/${path}`);
+        await page.goto(`${ORIGIN}/#/${path}`);
         await expect.poll(() => page.evaluate(() => PortalRefresh.state().available)).toBe(true);
-        await expect(page.locator('#portalAutoEnabled')).not.toBeChecked();
+        await expect(autoRefreshControl(page)).not.toBeChecked();
         expect(state.calls.filter(req => req.tool === tool)).toHaveLength(0);
         await page.evaluate(() => { window.__hidden612 = false; document.dispatchEvent(new Event('visibilitychange')); });
         await expect.poll(() => state.calls.filter(req => req.tool === tool).length).toBe(1);
@@ -2353,13 +2706,14 @@ for (const [path, tool, selector] of [
 }
 
 test('Portal Memory: current MID index button reflects its pending mutation', async ({ page }) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
     await routeConsole(page);
     let finish;
     await page.route('**/api/tool', route => {
         if (route.request().postDataJSON().tool !== 'graph_push') return route.fallback();
         return new Promise(resolve => { finish = async () => { await json(route, { status: 'ok', pushed: 1, errors: 0 }); resolve(); }; });
     });
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/memory/mid`);
+    await page.goto(`${ORIGIN}/#/spaces/demo/memory/mid`);
     await expect(page.locator('#sdBankMarkdown h1')).toBeVisible();
     const button = page.locator('#sdTierPanel [data-action="sd-confirm-graph-push"]');
     await button.click();
@@ -2376,6 +2730,20 @@ async function screenshotMemoryRegion(page, selector, outputPath) {
         content.scrollTop += el.getBoundingClientRect().top - content.getBoundingClientRect().top - 16;
     });
     await page.screenshot({ path: outputPath });
+}
+
+// #781 joint Memory: narrow layouts show one panel behind the SHORT/MID switch
+// and keep SHORT filters behind a disclosure; wide layouts show everything.
+async function showMemoryPanel(page, tier) {
+    const button = tierToggle(page, tier);
+    if (await button.isVisible()) await button.click();
+    await expect(page.locator(tier === 'short' ? '#sdShortPanel' : '#sdMidPanel')).toBeVisible();
+}
+
+async function showMemoryFilters(page) {
+    const toggle = page.locator(FILTERS_TOGGLE);
+    if (await toggle.isVisible() && await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+    await expect(page.locator('#sdShortAgent')).toBeVisible();
 }
 
 async function portalMemoryFixture(page) {
@@ -2419,11 +2787,12 @@ async function portalMemoryFixture(page) {
 
 for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024 }, { width: 390, height: 844 }]) {
     test(`Portal Memory: SHORT feed and selected MID remain readable through refresh at ${viewport.width}px`, async ({ page }, testInfo) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
         await page.setViewportSize(viewport);
         await page.emulateMedia({ reducedMotion: 'reduce' });
         await page.clock.install();
         const state = await portalMemoryFixture(page);
-        await page.goto(`${ORIGIN}/admin.html#/spaces/demo/memory/short`);
+        await page.goto(`${ORIGIN}/#/spaces/demo/memory/short`);
         await expect(page.locator('#sdShortBody article[data-note-id]')).toHaveCount(10);
         await expect(page.locator('#sdShortBody section[data-day]')).toHaveCount(3);
         await expect(page.locator('#sdShortSince')).toHaveValue('');
@@ -2431,27 +2800,36 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024
         await expect(page.locator('#sdShortCount')).toContainText('10');
         await expect(page.locator('#sdShortBound')).toContainText('10 returned notes');
         await expect(page.locator('#sdShortBound')).not.toContainText('more notes');
-        await expect(page.locator('#sdShortBody .sd-note-content code')).toHaveText('it\'s "literal" <code>');
+        await expect(page.locator(`#sdShortBody ${NOTE_CONTENT} code`)).toHaveText('it\'s "literal" <code>');
         await expect(page.locator('#sdShortBody')).toContainText('<img src=x onerror="window.__visualQaXss=1">');
         await expect(page.locator('#sdShortBody img, #sdShortBody [data-action]')).toHaveCount(0);
-        await expect(page.locator('#portalAutoEnabled')).not.toBeChecked();
+        await expect(autoRefreshControl(page)).not.toBeChecked();
         const initialReads = state.calls.length;
         await page.clock.runFor(30001);
         expect(state.calls).toHaveLength(initialReads);
         const retainedNote = page.locator('#sdShortBody article[data-note-id="recent.md"]');
         await retainedNote.evaluate(el => { window.__memoryNote = el; window.__memoryCode = el.querySelector('code'); });
+        await showMemoryFilters(page);
         await page.locator('#sdShortAgent').fill('unapplied-agent');
-        await page.locator('#portalAutoEnabled').check();
+        await autoRefreshControl(page).check();
         await page.locator('#sdShortAgent').focus();
         const shortScroll = await page.locator('#sdShortBody').evaluate(el => { el.scrollTop = 400; return el.scrollTop; });
         expect(shortScroll).toBeGreaterThan(0);
+        // The note being read keeps its place when later notes arrive above it (#1197 R1 F1).
+        const reading = await page.locator('#sdShortBody').evaluate(body => {
+            const top = body.getBoundingClientRect().top;
+            const note = [...body.querySelectorAll('[data-note-id]')].find(item => item.getBoundingClientRect().bottom > top);
+            return { id: note.dataset.noteId, offset: note.getBoundingClientRect().top - top };
+        });
         state.notes.unshift({ filename: 'new.md', timestamp: '2026-09-29T13:00:00Z', agent: 'research-agent', category: 'progress', content: 'A genuinely later returned note.' });
-        const shortTick = await state.tick(['live_read']);
-        expect(shortTick[0].arguments).toMatchObject({ space_id: 'demo', limit: 50, agent: '', category: '', since: '' });
+        const shortTick = await state.tick(['live_read', 'bank_list', 'bank_read', 'space_info']);
+        expect(shortTick.find(req => req.tool === 'live_read').arguments).toMatchObject({ space_id: 'demo', limit: 50, agent: '', category: '', since: '' });
         await expect(page.locator('#sdShortAgent')).toHaveValue('unapplied-agent');
         await expect(page.locator('#sdShortAgent')).toBeFocused();
         expect(await page.evaluate(() => window.__memoryNote === document.querySelector('#sdShortBody article[data-note-id="recent.md"]'))).toBe(true);
         expect(await page.locator('#sdShortBody').evaluate(el => el.scrollTop)).toBeGreaterThanOrEqual(shortScroll);
+        const readingAfter = await page.locator('#sdShortBody').evaluate((body, id) => body.querySelector(`[data-note-id="${CSS.escape(id)}"]`).getBoundingClientRect().top - body.getBoundingClientRect().top, reading.id);
+        expect(Math.abs(readingAfter - reading.offset), 'the visible note keeps its offset').toBeLessThanOrEqual(1);
         await expect(page.locator('#sdShortBody article[data-note-id="new.md"]')).toContainText('New');
         expect(await page.evaluate(() => window.__memoryCode === document.querySelector('#sdShortBody article[data-note-id="recent.md"] code'))).toBe(true);
         const selection = await retainedNote.locator('code').evaluate(el => {
@@ -2459,7 +2837,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024
             const selected = window.getSelection(); selected.removeAllRanges(); selected.addRange(range);
             return selected.toString();
         });
-        await state.tick(['live_read']);
+        await state.tick(['live_read', 'bank_list', 'bank_read', 'space_info']);
         expect(await page.evaluate(() => window.getSelection().toString())).toBe(selection);
         expect(await page.evaluate(() => window.__memoryCode === document.querySelector('#sdShortBody article[data-note-id="recent.md"] code'))).toBe(true);
         await page.locator('#sdShortAgent').fill('');
@@ -2468,7 +2846,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024
         await page.locator('#sdShortBody').evaluate(el => { el.scrollTop = 0; });
         await screenshotMemoryRegion(page, '#sdShortFreshness', testInfo.outputPath(`portal-short-${viewport.width}.png`));
         await page.locator('#sdShortAgent').fill('research-agent');
-        await page.locator('#sdShortCategory').selectOption('observation');
+        await selectShortCategory(page, 'observation');
         await page.locator('#sdShortSince').fill('2026-09-28T10:00');
         await page.locator('[data-action="sd-apply-short-filters"]').click();
         const since = await page.evaluate(() => new Date('2026-09-28T10:00').toISOString());
@@ -2477,7 +2855,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024
         await expect(page.locator('#sdShortBody article[data-note-id="recent.md"]')).toBeVisible();
         await expect.poll(() => page.evaluate(() => PortalRefresh.state().busy)).toBe(false);
 
-        await page.getByRole('tab', { name: 'mid', exact: true }).click();
+        await showMemoryPanel(page, 'mid');
         const tabs = page.getByRole('tablist', { name: 'Memory Bank files', exact: true });
         await expect(tabs.getByRole('tab')).toHaveCount(12);
         await tabs.getByRole('tab', { name: 'chapter-10.md', exact: true }).click();
@@ -2490,14 +2868,14 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024
         await reader.focus();
         const midScroll = await reader.evaluate(el => { window.__memoryReader = el; window.__memoryMarkdown = document.getElementById('sdBankMarkdown').firstElementChild; el.scrollTop = 310; return el.scrollTop; });
         expect(midScroll).toBeGreaterThan(0);
-        await state.tick(['bank_list', 'bank_read', 'space_info']);
+        await state.tick(['live_read', 'bank_list', 'bank_read', 'space_info']);
         await expect(reader).toBeFocused();
         expect(await reader.evaluate(el => el.scrollTop)).toBe(midScroll);
         expect(await page.evaluate(() => window.__memoryMarkdown === document.getElementById('sdBankMarkdown').firstElementChild)).toBe(true);
         const selectedTab = tabs.getByRole('tab', { name: 'progress.md', exact: true });
         await selectedTab.focus();
         state.files = [...state.files].reverse();
-        await state.tick(['bank_list', 'bank_read', 'space_info']);
+        await state.tick(['live_read', 'bank_list', 'bank_read', 'space_info']);
         await expect(selectedTab).toBeFocused();
         await expect(selectedTab).toHaveAttribute('aria-selected', 'true');
         expect(await page.evaluate(() => window.__memoryMarkdown === document.getElementById('sdBankMarkdown').firstElementChild)).toBe(true);
@@ -2506,7 +2884,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024
         state.files = state.files.map(file => file.filename === 'progress.md' ? { ...file, last_modified: '2026-09-29T14:00:00Z' } : file);
         state.contents.set('progress.md', state.contents.get('progress.md').replace('# progress.md', '# Same filename, updated content'));
         state.lastConsolidation = '2026-09-29T13:30:00Z';
-        const midTick = await state.tick(['bank_list', 'bank_read', 'space_info']);
+        const midTick = await state.tick(['live_read', 'bank_list', 'bank_read', 'space_info']);
         expect(midTick.find(req => req.tool === 'bank_read').arguments.filename).toBe('progress.md');
         await expect(page.locator('#sdBankMarkdown h1')).toHaveText('Same filename, updated content');
         await expect(tabs.getByRole('tab', { name: 'progress.md', exact: true })).toHaveAttribute('aria-selected', 'true');
@@ -2517,13 +2895,13 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024
         await expect(page.locator('#sdBankFileMeta [title^="2026-09-29T14:00:00Z"]')).toBeVisible();
         const fileFreshness = await page.locator('#sdMidFileFreshness').textContent();
         state.readError = true;
-        await state.tick(['bank_list', 'bank_read', 'space_info']);
+        await state.tick(['live_read', 'bank_list', 'bank_read', 'space_info']);
         await expect(page.locator('#sdMidFileFreshness')).toContainText('Selected file temporarily unavailable');
         await expect(page.locator('#sdMidFileFreshness')).toContainText(fileFreshness.trim());
         await expect(page.locator('#sdBankMarkdown h1')).toHaveText('Same filename, updated content');
         await expect(reader).toBeFocused();
         expect(await reader.evaluate(el => el.scrollTop)).toBe(midScroll);
-        await page.locator('#portalAutoEnabled').uncheck();
+        await autoRefreshControl(page).uncheck();
         await reader.evaluate(el => { el.scrollTop = 0; });
         await page.locator('.content').evaluate(el => { el.scrollTop = 0; });
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
@@ -2531,10 +2909,11 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024
         await screenshotMemoryRegion(page, '#sdMidBody', testInfo.outputPath(`portal-mid-${viewport.width}.png`));
 
         state.notes = []; state.files = []; state.readError = false;
-        await page.getByRole('tab', { name: 'short', exact: true }).click();
+        await page.locator('#portalRefresh').click();
+        await showMemoryPanel(page, 'short');
         await expect(page.locator('#sdShortBody article')).toHaveCount(0);
         await expect(page.locator('#sdShortBody')).toContainText('No notes');
-        await page.getByRole('tab', { name: 'mid', exact: true }).click();
+        await showMemoryPanel(page, 'mid');
         await expect(page.locator('#sdFileTabs [role="tab"]')).toHaveCount(0);
         await expect(page.locator('#sdMidBody')).toContainText('No bank files');
         await screenshotMemoryRegion(page, '#sdTierPanel', testInfo.outputPath(`portal-memory-empty-${viewport.width}.png`));
@@ -2597,6 +2976,7 @@ for (const [panel, tool, selector, rowsKey, totalKey] of [
     ['jobs', 'long_ingest_list', '#sdIngestPage', 'jobs', 'total'],
 ]) {
     test(`Portal LONG: pagination rejects hostile and missing values in ${panel}`, async ({ page }) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
         const state = await portalLongFixture(page);
         const hostile = '<b data-pagination-injection>spoof</b>';
         let payload = { offset: hostile, count: 1, [totalKey]: 1 }, reads = 0;
@@ -2605,7 +2985,7 @@ for (const [panel, tool, selector, rowsKey, totalKey] of [
             reads++;
             return json(route, { status: 'ok', [rowsKey]: [{ ...state[rowsKey][0], filename: `pagination-probe-${reads}` }], ...payload });
         });
-        await page.goto(`${ORIGIN}/admin.html#/spaces/demo/long/${panel}`);
+        await page.goto(`${ORIGIN}/#/spaces/demo/long/${panel}`);
         await expect(page.locator(selector)).not.toBeEmpty();
         await expect(page.locator('[data-pagination-injection]')).toHaveCount(0);
         await expect(page.locator(selector)).toContainText('Pagination unavailable');
@@ -2638,11 +3018,14 @@ for (const [panel, tool, selector, rowsKey, totalKey] of [
 // #458: LONG panels must keep their reads and displayed evidence separate.
 for (const width of [1440, 768, 390]) {
     test(`Portal LONG: distinct readers, explicit content and bounded job follow at ${width}px`, async ({ page }, testInfo) => {
+        test.skip(REACT_ENTRY, "Historical Space presentation; assertions retained on legacy, React behavior qualified by accepted SV child suites and admin_space_switch_1520");
         await page.setViewportSize({ width, height: width === 768 ? 1024 : 900 });
         await page.clock.install();
         const state = await portalLongFixture(page);
         const calls = tool => state.calls.filter(call => call.tool === tool);
+        // #1693: LONG keeps overview, ontology, graph and pending files; Documents owns the catalogue, jobs, graph and status.
         const tabs = page.getByRole('tablist', { name: 'Long memory panels' });
+        const docTabs = page.getByRole('tablist', { name: 'Documents panels' });
         const action = name => page.locator(`[data-action="${name}"]`);
         const capture = async (name, selector = '#sdLongTabs', inner = null) => {
             await page.locator(selector).evaluate((el, inner) => {
@@ -2653,11 +3036,12 @@ for (const width of [1440, 768, 390]) {
             expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1 && document.querySelector('.content').scrollWidth <= document.querySelector('.content').clientWidth + 1)).toBe(true);
             await page.screenshot({ path: testInfo.outputPath(`portal-long-${name}-${width}.png`) });
         };
-        await page.goto(`${ORIGIN}/admin.html#/spaces/demo/long/overview`);
+        await page.goto(`${ORIGIN}/#/spaces/demo/long/overview`);
         await expect(tabs).toBeVisible();
-        await expect(tabs.getByRole('tab')).toHaveText(['Overview', 'Ontology', 'Documents', 'Ingestion jobs', 'Graph']);
-        await expect(page.locator('#sdLongSnapshot')).toContainText('Index current MID files');
+        await expect(tabs.getByRole('tab')).toHaveText(['Overview', 'Ontology', 'Graph', 'Pending files']);
+        await expect(page.locator('#sdLongSnapshot')).not.toBeEmpty();
         expect(calls('graph_status').map(call => call.arguments.include_graph)).toEqual([false]);
+        expect(calls('graph_status')[0].arguments.archive, 'LONG reads the Memory Vault').toBe(true);
         for (const tab of await tabs.getByRole('tab').all()) {
             expect(await tab.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'Each LONG tab must fit its own label without overlapping another tab').toBe(true);
         }
@@ -2670,21 +3054,18 @@ for (const width of [1440, 768, 390]) {
         expect(calls('ontology_list')).toHaveLength(0);
         await page.keyboard.press('Enter');
         await expect(page).toHaveURL(/\/long\/ontology$/);
-        await expect(page.locator('#sdOntologyConfig')).toContainText('configured-not-in-catalogue');
-        await expect(page.locator('#sdOntologySelect option')).toHaveText(['Choose an ontology', 'example']);
-        expect(calls('ontology_get')).toHaveLength(0);
-        await page.locator('#sdOntologySelect').selectOption('example');
-        await action('sd-ontology-load').click();
+        await expect(page.locator('#sdOntologyDefinition')).toContainText('example');
+        expect(calls('ontology_list')).toHaveLength(0);
+        expect(calls('ontology_get').map(call => call.arguments)).toEqual([{ space_id: 'demo', scope: 'document' }]);
+        await page.getByText('Complete YAML', { exact: true }).click();
         await expect(page.locator('#sdOntologyDefinition pre')).toHaveText(state.yaml);
         await expect(page.locator('#sdOntologyDefinition img')).toHaveCount(0);
-        await action('sd-ontology-validate').click();
-        await expect(page.locator('#sdOntologyValidation')).toContainText('Valid structure');
-        await expect(page.locator('#sdOntologyValidation')).toContainText('does not measure classification quality');
-        expect(calls('ontology_validate').map(call => call.arguments)).toEqual([{ space_id: 'demo', content_yaml: state.yaml }]);
-        await expect(page.locator('#sdOntologyConfig')).toContainText('configured-not-in-catalogue');
+        await expect(action('sd-ontology-validate')).toHaveCount(0);
+        expect(calls('ontology_validate')).toHaveLength(0);
         await capture('ontology', '#sdOntologyDefinition');
 
-        await tabs.getByRole('tab', { name: 'Documents', exact: true }).click();
+        await page.evaluate(() => { location.hash = '#/spaces/demo/documents'; });
+        await expect(docTabs.getByRole('tab')).toHaveText(['Catalogue', 'Ingestion jobs', 'Graph', 'Status']);
         await expect(page.locator('#sdDocumentsPage')).toHaveText('1–50 / 51');
         expect(calls('long_document_get')).toHaveLength(0);
         await page.locator('[data-action="sd-documents-page"][data-step="1"]').click();
@@ -2710,11 +3091,14 @@ for (const width of [1440, 768, 390]) {
         await expect(page.locator('#sdDocumentDetail pre')).toHaveText(state.content);
         await expect(page.locator('#sdDocumentDetail img')).toHaveCount(0);
         expect(calls('long_document_get').at(-1).arguments).toEqual({ space_id: 'demo', document_id: 'doc-51', include_content: true });
-        await page.locator('#sdDocumentDetail').evaluate(el => {
-            el.focus(); el.scrollTop = 90; window.__longReader = el; window.__longText = el.querySelector('pre');
+        // The React drawer scrolls the retained text itself rather than the detail.
+        const scroller = REACT_ENTRY ? '#sdDocumentDetail pre' : '#sdDocumentDetail';
+        await page.locator('#sdDocumentDetail').evaluate((el, scroller) => {
+            el.focus(); document.querySelector(scroller).scrollTop = 90; window.__longReader = el; window.__longText = el.querySelector('pre');
             const range = document.createRange(); range.setStart(window.__longText.firstChild, 0); range.setEnd(window.__longText.firstChild, 11);
             const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range);
-        });
+        }, scroller);
+        expect(await page.locator(scroller).evaluate(el => el.scrollTop)).toBe(90);
         const docReads = calls('long_document_get').length;
         await page.clock.runFor(60001);
         expect(calls('long_document_get')).toHaveLength(docReads);
@@ -2723,27 +3107,32 @@ for (const width of [1440, 768, 390]) {
         await expect(page.locator('#sdDocumentsFreshness')).toContainText('temporarily unavailable');
         await expect(page.locator('#sdDocumentDetail')).toBeFocused();
         expect(await page.evaluate(() => window.__longReader === document.querySelector('#sdDocumentDetail') && window.__longText === document.querySelector('#sdDocumentDetail pre') && getSelection().toString() === 'Source text')).toBe(true);
-        expect(await page.locator('#sdDocumentDetail').evaluate(el => el.scrollTop)).toBe(90);
+        expect(await page.locator(scroller).evaluate(el => el.scrollTop)).toBe(90);
         state.documentsError = false;
         await capture('documents', '#sdDocumentDetail', '.sd-long-content');
 
-        // #629's narrow inspector is now a focused shared dialog. Close it
-        // before activating another LONG tab and prove row focus restoration.
-        if (width < 1200) {
+        // #629's narrow inspector is now a focused shared dialog (in React a
+        // drawer at every width). Close it before activating another LONG tab
+        // and prove row focus restoration.
+        if (REACT_ENTRY || width < 1200) {
             await page.keyboard.press('Escape');
             await expect(action('sd-document-inspect')).toBeFocused();
         }
 
-        await tabs.getByRole('tab', { name: 'Ingestion jobs', exact: true }).click();
+        await docTabs.getByRole('tab', { name: 'Ingestion jobs', exact: true }).click();
         await expect(page.locator('#sdIngestPage')).toHaveText('1–50 / 51');
-        await expect(page.locator('#portalAutoEnabled')).not.toBeChecked();
+        await expect(autoRefreshControl(page)).not.toBeChecked();
         const offReads = calls('long_ingest_list').length;
         await page.clock.runFor(60001);
         expect(calls('long_ingest_list')).toHaveLength(offReads);
         await page.locator('[data-action="sd-ingest-page"][data-step="1"]').click();
         await expect(page.locator('#sdIngestPage')).toHaveText('51–51 / 51');
         await expect(page.locator('#sdIngestList')).toContainText('source-51.txt');
-        await page.locator('#sdIngestStatus').selectOption('running');
+        // React: the status filter is a DS Select (admin_ingestions_632 selectStatus).
+        if (REACT_ENTRY) {
+            await page.locator('#sdIngestStatus').click();
+            await page.getByRole('listbox').getByRole('option', { name: 'Running', exact: true }).click();
+        } else await page.locator('#sdIngestStatus').selectOption('running');
         await page.locator('#sdIngestBatch').fill('batch-demo');
         await action('sd-ingest-apply').click();
         await expect(page.locator('#sdIngestPage')).toHaveText('1–1 / 1');
@@ -2752,7 +3141,7 @@ for (const width of [1440, 768, 390]) {
         expect(calls('long_ingest_status')).toHaveLength(0);
         await capture('jobs', '#sdIngestDetail');
         await page.locator('#sdIngestBatch').fill('unapplied-draft');
-        await page.locator('#portalAutoEnabled').check();
+        await autoRefreshControl(page).check();
         await page.locator('#sdIngestDetail').evaluate(el => { el.focus(); window.__ingestReader = el; window.__ingestProgress = el.querySelector('progress'); });
         const beforeTick = state.calls.length;
         await page.clock.runFor(15001);
@@ -2768,15 +3157,18 @@ for (const width of [1440, 768, 390]) {
         await expect.poll(() => state.calls.length).toBe(beforeMissing + 2);
         expect(state.calls.slice(beforeMissing).map(call => call.tool)).toEqual(['long_ingest_list', 'long_ingest_status']);
         expect(calls('long_ingest_status').at(-1).arguments).toEqual({ space_id: 'demo', job_id: 'ingest-1' });
+        // React: the confirmation is the DS "Cancel ingestion" dialog (admin_ingestions_632).
+        const cancelDialog = REACT_ENTRY ? page.getByRole('dialog', { name: 'Cancel ingestion' }) : page.locator('#adminModal');
         await page.locator('#sdIngestDetail [data-action="sd-ingest-cancel"]').click();
-        await expect(page.locator('#adminModal')).toContainText('ingest-1');
-        await expect(page.locator('#adminModal')).toContainText('demo');
+        await expect(cancelDialog).toContainText('ingest-1');
+        await expect(cancelDialog).toContainText('demo');
         expect(state.cancels).toHaveLength(0);
         await page.keyboard.press('Escape');
         expect(state.cancels).toHaveLength(0);
         await page.locator('#sdIngestDetail [data-action="sd-ingest-cancel"]').click();
-        await page.locator('#modalConfirmBtn').click();
-        await expect(page.locator('#adminModal')).toBeHidden();
+        if (REACT_ENTRY) await cancelDialog.getByRole('button', { name: 'Request cancellation', exact: true }).click();
+        else await page.locator('#modalConfirmBtn').click();
+        await expect(cancelDialog).toBeHidden();
         await expect(page.locator('#sdIngestCancelResult')).toContainText('Job status: Running');
         await expect(page.locator('#sdIngestCancelResult')).toContainText('Updated');
         await expect(page.locator('#sdIngestDetail')).toContainText('Running');
@@ -2795,7 +3187,7 @@ for (const width of [1440, 768, 390]) {
         expect(state.cancels).toHaveLength(1);
 
         expect(calls('graph_status').filter(call => call.arguments.include_graph === true)).toHaveLength(0);
-        await tabs.getByRole('tab', { name: 'Graph', exact: true }).click();
+        await docTabs.getByRole('tab', { name: 'Graph', exact: true }).click();
         await expect(page.locator('.sd-graph-node')).toHaveCount(3);
         expect(calls('graph_status').map(call => call.arguments.include_graph)).toEqual([false, false, true]);
         const graphReads = state.calls.length;
@@ -2807,280 +3199,17 @@ for (const width of [1440, 768, 390]) {
         await expect(page.locator('#portalAutoControl')).toBeHidden();
         await capture('graph');
         await page.goBack();
-        await expect(page).toHaveURL(/\/long\/jobs$/);
-        await expect(tabs.getByRole('tab', { name: 'Ingestion jobs', exact: true })).toHaveAttribute('aria-selected', 'true');
+        await expect(page).toHaveURL(/\/documents\/jobs$/);
+        await expect(docTabs.getByRole('tab', { name: 'Ingestion jobs', exact: true })).toHaveAttribute('aria-selected', 'true');
         expect(calls('graph_status').filter(call => call.arguments.include_graph === true)).toHaveLength(1);
+        // The documentary status (operational details and actions) is the Documents tab's Status panel.
+        await docTabs.getByRole('tab', { name: 'Status', exact: true }).click();
+        await expect(page.locator('#sdLongSnapshot')).toContainText('Index current MID files');
+        expect(calls('graph_status').at(-1).arguments, 'the documentary status keeps the default arguments').toEqual({ space_id: 'demo', include_graph: false });
+        await capture('status');
         expect(await page.evaluate(() => window.__visualQaXss)).toBe(0);
         expect(calls('bank_list')).toHaveLength(0);
         expect(calls('live_read')).toHaveLength(0);
         expect(calls('long_query')).toHaveLength(0);
     });
 }
-
-// #602: exercise the existing credential lifecycle through additive grants.
-async function portalAccessFixture(page, { manager = false, partialCreate = false, proxyFailure = false } = {}) {
-    const permissions = manager ? ['read', 'write', 'manage'] : ['read', 'write', 'manage', 'admin'];
-    const state = await routeConsole(page, { permissions });
-    state.secret = 'SYNTHETIC-602-ONE-TIME-TOKEN';
-    state.hash = 'sha256:' + 'b'.repeat(64);
-    state.created = [];
-    state.grants = [];
-    state.spaces = ['demo', 'bravo', 'charlie'];
-    await page.addInitScript(() => {
-        window.__copied602 = [];
-        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
-            writeText: text => {
-                window.__copied602.push(text);
-                return window.__deferCopy602 ? new Promise(resolve => { window.__finishCopy602 = resolve; }) : Promise.resolve();
-            },
-        } });
-    });
-    await page.route('**/api/logout', route => json(route, { status: 'ok' }));
-    await page.route('**/api/tool', route => {
-        const req = route.request().postDataJSON();
-        if (!['space_list', 'space_create', 'admin_create_token', 'token_create', 'admin_update_token', 'space_invite_token'].includes(req.tool)) return route.fallback();
-        state.calls.push(req);
-        if (req.tool === 'space_list') return json(route, { status: 'ok', spaces: state.spaces.map(space_id => ({ space_id })), total: state.spaces.length });
-        if (req.tool === 'space_create') {
-            state.spaces.push(req.arguments.space_id);
-            return json(route, { status: 'created', space_id: req.arguments.space_id, token_message: 'Space ready. Choose whether to create a token.' });
-        }
-        if (['admin_create_token', 'token_create'].includes(req.tool)) {
-            state.created.push(req);
-            return json(route, { status: partialCreate ? 'partial' : 'created', recovery_required: partialCreate,
-                message: partialCreate ? 'Inspect the token registry before granting access.' : '',
-                token: state.secret, token_hash: state.hash, name: req.arguments.name, permissions: ['read', 'write'], space_ids: [] });
-        }
-        state.grants.push(req);
-        const sid = req.arguments.space_ids_add || req.arguments.space_id;
-        if (sid === 'charlie') return json(route, { status: 'partial', recovery_required: true, message: 'Admin must check this grant.' });
-        if (sid === 'bravo' && state.grants.filter(call => (call.arguments.space_ids_add || call.arguments.space_id) === sid).length === 1) {
-            if (proxyFailure) return route.fulfill({ status: 504, contentType: 'text/html', body: '<html>Gateway Timeout</html>' });
-            return json(route, { status: 'error', message: 'Temporary grant failure.' });
-        }
-        return json(route, { status: 'ok', added: true, space_ids_added: [sid], mcp_reconnect_required: true });
-    });
-    state.create = async () => {
-        await page.goto(`${ORIGIN}/admin.html#/access`);
-        await page.getByRole('button', { name: 'Create token', exact: true }).click();
-        await page.locator('#ctName').fill('onboarding-agent');
-        await page.locator('#modalConfirmBtn').click();
-        await expect(page.locator('#ctSecret')).toHaveText(state.secret);
-    };
-    return state;
-}
-
-test('Portal Access: an HTML 504 after a grant leaves its outcome unconfirmed', async ({ page }) => {
-    const state = await portalAccessFixture(page, { proxyFailure: true });
-    await state.create();
-    await page.getByRole('button', { name: 'I have saved it', exact: true }).click();
-    await page.locator('.ao-space[value="bravo"]').check();
-    await page.locator('#aoGrant').click();
-    await expect(page.locator('#aoResults')).toContainText('bravo: Not confirmed — retry available');
-    await expect(page.locator('#aoResults')).not.toContainText('Refused by server');
-    expect(state.grants).toHaveLength(1);
-});
-
-for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024 }, { width: 390, height: 844 }]) {
-    test(`Portal Access: saved token, scoped grants and client configuration at ${viewport.width}px`, async ({ page }, testInfo) => {
-        await page.setViewportSize(viewport);
-        const manager = viewport.width === 768;
-        const state = await portalAccessFixture(page, { manager });
-        await state.create();
-        expect(state.created.map(req => req.tool)).toEqual([manager ? 'token_create' : 'admin_create_token']);
-        await expect(page.locator('#ctTokenHash')).toHaveText(state.hash);
-        expect(state.grants).toHaveLength(0);
-        await page.locator('#ctSecret').evaluate(el => { window.__secret602Node = el; window.__oldCopy602 = document.getElementById('ctCopyBtn'); });
-        await page.getByRole('button', { name: 'Copy token', exact: true }).click();
-        await expect.poll(() => page.evaluate(() => window.__copied602)).toEqual([state.secret]);
-        await page.locator('#toastStack').getByRole('button', { name: 'Dismiss', exact: true }).click();
-        await page.getByRole('button', { name: 'I have saved it', exact: true }).click();
-        await expect(page.getByRole('heading', { name: 'Grant space access', exact: true })).toBeVisible();
-        await expect(page.locator('#aoTokenHash')).toHaveText(state.hash);
-        await expect(page.locator('.ao-space')).toHaveCount(3);
-        expect(await page.evaluate(() => window.__secret602Node.textContent)).toBe('');
-        await page.evaluate(() => window.__oldCopy602.click());
-        expect(await page.evaluate(() => window.__copied602)).toEqual([state.secret]);
-        await expect(page.locator('#ctSecret')).toHaveCount(0);
-        await page.locator('#aoGrant').click();
-        expect(state.grants).toHaveLength(0);
-        for (const sid of ['demo', 'bravo', 'charlie']) await page.locator(`.ao-space[value="${sid}"]`).check();
-        await page.locator('#aoGrant').click();
-        await expect(page.locator('#aoResults')).toContainText('bravo: Refused by server — retry available');
-        await expect(page.locator('#aoResults')).toContainText('Temporary grant failure.');
-        await expect(page.locator('#aoResults')).toContainText('Needs checking');
-        await expect(page.locator('#aoResults')).not.toContainText('Reconnect the MCP client');
-        await expect(page.locator('#aoRetry')).toBeEnabled();
-        expect(state.grants).toHaveLength(3);
-        await page.locator('#aoRetry').click();
-        await expect(page.locator('#aoRetry')).toBeDisabled();
-        await expect(page.locator('#aoResults')).toContainText('bravo: Granted');
-        await expect(page.locator('#aoGrant')).toBeEnabled();
-        expect(state.grants.map(req => req.arguments.space_ids_add || req.arguments.space_id)).toEqual(['demo', 'bravo', 'charlie', 'bravo']);
-        expect(state.grants.every(req => req.tool === (manager ? 'space_invite_token' : 'admin_update_token'))).toBe(true);
-        for (const req of state.grants) expect(req.arguments).toEqual(manager
-            ? { token_hash: state.hash, space_id: req.arguments.space_id }
-            : { token_hash: state.hash, space_ids_add: req.arguments.space_ids_add });
-        expect(state.created).toHaveLength(1);
-        await expect(page.locator('#aoResults')).toContainText('charlie: Needs checking');
-        await expect(page.locator('#aoResults')).not.toContainText('Not confirmed');
-        await expect(page.locator('#aoResults')).not.toContainText('Refused by server');
-        await page.screenshot({ path: testInfo.outputPath(`portal-grants-${viewport.width}.png`) });
-        await page.getByRole('button', { name: 'Configure client', exact: true }).click();
-        await expect(page.locator('#aoUrl')).toHaveValue('');
-        await expect(page.locator('#aoSnippet')).toBeEmpty();
-        await page.locator('#aoCopyConfig').click();
-        await expect(page.locator('#aoConfigError')).toContainText('absolute HTTP(S) MCP URL');
-        expect(await page.evaluate(() => window.__copied602)).toEqual([state.secret]);
-        await page.locator('#aoUrl').fill('https://user:password@proxy.example.invalid/mcp');
-        await expect(page.locator('#aoSnippet')).toBeEmpty();
-        const externalUrl = 'https://proxy.example.invalid/company/hivemind/mcp';
-        await page.locator('#aoUrl').fill(externalUrl);
-        await expect(page.locator('#aoConfigError')).toBeHidden();
-        await page.locator('#aoUrl').focus();
-        await page.keyboard.press('Tab');
-        await expect(page.locator('#aoClient')).toBeFocused();
-        await page.keyboard.press('Shift+Tab');
-        await expect(page.locator('#aoUrl')).toBeFocused();
-        await expect(page.locator('#aoSnippet')).toContainText('bearer_token_env_var = "HIVEMIND_TOKEN"');
-        await expect(page.locator('#aoSnippet')).toContainText(externalUrl);
-        await expect(page.locator('#aoSnippet')).not.toContainText(ORIGIN);
-        await expect(page.locator('#aoSnippet')).not.toContainText(state.secret);
-        await page.locator('#aoCopyConfig').click();
-        await expect.poll(() => page.evaluate(() => window.__copied602.length)).toBe(2);
-        await page.locator('#toastStack').getByRole('button', { name: 'Dismiss', exact: true }).click();
-        expect((await page.evaluate(() => window.__copied602))[1]).not.toContain(state.secret);
-        await page.locator('#aoClient').selectOption('claude');
-        const config = JSON.parse(await page.locator('#aoSnippet').textContent());
-        expect(config.mcpServers.hivemind).toEqual({ type: 'http', url: externalUrl, headers: { Authorization: 'Bearer ${HIVEMIND_TOKEN}' } });
-        await expect(page.locator('#adminModal')).toContainText('they do not verify a connection');
-        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
-        expect(await page.locator('.modal-card').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
-        await page.screenshot({ path: testInfo.outputPath(`portal-client-${viewport.width}.png`) });
-        await page.getByRole('button', { name: viewport.width === 1440 ? 'Done' : 'Finish later', exact: true }).click();
-        await expect(page.locator('#adminModal')).toBeHidden();
-        expect(await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } }))).not.toContain(state.secret);
-        expect(page.url()).not.toContain(state.secret);
-        expect(state.created).toHaveLength(1);
-        expect(state.calls.filter(req => ['system_health', 'live_read'].includes(req.tool))).toHaveLength(0);
-        if (manager) expect(state.calls.filter(req => req.tool.startsWith('admin_'))).toHaveLength(0);
-    });
-}
-
-test('Portal Access: the Token ID remains copyable after the one-time secret is acknowledged', async ({ page }) => {
-    const state = await portalAccessFixture(page);
-    await state.create();
-    await page.getByRole('button', { name: 'I have saved it', exact: true }).click();
-    await expect(page.locator('#ctSecret')).toHaveCount(0);
-    await expect(page.locator('#aoTokenHash')).toHaveText(state.hash);
-    await page.locator('#aoCopyHashBtn').click();
-    await expect.poll(() => page.evaluate(() => window.__copied602)).toEqual([state.hash]);
-});
-
-test('Portal Access: navigation clears grant and client handoffs without retaining the Token ID', async ({ page }) => {
-    const state = await portalAccessFixture(page);
-    await state.create();
-    await page.getByRole('button', { name: 'I have saved it', exact: true }).click();
-    await expect(page.locator('#aoTokenHash')).toHaveText(state.hash);
-    await page.locator('.ao-space[value="demo"]').check();
-    await page.locator('#aoGrant').click();
-    await expect(page.locator('#aoResults')).toContainText('demo: Granted');
-    await page.evaluate(() => {
-        window.__grantHash615 = document.getElementById('aoTokenHash');
-        window.__grantResults615 = document.getElementById('aoResults');
-        window.__grantCopy615 = document.getElementById('aoCopyHashBtn');
-        location.hash = '#/dashboard';
-    });
-    await expect(page).toHaveURL(/#\/dashboard$/);
-    await expect(page.locator('#adminModal')).toBeHidden();
-    expect(await page.evaluate(() => [window.__grantHash615.textContent, window.__grantResults615.textContent])).toEqual(['', '']);
-    await page.evaluate(() => window.__grantCopy615.click());
-    expect(await page.evaluate(() => window.__copied602)).toEqual([]);
-
-    await state.create();
-    await page.getByRole('button', { name: 'I have saved it', exact: true }).click();
-    await page.getByRole('button', { name: 'Configure client', exact: true }).click();
-    await page.locator('#aoUrl').fill('https://proxy.example.invalid/mcp');
-    await expect(page.locator('#aoSnippet')).not.toBeEmpty();
-    await page.evaluate(() => {
-        window.__clientSnippet615 = document.getElementById('aoSnippet');
-        location.hash = '#/dashboard';
-    });
-    await expect(page).toHaveURL(/#\/dashboard$/);
-    await expect(page.locator('#adminModal')).toBeHidden();
-    expect(await page.evaluate(() => window.__clientSnippet615.textContent)).toBe('');
-});
-
-for (const dismissal of ['Close', 'Cancel', 'Escape']) {
-    test(`Portal Access: ${dismissal} refreshes Access after token acknowledgement`, async ({ page }) => {
-        const state = await portalAccessFixture(page);
-        await state.create();
-        await page.getByRole('button', { name: 'I have saved it', exact: true }).click();
-        await expect(page.getByRole('heading', { name: 'Grant space access', exact: true })).toBeVisible();
-        if (dismissal === 'Cancel') {
-            await page.getByRole('button', { name: 'Configure client', exact: true }).click();
-            await expect(page.getByRole('heading', { name: 'Configure client', exact: true })).toBeVisible();
-        }
-        const before = state.calls.filter(req => req.tool === 'admin_list_tokens').length;
-        if (dismissal === 'Escape') await page.keyboard.press('Escape');
-        else await page.locator(`#adminModal [data-action="close-modal"]${dismissal === 'Cancel' ? ':has-text("Cancel")' : '.modal-close'}`).click();
-        await expect(page.locator('#adminModal')).toBeHidden();
-        await expect.poll(() => state.calls.filter(req => req.tool === 'admin_list_tokens').length).toBe(before + 1);
-        expect(await page.locator('body').textContent()).not.toContain(state.secret);
-    });
-}
-
-test('Portal Access: partial creation preserves both values and cannot proceed to grants', async ({ page }) => {
-    const state = await portalAccessFixture(page, { manager: true, partialCreate: true });
-    await state.create();
-    await expect(page.getByRole('heading', { name: 'Creation needs checking — preserve both values', exact: true })).toBeVisible();
-    await expect(page.locator('#ctTokenHash')).toHaveText(state.hash);
-    await expect(page.locator('#adminModal')).toContainText('Inspect the token registry before granting access.');
-    await page.getByRole('button', { name: 'I saved both values', exact: true }).click();
-    await expect(page.locator('#adminModal')).toBeHidden();
-    await expect(page.locator('#aoSpaces')).toHaveCount(0);
-    expect(state.created).toHaveLength(1);
-    expect(state.grants).toHaveLength(0);
-});
-
-test('Portal Access: logout destroys a secret and its captured copy handler before clipboard completion', async ({ page }) => {
-    const state = await portalAccessFixture(page);
-    await state.create();
-    const listReads = state.calls.filter(req => req.tool === 'admin_list_tokens').length;
-    await page.evaluate(() => {
-        window.__deferCopy602 = true;
-        window.__secret602Node = document.getElementById('ctSecret');
-        window.__oldCopy602 = document.getElementById('ctCopyBtn');
-    });
-    await page.locator('#ctCopyBtn').click();
-    await expect.poll(() => page.evaluate(() => typeof window.__finishCopy602)).toBe('function');
-    await page.evaluate(() => doLogout());
-    await expect(page.locator('#loginToken')).toBeVisible();
-    await expect(page.locator('#adminModal')).toHaveCount(0);
-    expect(await page.evaluate(() => window.__secret602Node.textContent)).toBe('');
-    await page.evaluate(() => { window.__finishCopy602(); window.__oldCopy602.click(); });
-    expect(await page.evaluate(() => window.__copied602)).toEqual([state.secret]);
-    await expect(page.locator('#toastStack')).toBeEmpty();
-    expect(state.grants).toHaveLength(0);
-    expect(state.calls.filter(req => req.tool === 'admin_list_tokens')).toHaveLength(listReads);
-});
-
-test('Portal Access: a created Space opens the shared form without creating a token automatically', async ({ page }) => {
-    await page.setViewportSize({ width: 390, height: 844 });
-    const state = await portalAccessFixture(page, { manager: true });
-    await page.goto(`${ORIGIN}/admin.html#/spaces`);
-    await page.getByRole('button', { name: 'Create space', exact: true }).click();
-    await page.locator('#csSpaceId').fill('new-space');
-    await page.locator('#modalConfirmBtn').click();
-    await expect(page.getByRole('heading', { name: 'Create token', exact: true })).toBeVisible();
-    await expect(page.locator('#adminModal')).toContainText('Space ready. Choose whether to create a token.');
-    expect(state.calls.filter(req => req.tool === 'space_create')).toHaveLength(1);
-    expect(state.created).toHaveLength(0);
-    await page.locator('#ctName').fill('space-reader');
-    await page.locator('#modalConfirmBtn').click();
-    await expect(page.locator('#ctSecret')).toHaveText(state.secret);
-    await page.getByRole('button', { name: 'I have saved it', exact: true }).click();
-    await expect(page.locator('.ao-space[value="new-space"]')).toBeChecked();
-    expect(state.created.map(req => req.tool)).toEqual(['token_create']);
-    expect(state.grants).toHaveLength(0);
-});

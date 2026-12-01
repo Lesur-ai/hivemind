@@ -1,0 +1,49 @@
+/* SV-RECOVERY (#1519): Backups card and danger zone, reference 935a33f0.
+   Layout around public DS components; no token is remapped. */
+.hm-space-recovery { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--hm-space-200); min-width: 0; }
+.hm-space-recovery :is(h2, p, ul) { margin: 0; }
+.hm-space-recovery-muted { color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); }
+.hm-space-recovery td > .hm-space-recovery-muted { display: block; margin-top: var(--hm-space-050); }
+.hm-space-recovery-status { display: flex; align-items: center; gap: var(--hm-space-100); color: var(--hm-color-text-subtle); }
+.hm-space-recovery-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.hm-space-recovery-description { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--hm-space-100); overflow-wrap: anywhere; }
+/* Narrow screens scroll the table inside its container; controls never break per letter. */
+.hm-space-recovery-actions { display: inline-flex; align-items: center; justify-content: flex-end; flex-wrap: nowrap; gap: var(--hm-space-075); min-width: max-content; }
+.hm-space-recovery-created { white-space: nowrap; }
+/* 44px pointer regions around the 32px DS control paint. */
+.hm-space-recovery button[data-slot="button"] { position: relative; }
+.hm-space-recovery button[data-slot="button"]::after {
+  content: ""; position: absolute; min-width: 44px; min-height: 44px; inset: 50% auto auto 50%; transform: translate(-50%, -50%);
+}
+.hm-space-recovery-danger {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--hm-color-border-default);
+  border-radius: var(--hm-radius-large);
+  padding: var(--hm-space-200);
+}
+.hm-space-recovery-danger h2 {
+  font: var(--hm-font-heading-medium-weight) var(--hm-font-heading-medium-size)/var(--hm-font-heading-medium-line-height) var(--hm-font-heading-medium-family);
+  padding-bottom: var(--hm-space-100);
+}
+.hm-space-recovery-danger-row {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--hm-space-200);
+  padding: var(--hm-space-150) 0 0; border-top: 1px solid var(--hm-color-border-default);
+}
+.hm-space-recovery-danger-row strong { font-weight: var(--hm-font-weight-medium); color: var(--hm-color-text-danger); }
+.hm-space-recovery-form { display: grid; gap: var(--hm-space-200); }
+/* #2118: the card summarizes; the list opens in a drawer. */
+.hm-space-recovery-summary { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--hm-space-150); }
+.hm-space-recovery-list { display: grid; gap: var(--hm-space-200); min-width: 0; }
+.hm-space-recovery-danger-row + .hm-space-recovery-danger-row { margin-top: var(--hm-space-150); }
+.hm-space-recovery-danger-row > div { display: grid; gap: var(--hm-space-050); }
+.hm-space-recovery-outcome { outline: none; }
+.hm-space-recovery-outcome :is(p, ul) { margin: 0; }
+.hm-space-recovery-outcome [data-slot="banner"] p + p { margin-top: var(--hm-space-075); }
+.hm-space-recovery-keys { padding-inline-start: var(--hm-space-200); overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .hm-space-recovery-danger-row { flex-direction: column; align-items: flex-start; }
+}
+.hm-space-recovery-receipt { margin: var(--hm-space-300) var(--hm-space-300) 0; }
+.hm-space-recovery-receipt :is(p, ul) { margin: 0; }
+.hm-space-recovery-receipt [data-slot="banner"] p + p { margin-top: var(--hm-space-075); }

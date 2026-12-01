@@ -8,8 +8,9 @@ space, consolidator, tokens, backup) et sérialisés en JSON/Markdown sur S3.
 Voir S3_DATA_MODEL.md pour l'arborescence S3 complète.
 """
 
-from typing import Optional
-from pydantic import BaseModel, Field
+from typing import Literal, Optional
+from .ontology_setup import OntologySetup
+from pydantic import BaseModel, Field, PrivateAttr, model_serializer
 
 
 # =============================================================================
@@ -55,12 +56,21 @@ class GraphMemoryConfig(BaseModel):
     """
 
     url: str = ""  # URL de graph-memory (ex: "http://localhost:8080/mcp")
-    token: str = ""  # Bearer token pour graph-memory
+    token: str = ""  # Bearer token legacy ; vide pour une référence privée
+    secret_ref: Optional[str] = None
+    _reference_token: Optional[str] = PrivateAttr(default=None)
     memory_id: str = ""  # Memory cible dans graph-memory
     ontology: str = "general"  # Ontologie graph-memory à utiliser
     last_push: Optional[str] = None  # ISO 8601 du dernier push
     push_count: int = 0  # Nombre total de pushs effectués
     files_pushed: int = 0  # Nombre de fichiers poussés au dernier push
+
+    @model_serializer(mode="wrap")
+    def _public_binding(self, handler):
+        value = handler(self)
+        if self.secret_ref is None:
+            value.pop("secret_ref", None)  # Preserve the legacy DTO shape.
+        return value
 
 
 def mask_meta_secrets(meta: Optional[dict]) -> Optional[dict]:
@@ -87,6 +97,9 @@ def mask_meta_secrets(meta: Optional[dict]) -> Optional[dict]:
     """
     if not meta:
         return meta
+
+    if meta.get('catalog_restore_origin') is not None:
+        meta = {**meta, 'catalog_restore_origin': backup_origin_view(meta['catalog_restore_origin'])}
 
     gm = meta.get("graph_memory")
     if not gm:
@@ -177,6 +190,34 @@ def meta_local_complement(meta: Optional[dict]) -> Optional[dict]:
     return {k: v for k, v in meta.items() if k not in SHARED_META_FIELDS}
 
 
+class BackupRestoreActor(BaseModel):
+    """Attribution only; never an identity or permission grant from an archive."""
+    kind: Literal['bootstrap', 'credential', 'local_declared', 'unattributed']
+    name: Optional[str] = Field(default=None, max_length=1024)
+    reference: Optional[str] = Field(default=None, max_length=128)
+    user_id: Optional[str] = Field(default=None, max_length=128)
+    owner_email: Optional[str] = Field(default=None, max_length=1024)
+
+
+class BackupRestoreSource(BaseModel):
+    source: Literal['backup'] = 'backup'
+    backup_ref: str = Field(min_length=1, max_length=1024)
+    captured_at: Optional[str] = Field(default=None, max_length=128)
+    authorized_at: str = Field(min_length=1, max_length=128)
+
+
+class BackupRestoreOrigin(BackupRestoreSource):
+    authorized_by: Optional[BackupRestoreActor] = None
+
+
+def backup_origin_view(value, *, include_authorizer=False):
+    """Pure bounded projection; the caller separately proves current privilege."""
+    model = BackupRestoreOrigin if include_authorizer else BackupRestoreSource
+    if isinstance(value, BaseModel):
+        value = value.model_dump(mode='json')  # don't retain a richer subclass instance
+    return model.model_validate(value).model_dump(mode='json')
+
+
 class SpaceMeta(BaseModel):
     """
     Métadonnées d'un espace (_meta.json sur S3).
@@ -184,10 +225,25 @@ class SpaceMeta(BaseModel):
     Créé par space_create, mis à jour par bank_consolidate.
     """
 
+    ontology_setup: Optional[OntologySetup] = None  # Local-only, fixed at creation.
     space_id: str
+    display_name: str = Field(default="", exclude_if=lambda value: value == "")
     description: str = ""
+    # #2810: the historical free label, kept as written and read only as the
+    # "From legacy Owner field" fallback; new spaces write "". Never an ACL.
     owner: str = ""
+    # #2810: local-only creator reference written once at creation of a new
+    # common space ({"kind": "user"|"agent", "id": ...}, or local mode's
+    # {"kind": "local", "name": ...}). Absent on existing spaces, so their
+    # bytes never change; never editable, never a rights input.
+    creator: Optional[dict] = Field(default=None, exclude_if=lambda value: value is None)
+    # Native ownership survives metadata round trips; display owner is never ACL.
+    owner_user_id: Optional[str] = None
     created_at: str = ""  # ISO 8601
+    # Local lifecycle identity; not in SHARED_META_FIELDS and never inherited
+    # from a backup/peer. Optional for pre-OP2 canonical spaces.
+    catalog_incarnation: Optional[str] = None
+    catalog_restore_origin: Optional[BackupRestoreOrigin] = None  # Local-only provenance.
     last_consolidation: Optional[str] = None  # ISO 8601 ou None
     consolidation_count: int = 0
     total_notes_processed: int = 0
@@ -327,7 +383,7 @@ class ConsolidationResult(BaseModel):
     """
 
     notes_processed: int = 0
-    notes_remaining: int = 0  # Si > consolidation_max_notes
+    notes_remaining: int = 0  # Retained sources or notes outside the exact GC run ceiling.
     bank_files_updated: int = 0
     bank_files_created: int = 0
     bank_files_unchanged: int = 0

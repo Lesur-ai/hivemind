@@ -15,7 +15,7 @@ Module d'authentification pour MCP Memory.
 
 __all__ = [
     "TokenManager", "get_token_manager",
-    "AuthMiddleware", "LoggingMiddleware", "StaticFilesMiddleware",
+    "AuthMiddleware", "LoggingMiddleware", "HealthMiddleware",
 ]
 
 _LAZY = {
@@ -23,7 +23,7 @@ _LAZY = {
     "get_token_manager": (".token_manager", "get_token_manager"),
     "AuthMiddleware": (".middleware", "AuthMiddleware"),
     "LoggingMiddleware": (".middleware", "LoggingMiddleware"),
-    "StaticFilesMiddleware": (".middleware", "StaticFilesMiddleware"),
+    "HealthMiddleware": (".middleware", "HealthMiddleware"),
 }
 
 

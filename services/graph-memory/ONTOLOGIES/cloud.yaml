@@ -3,7 +3,7 @@
 # =============================================================================
 # Specialized for extracting information from documents related to cloud
 # infrastructure, data centers, certifications, cloud services, product sheets,
-# and Cloud Temple technical documentation.
+# and ExampleCloud technical documentation.
 
 name: cloud
 version: "1.2"
@@ -67,7 +67,7 @@ entity_types:
     examples:
       - "DC Paris (PAR7S)"
       - "DC Lyon (TH3S)"
-      - "Nanterre Site"
+      - "Site A"
       - "Datacenter AZ07"
 
   - name: AvailabilityZone
@@ -261,7 +261,7 @@ entity_types:
   - name: CloudProvider
     description: Cloud service provider
     examples:
-      - "Cloud Temple"
+      - "ExampleCloud"
       - "AWS"
       - "Microsoft Azure"
       - "OVHcloud"
@@ -291,7 +291,7 @@ entity_types:
     description: Programming interface or management console
     examples:
       - "API REST v2"
-      - "Console Shiva"
+      - "Cloud Console"
       - "API OpenStack"
       - "Terraform Provider"
       - "API S3 compatible"
@@ -303,7 +303,7 @@ relation_types:
   - name: PROVIDES
     description: A provider offers a service
     examples:
-      - "Cloud Temple → PROVIDES → IaaS SecNumCloud"
+      - "ExampleCloud → PROVIDES → IaaS SecNumCloud"
 
   - name: LOCATED_IN
     description: Located in an availability zone or region
@@ -319,7 +319,7 @@ relation_types:
   - name: CERTIFIED_FOR
     description: Certified for a standard
     examples:
-      - "Cloud Temple → CERTIFIED_FOR → SecNumCloud"
+      - "ExampleCloud → CERTIFIED_FOR → SecNumCloud"
       - "HDS Service → CERTIFIED_FOR → Health Data Hosting"
 
   - name: HAS_SLA
@@ -360,7 +360,7 @@ relation_types:
   - name: MANAGED_BY
     description: Managed by a component, tool, or console
     examples:
-      - "Cluster → MANAGED_BY → Console Shiva"
+      - "Cluster → MANAGED_BY → Cloud Console"
 
   - name: BACKUP_TO
     description: Backed up to
@@ -386,7 +386,7 @@ relation_types:
     examples:
       - "Bastion → SUPPORTS → RDP, SSH"
       - "Block Storage → SUPPORTS → Fiber Channel 32G"
-      - "Console Shiva → SUPPORTS → API REST"
+      - "Cloud Console → SUPPORTS → API REST"
 
   - name: PART_OF
     description: Part of a composition hierarchy
@@ -512,12 +512,12 @@ extraction_rules:
 # =============================================================================
 examples:
   - input: |
-      Cloud Temple offers SecNumCloud 3.2-qualified IaaS infrastructure
+      ExampleCloud offers SecNumCloud 3.2-qualified IaaS infrastructure
       hosted in its French data centers (Paris and Lyon).
       The Compute Standard offering includes VMware vSphere 8 with a 99.95% SLA.
       Block Storage provides 50,000 IOPS with synchronous replication.
     expected_entities:
-      - {name: "Cloud Temple", type: "CloudProvider"}
+      - {name: "ExampleCloud", type: "CloudProvider"}
       - {name: "IaaS SecNumCloud", type: "CloudService"}
       - {name: "SecNumCloud 3.2", type: "Certification"}
       - {name: "DC Paris", type: "Datacenter"}
@@ -528,13 +528,13 @@ examples:
       - {name: "Block Storage", type: "CloudService"}
       - {name: "50000 IOPS", type: "PerformanceMetric"}
     expected_relations:
-      - {from: "Cloud Temple", to: "IaaS SecNumCloud", type: "PROVIDES"}
-      - {from: "Cloud Temple", to: "SecNumCloud 3.2", type: "CERTIFIED_FOR"}
+      - {from: "ExampleCloud", to: "IaaS SecNumCloud", type: "PROVIDES"}
+      - {from: "ExampleCloud", to: "SecNumCloud 3.2", type: "CERTIFIED_FOR"}
       - {from: "Compute Standard", to: "VMware vSphere 8", type: "USES_TECHNOLOGY"}
       - {from: "Compute Standard", to: "99.95% availability", type: "HAS_SLA"}
 
   - input: |
-      The Cloud Temple Bastion service provides secure RDP and SSH access
+      The ExampleCloud Bastion service provides secure RDP and SSH access
       to hosted infrastructure. It is available as a pack of three appliances
       for €1,290/month. Block Storage provides five performance classes:
       ECO (500 IOPS/TB), Standard (1,500), Premium (3,000), Enterprise (7,500),
@@ -542,7 +542,7 @@ examples:
       Protect Plus with a 24-hour RPO. The service is compatible with Terraform.
     expected_entities:
       - {name: "Bastion", type: "CloudService"}
-      - {name: "Cloud Temple", type: "CloudProvider"}
+      - {name: "ExampleCloud", type: "CloudProvider"}
       - {name: "Bastion 3-pack: €1,290/month", type: "PricingModel"}
       - {name: "Block Storage", type: "CloudService"}
       - {name: "ECO 500 IOPS/TB", type: "StorageClass"}
@@ -554,7 +554,7 @@ examples:
       - {name: "RPO 24 hours", type: "SLA"}
       - {name: "Terraform", type: "Technology"}
     expected_relations:
-      - {from: "Cloud Temple", to: "Bastion", type: "PROVIDES"}
+      - {from: "ExampleCloud", to: "Bastion", type: "PROVIDES"}
       - {from: "Bastion", to: "Bastion 3-pack: €1,290/month", type: "HAS_PRICING"}
       - {from: "Bastion", to: "RDP", type: "SUPPORTS"}
       - {from: "Bastion", to: "SSH", type: "SUPPORTS"}

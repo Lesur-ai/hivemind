@@ -16,6 +16,7 @@ import asyncio
 import re
 import click
 from . import BASE_URL, TOKEN
+from .agents import TOKEN_DAYS
 from .client import MCPClient
 from .display import (
     console,
@@ -45,6 +46,7 @@ from .display import (
     show_bank_compact_failure,
     show_graph_connected,
     show_graph_status,
+    show_archive_reindex,
     show_ingest_job,
     show_graph_push_result,
     show_graph_disconnected,
@@ -62,6 +64,13 @@ from .display import (
 # ─────────────────────────────────────────────────────────────
 
 
+def _client(ctx):
+    if ctx.obj.get("user"):
+        from .user_session import UserSessionClient
+        return UserSessionClient(ctx.obj["url"])
+    return MCPClient(ctx.obj["url"], ctx.obj["token"])
+
+
 def _run_tool(
     ctx,
     tool_name,
@@ -75,13 +84,13 @@ def _run_tool(
 
     async def _run():
         try:
-            client = MCPClient(ctx.obj["url"], ctx.obj["token"])
+            client = _client(ctx)
             result = await client.call_tool(tool_name, args)
             status = result.get("status")
             success = status in (
                 "ok", "healthy", "degraded", "created", "deleted",
                 "grants_cleaned", "connected", "disconnected", "running", "queued",
-                "succeeded", "skipped",
+                "succeeded", "skipped", "accepted",
             )
             if json_flag:
                 show_json(result)
@@ -102,6 +111,8 @@ def _run_tool(
                 show_error(result.get("message", "Operation is currently busy"))
             elif on_failure is not None:
                 on_failure(result)
+            elif ctx.obj.get("user"):
+                show_json(result)
             else:
                 show_error(
                     result.get("message", f"Error: {result.get('status', '?')}")
@@ -139,7 +150,7 @@ def _run_token_create(
     """
 
     async def _run():
-        client = MCPClient(ctx.obj["url"], ctx.obj["token"])
+        client = _client(ctx)
         try:
             identity = await client.call_tool("system_whoami", {})
         except Exception as exc:
@@ -227,12 +238,16 @@ def _run_token_create(
     default=TOKEN,
     help="Authentication token",
 )
+@click.option("--user", "user_mode", is_flag=True, help="Use your saved Portal user session (never an MCP key).")
 @click.pass_context
-def cli(ctx, url, token):
+def cli(ctx, url, token, user_mode):
     """🧠 Hivemind — MCP server CLI."""
     ctx.ensure_object(dict)
     ctx.obj["url"] = url
-    ctx.obj["token"] = token
+    if user_mode and ctx.get_parameter_source("token") == click.core.ParameterSource.COMMANDLINE:
+        raise click.UsageError("Choose --user or --token, not both.")
+    ctx.obj["token"] = "" if user_mode else token
+    ctx.obj["user"] = user_mode
 
 
 # ─────────────────────────────────────────────────────────────
@@ -293,16 +308,21 @@ def space_grp():
     "--rules-file", "-r", type=click.Path(exists=True), help="Rules file (.md)"
 )
 @click.option("--rules", default="", help="Inline rules content")
-@click.option("--owner", "-o", default="", help="Owner")
+@click.option("--ontology", default="auto", help="Immutable memory ontology model (default: auto).")
+@click.option("--ontology-file", type=click.Path(exists=True, dir_okay=False), help="Private immutable ontology YAML.")
 @click.option("--json", "-j", "jflag", is_flag=True)
 @click.pass_context
-def space_create_cmd(ctx, space_id, description, rules_file, rules, owner, jflag):
+def space_create_cmd(ctx, space_id, description, rules_file, rules, ontology, ontology_file, jflag):
     """Create a memory space (manage permission required)."""
     if rules_file:
         rules = open(rules_file).read()
-    if not rules:
-        show_error("Rules required (--rules-file or --rules)")
-        return
+    if ontology_file and ontology != "auto":
+        raise click.UsageError("Choose --ontology or --ontology-file.")
+    if not rules and not ctx.obj.get("user"):
+        raise click.UsageError("Rules required (--rules-file or --rules) in MCP-key mode.")
+    ontology_args = {}
+    if ontology != "auto" or ontology_file:
+        ontology_args = {"ontology": ontology, **({"ontology_yaml": open(ontology_file).read()} if ontology_file else {})}
     _run_tool(
         ctx,
         "space_create",
@@ -310,7 +330,7 @@ def space_create_cmd(ctx, space_id, description, rules_file, rules, owner, jflag
             "space_id": space_id,
             "description": description,
             "rules": rules,
-            "owner": owner,
+            **ontology_args,
         },
         show_space_created,
         jflag,
@@ -353,29 +373,21 @@ def space_invite_cmd(ctx, space_id, token_hash, jflag):
     default="",
     help="New description (empty = no change)",
 )
-@click.option(
-    "--owner", "-o", default="", help="New owner (empty = no change)"
-)
 @click.option("--json", "-j", "jflag", is_flag=True)
 @click.pass_context
-def space_update_cmd(ctx, space_id, description, owner, jflag):
-    """Updates the description and/or owner of a space.
+def space_update_cmd(ctx, space_id, description, jflag):
+    """Updates the description of a space.
 
     Use ``space update-rules`` to change rules separately.
 
     Examples:
       space update my-project -d "New description"
-      space update my-project -o "New owner"
-      space update my-project -d "Description" -o "Owner"
     """
     args = {"space_id": space_id}
-    if description:
-        args["description"] = description
-    if owner:
-        args["owner"] = owner
-    if not description and not owner:
-        show_error("Nothing to update. Use --description/-d and/or --owner/-o.")
+    if not description:
+        show_error("Nothing to update. Use --description/-d.")
         return
+    args["description"] = description
     from .display import show_space_updated
 
     _run_tool(ctx, "space_update", args, show_space_updated, jflag)
@@ -414,6 +426,23 @@ def space_update_rules_cmd(ctx, space_id, rules_file, jflag):
     )
 
 
+@space_grp.command("auto-consolidation")
+@click.argument("space_id")
+@click.option("--threshold", required=True, help="Note count, 0 to disable, or default to inherit")
+@click.option("--json", "-j", "jflag", is_flag=True)
+@click.pass_context
+def space_auto_consolidation_cmd(ctx, space_id, threshold, jflag):
+    """Set the automatic consolidation trigger (manage permission)."""
+    if threshold != 'default':
+        try:
+            threshold = int(threshold)
+        except ValueError:
+            raise click.BadParameter('use a non-negative count or default', param_hint='--threshold') from None
+        if threshold < 0:
+            raise click.BadParameter('use a non-negative count or default', param_hint='--threshold')
+    _run_tool(ctx, 'space_auto_consolidation', {'space_id': space_id, 'threshold': threshold}, show_json, jflag)
+
+
 @space_grp.command("list")
 @click.option("--json", "-j", "jflag", is_flag=True)
 @click.pass_context
@@ -427,7 +456,7 @@ def space_list_cmd(ctx, jflag):
 @click.option("--json", "-j", "jflag", is_flag=True)
 @click.pass_context
 def space_info_cmd(ctx, space_id, jflag):
-    """Detailed space info."""
+    """Detailed space info, including who created a shared space and how that is known."""
     _run_tool(ctx, "space_info", {"space_id": space_id}, show_space_info, jflag)
 
 
@@ -440,7 +469,7 @@ def space_status_cmd(ctx, space_id, jflag):
 
     async def _run():
         try:
-            client = MCPClient(ctx.obj["url"], ctx.obj["token"])
+            client = _client(ctx)
             info = await client.call_tool("space_info", {"space_id": space_id})
             if info.get("status") != "ok":
                 (show_json if jflag else show_error)(info if jflag else info.get("message", "Space unavailable"))
@@ -583,7 +612,7 @@ def live_grp():
 @click.option("--json", "-j", "jflag", is_flag=True)
 @click.pass_context
 def live_note_cmd(ctx, space_id, category, content, tags, jflag):
-    """Write a note (agent = token name, always)."""
+    """Write a note with attribution determined by the server."""
     _run_tool(
         ctx,
         "short_note",
@@ -649,6 +678,35 @@ def live_search_cmd(ctx, space_id, query, limit, jflag):
 # ─────────────────────────────────────────────────────────────
 
 
+@cli.group("journal")
+def journal_group():
+    """Read local consolidation history (no history before activation)."""
+
+
+@journal_group.command("list")
+@click.argument("space_id")
+@click.option("--text", default="")
+@click.option("--file", "filename", default="")
+@click.option("--section", default="")
+@click.option("--from", "from_time", default="")
+@click.option("--to", "to_time", default="")
+@click.option("--limit", default=20, type=click.IntRange(1, 100))
+@click.pass_context
+def journal_list_cmd(ctx, space_id, text, filename, section, from_time, to_time, limit):
+    """List batches, optionally filtered by source or edited section."""
+    _run_tool(ctx, "journal_query", dict(space_id=space_id, text=text, file=filename,
+              section=section, **{"from": from_time, "to": to_time}, limit=limit), show_json, True)
+
+
+@journal_group.command("show")
+@click.argument("space_id")
+@click.argument("consolidation_id")
+@click.pass_context
+def journal_show_cmd(ctx, space_id, consolidation_id):
+    """Show a recorded batch through the same bounded, authorized reader."""
+    _run_tool(ctx, "journal_query", dict(space_id=space_id, text=consolidation_id, limit=1), show_json, True)
+
+
 @cli.group("bank")
 def bank_grp():
     """📘 Consolidated Memory Bank."""
@@ -710,7 +768,7 @@ def bank_consolidate_cmd(ctx, space_id, all_agents, jflag):
         args["agent"] = ""
     _run_tool(
         ctx,
-        "bank_consolidate",
+        "mid_consolidate",
         args,
         show_consolidation_response,
         jflag,
@@ -726,7 +784,7 @@ def bank_consolidation_status_cmd(ctx, job_id, jflag):
 
     async def _run():
         try:
-            client = MCPClient(ctx.obj["url"], ctx.obj["token"])
+            client = _client(ctx)
             result = await client.call_tool("bank_consolidation_status", {"job_id": job_id})
             status = result.get("status")
             if jflag:
@@ -788,7 +846,7 @@ def bank_consolidation_queues_cmd(ctx, space_ids, jflag):
 @click.option(
     "--consolidate",
     is_flag=True,
-    help="After listing, enqueue bank_consolidate on each stale space.",
+    help="After listing, enqueue mid_consolidate on each stale space.",
 )
 @click.option(
     "--all-agents",
@@ -811,7 +869,7 @@ def bank_stale_spaces_cmd(
 
     async def _run():
         try:
-            client = MCPClient(ctx.obj["url"], ctx.obj["token"])
+            client = _client(ctx)
             result = await client.call_tool(
                 "bank_stale_spaces",
                 {
@@ -842,7 +900,7 @@ def bank_stale_spaces_cmd(
                 consolidate_args = {"space_id": sid}
                 if all_agents:
                     consolidate_args["agent"] = ""
-                job = await client.call_tool("bank_consolidate", consolidate_args)
+                job = await client.call_tool("mid_consolidate", consolidate_args)
                 if jflag:
                     show_json(job)
                 elif job.get("status") in ("running", "queued"):
@@ -959,11 +1017,12 @@ def bank_repair_cmd(ctx, space_id, apply, jflag):
 @click.option("--json", "-j", "jflag", is_flag=True)
 @click.pass_context
 def bank_archive_retry_cmd(ctx, space_id, preimage_id, jflag):
-    """Resume a MID capture paused after repeated failures (manage).
+    """Request retry of a failed MID capture, paused or in backoff (manage).
 
     Preserves exact retained sources and successful construction calls.
     Schedules the existing archive worker; does not compact or ingest immediately.
-    Get the exact preimage ID from backup list for this space.
+    The Portal offers the same action in LONG / Pending files. For this CLI,
+    get the exact preimage ID from the space's pending-file or backup listing.
     """
     _run_tool(ctx, "mid_archive_retry", {"space_id": space_id, "preimage_id": preimage_id},
               lambda r: show_success(r["message"]), jflag)
@@ -1012,9 +1071,11 @@ def bank_compact_cmd(ctx, space_id, apply, jflag):
 
 
 @cli.group("token")
-def token_grp():
+@click.pass_context
+def token_grp(ctx):
     """🔑 Token management."""
-    pass
+    if ctx.obj.get("user"):
+        raise click.UsageError("Human accounts use access inventory/action, including self.agents and self.credentials. Legacy token commands use MCP keys.")
 
 
 # Valid permission levels (from least to most permissive)
@@ -1347,8 +1408,7 @@ def token_bulk_update_cmd(
         names_set = {n.strip() for n in names.split(",") if n.strip()}
 
         async def _dry_run():
-            from .client import MCPClient
-            client = MCPClient(ctx.obj["url"], ctx.obj["token"])
+            client = _client(ctx)
             try:
                 res = await client.call_tool("admin_list_tokens", list_args)
                 if res.get("status") != "ok":
@@ -1490,6 +1550,8 @@ def backup_create_cmd(ctx, space_id, backup_all, description, jflag):
       backup create --all                     # ALL spaces (admin)
       backup create --all -d "before migration"
     """
+    if ctx.obj.get("user") and backup_all:
+        raise click.UsageError("Complete backups are per space. Choose a space ID.")
     if backup_all:
         space_id = ""
         console.print("[dim]Backing up all spaces...[/dim]")
@@ -1505,6 +1567,7 @@ def backup_create_cmd(ctx, space_id, backup_all, description, jflag):
         {
             "space_id": space_id,
             "description": description,
+            **({"complete": True} if ctx.obj.get("user") else {}),
         },
         on_success,
         jflag,
@@ -1530,16 +1593,42 @@ def backup_restore_cmd(ctx, backup_id, confirm):
         ctx,
         "backup_restore",
         {"backup_id": backup_id, "confirm": confirm},
-        lambda r: show_success(f"Restored: {r.get('files_restored', 0)} files"),
+        lambda r: show_json(r) if r.get("status") == "accepted" else show_success(f"Restored: {r.get('files_restored', 0)} files"),
     )
 
 
 @backup_grp.command("download")
 @click.argument("backup_id")
+@click.option("--output", type=click.Path(dir_okay=False), help="New .tar.gz destination (required in user mode).")
 @click.pass_context
-def backup_download_cmd(ctx, backup_id):
-    """📥 Download a backup (tar.gz base64)."""
-    _run_tool(ctx, "backup_download", {"backup_id": backup_id}, show_json, True)
+def backup_download_cmd(ctx, backup_id, output):
+    """Download a complete archive as a stream; legacy key mode retains JSON."""
+    if ctx.obj.get("user"):
+        if not output:
+            raise click.UsageError("User downloads require --output FILE.tar.gz.")
+        from .user_session import download_archive
+        result = asyncio.run(download_archive(_client(ctx), backup_id, output))
+        show_json(result)
+        if result.get("status") != "ok": ctx.exit(1)
+    elif output:
+        raise click.UsageError("Use --user with --output for binary archive transfer.")
+    else:
+        _run_tool(ctx, "backup_download", {"backup_id": backup_id}, show_json, True)
+
+
+@backup_grp.command("import")
+@click.argument("backup_id")
+@click.argument("archive", type=click.Path(exists=True, dir_okay=False))
+@click.option("--confirm", required=True, is_flag=True)
+@click.pass_context
+def backup_import_cmd(ctx, backup_id, archive, confirm):
+    """Restore ARCHIVE into its empty space (server checks current rights)."""
+    if not ctx.obj.get("user"):
+        raise click.UsageError("Binary archive import uses --user.")
+    from .user_session import import_archive
+    result = asyncio.run(import_archive(_client(ctx), backup_id, archive))
+    show_json(result)
+    if result.get("status") not in ("ok", "accepted"): ctx.exit(1)
 
 
 @backup_grp.command("delete")
@@ -1552,7 +1641,7 @@ def backup_delete_cmd(ctx, backup_id, confirm):
         ctx,
         "backup_delete",
         {"backup_id": backup_id, "confirm": confirm},
-        lambda r: show_success(f"Deleted: {r.get('files_deleted', 0)} files"),
+        show_json if ctx.obj.get("user") else lambda r: show_success(f"Deleted: {r.get('files_deleted', 0)} files"),
     )
 
 
@@ -1629,6 +1718,16 @@ def graph_job_cmd(ctx, space_id, job_id, archive, jflag):
         {"space_id": space_id, "job_id": job_id, "archive": archive},
         show_ingest_job, jflag, on_failure=show_ingest_job,
     )
+
+
+@graph_grp.command("archive-reindex")
+@click.argument("space_id")
+@click.option("--json", "-j", "jflag", is_flag=True)
+@click.pass_context
+def graph_archive_reindex_cmd(ctx, space_id, jflag):
+    """Rebuild a space's pinned Memory Vault index during maintenance."""
+    _run_tool(ctx, "long_archive_reindex", {"space_id": space_id},
+              show_archive_reindex, jflag, on_failure=show_archive_reindex)
 
 
 @graph_grp.command("query")
@@ -1742,4 +1841,198 @@ def shell_cmd(ctx):
     """🐚 Start the interactive shell."""
     from .shell import run_shell
 
-    asyncio.run(run_shell(ctx.obj["url"], ctx.obj["token"]))
+    asyncio.run(run_shell(ctx.obj["url"], ctx.obj["token"], user_mode=True) if ctx.obj.get("user") else run_shell(ctx.obj["url"], ctx.obj["token"]))
+
+
+@cli.command("login")
+@click.pass_context
+def login_cmd(ctx):
+    """Sign in with your Portal account in the browser; no password in the terminal."""
+    import webbrowser
+    from .user_session import browser_login, SessionUnavailable
+    def started(url, code):
+        click.echo("Use the browser on this computer.")
+        click.echo(f"Check this code in your browser: {code}")
+        click.echo(url)
+        webbrowser.open(url)
+    try:
+        asyncio.run(browser_login(ctx.obj["url"], started))
+    except SessionUnavailable as exc:
+        raise click.ClickException(str(exc)) from None
+    click.echo("Signed in. Use --user for account commands; scripts keep their MCP keys.")
+
+
+@cli.command("logout")
+@click.pass_context
+def logout_cmd(ctx):
+    """End this CLI's user session without signing out your browser."""
+    from .user_session import UserSessionClient, SessionUnavailable
+    try:
+        client = UserSessionClient(ctx.obj["url"])
+        result = asyncio.run(client.request("POST", "/api/auth17/browser/logout", {}))
+        ended = result.get("http_status") in (401,403) and asyncio.run(client.session_ended())
+        if result.get("status") != "ok" and not ended:
+            show_json(result)
+            click.echo("Server logout not confirmed; local credentials retained. The session may still be active until it expires.")
+            ctx.exit(1)
+        client.store.clear(ctx.obj["url"])
+    except SessionUnavailable as exc:
+        raise click.ClickException(str(exc)) from None
+    click.echo("CLI session signed out." if result.get("status") == "ok" else "Local CLI credentials removed after the server confirmed that the session had ended.")
+
+
+def _admin_command(ctx, parts):
+    from .admin_commands import run
+    try:
+        result = asyncio.run(run(_client(ctx), parts))
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from None
+    show_json(result)
+    if result.get('status') in ('error', 'unknown', 'refused', 'partial') or 'error' in result:
+        ctx.exit(1)
+
+
+@cli.command('tool')
+@click.argument('name')
+@click.argument('arguments', required=False, type=click.Path(exists=True, dir_okay=False))
+@click.pass_context
+def tool_cmd(ctx, name, arguments):
+    """Run a /admin tool, with an optional JSON arguments file (same server rights).
+
+    Includes ontologies, LONG documents/jobs, configuration and .env preview,
+    audit, activities and other tools. User sessions retain server refusals for
+    operations reserved to agents; this command never promotes an identity.
+    """
+    _admin_command(ctx, ['tool', name, *([arguments] if arguments else [])])
+
+
+@cli.group("agent")
+def agent_grp():
+    """Manage agents owned by your Portal account."""
+
+
+@agent_grp.command("create")
+@click.argument("name", required=False)
+@click.option("--all-spaces", is_flag=True, help="Select all currently delegable shared spaces.")
+@click.option("--level", type=click.Choice(["read", "write", "manage"]), help="Level for --all-spaces where available. Defaults to read.")
+@click.option("--grant", "grants", multiple=True, metavar="SPACE[:LEVEL]", help="Select a space and its level. Repeat for multiple spaces.")
+@click.option("--project", metavar="PROJECT[:LEVEL]", help="Optional project grant in selected mode.")
+@click.option("--no-access", is_flag=True, help="Create the agent without access grants.")
+@click.option("--prepare", is_flag=True, help="Print the exact JSON request for review.")
+@click.option("--request", "request_file", type=click.Path(exists=True, dir_okay=False), help="Submit the reviewed JSON file.")
+@click.option("--confirm", is_flag=True, help="Confirm submission of the reviewed file.")
+@click.option("--json", "-j", "json_output", is_flag=True, help="Print the creation receipt as JSON.")
+@click.pass_context
+def agent_create_cmd(ctx, **options):
+    """Create an owned agent with reviewed initial grants. Requires --user."""
+    from .agents import create_agent
+    from .user_session import SessionUnavailable
+
+    if not ctx.obj.get("user"):
+        raise click.UsageError("Agent creation requires a Portal account session. Use --user.")
+    try:
+        exit_code = asyncio.run(create_agent(_client(ctx), **options))
+    except SessionUnavailable as exc:
+        raise click.ClickException(str(exc)) from None
+    if exit_code:
+        ctx.exit(exit_code)
+
+
+@agent_grp.command("issue-token")
+@click.argument("agent_id", type=click.UUID)
+@click.option("--days", type=TOKEN_DAYS, help="Token duration in whole days.")
+@click.option("--portal", is_flag=True, help="Confirm the Portal handoff. Requires --days.")
+@click.option("--json", "-j", "json_output", is_flag=True, help="Print the handoff as JSON.")
+@click.pass_context
+def agent_issue_token_cmd(ctx, **options):
+    """Review token issuance for an owned agent and continue in the Portal."""
+    from .agents import issue_agent_token
+    from .user_session import SessionUnavailable
+
+    if not ctx.obj.get("user"):
+        raise click.UsageError("API token issuance requires a Portal account session. Use --user.")
+    try:
+        asyncio.run(issue_agent_token(_client(ctx), **options))
+    except SessionUnavailable as exc:
+        raise click.ClickException(str(exc)) from None
+
+
+@cli.group('access')
+def access_grp():
+    """Your Portal users, agents, credentials, groups, projects and grants."""
+
+
+@access_grp.command('inventory')
+@click.pass_context
+def access_inventory_cmd(ctx):
+    """Read the current scoped inventory and operator capability."""
+    _admin_command(ctx, ['access', 'inventory'])
+
+
+@access_grp.command('action')
+@click.argument('route')
+@click.argument('request', type=click.Path(exists=True, dir_okay=False))
+@click.option('--confirm', required=True, is_flag=True, help='Apply this native action.')
+@click.pass_context
+def access_action_cmd(ctx, route, request, confirm):
+    """Prepare then apply a native Portal action from REQUEST.json, exactly once.
+
+    On an uncertain result keep the returned parent_request_id and envelope.
+    Never issue the action again blindly.
+    """
+    _admin_command(ctx, ['access', 'action', route, request, '--confirm'])
+
+
+@cli.command('session')
+@click.pass_context
+def session_cmd(ctx):
+    """Inspect this CLI's current user session (server-authoritative)."""
+    from .user_session import UserSessionClient, SessionUnavailable
+    try:
+        result = asyncio.run(UserSessionClient(ctx.obj['url']).request('GET', '/api/auth17/browser/session'))
+    except SessionUnavailable as exc:
+        raise click.ClickException(str(exc)) from None
+    show_json(result)
+    if result.get('status') in ('error', 'unknown'): ctx.exit(1)
+
+
+@access_grp.command('local')
+@click.argument('mode', type=click.Choice(['create','bind','reset','disable']))
+@click.argument('request', type=click.Path(exists=True, dir_okay=False))
+@click.option('--confirm', required=True, is_flag=True)
+@click.pass_context
+def access_local_cmd(ctx, mode, request, confirm):
+    """Manage local sign-in like the Portal; issued setup access is shown once."""
+    _admin_command(ctx, ['access', 'local', mode, request, '--confirm'])
+
+
+@cli.group('personal')
+def personal_grp():
+    """Your private personal memory, selected by the server."""
+
+
+@personal_grp.command('ensure')
+@click.option('--confirm', required=True, is_flag=True)
+@click.pass_context
+def personal_ensure_cmd(ctx, confirm):
+    """Initialize or reopen your personal space."""
+    _admin_command(ctx, ['personal', 'ensure', '--confirm'])
+
+
+@personal_grp.command('read')
+@click.argument('tier', type=click.Choice(['short','mid']))
+@click.argument('cursor', required=False)
+@click.pass_context
+def personal_read_cmd(ctx, tier, cursor):
+    """Read a bounded page; use the returned next_cursor for the next page."""
+    _admin_command(ctx, ['personal', 'read', tier, *([cursor] if cursor else [])])
+
+
+@access_grp.command('retry')
+@click.argument('request',type=click.Path(exists=True,dir_okay=False))
+@click.argument('receipt',type=click.Path(exists=True,dir_okay=False))
+@click.option('--confirm',required=True,is_flag=True)
+@click.pass_context
+def access_retry_cmd(ctx,request,receipt,confirm):
+    """Retry the same unconfirmed native action; never prepare a new parent."""
+    _admin_command(ctx,['access','retry',request,receipt,'--confirm'])

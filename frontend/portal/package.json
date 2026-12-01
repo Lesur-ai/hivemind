@@ -1,0 +1,28 @@
+{
+  "name": "hivemind-portal",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^24.22.0 || ^26.12.1"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "check:drift": "node build.mjs --check",
+    "verify:browser": "node verify-browser.mjs",
+    "audit:dependencies": "npm audit --audit-level=low"
+  },
+  "dependencies": {
+    "@base-ui/react": "1.9.0",
+    "@lesur-ai/hivemind-ui": "file:../../third_party/hivemind-ui/hivemind-ui.tgz",
+    "d3-force": "3.0.0",
+    "d3-force-3d": "3.0.5",
+    "qr": "0.7.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "playwright": "1.65.1",
+    "vite": "8.3.5"
+  }
+}

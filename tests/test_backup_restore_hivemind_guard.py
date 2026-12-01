@@ -168,9 +168,11 @@ async def test_restore_over_orphan_hive_with_unsafe_recovery_proceeds(monkeypatc
     assert result["status"] == "ok"
     assert result["files_restored"] == n
     # Les objets du backup apparaissent désormais sous {SPACE}/.
-    assert storage.objects[f"{SPACE}/_meta.json"] == json.dumps(
-        {"space_id": SPACE, "version": 1}
-    )
+    restored = json.loads(storage.objects[f"{SPACE}/_meta.json"])
+    assert restored.pop('catalog_incarnation')
+    origin = restored.pop('catalog_restore_origin')
+    assert origin['source'] == 'backup' and origin['backup_ref'] == BACKUP_ID
+    assert restored == {"space_id": SPACE, "version": 1}
     assert storage.objects[f"{SPACE}/_rules.md"] == "# rules"
     assert storage.objects[f"{SPACE}/live/note-1.md"] == "hello"
 
@@ -233,9 +235,11 @@ async def test_restore_into_not_a_space_target_proceeds_unchanged(monkeypatch):
 
     assert result["status"] == "ok"
     assert result["files_restored"] == n
-    assert storage.objects[f"{SPACE}/_meta.json"] == json.dumps(
-        {"space_id": SPACE, "version": 1}
-    )
+    restored = json.loads(storage.objects[f"{SPACE}/_meta.json"])
+    assert restored.pop('catalog_incarnation')
+    origin = restored.pop('catalog_restore_origin')
+    assert origin['source'] == 'backup' and origin['backup_ref'] == BACKUP_ID
+    assert restored == {"space_id": SPACE, "version": 1}
     assert storage.objects[f"{SPACE}/_rules.md"] == "# rules"
     assert storage.objects[f"{SPACE}/live/note-1.md"] == "hello"
 
@@ -603,3 +607,44 @@ async def _read_membership_epoch(storage: FakeStorage) -> int:
     store = HivemindStateStore(storage=storage, space_id=SPACE)  # type: ignore[arg-type]
     membership = await store.get_membership()
     return membership.epoch if membership is not None else -1
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# #1348 — SHORT write receipts are a critical namespace: restore refuses, never omits
+# ─────────────────────────────────────────────────────────────────────────────
+
+_RECEIPTS = f"{BACKUP_PREFIX}_short_write_receipts/v1/{'a' * 64}/"
+_EVENT_DIR = f"{_RECEIPTS}7a1e2c3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d/{'b' * 64}/"
+
+
+@pytest.mark.parametrize(
+    "critical",
+    [f"{_EVENT_DIR}admission.json", f"{_EVENT_DIR}terminal.json", f"{_RECEIPTS}stray.bin"],
+)
+@pytest.mark.parametrize("unsafe_recovery", [False, True])
+async def test_restore_of_a_backup_holding_short_write_receipts_is_refused_before_any_effect(
+    monkeypatch, critical, unsafe_recovery
+):
+    storage = CopyFakeStorage()
+    _seed_backup(storage)
+    storage.objects[critical] = "{}"
+    await _seed_healthy_hive(storage) if unsafe_recovery else None
+    _patch_storage(monkeypatch, storage)
+    before = dict(storage.objects)
+
+    result = await BackupService().restore(BACKUP_ID, unsafe_recovery=unsafe_recovery)
+
+    assert result["status"] == "error"
+    assert result["reason"] == "short_write_receipts_restore_unsupported"
+    assert storage.objects == before  # No restore, no overwrite, no deletion.
+
+
+async def test_restore_of_a_backup_holding_only_the_time_fence_proceeds(monkeypatch):
+    storage = CopyFakeStorage()
+    n = _seed_backup(storage)
+    storage.objects[f"{_RECEIPTS}fence.json"] = "{}"
+    _patch_storage(monkeypatch, storage)
+
+    result = await BackupService().restore(BACKUP_ID)
+
+    assert result["status"] == "ok" and result["files_restored"] == n + 1

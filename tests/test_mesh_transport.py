@@ -201,7 +201,14 @@ class RecordingTransportFactory:
                 return await result
             return result
 
-        transport = httpx.MockTransport(dispatch)
+        class OwnedMockTransport(httpx.MockTransport):
+            closed = False
+
+            async def aclose(self):
+                self.closed = True
+                await super().aclose()
+
+        transport = OwnedMockTransport(dispatch)
         self.transports.append(transport)
         return transport
 
@@ -1201,3 +1208,116 @@ async def test_bootstrap_total_timeout_closes_stream() -> None:
         ) as stream:
             await anext(stream)
     assert raw_stream.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['control', 'bootstrap'])
+async def test_caller_cancellation_as_dns_completes_is_preserved(kind) -> None:
+    caller = asyncio.current_task()
+    assert caller is not None
+
+    class CancellingResolver(FakeResolver):
+        async def resolve(self, host, port):
+            asyncio.get_running_loop().call_soon(caller.cancel)
+            return await super().resolve(host, port)
+
+    stream = ChunkStream((b'x',), delay=0.001)
+    factory = RecordingTransportFactory(lambda request, resolved: mesh_response(
+        status=200, peer=str(resolved.selected_ip), stream=stream))
+    client = make_transport(factory, resolver=CancellingResolver((PUBLIC_IPV4,)))
+    with pytest.raises(asyncio.CancelledError):
+        if kind == 'control':
+            await client.request('POST', '/mesh/v1/events')
+        else:
+            async with client.stream_bootstrap('GET', '/mesh/v1/pair/pair-01/bootstrap') as response:
+                await anext(response)
+    # Cancellation can precede opening a response. Every opened transport must close.
+    assert not factory.requests or stream.closed
+    assert all(transport.closed for transport in factory.transports)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['control', 'bootstrap'])
+async def test_total_deadline_expiring_as_dns_completes_is_preserved(kind, monkeypatch) -> None:
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    offset = 0
+    monkeypatch.setattr(loop, 'time', lambda: real_time() + offset)
+
+    class CompletingResolver(FakeResolver):
+        async def resolve(self, host, port):
+            nonlocal offset
+            # Expire the real owning timeout while DNS completes, without sleeping.
+            offset = 1
+            return await super().resolve(host, port)
+
+    stream = ChunkStream((b'x',), delay=0.001)
+    factory = RecordingTransportFactory(lambda request, resolved: mesh_response(
+        status=200, peer=str(resolved.selected_ip), stream=stream))
+    client = make_transport(factory, resolver=CompletingResolver((PUBLIC_IPV4,)),
+                            timeouts=MeshTransportTimeouts(dns=2, control_total=0.01, bootstrap_total=0.01))
+    try:
+        with pytest.raises(MeshTransportUnavailable, match='mesh_transport_timeout'):
+            if kind == 'control':
+                await client.request('POST', '/mesh/v1/events')
+            else:
+                async with client.stream_bootstrap('GET', '/mesh/v1/pair/pair-01/bootstrap') as response:
+                    await anext(response)
+        assert not factory.requests or stream.closed
+        assert all(transport.closed for transport in factory.transports)
+    finally:
+        monkeypatch.setattr(loop, 'time', real_time)
+
+
+@pytest.mark.asyncio
+async def test_dns_own_deadline_cancels_resolver_without_outbound() -> None:
+    finished = asyncio.Event()
+
+    class HeldResolver:
+        async def resolve(self, host, port):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                finished.set()
+
+    async with asyncio.timeout(1):  # Independent deadlock watchdog, not the DNS deadline.
+        with pytest.raises(MeshDestinationError, match='mesh_resolution_failed'):
+            await resolve_destination(MeshDestination.parse('https://peer.example'),
+                                      resolver=HeldResolver(), timeout_seconds=0.001)
+    assert finished.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['control', 'bootstrap'])
+async def test_cancellation_during_open_response_closes_owned_resources(kind) -> None:
+    entered = asyncio.Event()
+
+    class HeldStream(ChunkStream):
+        async def __aiter__(self):
+            entered.set()
+            await asyncio.Event().wait()
+            yield b'never'
+
+    stream = HeldStream(())
+    factory = RecordingTransportFactory(lambda request, resolved: mesh_response(
+        status=200, peer=str(resolved.selected_ip), stream=stream))
+    client = make_transport(factory)
+
+    async def request():
+        if kind == 'control':
+            return await client.request('POST', '/mesh/v1/events')
+        async with client.stream_bootstrap('GET', '/mesh/v1/pair/pair-01/bootstrap') as response:
+            return await anext(response)
+
+    caller = asyncio.create_task(request())
+    try:
+        async with asyncio.timeout(1):
+            await entered.wait()
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+        assert len(factory.requests) == 1 and stream.closed
+        assert all(transport.closed for transport in factory.transports)
+    finally:
+        caller.cancel()
+        await asyncio.gather(caller, return_exceptions=True)

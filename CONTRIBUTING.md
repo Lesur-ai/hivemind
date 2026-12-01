@@ -35,6 +35,15 @@ git diff --check
 The [testing guide](docs/TESTING.md) documents the pytest marker taxonomy,
 optional and dedicated suites, nested-runner guard, and parameter-matrix rules.
 
+For a documentation change, run `git diff --check` and the link check above.
+To preview the product documentation site in `docs/product/`, build it with
+the pinned toolchain:
+
+```bash
+uv run --isolated --no-project --with-requirements docs/product/requirements.txt \
+  mkdocs build --strict
+```
+
 Changes that affect a container build should also prove each relevant image
 locally. These commands do not publish an image:
 

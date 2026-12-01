@@ -5,7 +5,7 @@ SemanticChunker - Découpage sémantique des documents.
 Stratégie de chunking respectant les frontières naturelles du texte :
 1. Détecte la structure : articles numérotés, headers Markdown, titres en majuscules
 2. Découpe par sections sémantiques (articles, paragraphes)
-3. Ne coupe JAMAIS au milieu d'une phrase
+3. Préfère les phrases, sous-découpe les passages dépassant la capacité embedding
 4. Regroupe les petits blocs, sous-découpe les gros
 5. Overlap intelligent entre chunks adjacents (contexte aux frontières)
 6. Chaque chunk porte ses métadonnées (section, article, hiérarchie)
@@ -125,15 +125,28 @@ class SemanticChunker:
     3. MERGE  : Regrouper les phrases en chunks de taille cible avec overlap
     """
     
-    def __init__(self):
+    def __init__(self, *, max_input_bytes: int | None = None):
         """Initialise le chunker avec les paramètres de configuration."""
         settings = get_settings()
         self._chunk_size = settings.chunk_size  # tokens
         self._chunk_overlap = settings.chunk_overlap  # tokens
+        from .inference_runtime import get_inference_runtime
+        profile = get_inference_runtime().config.embedding
+        self._max_input_bytes = max_input_bytes
+        if profile is not None:
+            qualified = profile.input_max_bytes
+            if qualified is not None:
+                self._max_input_bytes = min(max_input_bytes, qualified) if max_input_bytes is not None else qualified
+            elif max_input_bytes is None:
+                raise ValueError("embedding input capacity unconfigured: set embedding MAX_INPUT_BYTES")
+        if self._max_input_bytes is not None and (
+            type(self._max_input_bytes) is not int or self._max_input_bytes <= 0
+        ):
+            raise ValueError("embedding max_input_bytes must be a positive integer")
 
-    def configuration_signature(self) -> tuple[int, int]:
+    def configuration_signature(self) -> tuple[int, int, int | None]:
         """Return the immutable values that determine chunk accounting."""
-        return (self._chunk_size, self._chunk_overlap)
+        return (self._chunk_size, self._chunk_overlap, self._max_input_bytes)
     
     def chunk_document(self, text: str, filename: str) -> List[Chunk]:
         """
@@ -176,6 +189,7 @@ class SemanticChunker:
         print(f"📐 [Chunker] PASS 3/3 — Merging into chunks (target: {self._chunk_size} tokens, overlap: {self._chunk_overlap})...", file=sys.stderr)
         sys.stderr.flush()
         raw_chunks = self._merge_into_chunks(sentence_groups)
+        raw_chunks = self._bound_embedding_inputs(raw_chunks, text)
         print(f"📐 [Chunker] PASS 3/3 — {len(raw_chunks)} raw chunks generated", file=sys.stderr)
         sys.stderr.flush()
         
@@ -191,15 +205,15 @@ class SemanticChunker:
                 last = max(end for _, end in group.spans)
                 source_spans = [{"start": to_source(first), "end": to_source(last - 1) + 1}]
             chunk = Chunk(
-                text=chunk_text.strip(),
+                text=chunk_text,
                 index=i,
                 total_chunks=total,
                 filename=filename,
                 section_title=group.section_title,
                 article_number=group.article_number,
                 heading_hierarchy=group.heading_hierarchy,
-                char_count=len(chunk_text.strip()),
-                token_estimate=len(chunk_text.strip()) // 4,
+                char_count=len(chunk_text),
+                token_estimate=len(chunk_text) // 4,
                 source_spans=source_spans,
             )
             chunks.append(chunk)
@@ -209,6 +223,72 @@ class SemanticChunker:
         
         return chunks
     
+    def _bound_embedding_inputs(
+        self, chunks: List[Tuple[SentenceGroup, str]], source: str
+    ) -> List[Tuple[SentenceGroup, str]]:
+        """Subdivide only over-capacity chunks, from exact normalized source.
+
+        Documents whose chunks fit retain their native strings. Already-covered
+        overlap after subdivision can be removed to maintain progression.
+        Every new passage is a contiguous source slice, and offsets
+        still pass through the existing original-line-ending mapper.
+        """
+        ceiling = self._max_input_bytes
+        if ceiling is None:
+            return chunks  # Unconfigured chunk-only use; adapter still refuses egress.
+        bounded = []
+        last_start, covered_end = -1, 0
+        for group, wire_text in chunks:
+            group_start = min((a for a, _ in group.spans), default=last_start + 1)
+            group_end = max((b for _, b in group.spans), default=covered_end)
+            if len(wire_text.encode("utf-8")) <= ceiling and group_start > last_start:
+                bounded.append((group, wire_text))
+                last_start, covered_end = group_start, max(covered_end, group_end)
+                continue
+            if not group.spans or not group.text or not wire_text.endswith(group.text):
+                raise ValueError("oversized embedding input has no source mapping")
+            prefix = wire_text[:-len(group.text)]
+            available = ceiling - len(prefix.encode("utf-8"))
+            if available <= 0:
+                raise ValueError("embedding context prefix exceeds input capacity")
+            # Subdivision can make the historical next overlap start behind
+            # our last emitted passage. It is already covered: retain only
+            # fresh source in that case, preserving strict forward progress.
+            start = group_start if group_start > last_start else max(group_start, covered_end)
+            stop = group_end
+            while start < stop:
+                # Byte lengths of codepoint prefixes are strictly increasing;
+                # this search cannot split a UTF-8 sequence or stall.
+                low, high = start, min(stop, start + available)
+                while low < high:
+                    middle = (low + high + 1) // 2
+                    if len(source[start:middle].encode("utf-8")) <= available:
+                        low = middle
+                    else:
+                        high = middle - 1
+                end = low
+                if end == start:
+                    raise ValueError("embedding input capacity cannot hold a source character")
+                if end < stop:
+                    # Prefer a line/word boundary in the latter half; retain
+                    # separators in the source slice instead of stripping them.
+                    floor = start + (end - start) // 2
+                    boundary = source.rfind("\n", floor, end)
+                    if boundary < floor:
+                        boundary = max(source.rfind(" ", floor, end), source.rfind("\t", floor, end))
+                    if boundary >= floor:
+                        end = boundary + 1
+                passage = source[start:end]
+                sub_group = SentenceGroup(
+                    sentences=[passage], section_title=group.section_title,
+                    article_number=group.article_number,
+                    heading_hierarchy=list(group.heading_hierarchy), spans=[(start, end)],
+                )
+                bounded.append((sub_group, prefix + passage))
+                last_start, covered_end = start, max(covered_end, end)
+                start = end
+        return bounded
+
     # =========================================================================
     # PASSE 1 : Détection de la structure
     # =========================================================================

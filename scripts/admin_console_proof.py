@@ -120,7 +120,6 @@ RUN_ID = secrets.token_hex(5)  # 10 hex chars
 PROOF_SPACE = f"p8-proof-{RUN_ID}"
 # A long id (≤ 64 chars) to prove long-ID truncation has a tooltip/copy path.
 PROOF_LONG_SPACE = f"p8-proof-truncation-tooltip-check-{RUN_ID}-longspaceid"[:64]
-PROOF_OWNER = "p8-proof-operator"
 PROOF_TAG = "p8proof"
 PROOF_TOKEN_NAME = f"p8-proof-token-{RUN_ID}"
 
@@ -574,10 +573,10 @@ def seed(base_url: str, key: str, profile: str, state: RunState, report: Report)
 
     # S1/S2 — spaces (brand-new random ids → MUST be created).
     required("S1", "space_create", {"space_id": PROOF_SPACE,
-             "description": "P8-7 visual proof space", "owner": PROOF_OWNER, "rules": ""})
+             "description": "P8-7 visual proof space", "rules": ""})
     state.created_spaces.append(PROOF_SPACE)
     required("S2", "space_create", {"space_id": PROOF_LONG_SPACE,
-             "description": "Truncation/tooltip proof", "owner": PROOF_OWNER, "rules": ""})
+             "description": "Truncation/tooltip proof", "rules": ""})
     state.created_spaces.append(PROOF_LONG_SPACE)
 
     # S3 — short-tier notes (required: at least the batch succeeds).
@@ -854,7 +853,7 @@ def run_view_battery(page, report: Report, view: str, viewport_label: str) -> No
 
 
 def ui_login(page, base_url: str, key: str) -> None:
-    _nav(page, f"{base_url}/admin", wait_until="domcontentloaded")
+    _nav(page, f"{base_url}/", wait_until="domcontentloaded")
     page.wait_for_selector("#loginOverlay", state="visible", timeout=15000)
     page.fill("#loginToken", key)
     page.click("#loginBtn")
@@ -880,7 +879,7 @@ def crawl(page, context, base_url: str, key: str, out_dir: Path, report: Report)
                     counter["n"] += 1
 
             page.on("request", _count)
-            _nav(page, f"{base_url}/admin{route}", wait_until="networkidle")
+            _nav(page, f"{base_url}/{route.lstrip("/")}", wait_until="networkidle")
             page.wait_for_timeout(400)
             page.remove_listener("request", _count)
             report.request_counts[f"{route}@{viewport_label}"] = counter["n"]
@@ -897,7 +896,7 @@ def crawl(page, context, base_url: str, key: str, out_dir: Path, report: Report)
             report.shots.append(shot.name)
 
         if (w, h) == VIEWPORTS[0]:
-            _nav(page, f"{base_url}/admin#/dashboard", wait_until="networkidle")
+            _nav(page, f"{base_url}/#/dashboard", wait_until="networkidle")
             _wait_for_view_loaded(page)
             idle = {"urls": []}
 
@@ -914,7 +913,7 @@ def crawl(page, context, base_url: str, key: str, out_dir: Path, report: Report)
 
     # A-8 fonts (desktop).
     page.set_viewport_size({"width": 1440, "height": 900})
-    _nav(page, f"{base_url}/admin#/dashboard", wait_until="networkidle")
+    _nav(page, f"{base_url}/#/dashboard", wait_until="networkidle")
     for fam in REQUIRED_FONTS:
         loaded = page.evaluate("(f) => document.fonts.check(`16px \"${f}\"`)", fam)
         report.record("A-8 font loaded", "#/dashboard", "1440x900", bool(loaded), fam)
@@ -923,7 +922,7 @@ def crawl(page, context, base_url: str, key: str, out_dir: Path, report: Report)
 
     # A-7 focus visibility on a sidebar nav stop (dark surface → cyan #00A7C7).
     try:
-        _nav(page, f"{base_url}/admin#/dashboard", wait_until="networkidle")
+        _nav(page, f"{base_url}/#/dashboard", wait_until="networkidle")
         page.focus("#sidebarNav a[data-nav]")
         color = page.evaluate("() => getComputedStyle(document.querySelector("
                               "'#sidebarNav a[data-nav]')).outlineColor")
@@ -937,7 +936,7 @@ def crawl(page, context, base_url: str, key: str, out_dir: Path, report: Report)
     auth_error_checkpoint = len(report.console_errors)
     try:
         context.clear_cookies()
-        _nav(page, f"{base_url}/admin#/access", wait_until="domcontentloaded")
+        _nav(page, f"{base_url}/#/access", wait_until="domcontentloaded")
         page.wait_for_selector("#loginOverlay", state="visible", timeout=15000)
         wiped = page.evaluate("() => { const c = document.getElementById('content');"
                               " return !c || c.querySelectorAll('table,[data-hash]').length === 0; }")
@@ -959,7 +958,7 @@ def _cross_check_data_honesty(page, report: Report, base_url: str, key: str) -> 
     sl_ok, space_ids = _list_spaces_strict(base_url, key)
 
     # Dashboard Spaces tile count == authoritative space_list length.
-    _nav(page, f"{base_url}/admin#/dashboard", wait_until="networkidle")
+    _nav(page, f"{base_url}/#/dashboard", wait_until="networkidle")
     _wait_for_view_loaded(page)
     dash_total = page.evaluate(
         "() => { const el = document.querySelector('#content a.dash-tile-link"
@@ -970,7 +969,7 @@ def _cross_check_data_honesty(page, report: Report, base_url: str, key: str) -> 
                   f"read_ok={sl_ok} dashboard={dash_total} space_list={len(space_ids)}")
 
     # Spaces rows: every rendered space id is real, and our seeded space is shown.
-    _nav(page, f"{base_url}/admin#/spaces", wait_until="networkidle")
+    _nav(page, f"{base_url}/#/spaces", wait_until="networkidle")
     _wait_for_view_loaded(page, "#spacesTableWrap")
     rendered_ids = page.evaluate(
         "() => Array.from(document.querySelectorAll('#content a[href^=\"#/spaces/\"]'))"
@@ -987,7 +986,7 @@ def _cross_check_data_honesty(page, report: Report, base_url: str, key: str) -> 
     # Access: rendered unique token-hash count == admin_list_tokens length.
     tk_ok, toks = _list_tokens_strict(base_url, key)
     token_n = len(toks) if tk_ok else -1
-    _nav(page, f"{base_url}/admin#/access", wait_until="networkidle")
+    _nav(page, f"{base_url}/#/access", wait_until="networkidle")
     _wait_for_view_loaded(page)
     rendered_token_n = page.evaluate(
         "() => new Set(Array.from(document.querySelectorAll('#content [data-hash]'))"
@@ -1012,7 +1011,7 @@ def interaction_proofs(page, base_url: str, key: str, out_dir: Path, state: RunS
     # shipped secret node #ctSecret, redact it and ASSERT redaction BEFORE any
     # capture. The created token is recorded (by exact hash) for teardown.
     try:
-        _nav(page, f"{base_url}/admin#/access", wait_until="networkidle")
+        _nav(page, f"{base_url}/#/access", wait_until="networkidle")
         page.click('[data-action="access-create"]')
         page.wait_for_selector("#ctName", timeout=8000)
         page.fill("#ctName", PROOF_TOKEN_NAME)
@@ -1069,7 +1068,7 @@ def interaction_proofs(page, base_url: str, key: str, out_dir: Path, state: RunS
     # Shot 17 — typed-confirm destructive modal on the S2 long-id space (cancel;
     # actual deletion is owned by teardown).
     try:
-        _nav(page, f"{base_url}/admin#/spaces/{PROOF_LONG_SPACE}", wait_until="networkidle")
+        _nav(page, f"{base_url}/#/spaces/{PROOF_LONG_SPACE}", wait_until="networkidle")
         page.wait_for_selector(
             '[data-action="sd-confirm-space-delete"]', state="visible", timeout=15000
         )
@@ -1179,7 +1178,7 @@ def main(argv: list[str]) -> int:
             # Shot 1/2 — login screen + failure.
             page.set_viewport_size({"width": 1440, "height": 900})
             auth_error_checkpoint = len(report.console_errors)
-            _nav(page, f"{base_url}/admin", wait_until="domcontentloaded")
+            _nav(page, f"{base_url}/", wait_until="domcontentloaded")
             page.wait_for_selector("#loginOverlay", state="visible", timeout=15000)
             page.screenshot(path=str(out_dir / "login__1440x900.png"))
             report.shots.append("login__1440x900.png")
@@ -1205,7 +1204,7 @@ def main(argv: list[str]) -> int:
             interaction_proofs(page, base_url, key, out_dir, state, report)
 
             try:
-                _nav(page, f"{base_url}/admin#/dashboard", wait_until="networkidle")
+                _nav(page, f"{base_url}/#/dashboard", wait_until="networkidle")
                 report.csp_violations.extend(page.evaluate("() => window.__cspViolations || []") or [])
             except PlaywrightError:
                 pass

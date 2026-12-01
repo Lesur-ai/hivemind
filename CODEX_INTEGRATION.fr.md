@@ -33,6 +33,11 @@ memory](docs/AGENT_MEMORY_SETUP.md).
 
 ## 🔑 Étape 1 — Obtenir un token Hivemind
 
+> **Mode local sans authentification ?** Si vous exécutez le profil local
+> loopback optionnel ([Mode local](docs/LOCAL_MODE.md), `HIVEMIND_AUTH=off`),
+> sautez les étapes 1 et 2.1 à 2.7 : aucun token n'existe ni n'est accepté. Voir
+> [2.8](#28-mode-local-sans-authentification).
+
 Codex a besoin d'un **nouveau Bearer Token dédié à cette identité agent**, avec
 au minimum les permissions `read,write`. Ne réutilisez jamais un token legacy
 Live Memory ou Graph Memory, un token administrateur, ou un token partagé par
@@ -56,10 +61,10 @@ Token created successfully!
   Token  : lm_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V2
   Perms  : read, write
 
-⚠️  This token will NEVER be displayed again. Copy it now!
+Save this token now; it will not be shown again.
 ```
 
-> **⚠️ IMPORTANT** : copiez ce token immédiatement ! Il ne sera plus jamais affiché (seul le hash SHA-256 est stocké).
+> Copiez ce token maintenant : il n'est affiché qu'une fois, et seul son hash SHA-256 est stocké.
 > Conservez aussi le `token_hash` exact affiché. Le token démarre sans accès à
 > aucun space ; un manager doit inviter ce hash complet à l'étape 3.
 
@@ -79,7 +84,7 @@ Si vous utilisez une instance Hivemind hébergée, votre token a déjà été pr
 lm_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 ```
 
-> ⚠️ Votre token est confidentiel. Ne l'incluez jamais dans la documentation et ne le commitez jamais dans un dépôt.
+> Gardez votre token hors de la documentation et des dépôts.
 
 ---
 
@@ -192,6 +197,46 @@ curl -i -H 'Authorization: Bearer invalid' \
 # Attendu : HTTP 401
 ```
 
+### 2.7 Se connecter avec OAuth plutôt qu'avec un token
+
+Si l'opérateur a activé l'OAuth natif (voir
+[docs/AUTH17_OAUTH_MCP.md](docs/AUTH17_OAUTH_MCP.md)), ajoutez l'URL sans token :
+
+```bash
+codex mcp add hivemind --url https://hivemind.example.org/mcp   # lance la connexion
+codex mcp login hivemind     # se reconnecter plus tard (--no-browser sur un shell distant)
+```
+
+Codex s'identifie par ses métadonnées client publiées ; Hivemind ne reçoit jamais
+votre compte OpenAI. `codex mcp logout` supprime seulement les identifiants
+locaux (Codex 0.162.1) ; demandez à l'opérateur de révoquer une connexion côté
+serveur. Avec `codex exec` et `approval_policy = "never"`, autorisez chaque outil
+explicitement : `mcp_servers.hivemind.tools.short_note.approval_mode = "approve"`.
+
+### 2.8 Mode local sans authentification
+
+À utiliser uniquement avec le profil local optionnel sur votre propre ordinateur
+([Mode local](docs/LOCAL_MODE.md), combinaisons qualifiées et limites comprises).
+Tous les programmes de cet ordinateur partagent le même accès ; l'en-tête est une
+étiquette que vous choisissez, pas une identité. Dans `~/.codex/config.toml`,
+sans `bearer_token_env_var` :
+
+```toml
+[mcp_servers.hivemind]
+url = "http://localhost:8080/mcp"
+http_headers = { "X-Hivemind-Agent" = "codex" }
+```
+
+Utilisez `localhost` ou `127.0.0.1` et exactement le port publié ; tout autre hôte
+ou port est refusé (`421 local_host_rejected`), de même que tout credential
+(`400 local_mode_rejects_credentials`). Vérifiez avec `codex mcp get hivemind`,
+puis demandez à Codex d'appeler `system_whoami` : il doit indiquer
+`authenticated: false`, `scope: local-common` et `declared_agent: codex`. Codex
+interactif demande confirmation avant les outils d'écriture comme d'habitude ;
+pour `codex exec`, définissez `default_tools_approval_mode = "approve"` sur ce
+serveur (décision côté client). Un en-tête partagé avec Claude Code donne une
+attribution partagée ; un client sans en-tête est l'acteur partagé `local`.
+
 ---
 
 ## 📁 Étape 3 — Créer un espace mémoire
@@ -282,7 +327,7 @@ Ma mémoire persistante est gérée par le serveur MCP **Hivemind** (`my-hivemin
 4. Lire attentivement le contenu avant de commencer
 5. Identifier le focus courant dans `activeContext.md`
 
-> ⚠️ NE JAMAIS commencer à travailler sans avoir lu la bank.
+> Lisez la bank avant de commencer à travailler.
 > Si un appel de démarrage échoue, expire, retourne un statut non-OK ou est
 > indisponible, arrêter avant toute mutation. Ne pas substituer une mémoire
 > locale ou un endpoint legacy.
@@ -320,7 +365,7 @@ manage/admin doit passer explicitement `agent=""` pour consolider toutes les not
 
 ## Règles obligatoires
 
-1. **NE JAMAIS écrire directement dans la bank** — seule la consolidation LLM le fait
+1. **N'écrivez pas directement dans la bank** — seule la consolidation LLM le fait
 2. **Toujours passer `space_id="{SPACE}"`** dans chaque appel
 3. **Écrire des notes atomiques après chaque étape significative** — 1 note = 1 fait, 1 décision, ou 1 tâche
 4. **Consolider uniquement un travail significatif** — après validation utilisateur sauf instruction active explicite, appeler `mid_consolidate` au plus une fois puis rendre la main sans polling ni relecture immédiate

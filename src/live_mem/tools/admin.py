@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-Outils MCP — Catégorie Admin (9 outils).
+Outils MCP — Catégorie Admin (10 outils).
 
 Gestion des tokens d'authentification et maintenance.
 
 Permissions :
+    - admin_configuration      👑 (admin) — Configuration effective et brouillon .env
     - admin_audit_recent       👑 (admin) — Lit l'audit local récent
     - admin_create_token       👑 (admin) — Crée un token
     - admin_list_tokens        👑 (admin) — Liste les tokens (avec filtres)
@@ -28,14 +29,29 @@ from pydantic import Field
 
 def register(mcp: MCPServer) -> int:
     """
-    Enregistre les 9 outils admin sur l'instance MCP.
+    Enregistre les 10 outils admin sur l'instance MCP.
 
     Args:
         mcp: Instance MCPServer
 
     Returns:
-        Nombre d'outils enregistrés (9)
+        Nombre d'outils enregistrés (10)
     """
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True))
+    async def admin_configuration(changes: Annotated[dict | None, Field(
+        description="Changed environment keys and typed prospective values; null requests removal. Omit for observation only.")] = None) -> dict:
+        """Read effective instance configuration or validate an inert .env draft (admin).
+
+        Secrets are presence-only. This never applies settings or restarts a
+        service. Global environment changes require operator deployment.
+        """
+        from ..auth.context import check_admin_permission
+        denied = check_admin_permission()
+        if denied:
+            return denied
+        from ..core.configuration import operator_configuration
+        return await operator_configuration(changes)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, idempotentHint=False))
     async def admin_create_token(
@@ -663,10 +679,16 @@ def register(mcp: MCPServer) -> int:
                 default="",
                 description=(
                     "Opaque precondition returned by the previous dry run; "
-                    "required with confirm=True + delete_only=True"
+                    "native GC requires it for both confirmed modes; legacy delete requires it"
                 ),
             ),
         ] = "",
+        note_keys: Annotated[
+            list[str] | None,
+            Field(description="Exact note keys to select; omit to scan all eligible notes"),
+        ] = None,
+        resolve_partial: Annotated[bool,Field(description="Native only: review/confirm retaining a partial GC job's sources without deleting or inferring")] = False,
+        expected_resolution_token: Annotated[str,Field(description="Confirmation token from the retain dry-run, bound to current preimages and operator")] = "",
     ) -> dict:
         """
         Garbage Collector : consolide ou supprime les notes orphelines.
@@ -681,12 +703,13 @@ def register(mcp: MCPServer) -> int:
         - confirm=True, delete_only=True : SUPPRIME sans consolider
 
         Args:
-            space_id: Espace cible (vide = scanner TOUS les espaces)
+            space_id: Espace cible (store : requis ; ledger : vide = tous les espaces)
             max_age_days: Seuil en jours (défaut 7)
             confirm: False = dry-run, True = exécution
             delete_only: Si True + confirm, supprime SANS consolider
+            note_keys: Sélection native exacte explicite, notamment pour les notes non attribuées.
             expected_eligible_set_token: Token exact de l'ensemble éligible
-                renvoyé par un dry-run préalable (suppression uniquement)
+                renvoyé par un dry-run préalable (deux modes natifs)
 
         Returns:
             Rapport : nombre de notes, taille, répartition par agent
@@ -698,9 +721,41 @@ def register(mcp: MCPServer) -> int:
         from ..core.write_sink import StagedWriteNotImplemented
 
         try:
+            from ..core.auth_runtime import get_auth_runtime
+            from ..auth.context import _get_effective_token_info
+            from ..core.auth_policy import RequestIdentity
+            from ..core.auth_gc_store import GcError as StoreGcError
+            from ..core.control_errors import ControlError
+            runtime = get_auth_runtime()
+            # The runtime factory selects its original journal GC in ledger
+            # mode and the authority-store GC after the store cutover.
+            if runtime is not None:
+                info = _get_effective_token_info()
+                if type(info) is not dict or info.get('type') != 'auth17':
+                    return dict(status='error', reason='gc_managed_operator_required')
+                identity = RequestIdentity(*(info.get(k) for k in RequestIdentity.__dataclass_fields__))
+                try:
+                    from ..config import get_settings
+                    if (getattr(runtime, 'authority', None) is not None and get_settings().hivemind_auth != 'off'
+                            and confirm and not (resolve_partial or expected_resolution_token)):
+                        if not space_id:
+                            return dict(status='error', reason='gc_space_required')
+                        if not expected_eligible_set_token:
+                            return dict(status='error', reason='eligible_set_confirmation_required')
+                        from ..core.consolidation_queue import get_consolidation_queue
+                        return await get_consolidation_queue().enqueue_gc(
+                            space_id, identity.agent_id, native_identity=identity, max_age=max_age_days,
+                            delete_only=delete_only, expected=expected_eligible_set_token, selected_keys=note_keys)
+                    return await runtime.gc.run(identity, space_id, max_age_days, confirm, delete_only,
+                        expected_eligible_set_token, note_keys,resolve_partial=resolve_partial,
+                        expected_resolution=expected_resolution_token)
+                except (StoreGcError, ControlError) as exc:
+                    return dict(status='error', reason=str(exc))
             admin_err = check_admin_permission()
             if admin_err:
                 return admin_err
+            if note_keys is not None or resolve_partial or expected_resolution_token:
+                return dict(status='error', reason='native_gc_selection_required')
 
             # Défense en profondeur pour les appels directs à la fonction
             # enregistrée (les clients MCP sont déjà bornés par ``Field(ge=0)``).
@@ -780,4 +835,4 @@ def register(mcp: MCPServer) -> int:
 
             return safe_error(e, "admin")
 
-    return 9  # Nombre d'outils enregistrés
+    return 10  # Includes the hidden, read-only configuration/preview operation.

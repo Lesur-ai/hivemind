@@ -69,9 +69,10 @@ none publish host ports:
 
 The **only public entrypoint is the WAF** (`:8080` by default). The only
 intended caller of `graph-memory` is Hivemind's long bridge, authenticating
-with the scoped internal token (§4.5). Graph Memory's own public/admin
-endpoints are **not** exposed through the WAF route table. Publishing host
-ports for any of these services voids this boundary (§5 checklist).
+with the scoped internal token (§4.5). Graph Memory serves no browser UI or
+browser REST API. Its MCP, health and internal machine endpoints are **not**
+exposed through the WAF route table. Publishing host ports for any of these
+services voids this boundary (§5 checklist).
 
 ---
 
@@ -207,6 +208,9 @@ defense-in-depth in a public deployment.
   * Restrict the admin console to an operator network (VPN, allow-list)
     if your threat model includes targeted CSRF from compromised admin
     browsers.
+* **Embedded Graph Memory** serves no browser UI or cookie session: browser
+  access uses the Portal and Core sessions, while Graph accepts bearer-authenticated
+  MCP requests and its internal machine calls; retired browser routes return `404`.
 
 ### 3.6 Opt-in S3 server-side encryption + bucket versioning
 
@@ -259,7 +263,9 @@ defense-in-depth in a public deployment.
 
 ### 3.9 `manage` is transitive provisioning authority (ADR-0022)
 
-* **Permission boundary**: `write` can mutate only spaces in its persisted
+* **Permission boundary**: A native Claude Auto-connect credential with
+  write scope may create a tenant-scoped space with a server-assigned ID.
+  The legacy `write` permission mutates only spaces in its persisted
   `space_ids` allowlist. It cannot create a space, create a token, or widen an
   allowlist. `manage` can call `space_create`, create canonical non-admin tokens
   through `token_create`, and add a token to an accessible existing space
@@ -360,7 +366,7 @@ the Graph Memory consumer fail closed on a v2 admin entry with non-empty scopes.
 
 ### 3.10 Admin console Audit view is a diagnostic buffer, not an audit log of record
 
-* **Implemented surface**: the `/admin` console includes an **Audit**
+* **Implemented surface**: the Portal at `/` includes an **Audit**
   view backed by `admin_audit_recent`, an **in-memory ring buffer** scoped to
   the current process. It records recent console/auth events — tool name,
   argument *keys* only (never values or space IDs), and the calling client.
@@ -413,7 +419,7 @@ the Graph Memory consumer fail closed on a v2 admin entry with non-empty scopes.
   fails closed. The supported deployment is one process and one Mesh identity;
   multiple workers sharing an identity are outside this contract. The bundled
   Compose file masks `HIVEMIND_MESH_PRIVATE_KEY` to an empty value in the
-  derived `graph-memory` service. Hivemind and Graph Memory share the
+  derived `graph-memory` and `hivemind-worker` services. Hivemind and Graph Memory share the
   repository-root build context so both import the same lifecycle guard. The
   root `.dockerignore` carries explicit root and recursive rules for `.env`,
   `.env.*`, `*.key`, and `*.pem`, and also excludes local worktrees,
@@ -487,7 +493,7 @@ local metadata allowlist)**. The actual contract is precise — and it is
   copies of it). The persisted `graph_memory` block of an embedded
   binding stores the sentinel `__embedded__` in its `token` field, never
   the live secret — so a raw `_backups/` copy of `_meta.json` cannot
-  leak the embedded credential (locked by test). The plaintext's ONLY
+  leak the embedded credential (locked by test). The plaintext's only
   intended store is the local `0600` secret file in the
   `hivemind_secrets` volume (§4.5) — protect that volume accordingly.
 * **Explicit `graph_connect` overrides remain credential-bearing.** An
@@ -495,9 +501,9 @@ local metadata allowlist)**. The actual contract is precise — and it is
   path) is persisted verbatim in `_meta.json` and therefore lands in raw
   `_backups/` objects. No secret stripping happens on the S3 side for
   that path.
-* Operators using explicit overrides **MUST protect access to the
-  `_backups/` prefix** (IAM scoping, bucket policies, audit log
-  retention) **as if it contained secrets, because it does**.
+* Operators using explicit overrides must protect access to the
+  `_backups/` prefix (IAM scoping, bucket policies, audit log
+  retention) as if it contained secrets, because it does.
 
 ### 4.3 Where masking DOES happen — outbound archive responses
 
@@ -506,9 +512,9 @@ local metadata allowlist)**. The actual contract is precise — and it is
   as JSON, `backup_download()` REPLACES the file content with `{}`
   (fail-closed). `space_export()` applies `mask_meta_secrets()` when
   `_meta.json` is valid JSON, but on parse failure it falls back to
-  leaving the raw content in the exported archive (BEST-EFFORT masking,
-  NOT fail-closed). This asymmetry is a known limitation; operators
-  relying on `space_export` for redaction MUST verify the `_meta.json`
+  leaving the raw content in the exported archive (best-effort masking,
+  not fail-closed). This asymmetry is a known limitation; operators
+  relying on `space_export` for redaction must verify the `_meta.json`
   in the resulting archive. The `graph_memory.token` field, when
   masked, is replaced with a prefix-truncated form.
 * Masking applies to **outbound archive responses to MCP/HTTP callers
@@ -606,21 +612,29 @@ The embedded Graph Memory service ships its own backup tooling
   headers including extensions.
   Manifest and extended-header metadata are limited to 1 MiB each; graph,
   vector JSONL and document-key files to 64 MiB each, before JSON parsing.
-  Native exports within these limits remain supported, including local PAX
-  headers for long Unicode names. Global PAX metadata, sparse files, links,
-  special files, duplicate member names and trailing non-gzip garbage are
-  rejected. Budget failures cause no backend access or mutation. These are
-  input bounds, not a process RSS or concurrency guarantee; the archive format
-  and the direct S3 restore path are unchanged.
+  Local PAX headers for long or Unicode names are supported. Global PAX
+  metadata, sparse files, links, special files, duplicate member names and
+  trailing non-gzip garbage are rejected. Budget failures cause no backend
+  access or mutation. These are input bounds, not a process RSS or concurrency
+  guarantee.
+* New full Graph archives use format 1.2 and include one verified original
+  per storage object, even when several documents have the same display name.
+  Restore validates the originals against the archive's document inventory
+  before writing them. Use a release that supports format 1.2 to restore these
+  full downloads. Valid 1.0 and 1.1 archives remain readable, and light downloads
+  and direct restoration from a stored backup continue using 1.0 or 1.1.
+  A missing or unverifiable original stops a full download. Use a light
+  download or direct restore from a stored backup to recover graph and vectors
+  when the originals do not need copying.
 
 Restore buffers the expanded archive (up to 512 MiB) in addition to compressed
 input and parsed JSON. Provision memory for this increased admission footprint;
 parsed objects can substantially exceed their encoded size, so the byte caps
 reduce amplification without eliminating it or defining a safe RAM minimum.
 Qualify container memory with representative backups before relying on restore.
-The 10,000-header cap includes four control files: native archives allow at most
-9,996 plain-name documents, or 4,998 when each document needs a PAX extension
-for its Unicode/long name; additional headers lower that ceiling. Export does
+The 10,000-header cap includes four control files. Format 1.2 originals use one
+header each, allowing up to 9,996 originals before accounting for retained text
+members. A legacy member with a PAX extension uses two headers. Export does
 not enforce the restore caps, so a successful download alone does not establish
 that the archive can be restored within these limits.
 
@@ -681,7 +695,10 @@ inside the container:
     mode `0600`) with the same care as a `.env` file. Stop WAF/Hivemind before
     offline maintenance. Prepare and persist the replacement source before
     revoking the old hash; restart never reactivates or implicitly regenerates
-    an explicitly revoked current credential.
+    an explicitly revoked current credential. With the authority-store overlay
+    the token lives instead in `secrets/` on the Core private volume
+    (`hivemind_core_data`), next to Graph's read-only `graph/graph.env`: protect
+    and back up that volume as one unit.
 15. **Keep `LOCALHOST_AUTH_BYPASS=false`** (the shipped default) on the
     embedded Graph Memory so it fails closed on a missing or rejected
     credential.
@@ -689,14 +706,23 @@ inside the container:
     `.env` — it is mandatory: Hivemind refuses to start on an empty,
     default, known-weak, or shorter-than-32-character value at both the ASGI
     factory and CLI entrypoint. Any bearer presenting this key gets full
-    admin, and the compose file passes the same key to the embedded
-    Graph Memory as the single shared admin credential — treat it as
-    break-glass only and mint scoped tokens via `admin_create_token`
-    for day-to-day use. To withdraw the bootstrap credential from the
-    running embedded Graph Memory, blank `ADMIN_BOOTSTRAP_KEY` in a
-    compose override of the `graph-memory` service environment (the
-    service then disables its bootstrap auth path); do **not** blank
-    it in `.env`, which stops Hivemind from starting.
+    admin — treat it as break-glass only and mint scoped tokens via
+    `admin_create_token` for day-to-day use. The Compose files never pass
+    this key to the embedded Graph Memory: the `graph-memory` service
+    environment sets it to an empty value. Do **not** blank it in `.env`,
+    which stops Hivemind from starting.
+
+    The embedded Graph Memory authenticates callers through Core only. It
+    needs its binding, `graph/graph.env` on the Core volume, mounted by
+    `docker-compose.auth17.yml` or `docker-compose.local.yml`. Without a
+    binding it refuses to start with `Graph Memory has no Core authority
+    binding`; start it again with the overlay of the deployment. It does not
+    fall back to the 1.6 authentication, where the shared token file and the
+    bootstrap key gave access to every memory without Core's rights.
+    `GRAPH_AUTH_MODE=legacy` is the only way to select that 1.6
+    authentication. It is unsupported for a 1.7 deployment: Core's managed
+    long-memory calls are refused, and neither Core's rights, its revocations
+    nor per-space scoping apply. It is refused together with a binding.
 17. **Use `read,write` for routine agents**. Grant `manage` only to identities
     trusted for arbitrary space creation and transitive manager delegation.
 18. **Onboard through bounded tools**: a manager calls `token_create`, stores

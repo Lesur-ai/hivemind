@@ -41,6 +41,7 @@ from tests.fakes.inference_emulator import InferenceEmulator
 from tests.fakes.inference_fakes import (
     apply_graph_memory_baseline_env,
     core_inference_runtime,
+    declare_graph_legacy_auth,
     make_chat_profile,
     make_embedding_profile,
 )
@@ -54,15 +55,43 @@ _EXTERNAL_ORIGIN = "http://llm.p13-1c.invalid/v1"
 
 
 @pytest.fixture(autouse=True)
-def _offline_mid_archive_scan(monkeypatch):
+def _offline_mid_archive_scan(monkeypatch, tmp_path):
     # Keep the real process-owned start/stop without scanning external storage.
     # Projection behavior is covered by test_mid_archive_projection.py.
     from live_mem.core.mid_archive_projection import MidArchiveProjector
     from live_mem.core import storage
-    from tests.test_write_sink import WriteSinkFakeStorage
+    from tests.test_write_sink import ProcessLifecycleStorage
 
-    monkeypatch.setattr(storage, "get_storage", lambda: WriteSinkFakeStorage())
+    # Consumers can hold the original get_storage imported before this test.
+    # Use the actual singleton slot so those consumers and Core's shutdown
+    # see the same offline storage, and no patched getter escapes on import.
+    monkeypatch.setattr(storage, "_storage", ProcessLifecycleStorage())
     monkeypatch.setattr(MidArchiveProjector, "run_once", AsyncMock())
+    # Real Core lifecycle tests own a real private operational volume. Pure
+    # Graph/AST cases do no extra disk work; provision only at Core startup.
+    from live_mem.core.operational import OperationalRuntime, initialize
+    original_start = OperationalRuntime.start
+    directory = tmp_path / 'operational'
+    async def prepared_start(owner):
+        # Only the process window owner reaches this hook. A previous clean
+        # shutdown cleared the singleton; a new window needs its own fake.
+        if storage._storage is None:
+            storage._storage = ProcessLifecycleStorage()
+        monkeypatch.setattr(owner.settings, 'operational_directory', str(directory))
+        if not directory.exists():
+            directory.mkdir(mode=0o700)
+            initialize(owner.settings)
+        await original_start(owner)
+    monkeypatch.setattr(OperationalRuntime, 'start', prepared_start)
+
+    # The new startup reader remains real; supply the exact legacy S3 bytes
+    # instead of letting these lifecycle-only tests contact external storage.
+    from mcp_memory.auth.s3_token_validator import S3TokenValidator
+    monkeypatch.setattr(S3TokenValidator, "_read_tokens_json_from_s3",
+                        AsyncMock(return_value='{"version":2,"tokens":[]}'))
+    # LOCAL-3 also pins the mode before legacy registry admission. This
+    # lifecycle-only store has no mode record: canonical on/epoch 0, not off.
+    monkeypatch.setattr('mcp_memory.auth.local_mode_gate.read_transport_bundle', lambda: None)
 
 
 def _module_trees(package: Path):
@@ -84,7 +113,7 @@ def _called_names(tree: ast.AST) -> set[str]:
     return names
 
 
-def _registered_hooks(factory: ast.AST) -> dict[str, list[str]]:
+def _registered_hooks(factory: ast.AST, *, maintenance=False) -> dict[str, list[str]]:
     """The exact source form of every lifecycle contract field, in order.
 
     Rendered with ``ast.unparse`` rather than reduced to bare names: the
@@ -103,12 +132,17 @@ def _registered_hooks(factory: ast.AST) -> dict[str, list[str]]:
     for keyword in hooks.keywords:
         if keyword.arg is None:
             continue
-        if isinstance(keyword.value, (ast.Tuple, ast.List)):
-            registered[keyword.arg] = [
-                ast.unparse(element) for element in keyword.value.elts
-            ]
-        else:
-            registered[keyword.arg] = [ast.unparse(keyword.value)]
+        def elements(value):
+            if isinstance(value, ast.BinOp):
+                assert isinstance(value.op, ast.Add)
+                return elements(value.left) + elements(value.right)
+            if isinstance(value, ast.IfExp):
+                assert isinstance(value.test, ast.Name) and value.test.id == 'owner'
+                return elements(value.body if maintenance else value.orelse)
+            if isinstance(value, (ast.Tuple, ast.List)):
+                return [ast.unparse(element) for element in value.elts]
+            return [ast.unparse(value)]
+        registered[keyword.arg] = elements(keyword.value)
     return registered
 
 
@@ -194,6 +228,11 @@ class TestNoDirectProviderSdkConstruction:
 # --------------------------------------------------------------------------- #
 
 class TestSharedProfileResolution:
+    @pytest.fixture(autouse=True)
+    def _offline_graph_settings(self, monkeypatch):
+        # Every profile case must import Graph settings in a fresh shard.
+        apply_graph_memory_baseline_env(monkeypatch)
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "configured_timeout, expected", [(None, 1800), ("600", 600), ("2400", 2400)]
@@ -520,7 +559,8 @@ class TestHealthContract:
         for role in ("chat", "embedding"):
             assert private[role]["error_category"] == expected_category
 
-    async def test_one_broken_role_does_not_blank_the_other(self, monkeypatch):
+    @pytest.mark.parametrize("failure", ["construction", "timeout"])
+    async def test_one_broken_role_does_not_blank_the_other(self, monkeypatch, failure):
         """A probe whose CONSTRUCTION raises (rather than returning an error
         result) must be contained: the sibling role still reports its real
         state instead of the whole block degrading."""
@@ -530,14 +570,25 @@ class TestHealthContract:
         def _boom(profile, *, proxy_url=None):
             raise RuntimeError("transport construction exploded")
 
-        monkeypatch.setattr(registry, "build_embedding_probe", _boom)
+        if failure == "construction":
+            monkeypatch.setattr(registry, "build_embedding_probe", _boom)
+        else:
+            # Same role-isolation contract when an adapter never completes.
+            # The outer role budget, not a cooperative adapter, must bound it.
+            from hivemind_inference import ProbeResult
+            async def role_probe(runtime, role):
+                if role == "embedding":
+                    await asyncio.Event().wait()
+                return ProbeResult(connectivity="reachable", discovery="available", model_available=True)
+            monkeypatch.setattr(core_runtime, "_probe_role", role_probe)
+            monkeypatch.setattr(core_runtime, "PROBE_TIMEOUT_SECONDS", 0.01)
 
         async with InferenceEmulator() as emulator:
             with core_inference_runtime(**_profiles(emulator.v1_url)) as runtime:
                 try:
-                    block = await core_runtime.build_llmaas_health_block(
+                    block = await asyncio.wait_for(core_runtime.build_llmaas_health_block(
                         authenticated=True
-                    )
+                    ), 1)
                 finally:
                     await runtime.aclose()
         assert block["status"] == "ok"
@@ -617,6 +668,93 @@ class TestStartupAndShutdownWiring:
         finally:
             module.reset_inference_runtime_for_tests()
 
+    @pytest.mark.parametrize("family", ["split", "legacy"])
+    def test_graph_startup_requires_the_effective_embedding_capacity(self, monkeypatch, family):
+        apply_graph_memory_baseline_env(monkeypatch)
+        from mcp_memory.core import inference_runtime as graph
+
+        if family == "legacy":
+            monkeypatch.setenv("LLMAAS_API_URL", _EXTERNAL_ORIGIN)
+            monkeypatch.setenv("LLMAAS_API_KEY", "test-key")
+            key = "LLMAAS_EMBEDDING_MAX_INPUT_BYTES"
+        else:
+            for name, value in {
+                "INFERENCE_EMBEDDING_API_URL": _EXTERNAL_ORIGIN,
+                "INFERENCE_EMBEDDING_API_KEY": "test-key",
+                "INFERENCE_EMBEDDING_PROVIDER": "openai-compatible",
+                "INFERENCE_EMBEDDING_MODEL": "test-embedding",
+                "INFERENCE_EMBEDDING_DIMENSIONS": "4",
+            }.items():
+                monkeypatch.setenv(name, value)
+            key = "INFERENCE_EMBEDDING_MAX_INPUT_BYTES"
+
+        graph.reset_inference_runtime_for_tests()
+        try:
+            with pytest.raises(InferenceConfigError, match=key) as refused:
+                graph.validate_inference_startup()
+            assert "test-key" not in str(refused.value)
+            assert graph._holder.current is None
+
+            monkeypatch.setenv(key, "256")
+            graph.validate_inference_startup()
+            assert graph.get_inference_runtime().config.embedding.input_max_bytes == 256
+        finally:
+            graph.reset_inference_runtime_for_tests()
+
+    def test_graph_startup_accepts_a_built_in_embedding_capacity(self, monkeypatch):
+        apply_graph_memory_baseline_env(monkeypatch)
+        from mcp_memory.core import inference_runtime as graph
+
+        for name, value in {
+            "INFERENCE_EMBEDDING_API_URL": "https://api.openai.com/v1",
+            "INFERENCE_EMBEDDING_API_KEY": "test-key",
+            "INFERENCE_EMBEDDING_PROVIDER": "openai",
+            "INFERENCE_EMBEDDING_MODEL": "text-embedding-3-small",
+            "INFERENCE_EMBEDDING_DIMENSIONS": "1536",
+        }.items():
+            monkeypatch.setenv(name, value)
+
+        graph.reset_inference_runtime_for_tests()
+        try:
+            graph.validate_inference_startup()
+            assert graph.get_inference_runtime().config.embedding.input_max_bytes == 8192
+        finally:
+            graph.reset_inference_runtime_for_tests()
+
+    @pytest.mark.parametrize("analytics,auth,required", [(True, "on", True), (False, "on", False), (True, "off", False)])
+    def test_core_startup_requires_chat_only_for_active_hourly_summaries(self, monkeypatch, analytics, auth, required):
+        from hivemind_inference.config import CHAT_REQUIRED_VARIABLES
+        from live_mem.config import Settings
+        from live_mem.core import inference_runtime as core
+
+        settings = Settings.model_construct(hourly_summaries_enabled=True, analytics_enabled=analytics, hivemind_auth=auth)
+        monkeypatch.setattr(core, "get_settings", lambda: settings)
+        core.reset_inference_runtime_for_tests()
+        try:
+            if required:
+                with pytest.raises(InferenceConfigError) as refused:
+                    core.validate_inference_startup()
+                for key in CHAT_REQUIRED_VARIABLES:
+                    assert key in str(refused.value)
+                assert core._holder.current is None
+
+                for key, value in {
+                    "INFERENCE_CHAT_PROVIDER": "openai-compatible",
+                    "INFERENCE_CHAT_API_URL": _EXTERNAL_ORIGIN,
+                    "INFERENCE_CHAT_API_KEY": "test-key",
+                    "INFERENCE_CHAT_MODEL": "test-model",
+                    "INFERENCE_CHAT_CONTEXT_WINDOW": "65536",
+                    "INFERENCE_CHAT_MAX_OUTPUT_TOKENS": "4096",
+                }.items():
+                    monkeypatch.setenv(key, value)
+                core.validate_inference_startup()
+                assert core.get_inference_runtime().config.chat.configured_model == "test-model"
+            else:
+                core.validate_inference_startup()
+                assert core.get_inference_runtime().config.chat is None
+        finally:
+            core.reset_inference_runtime_for_tests()
+
     @pytest.mark.parametrize(
         "module_path",
         ["live_mem.core.inference_runtime", "mcp_memory.core.inference_runtime"],
@@ -638,6 +776,7 @@ class TestStartupAndShutdownWiring:
         apply_graph_memory_baseline_env(monkeypatch)
         monkeypatch.setenv("LLMAAS_API_URL", _EXTERNAL_ORIGIN)
         monkeypatch.setenv("LLMAAS_API_KEY", "test-key")
+        monkeypatch.setenv("LLMAAS_EMBEDDING_MAX_INPUT_BYTES", "256")
         monkeypatch.delenv("PROXY_URL", raising=False)
 
         module = importlib.import_module(module_path)
@@ -766,6 +905,7 @@ class TestStartupAndShutdownWiring:
         apply_graph_memory_baseline_env(monkeypatch)
         monkeypatch.setenv("LLMAAS_API_URL", _EXTERNAL_ORIGIN)
         monkeypatch.setenv("LLMAAS_API_KEY", "test-key")
+        monkeypatch.setenv("LLMAAS_EMBEDDING_MAX_INPUT_BYTES", "256")
         monkeypatch.delenv("PROXY_URL", raising=False)
         module = importlib.import_module(module_path)
 
@@ -894,6 +1034,7 @@ class TestStartupAndShutdownWiring:
         apply_graph_memory_baseline_env(monkeypatch)
         monkeypatch.setenv("LLMAAS_API_URL", _EXTERNAL_ORIGIN)
         monkeypatch.setenv("LLMAAS_API_KEY", "test-key")
+        monkeypatch.setenv("LLMAAS_EMBEDDING_MAX_INPUT_BYTES", "256")
         monkeypatch.delenv("PROXY_URL", raising=False)
         module = importlib.import_module(module_path)
         module.reset_inference_runtime_for_tests()
@@ -1085,26 +1226,67 @@ class TestStartupAndShutdownWiring:
             "process ownership polluted the pure validation phase"
         )
         assert registered["ownership"] == [
-            "LifespanOwnership(reserve=window.claim, "
-            "release_reusable=window.release)"
+            "LifespanOwnership(reserve=window.claim, release_reusable=window.release)"
         ], "the process window is not bound to the positive lifecycle contract"
         assert registered["on_startup"] == [
-            "window.guard(_start_selective_maintenance)",
-            "window.guard(_migrate_target_pairing_admission_anchors)",
+            "window.guard(_assert_local_mode_admissible)",
             "window.guard(_validate_inference_startup)",
+            "window.guard(bind_operator_configuration)",
+            "window.guard(operational.start)",
+            "window.guard(start_owned_auth)",
+            "window.guard(start_catalog)",
+            "window.guard(_start_service_health)",
             "window.guard(_start_mid_archive_projection)",
+            "window.guard(_start_analytics)",
+            "window.guard(_start_auto_consolidation)",
         ], "the process startup hooks are not owner-guarded"
         # SIBLINGS, not nested: the guard runs every on_shutdown entry through
         # `run_finalizers`, so a consolidator close that raises cannot skip the
         # transport release. Folding one into the other would forfeit that.
         # Process-window release is not in this list: it needs a positive
         # lifecycle verdict after every sibling has settled.
+        # #626: the automatic trigger stops first, then the queue drains
+        # before auth closes, with or without a maintenance owner.
         assert registered["on_shutdown"] == [
+            "window.guard(_stop_auto_consolidation)",
+            "window.guard(_stop_service_health)",
+            "window.guard(close_jobs)",
             "window.guard(_stop_mid_archive_projection)",
+            "window.guard(_stop_analytics)",
+            "window.guard(stop_catalog)",
+            "window.guard(operational.close)",
+            "window.guard(_close_auth_runtime)",
             "window.guard(_close_core_process_resources)",
-            "window.guard(_release_selective_maintenance)",
             "window.guard(_close_inference_runtime)",
+            "window.guard(close_storage)",
         ]
+
+        # Core no longer substitutes a ledger maintenance owner into its hooks.
+        assert _registered_hooks(create_app, maintenance=True)['on_shutdown'] == registered['on_shutdown']
+
+        # Auth startup is process-owned. Auth close is an independent sibling;
+        # its uncertainty cannot skip consolidator or inference cleanup.
+        hooks = {node.name: node for node in tree.body
+                 if isinstance(node, ast.AsyncFunctionDef)}
+        start_owned = next(node for node in create_app.body
+                           if isinstance(node, ast.AsyncFunctionDef) and node.name == "start_owned_auth")
+        assert [ast.unparse(node.value) for node in start_owned.body
+                if isinstance(node, ast.Expr) and isinstance(node.value, ast.Await)] == [
+            "await _start_auth_runtime(**options)"
+        ], "the local startup closure dropped its configured reconciliation options or await"
+        closure_source = ast.unparse(start_owned)
+        assert "dict(reconcile_mesh=reconcile_mesh)" in closure_source
+        assert "await recover_pending(runtime, mesh_pairing_service)" in closure_source
+        assert "getattr(runtime, 'authority', None) is not None" in closure_source
+        start_hook = hooks["_start_auth_runtime"]
+        assert [ast.unparse(node.value) for node in start_hook.body
+                if isinstance(node, ast.Expr) and isinstance(node.value, ast.Await)] == [
+            "await start_auth_runtime(**options)"
+        ], "the module hook dropped its reconciliation options or runtime await"
+        assert any(isinstance(node, ast.ImportFrom) and node.module == "core.auth_runtime"
+                   and any(alias.name == "start_auth_runtime" and alias.asname is None for alias in node.names)
+                   for node in start_hook.body)
+        assert "close_auth_runtime" in _called_names(hooks["_close_auth_runtime"])
 
         for name in ("_validate_inference_startup", "_close_inference_runtime"):
             hook = next(
@@ -1135,21 +1317,30 @@ class TestStartupAndShutdownWiring:
             if isinstance(node, ast.FunctionDef) and node.name == "_create_app"
         )
         registered = _registered_hooks(factory)
-        assert registered.get("on_validate", []) == []
+        # #2776: the declared authentication mode is the one pure check, so it
+        # refuses before the window is reserved. Inference validation is not
+        # pure and stays the first ``on_startup`` hook, as asserted below.
+        assert registered.get("on_validate", []) == ["_validate_auth_mode"]
         assert registered["ownership"] == [
-            "LifespanOwnership(reserve=window.claim, "
-            "release_reusable=window.release)"
+            "LifespanOwnership(reserve=owner.claim if owner else window.claim, "
+            "release_reusable=owner.release if owner else window.release)"
         ]
         assert registered["on_startup"] == [
-            "window.guard(_start_selective_maintenance)",
             "window.guard(_validate_inference_startup)",
             "window.guard(_initialize_graph_document_schema)",
+            "window.guard(start_native_reader)",
         ]
         assert registered["on_shutdown"] == [
+            "window.guard(close_native_reader)",
             "window.guard(_close_llm_singletons)",
-            "window.guard(_release_selective_maintenance)",
             "window.guard(_close_inference_runtime)",
         ], "the extractor/embedder close and the transport release are not siblings"
+
+        assert _registered_hooks(factory, maintenance=True)['on_shutdown'] == [
+            'window.guard(owner.drain)', 'window.guard(close_jobs)',
+            *registered['on_shutdown'], 'window.guard(close_storage)', 'window.guard(close_graph)',
+            'window.guard(close_consumers)',
+        ]
 
         main_fn = next(
             node
@@ -1235,6 +1426,10 @@ def _core_app(monkeypatch, inner):
     from live_mem import server as core_server
 
     monkeypatch.setattr(core_server, "_reject_weak_bootstrap_key", lambda _key: None)
+    # Authority startup is independently qualified by store-specific tests;
+    # these cases exercise inference and process-window ownership.
+    monkeypatch.setattr(core_server, "_start_auth_runtime", AsyncMock())
+    monkeypatch.setattr(core_server, "_assert_local_mode_admissible", AsyncMock())
     monkeypatch.setattr(core_server.settings, "hivemind_mesh_enabled", "false")
     monkeypatch.setattr(core_server.mcp, "streamable_http_app", lambda **_transport: inner)
     return core_server.create_app()
@@ -1298,6 +1493,9 @@ class TestInferenceLifecycleThroughTheGuard:
         state = await self._uvicorn_startup(_core_app(monkeypatch, inner))
         assert not state.startup_failed
         assert not state.should_exit
+        from live_mem import server as core_server
+        core_server._assert_local_mode_admissible.assert_awaited_once()
+        core_server._start_auth_runtime.assert_awaited_once()
         assert validated, "the startup hook never ran"
         assert inner.received == ["lifespan.startup"]
 
@@ -1372,6 +1570,8 @@ class TestInferenceLifecycleThroughTheGuard:
 
         monkeypatch.setattr(gm, "_close_llm_singletons", _boom)
         monkeypatch.setattr(gm, "_close_inference_runtime", _release)
+        # #2776: the lifecycle-only 1.6 store of this file is a declared mode.
+        declare_graph_legacy_auth(monkeypatch)
         monkeypatch.setattr(gm, "_validate_inference_startup", lambda: None)
         monkeypatch.setattr(gm, "_initialize_graph_document_schema", lambda: None)
         monkeypatch.setattr(gm.mcp, "streamable_http_app", lambda **_transport: _RecordingInnerApp())
@@ -1405,6 +1605,8 @@ class TestInferenceLifecycleThroughTheGuard:
             schema_entered.set()
             await release_schema.wait()
 
+        # #2776: the lifecycle-only 1.6 store of this file is a declared mode.
+        declare_graph_legacy_auth(monkeypatch)
         monkeypatch.setattr(gm, "_validate_inference_startup", lambda: None)
         monkeypatch.setattr(
             gm, "_initialize_graph_document_schema", initialize_schema
@@ -1441,6 +1643,8 @@ class TestInferenceLifecycleThroughTheGuard:
         async def fail_schema():
             raise RuntimeError("document schema initialization is unavailable")
 
+        # #2776: the lifecycle-only 1.6 store of this file is a declared mode.
+        declare_graph_legacy_auth(monkeypatch)
         monkeypatch.setattr(gm, "_validate_inference_startup", lambda: None)
         monkeypatch.setattr(gm, "_initialize_graph_document_schema", fail_schema)
         monkeypatch.setattr(gm, "_close_llm_singletons", lambda: None)
@@ -1684,6 +1888,10 @@ class TestOneServingWindowPerProcess:
     def _core(monkeypatch, closes):
         from live_mem import server as core_server
         from live_mem.core import inference_runtime as core_runtime
+        from hivemind_inference.process_window import ProcessWindowGate
+
+        # Each case is an independent process; its applications still share one gate.
+        monkeypatch.setattr(core_server, "_process_window", ProcessWindowGate(service="Core test"))
 
         monkeypatch.setattr(core_runtime, "validate_inference_startup", lambda: None)
         monkeypatch.setattr(
@@ -1702,7 +1910,13 @@ class TestOneServingWindowPerProcess:
     def _graph(monkeypatch, closes):
         apply_graph_memory_baseline_env(monkeypatch)
         from mcp_memory import server as gm
+        from hivemind_inference.process_window import ProcessWindowGate
 
+        # Patch the module used by this factory, even when other tests loaded aliases.
+        monkeypatch.setattr(gm, "_process_window", ProcessWindowGate(service="Graph Memory test"))
+
+        # #2776: the lifecycle-only 1.6 store of this file is a declared mode.
+        declare_graph_legacy_auth(monkeypatch)
         monkeypatch.setattr(gm, "_validate_inference_startup", lambda: None)
         monkeypatch.setattr(gm, "_initialize_graph_document_schema", lambda: None)
         monkeypatch.setattr(
@@ -1724,6 +1938,9 @@ class TestOneServingWindowPerProcess:
         the wiring pattern, not of either service — pinning it once would leave
         the other free to regress independently.
         """
+        # Core variants also import Graph's server; never depend on another
+        # shard case having initialized its required offline configuration.
+        apply_graph_memory_baseline_env(monkeypatch)
         closes: list[str] = []
         build = (self._core if request.param == "core" else self._graph)(
             monkeypatch, closes
@@ -1870,11 +2087,13 @@ class TestOneServingWindowPerProcess:
         assert not first.startup_failed
         await asyncio.wait_for(first.shutdown(), timeout=2.0)
         assert first.shutdown_failed
+        assert closes == [f"{service}-{failure_kind}", f"{service}-inference"]
 
         replacement = self._drive(build())
         await asyncio.wait_for(replacement.startup(), timeout=2.0)
         assert replacement.startup_failed
         assert replacement.should_exit
+        assert closes == [f"{service}-{failure_kind}", f"{service}-inference"]
 
     async def test_a_rollback_after_acquiring_releases_the_window(
         self, factory, monkeypatch
@@ -1977,7 +2196,7 @@ class TestOneServingWindowPerProcess:
 class TestDeploymentPurity:
     @pytest.mark.parametrize(
         "relative",
-        ["docs/DEPLOYMENT.md", "README.md", "README.fr.md"],
+        ["docs/DEPLOYMENT.md", "docs/INFERENCE_PROVIDER_PROFILES.md", "README.fr.md"],
     )
     def test_operator_docs_scope_the_two_endpoint_requirement(self, relative):
         """The operator docs claimed
@@ -2048,6 +2267,7 @@ class TestDeploymentPurity:
             _REPO_ROOT / "services/graph-memory/Dockerfile"
         ).read_text(encoding="utf-8")
         assert "COPY src/hivemind_inference/ ./hivemind_inference/" in dockerfile
+        assert "COPY src/hivemind_identity/ ./hivemind_identity/" in dockerfile
         # Root-relative sources everywhere else too: a leftover directory-
         # relative COPY would break the root build context.
         for line in dockerfile.splitlines():
@@ -2056,7 +2276,8 @@ class TestDeploymentPurity:
                 continue
             for source in stripped.split()[1:-1]:
                 assert source.startswith(
-                    ("services/graph-memory/", "src/hivemind_inference/")
+                    ("services/graph-memory/", "src/hivemind_inference/", "src/hivemind_identity/",
+                     "src/hivemind_storage/")
                 ), line
 
     def test_public_ci_overlay_builds_no_image(self):

@@ -1,0 +1,41 @@
+# Isolation overlay for qualification runs of the shipped local profile (#758).
+#
+# It renames every fixed container name, image tag and network so that a
+# qualification stack can run next to another Hivemind on the same Docker host
+# without touching it. It changes nothing that the profile contract checks:
+# ports, environment and security options come from the shipped files. Always
+# validate the RESOLVED configuration of the three files together:
+#
+#   export QUAL_PREFIX=hmqual QUAL_TAG=$(git rev-parse --short=8 HEAD)
+#   docker network create "$QUAL_PREFIX-s3"   # the throwaway S3 test service joins it
+#   F="-f docker-compose.yml -f docker-compose.local.yml -f scripts/local_qualification/compose.isolation.yml"
+#   docker compose -p "$QUAL_PREFIX" $F build
+#   docker compose -p "$QUAL_PREFIX" $F config --format json | python3 scripts/check_local_compose.py -
+#
+# The bundled-object-store refusal of that check is why the S3 test service runs
+# OUTSIDE this project (an external network), never as a Compose service. Use a
+# normal umask (0022) for the checked-out tree: the CHOWN-only secrets-init
+# container cannot read 0600 files and exits with "Permission denied".
+name: ${QUAL_PREFIX:-hmqual}
+services:
+  hivemind-secrets-init:
+    container_name: ${QUAL_PREFIX:-hmqual}-secrets-init
+    image: ${QUAL_PREFIX:-hmqual}-core:${QUAL_TAG:-local}
+  hivemind-operational-init:
+    image: ${QUAL_PREFIX:-hmqual}-core:${QUAL_TAG:-local}
+  hivemind:
+    container_name: ${QUAL_PREFIX:-hmqual}-core
+    image: ${QUAL_PREFIX:-hmqual}-core:${QUAL_TAG:-local}
+    networks: [hivemind-network, qual-s3]
+  graph-memory:
+    container_name: ${QUAL_PREFIX:-hmqual}-graph
+    image: ${QUAL_PREFIX:-hmqual}-graph:${QUAL_TAG:-local}
+    networks: [hivemind-network, qual-s3]
+  neo4j:
+    container_name: ${QUAL_PREFIX:-hmqual}-neo4j
+  qdrant:
+    container_name: ${QUAL_PREFIX:-hmqual}-qdrant
+networks:
+  qual-s3:
+    external: true
+    name: ${QUAL_PREFIX:-hmqual}-s3

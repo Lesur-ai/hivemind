@@ -42,9 +42,11 @@ _BASE = {
     "mcp_server_port": 8002,
     "mcp_server_debug": False,
     "admin_bootstrap_key": "change_me_in_production",
-    "s3_endpoint_url": "",
-    "s3_access_key_id": "",
-    "s3_secret_access_key": "",
+    # boto3.client is patched below; StorageService still requires a complete
+    # S3 configuration before it builds any client (#823).
+    "s3_endpoint_url": "https://s3.test.invalid",
+    "s3_access_key_id": "test-access-key",
+    "s3_secret_access_key": "test-secret-key",
     "s3_bucket_name": "live-mem",
     "s3_region_name": "fr1",
     "llmaas_api_url": "",
@@ -464,6 +466,8 @@ class TestSystemHealthProbeProxy:
             ) as runtime,
         ):
             try:
+                from live_mem.core import service_health
+                await service_health._heartbeat.sample()
                 return await fn()
             finally:
                 await runtime.aclose()
@@ -596,6 +600,8 @@ class TestPublicHealthProbeProxy:
             ) as runtime,
         ):
             try:
+                from live_mem.core import service_health
+                await service_health._heartbeat.sample()
                 await middleware._handle_health(collector)
             finally:
                 await runtime.aclose()
@@ -681,6 +687,8 @@ class TestPublicHealthProbeProxy:
             ),
             core_inference_runtime(chat=False, embedding=False),
         ):
+            from live_mem.core import service_health
+            await service_health._heartbeat.sample()
             await middleware._handle_health(collector)
 
         block = collector.body["services"]["llmaas"]

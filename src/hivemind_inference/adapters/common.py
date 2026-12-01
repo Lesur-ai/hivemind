@@ -27,24 +27,13 @@ from __future__ import annotations
 import json
 import logging
 
-from ..errors import InferenceError
+from ..errors import ERROR_DIAGNOSTICS, InferenceError
 from ..profiles import MAX_CHAT_GENERATION_TOKENS
 from ..records import _is_bounded_int
 
 _logger = logging.getLogger("hivemind_inference.adapters")
 
-_SAFE_PROVIDER_FAILURE_DIAGNOSTICS = frozenset(
-    {
-        "encoding_refused",
-        "response_too_large",
-        "invalid_json",
-        "invalid_root",
-        "invalid_choices",
-        "invalid_message",
-        "invalid_content",
-        "reasoning_only",
-    }
-)
+_SAFE_PROVIDER_FAILURE_DIAGNOSTICS = ERROR_DIAGNOSTICS
 
 
 _JSON_PARSE_FAILURES = (
@@ -431,6 +420,7 @@ def make_error(
     adapter_id: str,
     retryable: bool,
     correlation_id: str,
+    diagnostic: str | None = None,
 ) -> InferenceError:
     return InferenceError(
         category=category,
@@ -439,4 +429,5 @@ def make_error(
         adapter_id=adapter_id,
         retryable=retryable,
         correlation_id=correlation_id,
+        diagnostic=diagnostic,
     )

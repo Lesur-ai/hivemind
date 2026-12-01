@@ -2,13 +2,16 @@
 """Normalized safe error envelope for the inference boundary (ADR-0027).
 
 Adapters convert every provider/transport failure into one immutable
-:class:`InferenceError`. Its complete safe fields are limited to ``category``,
+:class:`InferenceError`. Its base safe fields are limited to ``category``,
 ``role``, ``provider_id``, ``adapter_id``, ``retryable``, and a generated
 ``correlation_id``. Provider exception messages, response payloads, endpoint
 URLs, headers, prompts, completions, and embeddings are NEVER copied into this
 envelope: ``str(error)`` is built exclusively from those six safe fields, so
 every downstream ``str(e)`` formatting site inherits a secret-free message by
 construction.
+
+An optional ``diagnostic`` adds a closed structural label for invalid chat
+responses. It carries no provider text and never changes the legacy message.
 
 Task cancellation is control flow, not a provider error: adapters never catch
 ``asyncio.CancelledError`` into this envelope.
@@ -22,9 +25,13 @@ from .registry import EMBEDDING_PROVIDER_IDS, PROVIDER_TO_ADAPTER
 # ERROR_CATEGORIES (the frozen ADR-0027 safe category set) is defined with the
 # normalized record vocabularies in ``records`` and re-exported here, so the
 # probe record and this envelope share one source without an import cycle.
-__all__ = ["ERROR_CATEGORIES", "InferenceError"]
+__all__ = ["ERROR_CATEGORIES", "ERROR_DIAGNOSTICS", "InferenceError"]
 
 _ROLES = ("chat", "embedding")
+ERROR_DIAGNOSTICS = frozenset({
+    "encoding_refused", "response_too_large", "invalid_json", "invalid_root",
+    "invalid_choices", "invalid_message", "invalid_content", "reasoning_only",
+})
 
 
 class InferenceError(Exception):
@@ -37,7 +44,7 @@ class InferenceError(Exception):
     escapes.
     """
 
-    __slots__ = ("category", "role", "provider_id", "adapter_id", "retryable", "correlation_id")
+    __slots__ = ("category", "role", "provider_id", "adapter_id", "retryable", "correlation_id", "diagnostic")
 
     def __init__(
         self,
@@ -48,6 +55,7 @@ class InferenceError(Exception):
         adapter_id: str,
         retryable: bool,
         correlation_id: str,
+        diagnostic: str | None = None,
     ) -> None:
         if category not in ERROR_CATEGORIES:
             raise ValueError("category is not a recognized inference error category")
@@ -70,6 +78,11 @@ class InferenceError(Exception):
         if not isinstance(retryable, bool):
             raise ValueError("retryable must be a bool")
         _validate_correlation_id(correlation_id)
+        if diagnostic is not None and (
+            not isinstance(diagnostic, str) or diagnostic not in ERROR_DIAGNOSTICS
+            or category != "invalid_response" or role != "chat" or adapter_id != "openai-compatible"
+        ):
+            raise ValueError("diagnostic is not a recognized chat response diagnostic")
         # The message is assembled ONLY from the six safe fields — never from
         # provider text — and frozen at construction time.
         message = (
@@ -85,6 +98,7 @@ class InferenceError(Exception):
         object.__setattr__(self, "adapter_id", adapter_id)
         object.__setattr__(self, "retryable", retryable)
         object.__setattr__(self, "correlation_id", correlation_id)
+        object.__setattr__(self, "diagnostic", diagnostic)
 
     def __setattr__(self, name: str, value: object) -> None:  # pragma: no cover
         raise AttributeError("InferenceError is immutable")
@@ -93,7 +107,7 @@ class InferenceError(Exception):
         raise AttributeError("InferenceError is immutable")
 
     def safe_payload(self) -> dict:
-        """Client-facing structured view (exactly the six safe fields)."""
+        """Six legacy fields, plus an optional closed response diagnostic."""
         return {
             "category": self.category,
             "role": self.role,
@@ -101,4 +115,5 @@ class InferenceError(Exception):
             "adapter_id": self.adapter_id,
             "retryable": self.retryable,
             "correlation_id": self.correlation_id,
+            **({"diagnostic": self.diagnostic} if self.diagnostic is not None else {}),
         }

@@ -892,14 +892,22 @@ async def test_N9_corrupt_sidecar_propagates_on_read_origin() -> None:
 class LiveFakeStorage(FakeStorage):
     """``FakeStorage`` + ``list_and_get`` (ce dont ``read_notes`` a besoin)."""
 
-    async def list_and_get(self, prefix: str, exclude_keep: bool = True) -> list[dict]:
+    async def list_and_get(
+        self, prefix: str, exclude_keep: bool = True, *, nested: list | None = None
+    ) -> list[dict]:
+        # Mirrors ``StorageService.list_and_get``: bodies are read through
+        # ``get`` (so a read failure propagates) and, when ``nested`` is given,
+        # nested keys are collected without being read.
         out = []
         for key in sorted(self.objects):
             if not key.startswith(prefix):
                 continue
             if exclude_keep and key.endswith(".keep"):
                 continue
-            out.append({"key": key, "content": self.objects[key]})
+            if nested is not None and "/" in key[len(prefix):]:
+                nested.append(key)
+                continue
+            out.append({"key": key, "content": await self.get(key)})
         return out
 
 
@@ -1149,6 +1157,12 @@ class _ConsolidatorHiveFakeStorage(LiveFakeStorage):
         super().__init__()
         self.deleted_batches: list[list[str]] = []
 
+    async def put_create_once(self, key: str, content: str, *, content_type: str = "application/json") -> bool:
+        if key in self.objects:
+            return False
+        await self.put(key, content, content_type)
+        return True
+
     async def delete(self, key: str) -> None:
         self.deleted_batches.append([key])
         self.objects.pop(key, None)
@@ -1322,25 +1336,64 @@ async def test_P5_7_consolidation_skips_and_preserves_origin_sidecar() -> None:
     # notes_keys et ne peut donc pas rejoindre la suppression finale.
     assert sidecar_key in storage.objects
     assert storage.objects[sidecar_key] == sidecar_bytes
+    # Un sidecar attendu d'une hive CONFIRMÉE est sauté par le skip d'origine,
+    # jamais compté comme objet imbriqué ignoré (#1408).
+    assert inputs["nested_live_objects_ignored"] == 0
 
 
 @pytest.mark.asyncio
 async def test_P5_7_consolidation_origin_skip_only_on_confirmed_hive() -> None:
-    """Garde-fou byte-for-byte : sur un space NON-Hivemind, ``live/_origin/`` n'est
-    pas un sidecar P5-7 mais un objet legacy ordinaire — le skip ne s'applique
-    PAS. Ici on n'amorce AUCUN état Hivemind ; un objet sous ``live/_origin/`` est
-    donc traité comme une note legacy et consommé comme avant P5-7.
+    """Contrat P5-7 RÉVISÉ par #1408 (option B, décision humaine 2026-10-28).
 
-    RED si le skip était inconditionnel (gate manquante) : l'objet legacy
-    survivrait à tort (``notes_processed == 0``)."""
+    Le skip silencieux des sidecars ``live/_origin/`` reste réservé aux spaces
+    Hivemind CONFIRMÉS (test précédent, inchangé). Sur un space NON-Hivemind,
+    un objet legacy ``live/_origin/...`` n'est plus consommé comme une note
+    (ancien comportement « byte-for-byte d'avant P5-7 ») : c'est une clé
+    ``live/`` imbriquée, que le journal de consolidation (#1363) refuse et qui
+    bloquait toute consolidation du space. Il est désormais ignoré, laissé en
+    place, jamais journalisé ni supprimé, et rapporté à l'opérateur, tandis que
+    les notes plates du même space se consolident.
+
+    RED sans l'exclusion : arrêt ``consolidation_failed`` avant effet, la note
+    plate reste. RED si un objet imbriqué est lu avant d'être exclu : un corps
+    non UTF-8 interrompt la collecte (R1-F1). RED sans le diagnostic :
+    ``nested_live_objects_ignored`` absent."""
     from unittest.mock import patch as _patch
 
-    storage = _ConsolidatorHiveFakeStorage()
+    binary_key = f"{SPACE}/live/legacy/blob.bin"
+
+    from live_mem.core.storage import StorageService
+
+    class _Storage(_ConsolidatorHiveFakeStorage):
+        # The production listing loop, so the R1-F1 read order is the real one.
+        list_and_get = StorageService.list_and_get
+
+        async def get(self, key: str) -> str | None:
+            # ``StorageService.get`` decodes strictly: a non-UTF-8 body raises.
+            if key == binary_key:
+                raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+            return await super().get(key)
+
+    storage = _Storage()
     # Space NON-Hivemind : pas de node.json / membership ACTIVE, juste _meta.
     await storage.put(f"{SPACE}/_meta.json", "{}")
     await storage.put(f"{SPACE}/_rules.md", "# Rules\n\nBe concise.\n")
     legacy_key = f"{SPACE}/live/_origin/legacy-object.json"
-    await storage.put(legacy_key, "legacy content under _origin\n")
+    legacy_bytes = "legacy content under _origin\n"
+    await storage.put(legacy_key, legacy_bytes)
+    # A nested object is never read, so an unreadable one cannot block (R1-F1).
+    await storage.put(binary_key, "opaque")
+    note_key = f"{SPACE}/live/20260109T120000_cline_observation_ccccdddd.md"
+    await storage.put(
+        note_key,
+        _note_md(
+            agent="cline",
+            category="observation",
+            body="flat note body",
+            ts="2026-01-09T12:00:00+00:00",
+            tags=[],
+        ),
+    )
 
     consolidator = _make_stubbed_consolidator()
     from live_mem.core.engines import EngineRegistry
@@ -1354,7 +1407,31 @@ async def test_P5_7_consolidation_origin_skip_only_on_confirmed_hive() -> None:
         res = await consolidator.consolidate(SPACE, enforce_cooldown=False)
 
     assert res.get("status") == "ok", res
-    # Non-Hivemind : l'objet legacy sous _origin/ est traité comme une note et
-    # consommé (comportement d'avant P5-7 — byte-for-byte préservé).
+    # La note plate est consolidée et consommée ; l'objet imbriqué n'en fait
+    # jamais partie.
+    assert res.get("notes_total") == 1, res
     assert res.get("notes_processed") == 1, res
-    assert legacy_key not in storage.objects
+    assert res.get("notes_deleted") == 1, res
+    assert note_key not in storage.objects
+    deleted = [key for batch in storage.deleted_batches for key in batch]
+    assert [key for key in deleted if "/live/" in key] == [note_key]
+    # L'objet legacy imbriqué reste en place byte-for-byte, hors corbeille et
+    # hors journal, et son exclusion est observable.
+    assert storage.objects[legacy_key] == legacy_bytes
+    assert storage.objects[binary_key] == "opaque"
+    assert res.get("nested_live_objects_ignored") == 2, res
+    assert legacy_key not in deleted and binary_key not in deleted
+    journal = {k: v for k, v in storage.objects.items() if k.startswith(f"{SPACE}/journal/")}
+    assert journal, "the flat note must be bound into the consolidation journal"
+    assert all(legacy_key not in body and binary_key not in body for body in journal.values())
+
+    # Only the nested object remains: the idle run still reports it.
+    with (
+        _patch("live_mem.core.consolidator.get_storage", return_value=storage),
+        _patch("live_mem.core.engines.get_engine_registry", return_value=registry),
+        _patch("live_mem.core.consolidator.datetime", _FrozenDt),
+    ):
+        idle = await consolidator.consolidate(SPACE, enforce_cooldown=False)
+    assert idle.get("status") == "ok" and idle.get("notes_total") == 0, idle
+    assert idle.get("nested_live_objects_ignored") == 2, idle
+    assert storage.objects[legacy_key] == legacy_bytes

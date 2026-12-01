@@ -127,6 +127,18 @@ expect_entry_retained() {
 echo "PROOF_BUILD isolated_image=$HIVEMIND_PROOF_IMAGE"
 compose_for "$PRIMARY_PROJECT" build hivemind-secrets-init
 
+# The product image ships only the scripts it runs (#2740). Add this proof's
+# container helper to the freshly built image, under the same isolated tag:
+# every check below runs the exact product layers plus one test file. create,
+# cp and commit need no build frontend, so any default buildx driver works.
+HELPER_CONTAINER="$(docker create "$HIVEMIND_PROOF_IMAGE")"
+CONTAINERS+=("$HELPER_CONTAINER")
+docker cp "$REPO_ROOT/scripts/verify_embedded_secret_container.py" \
+  "$HELPER_CONTAINER:/app/scripts/verify_embedded_secret_container.py"
+docker commit "$HELPER_CONTAINER" "$HIVEMIND_PROOF_IMAGE" >/dev/null
+docker rm "$HELPER_CONTAINER" >/dev/null
+echo "PROOF_HELPER layered=/app/scripts/verify_embedded_secret_container.py"
+
 # Quiescent upgrade: model the affected process against the pre-repair root-owned
 # volume, stop it, and prove it is not running before invoking the initializer.
 seed_volume "$PRIMARY_PROJECT" valid-orphan

@@ -70,7 +70,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 # ─────────────────────────────────────────────────────────────────────────────
 # WriteSink durable-mutation call-site enumeration (the #8/#9 deliverable).
 #
-# Anchored on SEMANTIC descriptions. The six normal-consolidation line hints
+# Anchored on SEMANTIC descriptions. The seven normal-consolidation line hints
 # are maintained source anchors (and pinned by the focused engine test); the
 # remaining branch hints are advisory. This is the FULL eventual WriteSink
 # mutation set for the mid / bank write path, in TWO branches:
@@ -99,7 +99,7 @@ WRITE_SINK_MUTATION_CALL_SITES: tuple[dict, ...] = (
         "module": "live_mem.core.consolidator",
         "method": "ConsolidatorService._apply_prepared_normal_batch",
         "key_pattern": "{space_id}/bank/<unicode-dup>",
-        "line_hint": 6653,
+        "line_hint": 7421,
         "description": (
             "Unicode-duplicate bank cleanup DELETE after every canonical bank "
             "write readback succeeds."
@@ -112,7 +112,7 @@ WRITE_SINK_MUTATION_CALL_SITES: tuple[dict, ...] = (
         "module": "live_mem.core.consolidator",
         "method": "ConsolidatorService._apply_prepared_normal_batch",
         "key_pattern": "{space_id}/bank/{filename}",
-        "line_hint": 6627,
+        "line_hint": 7389,
         "description": (
             "Prepared normal bank-file PUT for every validated create, edit, or "
             "rewrite candidate."
@@ -125,7 +125,7 @@ WRITE_SINK_MUTATION_CALL_SITES: tuple[dict, ...] = (
         "module": "live_mem.core.consolidator",
         "method": "ConsolidatorService._apply_prepared_normal_batch",
         "key_pattern": "{space_id}/_synthesis.md",
-        "line_hint": 6685,
+        "line_hint": 7449,
         "description": "Prepared normal synthesis markdown PUT (_synthesis.md).",
     },
     {
@@ -135,10 +135,24 @@ WRITE_SINK_MUTATION_CALL_SITES: tuple[dict, ...] = (
         "module": "live_mem.core.consolidator",
         "method": "ConsolidatorService._apply_prepared_normal_batch",
         "key_pattern": "{space_id}/_meta.json",
-        "line_hint": 6699,
+        "line_hint": 7463,
         "description": (
             "Private direct-application metadata JSON PUT when ``skip_meta`` is "
             "false."
+        ),
+    },
+    {
+        "engine": "MidEngine",
+        "branch": "consolidator",
+        "op": "put",
+        "module": "live_mem.core.consolidator",
+        "method": "ConsolidatorService._delete_notes_reporting",
+        "key_pattern": "{space_id}/trash/* (consumed-note retention)",
+        "line_hint": 7260,
+        "description": (
+            "#1211 create-once SHORT trash entry of the exact consumed-note "
+            "bytes, read back before that note's own delete; a failed or "
+            "ambiguous retention keeps the note active."
         ),
     },
     {
@@ -148,7 +162,7 @@ WRITE_SINK_MUTATION_CALL_SITES: tuple[dict, ...] = (
         "module": "live_mem.core.consolidator",
         "method": "ConsolidatorService._delete_notes_reporting",
         "key_pattern": "{space_id}/live/* (consumed notes)",
-        "line_hint": 6527,
+        "line_hint": 7279,
         "description": (
             "Consumed-note DELETE, one key at a time. Reached from "
             "the private direct application when ``defer_note_finalization`` is "
@@ -165,7 +179,7 @@ WRITE_SINK_MUTATION_CALL_SITES: tuple[dict, ...] = (
         "module": "live_mem.core.consolidator",
         "method": "ConsolidatorService.consolidate",
         "key_pattern": "{space_id}/_meta.json",
-        "line_hint": 5086,
+        "line_hint": 5832,
         "description": (
             "Run-level metadata JSON PUT after all completed prepared batches "
             "are verified."
@@ -178,7 +192,7 @@ WRITE_SINK_MUTATION_CALL_SITES: tuple[dict, ...] = (
         "module": "live_mem.core.consolidator",
         "method": "ConsolidatorService.compact_bank",
         "key_pattern": "{space_id}/bank/{filename}",
-        "line_hint": 2024,
+        "line_hint": 2023,
         "description": "compact_bank effective bank-file PUT (manual or queued automatic compaction).",
     },
     # The old in-mutator automatic PUT was removed. The 1.6.0 queued
@@ -320,6 +334,8 @@ class MidEngine:
         enforce_cooldown: bool = True,
         progress_callback: "Optional[ProgressCallback]" = None,
         note_keys: Iterable[str] | None = None,
+        storage=None,
+        inference_budget_callback=None,
     ) -> dict:
         """Delegate to ``ConsolidatorService.consolidate`` under route proof.
 
@@ -342,6 +358,10 @@ class MidEngine:
         # forwarded when a caller actually supplies it.
         if note_keys is not None:
             kwargs["note_keys"] = note_keys
+        if storage is not None:
+            kwargs['storage'] = storage
+        if inference_budget_callback is not None:
+            kwargs['inference_budget_callback'] = inference_budget_callback
         if not isinstance(self._write_sink, DirectLocalWriteSink):
             raise StagedWriteNotImplemented(
                 op="consolidate", key=f"{space_id}/bank/"

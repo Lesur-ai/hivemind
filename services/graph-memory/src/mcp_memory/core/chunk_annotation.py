@@ -29,8 +29,7 @@ from .temporal import (
     record_spans,
 )
 
-# Contract section 2 fixed v1 enrichment bounds; not MCP parameters.
-INTRODUCTION_LIMIT = 2_048
+# Contract section 2 shared enrichment allowance; not an MCP parameter.
 CONTEXT_LIMIT = 8_192
 
 ANNOTATION_KEYS = (
@@ -133,7 +132,7 @@ def _anchors(row):
             yield from ([time.anchor] if time.anchor else []) + time.anchor_candidates
 
 
-def _context(source, passage, records):
+def _context(source, passage, records, *, introduction_limit=None):
     """Required context closure of one passage (contract section 2), bounded."""
     text = source.text
     covered = [(s.start, s.end) for s in passage]
@@ -144,7 +143,9 @@ def _context(source, passage, records):
             if span is None:
                 continue
             required.append((span.start, span.end))
-            limit = span.end if role == "heading" else min(span.end, span.start + INTRODUCTION_LIMIT)
+            limit = span.end
+            if role == "introduction" and introduction_limit is not None:
+                limit = min(limit, span.start + introduction_limit)
             stop, used = _clip(span.start, limit, covered, remaining)
             if stop > span.start:
                 evidence = _span(text, span.start, stop)
@@ -423,8 +424,12 @@ def _check_fragment(fragment, memory_id, doc_id, indexed_text=None, source_text=
         # The context is derived, never trusted: it must be exactly what this
         # source yields for this passage and these records.
         entries, context_partial = _context(source, passage, rows)
-        if entries != contexts or context_partial != ("context_budget_exceeded" in warnings):
-            raise TemporalOutputError("invalid_temporal_association")
+        if (entries, context_partial) != (contexts, "context_budget_exceeded" in warnings):
+            # Original v1 generations used a per-introduction sublimit. Accept
+            # only that exact historical closure, never an arbitrary prefix.
+            historic = _context(source, passage, rows, introduction_limit=2048)
+            if historic != (contexts, "context_budget_exceeded" in warnings):
+                raise TemporalOutputError("invalid_temporal_association")
     return fragment
 
 
@@ -439,7 +444,7 @@ def _unaligned(indexed_text, *, origin, reason):
     }, {reason}, True
 
 
-def read_chunk(chunk, memory_id: str, budget):
+def read_chunk(chunk, memory_id: str, budget, *, source=None):
     """Response fields for one annotated chunk: ``(fields, warning reasons, partial)``.
 
     ``budget`` is the response-wide ``OccurrenceBudget``. A passage without the
@@ -452,10 +457,22 @@ def read_chunk(chunk, memory_id: str, budget):
     if not fragment:
         raise ValueError("read_chunk reads annotated passages; legacy passages use the legacy context reader")
     try:
-        check_fragment(fragment, memory_id, getattr(chunk, "doc_id", None), indexed_text=indexed_text)
+        check_fragment(fragment, memory_id, getattr(chunk, "doc_id", None), indexed_text=indexed_text, source=source)
     except TemporalOutputError:
         return _unaligned(indexed_text, origin=None, reason="unsupported_temporal_schema")
     ref = fragment["source_ref"]
+    if source is not None:
+        if source.text_sha256 != ref["text_sha256"]:
+            return _unaligned(indexed_text, origin=None, reason="source_version_mismatch")
+        contexts, context_partial = _context(
+            source, _spans(fragment["source_spans"]),
+            [load_record(canonical(raw), memory_id, ref["doc_id"], raw["occurrence_id"])
+             for raw in fragment["temporal_annotations"]])
+        warnings = set(fragment["temporal_warnings"]) - {"context_budget_exceeded"}
+        if context_partial:
+            warnings.add("context_budget_exceeded")
+        fragment = {**fragment, "source_context": contexts, "temporal_warnings": sorted(warnings),
+                    "context_status": "partial" if warnings else "complete"}
     rows = [(raw["occurrence_id"], ref["doc_id"], canonical(raw)) for raw in fragment["temporal_annotations"]]
     records, dropped = budget.select(rows, memory_id)
     partial = fragment["occurrences_partial"] or dropped

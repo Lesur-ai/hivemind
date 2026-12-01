@@ -1,0 +1,32 @@
+.hm-backups { display:flex; flex-direction:column; gap:var(--hm-space-200); min-width:0; color:var(--hm-color-text-default); font-family:var(--hm-font-body-family); font-size:var(--hm-font-body-large-size); line-height:var(--hm-font-body-large-line-height); max-width:1600px; margin-inline:auto; }
+.hm-backups:not(.hm-backups-list) h1 { font:var(--hm-font-heading-xlarge-weight) var(--hm-font-heading-xlarge-size)/var(--hm-font-heading-xlarge-line-height) var(--hm-font-heading-xlarge-family); letter-spacing:var(--hm-font-heading-xlarge-letter-spacing); margin:0; }
+.hm-backups-muted { color:var(--hm-color-text-subtle); }
+.hm-backups-heading,.hm-backups-toolbar,.hm-backups-actions { display:flex; align-items:center; gap:var(--hm-space-100); flex-wrap:wrap; justify-content:space-between; }
+.hm-backups-toolbar > [data-slot="field"] { min-width:240px; }
+.hm-backups-actions { justify-content:flex-start; }
+.hm-backups-form,.hm-backups-detail { display:flex; flex-direction:column; gap:var(--hm-space-200); }
+.hm-backups-state { align-self:flex-start; }
+.hm-backups-detail dl { display:grid; gap:var(--hm-space-150); }
+.hm-backups-detail dt { color:var(--hm-color-text-subtle); }
+.hm-backups-detail dd { margin:0; overflow-wrap:anywhere; }
+@media(max-width:600px) { .hm-backups-toolbar > * { width:100%; } }
+
+.hm-backups button,.hm-backups [data-slot="input-control"] { position:relative; }
+.hm-backups button::after,.hm-backups [data-slot="input-control"]::after { content:""; position:absolute; inset:50% auto auto 50%; transform:translate(-50%,-50%); width:100%; height:100%; min-width:44px; min-height:44px; }
+.hm-backups [data-slot="input-control"]::after { z-index:-1; }
+.hm-backups [data-slot="input-control"] { isolation:isolate; }
+/* #1991: the import dialog renders in a portal outside .hm-backups. The DS FileUpload remove
+   button keeps its 32px paint; only its transparent pointer region reaches the 44px minimum. */
+.hm-backups-form [data-file-upload-remove] { position:relative; }
+.hm-backups-form [data-file-upload-remove]::after { content:""; position:absolute; inset:50% auto auto 50%; transform:translate(-50%,-50%); width:100%; height:100%; min-width:44px; min-height:44px; }
+
+/* Use the Spaces list bands, row sizing and selection column for Backups. */
+.hm-backups-list { gap: 0; max-width: none; margin: 0; }
+.hm-backups-list .hm-spaces-title { flex-wrap: wrap; padding-block: var(--hm-space-050); }
+.hm-backups-space-filter { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; width: min(15rem, 100%); }
+.hm-backups-space-filter > :nth-child(n + 3) { grid-column: 1 / -1; }
+.hm-backups-list [data-row-select] button::after { content: none; }
+.hm-backups-batch-items { max-height: min(45vh, 24rem); overflow: auto; overflow-wrap: anywhere; margin: 0; padding-inline-start: var(--hm-space-300); }
+.hm-backups-batch-items li + li { margin-block-start: var(--hm-space-100); }
+.hm-backups-batch-items p { margin: 0; }
+.hm-backups-lookup { justify-content:flex-start; }

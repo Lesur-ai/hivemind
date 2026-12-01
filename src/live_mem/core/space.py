@@ -13,16 +13,23 @@ Voir S3_DATA_MODEL.md pour l'arborescence S3 des espaces.
 Voir MCP_TOOLS_SPEC.md pour les signatures et retours attendus.
 """
 
+import asyncio
 import base64
 import hashlib
+import hmac
 import io
 import json
 import re
+import secrets
 import tarfile
+import time
+from collections import OrderedDict
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Optional
 
+from . import analytics
+from .core_catalog import catalog_mutation
 from .storage import bank_relpath, get_storage, inventory_object_size
 from .locks import get_lock_manager
 from .models import SpaceMeta, mask_meta_secrets
@@ -40,10 +47,152 @@ from .reservation_guard import (
 
 # Regex de validation du space_id (alphanumérique + tirets/underscores)
 SPACE_ID_REGEX = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+MAX_DISPLAY_NAME = 120
+
+
+def normalize_display_name(value: str) -> str:
+    """Human-facing metadata, never an identifier or storage key."""
+    from unicodedata import normalize
+
+    if type(value) is not str:
+        raise ValueError("Enter a valid display name.")
+    name = normalize("NFC", value.strip())
+    if len(name) > MAX_DISPLAY_NAME or not name.isprintable():
+        raise ValueError(f"Enter a display name of up to {MAX_DISPLAY_NAME} printable characters.")
+    return name
 
 # VULN-07 fix : limites de taille pour les contenus
 MAX_RULES_SIZE = 50_000  # 50K caractères max pour les rules
 MAX_DESCRIPTION_SIZE = 500  # 500 caractères max pour la description
+
+# Ephemeral read cursors, never persisted or used as authorization.
+_SPACE_CURSOR_KEY = secrets.token_bytes(32)
+_SPACE_CURSOR_TTL = 3600
+
+
+_CREATOR_EMPTY = {'kind': None, 'id': None, 'name': None}
+_SYSTEM_CREATOR = {'kind': 'system', 'id': None, 'name': 'System'}
+
+
+def _creator_reference(meta):
+    value = meta.get('creator')
+    if (type(value) is dict and value.get('kind') in ('user', 'agent') and type(value.get('id')) is str
+            and 0 < len(value['id']) <= 128):
+        return {'kind': value['kind'], 'id': value['id']}
+    return None
+
+
+def creator_request(meta):
+    """#2810: ``(restored, archived reference)`` to resolve against the authority, or None.
+
+    None for a personal space or unreadable metadata. Only a restored space
+    offers its archived reference; any other space is read from its grant.
+    """
+    if type(meta) is not dict or meta.get('owner_user_id') is not None:
+        return None
+    restored = meta.get('catalog_restore_origin') is not None
+    return restored, _creator_reference(meta) if restored else None
+
+
+def personal_created_by() -> dict:
+    """Personal spaces are provisioned by Hivemind for their owner."""
+    return {'source': 'recorded', **_SYSTEM_CREATOR}
+
+
+def created_by_view(meta, resolved=None) -> dict:
+    """#2810: display the provisioning origin or creator with its provenance.
+
+    ``resolved`` is the authority's answer for this space (``space_creators``).
+    Sources, in order: a restored space (``restored``, with the archived creator
+    only when valid here); the creation grant (``recorded``); local mode's
+    declared name (``recorded``); the historical free label, shown as written
+    (``legacy_owner``); then the identifiable tenant operator or System (``default``).
+    Output only; nothing reads it for rights, search, sort or filter.
+    """
+    if type(meta) is not dict:
+        return {}
+    if meta.get('owner_user_id') is not None:
+        return {'created_by': personal_created_by()}
+    recorded = resolved if resolved and resolved.get('source') != 'default' else None
+    if meta.get('catalog_restore_origin') is not None:
+        return {'created_by': {'source': 'restored', **(recorded or _CREATOR_EMPTY)}}
+    if recorded is not None:
+        return {'created_by': {'source': 'recorded', **recorded}}
+    local = meta.get('creator')
+    if type(local) is dict and local.get('kind') == 'local' and type(local.get('name')) is str and local['name'].strip():
+        return {'created_by': {'source': 'recorded', 'kind': 'local', 'id': None, 'name': local['name']}}
+    legacy = meta.get('owner')
+    if isinstance(legacy, str) and legacy.strip():
+        return {'created_by': {'source': 'legacy_owner', 'kind': None, 'id': None, 'name': legacy}}
+    return {'created_by': dict(resolved) if resolved else {'source': 'default', **_SYSTEM_CREATOR}}
+
+
+async def resolved_created_by(meta) -> dict:
+    """``created_by_view`` with one authority read for this space (#2810)."""
+    from ..auth.context import read_authority
+    from .auth_spaces import space_creators
+    request = creator_request(meta)
+    if request is None:
+        return created_by_view(meta)
+    space_id = meta.get('space_id')
+    resolved = (await read_authority(space_creators, {space_id: request})).get(space_id) if type(space_id) is str else None
+    return created_by_view(meta, resolved)
+
+
+def _space_text(value) -> str:
+    # Legacy restores can retain non-string metadata. Derive keys only; do
+    # not rewrite the stored value or the legacy row representation.
+    return value if isinstance(value, str) else ''
+
+
+def _space_sort_key(entry: dict, sort: str) -> tuple:
+    value = _space_text((entry.get('display_name') or entry['space_id']) if sort == 'name' else entry.get(sort))
+    if sort in ('created_at', 'last_consolidation') and value:
+        try:
+            stamp = datetime.fromisoformat(value)
+            value = stamp.replace(tzinfo=stamp.tzinfo or timezone.utc).astimezone(timezone.utc).isoformat()
+        except (ValueError, TypeError, OverflowError):
+            value = ''
+    return (not bool(value), value, entry['space_id'])
+
+
+def _compare_space_keys(left: tuple, right: tuple, order: str) -> int:
+    # Missing values always last; ties follow the requested direction by ID.
+    if left[0] != right[0]:
+        return 1 if left[0] else -1
+    result = (left[1:] > right[1:]) - (left[1:] < right[1:])
+    return -result if order == 'desc' else result
+
+
+def _encode_space_cursor(payload: dict) -> str:
+    raw = json.dumps(payload, separators=(',', ':'), sort_keys=True).encode()
+    mac = hmac.new(_SPACE_CURSOR_KEY, raw, hashlib.sha256).digest()[:16]
+    return '.'.join(base64.urlsafe_b64encode(part).rstrip(b'=').decode() for part in (raw, mac))
+
+
+def _space_key_digest(key: tuple) -> str:
+    return hashlib.sha256(json.dumps(key, separators=(',', ':')).encode()).hexdigest()
+
+
+def _decode_space_cursor(cursor: str, digest: str, now: float) -> dict:
+    try:
+        if type(cursor) is not str or len(cursor) > 2048:
+            raise ValueError
+        parts = cursor.split('.')
+        raw, mac = [base64.b64decode(p + '=' * (-len(p) % 4), altchars=b'-_', validate=True) for p in parts]
+        if not hmac.compare_digest(mac, hmac.new(_SPACE_CURSOR_KEY, raw, hashlib.sha256).digest()[:16]):
+            raise ValueError
+        payload = json.loads(raw)
+        if (payload.get('v') != 1 or payload.get('d') != digest
+                or type(payload.get('t')) not in (int, float)
+                or not 0 <= now - payload['t'] <= _SPACE_CURSOR_TTL
+                or type(payload.get('k')) is not str or len(payload['k']) != 64
+                or type(payload.get('s')) is not str or not SPACE_ID_REGEX.fullmatch(payload['s'])
+                or _encode_space_cursor(payload) != cursor):
+            raise ValueError
+        return payload
+    except (ValueError, TypeError, KeyError):
+        raise ValueError('cursor_invalid') from None
 
 
 # ─────────────────────────────────────────────────────────────
@@ -79,6 +228,107 @@ async def _hive_status_label_failclosed(storage, space_id: str) -> str:
         return "unsafe"
 
 
+# Bounded catalog read snapshots, never protocol or authorization authority.
+_SPACE_LIST_STATUSES = ('running', 'queued', 'failed', 'partial', 'completed',
+            'no_recent_history', 'unavailable')
+_SPACE_NUMERIC_SORTS = ('short', 'mid', 'long')
+_SPACE_SNAPSHOT_TTL = 60
+_SPACE_LIST_TIMEOUT = 10
+_SPACE_MAX_SNAPSHOTS = 16
+_SPACE_SNAPSHOTS_PER_CALLER = 4
+_SPACE_SNAPSHOT_MAX_ROWS = 10_000
+_SPACE_SNAPSHOT_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _space_listing_error(code):
+    messages = {
+        'cursor_invalid': 'The cursor is invalid or no longer applies',
+        'invalid_argument': 'Invalid space list pagination arguments',
+        'listing_timeout': 'Space listing exceeded its read budget; retry from the first page',
+        'listing_capacity_exceeded': 'Space listing exceeds snapshot capacity; narrow the query',
+        'listing_unavailable': 'Space counts could not be read; retry from the first page',
+    }
+    return dict(status='error', code=code, message=messages[code])
+
+
+def _space_listing_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), default=str).encode()).hexdigest()
+
+
+def _space_listing_status(lane):
+    """Classify only the permitted lane projection, never hidden job results."""
+    if not isinstance(lane, dict):
+        return 'unavailable'
+    running = lane.get('running_job')
+    if running:
+        return 'running' if running.get('status') == 'running' else 'unavailable'
+    queued = lane.get('queued_count')
+    if type(queued) is int and queued > 0:
+        return 'queued'
+    active_ids = set(lane.get('queued_job_ids', []))
+    terminal = [job for job in lane.get('latest_jobs', []) if isinstance(job, dict)
+                and job.get('status') in ('succeeded', 'failed') and job.get('job_id') not in active_ids]
+    if terminal:
+        from datetime import datetime
+        def finished(job):
+            try:
+                value = datetime.fromisoformat(job['finished_at'])
+                from datetime import timezone
+                return value.replace(tzinfo=value.tzinfo or timezone.utc).timestamp()
+            except (KeyError, ValueError, TypeError, OverflowError):
+                return float('-inf')
+        # Queue summaries are newest-first. Hidden jobs have no dates; never
+        # rank them behind an older visible job merely because its date exists.
+        latest = terminal[0] if any(job.get('redacted') for job in terminal) else max(terminal, key=finished)
+        if latest.get('redacted'):
+            return 'unavailable'  # A hidden partial result must not become Completed.
+        result = latest.get('result') or {}
+        done, total = result.get('batches_completed'), result.get('batches_total')
+        if (result.get('status') == 'partial' or result.get('partial') is True
+                or (type(done) is int and type(total) is int and done < total)):
+            return 'partial'
+        return 'completed' if latest['status'] == 'succeeded' else 'failed'
+    if lane.get('lane_state') == 'failed':
+        return 'failed'
+    return 'no_recent_history' if lane.get('lane_state') == 'idle' and queued == 0 else 'unavailable'
+
+
+def _space_listing_key(row, sort):
+    if sort not in _SPACE_NUMERIC_SORTS:
+        return _space_sort_key(row, sort)
+    if sort == 'long':
+        observed = row.get('long', {})
+        value = observed.get('documents') if (observed.get('state') == 'known'
+            and observed.get('freshness', 'fresh') == 'fresh') else None
+    else:
+        value = row.get('live_notes_count' if sort == 'short' else 'bank_files_count')
+    known = type(value) is int and 0 <= value <= 2**53 - 1
+    return (not known, value if known else 0, row['space_id'])
+
+
+class _SpaceListingSnapshots:
+    def __init__(self):
+        self.entries = OrderedDict()
+        self.readers = asyncio.Semaphore(2)
+
+    def prune(self):
+        now = time.monotonic()
+        for ident, snapshot in list(self.entries.items()):
+            if not 0 <= now - snapshot['started'] < _SPACE_SNAPSHOT_TTL:
+                del self.entries[ident]
+
+    def add(self, snapshot):
+        self.prune()
+        self.entries[snapshot['id']] = snapshot
+        own = [ident for ident, item in self.entries.items() if item['caller'] == snapshot['caller']]
+        for ident in own[:-_SPACE_SNAPSHOTS_PER_CALLER]:
+            del self.entries[ident]
+        while (len(self.entries) > _SPACE_MAX_SNAPSHOTS
+               or sum(s['bytes'] for s in self.entries.values()) > _SPACE_SNAPSHOT_MAX_BYTES
+               or sum(len(s['rows']) for s in self.entries.values()) > _SPACE_SNAPSHOT_MAX_ROWS):
+            self.entries.popitem(last=False)
+
+
 class SpaceService:
     """
     Service de gestion des espaces mémoire et des notes live.
@@ -91,18 +341,30 @@ class SpaceService:
     # SPACES — CRUD
     # ─────────────────────────────────────────────────────────
 
+    @catalog_mutation(lifecycle=True)
     async def create(
         self,
         space_id: str,
         description: str,
         rules: str = "",
-        owner: str = "",
         *,
+        display_name: str = "",
         actor_token_hash: str = "",
         bootstrap_admin: bool = False,
+        ontology: str = "auto",
+        ontology_yaml: str | None = None,
+        local: bool = False,
+        mid_policy: dict | None = None,
+        _native=None,
+        _prepare_only=False,
+        _creator: dict | None = None,
     ) -> dict:
         """
         Crée un nouvel espace mémoire avec ses rules.
+
+        ``local`` (LOCAL-2) is the ``off`` profile: no stored manager is
+        authorized and no creator grant is written; the registry is only read
+        for the ABA scope barrier below.
 
         ``_meta.json`` est le commit marker et est toujours écrit EN DERNIER,
         après rules/keeps et, pour un manager S3, son grant durable.
@@ -113,7 +375,6 @@ class SpaceService:
             space_id: Identifiant unique (alphanum + tirets, max 64 chars)
             description: Description courte de l'espace
             rules: Contenu Markdown des rules (structure de la bank)
-            owner: Propriétaire (optionnel, informatif)
 
         Returns:
             {"status": "created", "space_id": ..., ...} ou erreur
@@ -131,14 +392,19 @@ class SpaceService:
         namespace_error = reserved_space_error(space_id)
         if namespace_error is not None:
             return namespace_error
+        try:
+            display_name = normalize_display_name(display_name)
+        except ValueError as error:
+            return dict(status="error", code="space_display_name_invalid", message=str(error))
 
+        requested_rules = rules
         # Resolve defaults in the shared service before any durable mutation.
         # The clone and Docker /app both ship this path; custom paths remain
         # authoritative and are never silently replaced after a read failure.
-        initial_bank = None
+        from .bank_template import STANDARD_BANK, STANDARD_RULES_SHA256
+
         if not rules.strip():
             from ..config import get_settings
-            from .bank_template import STANDARD_BANK, STANDARD_RULES_SHA256
 
             standard_path = Path("RULES/live-mem.standard.memory.bank.md")
             rules_path = Path(get_settings().default_rules_file or standard_path)
@@ -150,8 +416,13 @@ class SpaceService:
             rules = rules_path.read_text(encoding="utf-8")
             if not rules.strip():
                 return {"status": "error", "message": "Default rules file is empty"}
-            if hashlib.sha256(rules.encode("utf-8")).hexdigest() == STANDARD_RULES_SHA256:
-                initial_bank = STANDARD_BANK
+        # The bank template follows rule content, however the rules arrived:
+        # explicit standard rules (DEPLOYMENT.md walkthrough, CLI --rules-file)
+        # get the same verified seed as the default. Custom content, even at
+        # the shipped path, keeps the empty bank (public #158, #2797).
+        initial_bank = None
+        if hashlib.sha256(rules.encode("utf-8")).hexdigest() == STANDARD_RULES_SHA256:
+            initial_bank = STANDARD_BANK
 
         # VULN-07 fix : valider les tailles des champs
         if len(rules) > MAX_RULES_SIZE:
@@ -164,6 +435,44 @@ class SpaceService:
                 "status": "error",
                 "message": f"Description is too long ({len(description)} characters, maximum {MAX_DESCRIPTION_SIZE})",
             }
+
+        from .ontology_setup import prepare_ontology_setup
+        try:
+            ontology_setup = await prepare_ontology_setup(ontology, ontology_yaml)
+        except ValueError as exc:
+            return {"status": "error", "message": str(exc)}
+
+        if _prepare_only:
+            return dict(status="prepared")
+
+        if _native is not None:
+            from .auth_spaces import _StorePermit, _LocalStorePermit
+            if type(_native) not in (_StorePermit, _LocalStorePermit):
+                raise RuntimeError("invalid native lifecycle permit")
+            _native.check('create', space_id)
+            try:
+                return await self._create_locked(_native.storage, space_id=space_id,
+                    description=description, rules=rules, display_name=display_name, token_service=None,
+                    token_store=_native.token_store, initial_bank=initial_bank, ontology_setup=ontology_setup,
+                    common_binding_id=getattr(_native.action, 'binding_id', None),
+                    store_incarnation=getattr(_native, 'incarnation', None),
+                    preparation_marker=(getattr(_native, 'marker_key', None), getattr(_native, 'marker_content', None)),
+                    creator=_creator)
+            finally:
+                analytics.space_changed(space_id)
+
+        if local:
+            from .local_mode import current_mode_state, space_unavailable
+            state = current_mode_state()
+            if state is not None and state.store_bound:
+                from ..auth.context import get_local_caller
+                from .auth_runtime import get_auth_runtime
+                runtime, caller = get_auth_runtime(), get_local_caller()
+                if runtime is None or not getattr(runtime, '_store_only', False) or caller is None:
+                    return space_unavailable()
+                return await runtime.native.spaces.create_local(caller, space_id=space_id, description=description,
+                    rules=requested_rules, display_name=display_name, ontology=ontology, ontology_yaml=ontology_yaml,
+                    mid_policy=mid_policy)
 
         storage = get_storage()
         locks = get_lock_manager()
@@ -181,7 +490,18 @@ class SpaceService:
                 # suppression→recréation ABA qui réactiverait d'anciens grants.
                 store = await token_service._load_store()
                 actor = None
-                if not bootstrap_admin:
+                # #2810: a stored token or the bootstrap key names no person, so
+                # the legacy path records no creator; local mode records the
+                # declared caller.
+                creator = None
+                if local:
+                    from .local_mode import local_mode_active
+                    if not local_mode_active():
+                        raise RuntimeError("local space creation outside local mode")
+                    from ..auth.context import get_local_caller
+                    from .auth_spaces import local_creator
+                    creator = local_creator(get_local_caller())
+                elif not bootstrap_admin:
                     actor = token_service._authorize_stored_manager(
                         store, actor_token_hash
                     )
@@ -190,17 +510,24 @@ class SpaceService:
                             "status": "error",
                             "message": "An active S3 manage or admin token is required",
                         }
-                return await self._create_locked(
-                    storage,
-                    space_id=space_id,
-                    description=description,
-                    rules=rules,
-                    owner=owner,
-                    token_service=token_service,
-                    token_store=store,
-                    actor=actor,
-                    initial_bank=initial_bank,
-                )
+                try:
+                    return await self._create_locked(
+                        storage,
+                        space_id=space_id,
+                        description=description,
+                        rules=rules,
+                        display_name=display_name,
+                        token_service=token_service,
+                        token_store=store,
+                        actor=actor,
+                        initial_bank=initial_bank,
+                        ontology_setup=ontology_setup,
+                        creator=creator,
+                    )
+                finally:
+                    # #697: the analytics read inventory and cache follow the
+                    # new space at the next read (non-raising, no I/O).
+                    analytics.space_changed(space_id)
 
     @staticmethod
     async def inspect_committed_state(
@@ -296,8 +623,8 @@ class SpaceService:
         if not recovery_action:
             if retry_safe:
                 recovery_action = (
-                    "Retry space_create with exactly the same space_id, description, "
-                    "owner, and rules; recovery is additive and does not overwrite "
+                    "Retry space_create with exactly the same space_id, description "
+                    "and rules; recovery is additive and does not overwrite "
                     "existing objects."
                 )
             else:
@@ -324,11 +651,16 @@ class SpaceService:
         space_id: str,
         description: str,
         rules: str,
-        owner: str,
         token_service,
         token_store,
+        display_name: str = "",
         actor=None,
         initial_bank: dict[str, str] | None = None,
+        ontology_setup=None,
+        common_binding_id=None,
+        store_incarnation=None,
+        preparation_marker=(None, None),
+        creator: dict | None = None,
     ) -> dict:
         """Prépare puis commit un espace sous ses verrous de cycle de vie.
 
@@ -353,6 +685,8 @@ class SpaceService:
             f"{space_id}/bank/{filename}": content
             for filename, content in (initial_bank or {}).items()
         })
+        if preparation_marker[0] is not None:
+            expected_objects[preparation_marker[0]] = preparation_marker[1]
 
         committed_state, committed_reason = await self.classify_committed_state(
             storage, space_id
@@ -364,6 +698,25 @@ class SpaceService:
                 "status": "already_exists",
                 "message": f"Space '{space_id}' already exists",
             }
+
+        now = store_incarnation or datetime.now(timezone.utc).isoformat()
+        meta = SpaceMeta(
+            space_id=space_id,
+            display_name=display_name,
+            description=description,
+            # #2810: the creator reference is recorded once in its own local
+            # key; the historical free label is no longer written.
+            creator=creator,
+            created_at=now,
+            catalog_incarnation=secrets.token_hex(16),
+            ontology_setup=ontology_setup,
+        ).model_dump()
+        if common_binding_id is not None:
+            meta["common_binding_id"] = common_binding_id
+        # Publication readers cap metadata at 64 KiB. Bound the initial JSON
+        # before prefix writes/grants, leaving 16 KiB for later local fields.
+        if len(json.dumps(meta, indent=2, ensure_ascii=False).encode("utf-8")) > 48 * 1024:
+            return {"status": "error", "message": "Space metadata exceeds 48 KiB; shorten the private ontology."}
 
         # A committed source remains idempotently ``already_exists`` above.
         # Once absent, however, its fingerprint-neutral preparation evidence is
@@ -533,13 +886,6 @@ class SpaceService:
                     recovery_action=post_grant_recovery,
                 )
 
-        now = datetime.now(timezone.utc).isoformat()
-        meta = SpaceMeta(
-            space_id=space_id,
-            description=description,
-            owner=owner,
-            created_at=now,
-        ).model_dump()
         try:
             await storage.put_json(meta_key, meta)
         except Exception:
@@ -593,11 +939,12 @@ class SpaceService:
             response["token_auto_updated"] = True
         return response
 
+    @catalog_mutation(lifecycle=True)
     async def update(
         self,
         space_id: str,
         description: Optional[str] = None,
-        owner: Optional[str] = None,
+        display_name: Optional[str] = None,
     ) -> dict:
         """
         Met à jour les métadonnées d'un espace existant.
@@ -610,11 +957,15 @@ class SpaceService:
         Args:
             space_id: Identifiant de l'espace
             description: Nouvelle description (None = pas de changement)
-            owner: Nouveau propriétaire (None = pas de changement)
 
         Returns:
             {"status": "ok", "space_id": ..., "updated_fields": [...]}
         """
+        if display_name is not None:
+            try:
+                display_name = normalize_display_name(display_name)
+            except ValueError as error:
+                return dict(status="error", code="space_display_name_invalid", message=str(error))
         await assert_space_not_reserved(space_id)
         storage = get_storage()
 
@@ -626,14 +977,20 @@ class SpaceService:
                 "message": f"Space '{space_id}' not found",
             }
 
+        # The exact value this update is built from (bound by a ticketed sink).
+        original = json.loads(json.dumps(meta))
+
         # Appliquer les modifications
         updated_fields = []
         if description is not None:
             meta["description"] = description
             updated_fields.append("description")
-        if owner is not None:
-            meta["owner"] = owner
-            updated_fields.append("owner")
+        if display_name is not None:
+            if display_name:
+                meta["display_name"] = display_name
+            else:
+                meta.pop("display_name", None)
+            updated_fields.append("display_name")
 
         if not updated_fields:
             return {
@@ -644,7 +1001,7 @@ class SpaceService:
             }
 
         # P5-8 (#16) ROUTE-FIRST: ``_meta.json`` carries SHARED metadata
-        # (``description`` / ``owner`` are in core/models.SHARED_META_FIELDS), so
+        # (``description`` is in core/models.SHARED_META_FIELDS), so
         # ADR-0007 puts the shared portion of ``_meta.json`` BEHIND the WriteSink
         # boundary. Route the durable write through the per-space sink exactly like
         # ``update_rules`` (#16 sibling), NEVER a direct ``storage.put_json`` for a
@@ -663,17 +1020,34 @@ class SpaceService:
         from .engines import get_engine_registry
 
         sink = await get_engine_registry().resolve_sink(space_id)
-        await sink.put_json(f"{space_id}/_meta.json", meta)
+        expect = getattr(sink, "expect", None)
+        if expect is not None:
+            # #1259: a ticketed managed sink replaces only the exact metadata this
+            # update was built from; a concurrent change is an explicit conflict.
+            from .auth_mid import MidWriteConflict
+
+            expect(f"{space_id}/_meta.json", original)
+            try:
+                await sink.put_json(f"{space_id}/_meta.json", meta)
+            except MidWriteConflict:
+                return {
+                    "status": "error",
+                    "code": "conflict",
+                    "message": f"Space '{space_id}' metadata changed concurrently; read it again and retry",
+                }
+        else:
+            await sink.put_json(f"{space_id}/_meta.json", meta)
         await sink.commit(reason="space_update")
 
         return {
             "status": "ok",
             "space_id": space_id,
             "updated_fields": updated_fields,
+            **({"display_name": meta.get("display_name", "")} if display_name is not None else {}),
             "description": meta.get("description", ""),
-            "owner": meta.get("owner", ""),
         }
 
+    @catalog_mutation()
     async def update_rules(self, space_id: str, rules: str) -> dict:
         """
         Met à jour les rules d'un espace existant (admin only).
@@ -739,59 +1113,25 @@ class SpaceService:
 
     async def list_spaces(
         self, allowed_space_ids: Optional[list[str]] = None, include_counts: bool = True,
+        *, metadata_concurrency: int = 1,
     ) -> dict:
-        """
-        Liste tous les espaces accessibles.
+        """Compatibility serialization of the same authorized catalog query."""
+        from .space_query import query
+        return await query(self, allowed_space_ids=allowed_space_ids,
+                           include_counts=include_counts, compatibility=True)
 
-        Opérations S3 : LIST préfixes racine + N GETs _meta.json
-
-        Args:
-            allowed_space_ids: Liste des space_ids autorisés (None = tous)
-            include_counts: False skips live/bank listings; metadata still costs GETs.
-
-        Returns:
-            {"status": "ok", "spaces": [...], "total": N}
-        """
-        storage = get_storage()
-
-        # Lister les préfixes racine (chaque espace = un préfixe)
-        prefixes = await storage.list_prefixes("")
-
-        spaces = []
-        for prefix in prefixes:
-            # Exclure les préfixes système (_system/, _backups/)
-            if prefix.startswith("_"):
-                continue
-
-            # Extraire le space_id (retirer le / final)
-            sid = prefix.rstrip("/")
-
-            # Filtrer par permissions du token
-            if allowed_space_ids is not None and sid not in allowed_space_ids:
-                continue
-
-            # Lire les métadonnées
-            meta = await storage.get_json(f"{sid}/_meta.json")
-            if meta is None:
-                continue  # Préfixe sans _meta.json → pas un espace valide
-
-            entry = {
-                "space_id": sid,
-                "description": meta.get("description", ""),
-                "owner": meta.get("owner", ""),
-                "created_at": meta.get("created_at", ""),
-                "last_consolidation": meta.get("last_consolidation"),
-                "consolidation_count": meta.get("consolidation_count"),
-                "total_notes_processed": meta.get("total_notes_processed"),
-            }
-            if include_counts:
-                live_objects = await storage.list_objects(f"{sid}/live/")
-                bank_objects = await storage.list_objects(f"{sid}/bank/")
-                entry["live_notes_count"] = sum(not o["Key"].endswith(".keep") for o in live_objects)
-                entry["bank_files_count"] = sum(not o["Key"].endswith(".keep") for o in bank_objects)
-            spaces.append(entry)
-
-        return {"status": "ok", "spaces": spaces, "total": len(spaces)}
+    async def page_spaces(
+        self, allowed_space_ids: Optional[list[str]] = None, include_counts: bool = True,
+        *, limit: int = 50, cursor: str = '', query: str = '',
+        sort: str = 'name', order: str = 'asc', audience: dict | None = None,
+        include_long: bool = False, statuses: list[str] | None = None, match_none: bool = False,
+    ) -> dict:
+        """Versioned authorized catalog observations, with no request rebuild."""
+        from .space_query import query as catalog_query
+        return await catalog_query(self, allowed_space_ids=allowed_space_ids,
+            include_counts=include_counts, limit=limit, cursor=cursor, query=query,
+            sort=sort, order=order, audience=audience,
+            include_long=include_long, statuses=statuses, match_none=match_none)
 
     async def get_info(self, space_id: str) -> dict:
         """
@@ -806,6 +1146,10 @@ class SpaceService:
             {"status": "ok", "space_id": ..., "live": {...}, "bank": {...}}
         """
         storage = get_storage()
+        # #2243: taken before the metadata, so a delete or restore during this
+        # read never lets it take the agents of the next incarnation.
+        from .space_agents import lifecycle, space_agents
+        read_from = lifecycle(space_id)
 
         # Lire les métadonnées
         meta = await storage.get_json(f"{space_id}/_meta.json")
@@ -831,18 +1175,34 @@ class SpaceService:
         consolidation_queue = await get_consolidation_queue().get_space_summary(
             space_id
         )
+        from .mid_automation import get_auto_consolidation_service
+        automatic_consolidation = await get_auto_consolidation_service().status(
+            space_id, lane=consolidation_queue)
+        # #2159: the agents that wrote here, from the SHORT keys listed above
+        # and the analytics history. Never raises; persons are added per caller
+        # by the space_info tool.
+        agents = await space_agents(storage, space_id, live_objects, consolidation_queue,
+                                    incarnation=meta.get("created_at"),
+                                    catalog=meta.get("catalog_incarnation"), read_from=read_from)
 
         # P2-4 : label de statut unifié, fail-closed (corruption -> "unsafe").
         # Ajouté EN DERNIER et UNIQUEMENT sur le chemin succès (status==ok) :
         # le not_found early return ci-dessus garde sa forme 2-clés inchangée.
         hive_label = await _hive_status_label_failclosed(storage, space_id)
+        from .models import backup_origin_view
+        from .backup import can_view_restore_authorizer
+        origin = meta.get('catalog_restore_origin')
+        if origin is not None:
+            origin = backup_origin_view(origin, include_authorizer=can_view_restore_authorizer(space_id))
 
         return {
             "status": "ok",
             "space_id": space_id,
+            **({"display_name": meta["display_name"]} if meta.get("display_name") else {}),
             "description": meta.get("description", ""),
-            "owner": meta.get("owner", ""),
+            **(await resolved_created_by(meta)),
             "created_at": meta.get("created_at", ""),
+            **({'catalog_restore_origin': origin} if origin is not None else {}),
             "live": {
                 "notes_count": len(live_files),
                 "total_size": sum(
@@ -860,7 +1220,10 @@ class SpaceService:
             },
             "last_consolidation": meta.get("last_consolidation"),
             "consolidation_count": meta.get("consolidation_count", 0),
+            "total_notes_processed": meta.get("total_notes_processed", 0),
             "consolidation_queue": consolidation_queue,
+            "automatic_consolidation": automatic_consolidation,
+            "agents": agents,
             "synthesis_exists": synthesis_exists,
             "hive_status_label": hive_label,
         }
@@ -885,7 +1248,7 @@ class SpaceService:
 
         return {"status": "ok", "space_id": space_id, "rules": rules}
 
-    async def get_summary(self, space_id: str) -> dict:
+    async def get_summary(self, space_id: str, *, synthesis_only: bool = False) -> dict:
         """
         Synthèse complète : info + rules + bank. L'outil de démarrage des agents.
 
@@ -896,6 +1259,22 @@ class SpaceService:
             Dict combinant info, rules et contenu bank complet
         """
         storage = get_storage()
+
+        if synthesis_only:
+            # Portal projection: no whole-bank bootstrap, enumeration or fallback.
+            # 64 KiB also fits the 512 KiB transport under worst-case JSON escaping.
+            if not await storage.exists(f"{space_id}/_meta.json"):
+                return {"status": "not_found", "message": f"Space '{space_id}' not found"}
+            try:
+                raw = await storage.read_exact_bytes(f"{space_id}/_synthesis.md", max_bytes=65536)
+                if raw is not None and (type(raw) is not bytes or len(raw) > 65536):
+                    raise ValueError("synthesis bound")
+                synthesis = raw.decode("utf-8") if raw is not None else None
+            except Exception:
+                return {"status": "unavailable", "space_id": space_id,
+                        "message": "Synthesis could not be read within the bounded budget."}
+            return {"status": "ok", "space_id": space_id, "synthesis_only": True,
+                    "synthesis": synthesis}
 
         # Lire meta + rules
         meta = await storage.get_json(f"{space_id}/_meta.json")
@@ -929,6 +1308,7 @@ class SpaceService:
             "status": "ok",
             "space_id": space_id,
             "description": meta.get("description", ""),
+            **(await resolved_created_by(meta)),
             "rules": rules,
             "bank_files": bank_files,
             "bank_file_count": len(bank_files),
@@ -1012,6 +1392,7 @@ class SpaceService:
             "hive_status_label": hive_label,
         }
 
+    @catalog_mutation(lifecycle=True)
     async def delete(
         self,
         space_id: str,
@@ -1020,8 +1401,13 @@ class SpaceService:
         *,
         actor_token_hash: str = "",
         bootstrap_admin: bool = False,
+        local_label: str | None = None,
     ) -> dict:
         """Supprime un espace et ses grants sous l'ordre lifecycle → tokens.
+
+        ``local_label`` (LOCAL-2) is the ``off`` profile: no stored manager is
+        authorized; the existing confirmations, locks and sink still apply and
+        the audit names the declared caller, never an administrator.
 
         Le check d'autorisation du handler MCP est seulement un early deny.
         Puisque la suppression réécrit désormais ``tokens.json``, le caller
@@ -1032,6 +1418,23 @@ class SpaceService:
         namespace_error = reserved_space_error(space_id)
         if namespace_error is not None:
             return namespace_error
+        if local_label is not None:
+            from .local_mode import current_mode_state, space_unavailable
+            state = current_mode_state()
+            if state is not None and state.store_bound:
+                # #2223: the store is the only identity authority; the retired
+                # registry is never read. Symmetric with ``create(local=True)``.
+                from ..auth.context import get_local_caller
+                from .auth_runtime import get_auth_runtime
+                runtime, caller = get_auth_runtime(), get_local_caller()
+                if (runtime is None or not getattr(runtime, '_store_only', False) or caller is None
+                        or caller.declared_agent != local_label):
+                    return space_unavailable()
+                try:
+                    return await runtime.native.spaces.delete_local(
+                        caller, space_id=space_id, unsafe_recovery=unsafe_recovery)
+                finally:
+                    analytics.space_changed(space_id)
         locks = get_lock_manager()
         async with locks.space_lifecycle(space_id):
             from .tokens import get_token_service
@@ -1040,7 +1443,11 @@ class SpaceService:
             async with locks.tokens:
                 token_store = await token_service._load_store()
                 actor = None
-                if not bootstrap_admin:
+                if local_label is not None:
+                    from .local_mode import local_mode_active
+                    if not local_mode_active():
+                        raise RuntimeError("local space deletion outside local mode")
+                elif not bootstrap_admin:
                     actor = token_service._authorize_stored_manager(
                         token_store,
                         actor_token_hash,
@@ -1054,15 +1461,21 @@ class SpaceService:
                                 "for this space is required"
                             ),
                         }
-                return await self._delete_locked(
-                    space_id,
-                    unsafe_recovery=unsafe_recovery,
-                    recover_access_grants=recover_access_grants,
-                    token_service=token_service,
-                    token_store=token_store,
-                    actor=actor,
-                    bootstrap_admin=bootstrap_admin,
-                )
+                try:
+                    return await self._delete_locked(
+                        space_id,
+                        unsafe_recovery=unsafe_recovery,
+                        recover_access_grants=recover_access_grants,
+                        token_service=token_service,
+                        token_store=token_store,
+                        actor=actor,
+                        bootstrap_admin=bootstrap_admin,
+                        local_label=local_label,
+                    )
+                finally:
+                    # #697: drop cached analytics reads and the inventory once
+                    # the deletion settled, whatever its outcome.
+                    analytics.space_changed(space_id)
 
     async def _delete_locked(
         self,
@@ -1074,6 +1487,8 @@ class SpaceService:
         token_store,
         actor=None,
         bootstrap_admin: bool = False,
+        local_label: str | None = None,
+        _native=None,
     ) -> dict:
         """
         Supprime un espace et TOUTES ses données (irréversible).
@@ -1109,7 +1524,7 @@ class SpaceService:
             récupération explicite sans préfixe, sinon un retour ``partial``
             avec les clés non confirmées et une action de reprise explicite.
         """
-        if not bootstrap_admin and actor is None:
+        if not bootstrap_admin and actor is None and local_label is None and _native is None:
             return {
                 "status": "error",
                 "message": (
@@ -1118,12 +1533,13 @@ class SpaceService:
             }
 
         await assert_space_not_reserved(space_id)
-        storage = get_storage()
+        storage = _native.storage if _native is not None else get_storage()
         meta_key = f"{space_id}/_meta.json"
         from .tokens import TOKENS_KEY
 
-        caller = "bootstrap_admin" if bootstrap_admin else actor.name
-        actor_hash = None if bootstrap_admin else actor.hash
+        caller = ("native_user:" + _native.action.user_id if _native is not None else "bootstrap_admin" if bootstrap_admin
+                  else f"local_declared:{local_label}" if local_label is not None else actor.name)
+        actor_hash = None if actor is None else actor.hash
 
         def partial_delete(
             message: str,
@@ -1154,6 +1570,7 @@ class SpaceService:
                 "status": "partial",
                 "space_id": space_id,
                 "recovery_required": True,
+                "catalog_state": "unverified",
                 "message": message,
                 "files_total": files_total,
                 "files_deleted": files_deleted,
@@ -1189,6 +1606,11 @@ class SpaceService:
             ``tokens``. Aucun autre mutateur supporté ne peut donc intercaler
             une réécriture du registre dans cette fenêtre.
             """
+            if _native is not None:
+                # Native grant cleanup belongs to the following B1 finalization,
+                # after the prefix is confirmed empty, never the legacy writer.
+                return dict(status='deleted', space_id=space_id, files_deleted=files_deleted,
+                            files_total=files_total)
             scoped_tokens = [
                 token
                 for token in token_store.tokens
@@ -1268,7 +1690,7 @@ class SpaceService:
                 if space_id in token.space_ids
             ]
             if pending:
-                if bootstrap_admin:
+                if bootstrap_admin or local_label is not None:
                     actor_can_retry = True
                 else:
                     actor_can_retry = (
@@ -1447,10 +1869,28 @@ class SpaceService:
                 [str(item.get("Key", "")) for item in all_objects] + [meta_key]
             )
         )
-        payload_keys = [key for key in all_keys if key and key != meta_key]
+        transition_key = f'{space_id}/_catalog_transition.json'
+        payload_keys = [key for key in all_keys if key and key not in (meta_key, transition_key)]
         files_total = len(payload_keys) + 1
         files_deleted = 0
         failed_payload: list[str] = []
+
+        # Persist local lifecycle evidence before removing payload. A crash
+        # can otherwise leave an intact marker/rules/keeps after deleting just
+        # one note; a rescan must not certify that interrupted deletion.
+        try:
+            await storage.put_json(transition_key, {'version': 1, 'operation': 'delete'})
+        except Exception:
+            return partial_delete(
+                'Could not record the deletion boundary; payload was preserved.',
+                files_total=files_total, files_deleted=0, failed_keys=[],
+                marker_preserved=True,
+            )
+
+        # #694 (§6.6): hide this space's analytics history before the first
+        # deletion. In memory at once, durable close in the background; it
+        # never blocks or changes the deletion.
+        analytics.close_generation(space_id)
 
         # Phase 1 : payload. Le marker n'est JAMAIS touché si une seule clé
         # reste présente ou illisible.
@@ -1485,7 +1925,7 @@ class SpaceService:
         remaining_payload = [
             str(item.get("Key", ""))
             for item in remaining
-            if str(item.get("Key", "")) not in ("", meta_key)
+            if str(item.get("Key", "")) not in ("", meta_key, transition_key)
         ]
         if remaining_payload:
             return partial_delete(
@@ -1494,6 +1934,16 @@ class SpaceService:
                 files_deleted=files_deleted,
                 failed_keys=remaining_payload,
                 marker_preserved=True,
+            )
+
+        # All original payload, including rules and keeps, is now absent. It
+        # is safe to retire the local intent: even a crash before marker DELETE
+        # leaves an incomplete canonical space which cannot be reverified.
+        if await delete_and_confirm(transition_key) is not True:
+            return partial_delete(
+                'The deletion boundary could not be retired; marker preserved.',
+                files_total=files_total, files_deleted=files_deleted,
+                failed_keys=[transition_key], marker_preserved=True,
             )
 
         # Phase 2 : publication de la suppression en retirant le marker EN

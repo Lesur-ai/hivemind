@@ -57,3 +57,5 @@ memory-bank
 **/memory-bank
 .mcp.json
 **/.mcp.json
+node_modules
+**/node_modules

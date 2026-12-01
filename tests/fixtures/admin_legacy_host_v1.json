@@ -1,0 +1,1016 @@
+{
+  "version": 1,
+  "issue": 1195,
+  "route_handoffs": {
+    "#/operator/operations": ["#/spaces", "spaces"],
+    "#/operator/operations?window=24h&space=alpha": ["#/spaces/alpha/activity", "space-detail"],
+    "#/operator/backups": ["#/spaces", "spaces"]
+  },
+  "inventory": {
+    "AdminOntology": {
+      "owner": "js/admin/ontology.js",
+      "kind": "binding",
+      "consumers": [
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "AdminRouter": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "binding",
+      "consumers": [
+        "js/admin/portal-refresh.js",
+        "js/admin/views-audit.js",
+        "js/admin/views-consolidation.js",
+        "js/admin/views-dashboard.js",
+        "js/admin/views-mesh.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "AdminViews": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "binding",
+      "consumers": [
+        "js/admin/views-audit.js",
+        "js/admin/views-configuration.js",
+        "js/admin/views-consolidation.js",
+        "js/admin/views-dashboard.js",
+        "js/admin/views-identity.js",
+        "js/admin/views-mesh.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "DOMPurify": {
+      "owner": "vendor/purify.min.js",
+      "kind": "vendor",
+      "consumers": [
+        "js/admin/legacy-host.js"
+      ]
+    },
+    "HIVEMIND_TOOL_CAPABILITIES": {
+      "owner": "js/admin-tool-capabilities.generated.js",
+      "kind": "binding",
+      "consumers": [
+        "js/admin/legacy-host.js"
+      ]
+    },
+    "HivemindLegacyHost": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "binding",
+      "consumers": [
+        "js/admin/views-audit.js",
+        "js/admin/views-configuration.js",
+        "js/admin/views-consolidation.js",
+        "js/admin/views-dashboard.js",
+        "js/admin/views-identity.js",
+        "js/admin/views-mesh.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "PortalRefresh": {
+      "owner": "js/admin/portal-refresh.js",
+      "kind": "binding",
+      "consumers": [
+        "js/admin/legacy-host.js",
+        "js/admin/views-consolidation.js",
+        "js/admin/views-dashboard.js",
+        "js/admin/views-space-detail.js"
+      ]
+    },
+    "SPACE_ID_RE": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "binding",
+      "consumers": [
+        "js/admin/views-space-detail.js"
+      ]
+    },
+    "TIERS": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "binding",
+      "consumers": [
+        "js/admin/views-space-detail.js"
+      ]
+    },
+    "_ctx": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "",
+      "consumers": [
+        "js/admin/views-mesh.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "cache": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "binding",
+      "consumers": [
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "callTool": {
+      "owner": "js/admin-api.js",
+      "kind": "function",
+      "params": "toolName, args = {}, { signal } = {}",
+      "consumers": [
+        "js/admin/legacy-host.js",
+        "js/admin/views-audit.js",
+        "js/admin/views-configuration.js",
+        "js/admin/views-consolidation.js",
+        "js/admin/views-dashboard.js",
+        "js/admin/views-mesh.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "closeModal": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "",
+      "consumers": [
+        "js/admin/views-dashboard.js",
+        "js/admin/views-space-detail.js"
+      ]
+    },
+    "copyable": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "value, display",
+      "consumers": [
+        "js/admin/views-consolidation.js",
+        "js/admin/views-dashboard.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js"
+      ]
+    },
+    "currentSessionGeneration": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "",
+      "consumers": [
+        "js/admin-api.js",
+        "js/admin/views-consolidation.js",
+        "js/admin/views-dashboard.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "dataTable": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "headers, rowsHtml",
+      "consumers": [
+        "js/admin/views-audit.js",
+        "js/admin/views-consolidation.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "deploymentIsLocal": {
+      "owner": "js/admin-api.js",
+      "kind": "function",
+      "params": "",
+      "consumers": [
+        "js/admin/legacy-host.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "esc": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "s",
+      "consumers": [
+        "js/admin/dashboard-charts.js",
+        "js/admin/dashboard-panels.js",
+        "js/admin/views-audit.js",
+        "js/admin/views-configuration.js",
+        "js/admin/views-consolidation.js",
+        "js/admin/views-dashboard.js",
+        "js/admin/views-mesh.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "fmtSize": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "bytes",
+      "consumers": [
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js"
+      ]
+    },
+    "icon": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "name",
+      "consumers": [
+        "js/admin/views-audit.js",
+        "js/admin/views-consolidation.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "identityIsOperator": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "identity = _currentIdentity",
+      "consumers": [
+        "js/admin/views-audit.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "jsyaml": {
+      "owner": "vendor/js-yaml.min.js",
+      "kind": "vendor",
+      "consumers": [
+        "js/admin/ontology.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "marked": {
+      "owner": "vendor/marked.min.js",
+      "kind": "vendor",
+      "consumers": [
+        "js/admin/legacy-host.js"
+      ]
+    },
+    "meshAdminAction": {
+      "owner": "js/admin-api.js",
+      "kind": "function",
+      "params": "action, args = {}",
+      "consumers": [
+        "js/admin/views-mesh.js"
+      ]
+    },
+    "meshAdminApproval": {
+      "owner": "js/admin-api.js",
+      "kind": "function",
+      "params": "pairId",
+      "consumers": [
+        "js/admin/views-mesh.js"
+      ]
+    },
+    "meshAdminInvitationPreview": {
+      "owner": "js/admin-api.js",
+      "kind": "function",
+      "params": "invitation, sourceEndpoint",
+      "consumers": [
+        "js/admin/views-mesh.js"
+      ]
+    },
+    "meshAdminMembers": {
+      "owner": "js/admin-api.js",
+      "kind": "function",
+      "params": "spaceId",
+      "consumers": [
+        "js/admin/views-mesh.js"
+      ]
+    },
+    "meshAdminSourceReadiness": {
+      "owner": "js/admin-api.js",
+      "kind": "function",
+      "params": "spaceId",
+      "consumers": [
+        "js/admin/views-space-detail.js"
+      ]
+    },
+    "meshAdminStatus": {
+      "owner": "js/admin-api.js",
+      "kind": "function",
+      "params": "",
+      "consumers": [
+        "js/admin/views-mesh.js"
+      ]
+    },
+    "monoBlock": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "text",
+      "consumers": [
+        "js/admin/views-consolidation.js"
+      ]
+    },
+    "openConsolidationLauncher": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "{ spaces, lanes = [], spaceId = '', ctx, onSubmitted }",
+      "consumers": [
+        "js/admin/views-consolidation.js",
+        "js/admin/views-dashboard.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "pageHeader": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "title, actionsHtml = '', accessibleTitle = ''",
+      "consumers": [
+        "js/admin/views-audit.js",
+        "js/admin/views-consolidation.js",
+        "js/admin/views-dashboard.js",
+        "js/admin/views-mesh.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "panel": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "bodyHtml",
+      "consumers": [
+        "js/admin/views-audit.js",
+        "js/admin/views-consolidation.js",
+        "js/admin/views-mesh.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js"
+      ]
+    },
+    "pill": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "kind, label",
+      "consumers": [
+        "js/admin/views-audit.js",
+        "js/admin/views-space-detail.js"
+      ]
+    },
+    "portalSessionIsReadOnly": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "identity = _currentIdentity",
+      "consumers": [
+        "js/admin/views-dashboard.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "registerAction": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "name, handler",
+      "consumers": [
+        "js/admin/views-consolidation.js",
+        "js/admin/views-dashboard.js",
+        "js/admin/views-mesh.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "renderAutoCompaction": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "result",
+      "consumers": [
+        "js/admin/views-consolidation.js"
+      ]
+    },
+    "renderMarkdown": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "value",
+      "consumers": [
+        "js/admin/views-space-detail.js"
+      ]
+    },
+    "renderTimestamp": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "iso",
+      "consumers": [
+        "js/admin/dashboard-panels.js",
+        "js/admin/views-audit.js",
+        "js/admin/views-consolidation.js",
+        "js/admin/views-dashboard.js",
+        "js/admin/views-mesh.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "runConsolidationBatch": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "{ ids, agent, current, result, queues: applyQueues = (",
+      "consumers": [
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "serverMessage": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "msg",
+      "consumers": [
+        "js/admin/views-consolidation.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "sessionGenerationIsCurrent": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "generation",
+      "consumers": [
+        "js/admin-api.js",
+        "js/admin/portal-refresh.js",
+        "js/admin/views-consolidation.js",
+        "js/admin/views-dashboard.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "showDestructiveModal": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "opts",
+      "consumers": [
+        "js/admin/views-operator.js"
+      ]
+    },
+    "showModal": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "title, bodyHTML, btnLabel, onConfirm",
+      "consumers": [
+        "js/admin/views-consolidation.js",
+        "js/admin/views-dashboard.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js"
+      ]
+    },
+    "showToast": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "kind, text",
+      "consumers": [
+        "js/admin/views-mesh.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "stateEmpty": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "opts = {}",
+      "consumers": [
+        "js/admin/views-audit.js",
+        "js/admin/views-consolidation.js",
+        "js/admin/views-dashboard.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "stateError": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "opts = {}",
+      "consumers": [
+        "js/admin/views-audit.js",
+        "js/admin/views-configuration.js",
+        "js/admin/views-consolidation.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "stateLoading": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "label",
+      "consumers": [
+        "js/admin/views-audit.js",
+        "js/admin/views-configuration.js",
+        "js/admin/views-consolidation.js",
+        "js/admin/views-dashboard.js",
+        "js/admin/views-mesh.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "stateUnavailable": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "reason",
+      "consumers": [
+        "js/admin/views-audit.js",
+        "js/admin/views-consolidation.js",
+        "js/admin/views-dashboard.js",
+        "js/admin/views-identity.js",
+        "js/admin/views-mesh.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js"
+      ]
+    },
+    "statusDot": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "severity, label",
+      "consumers": [
+        "js/admin/dashboard-panels.js",
+        "js/admin/views-consolidation.js",
+        "js/admin/views-dashboard.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-space-detail.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "toolCapabilityHint": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "toolName, identity = _currentIdentity",
+      "consumers": [
+        "js/admin/views-dashboard.js",
+        "js/admin/views-operator.js",
+        "js/admin/views-spaces.js"
+      ]
+    },
+    "truncateMiddle": {
+      "owner": "js/admin/legacy-host.js",
+      "kind": "function",
+      "params": "str, head = 10, tail = 6",
+      "consumers": [
+        "js/admin/views-dashboard.js",
+        "js/admin/views-operator.js"
+      ]
+    }
+  },
+  "routes": [
+    {
+      "route": "#/dashboard",
+      "view": "dashboard",
+      "samples": [
+        "#/dashboard"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py",
+        "tests/test_admin_home.py",
+        "tests/test_dashboard_model.py",
+        "tests/test_dashboard_panels.py",
+        "tests/test_dashboard_698_payloads.py",
+        "tests/test_admin_views_dashboard_spaces.py",
+        "tests/test_admin_consolidation_tiles.py"
+      ],
+      "browser": [
+        "tests/e2e/issue698_statistical_dashboard.spec.mjs",
+        "tests/e2e/issue633_dashboard_activity.spec.mjs",
+        "tests/e2e/admin_portal_634.home.spec.mjs",
+        "tests/e2e/issue_630_navigation_accessibility.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/spaces (list, create, recovery)",
+      "view": "spaces",
+      "samples": [
+        "#/spaces"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py",
+        "tests/test_admin_views_dashboard_spaces.py",
+        "tests/test_admin_spaces_activity.py",
+        "tests/test_admin_ui_lm2_11.py",
+        "tests/test_portal_read_only_access.py"
+      ],
+      "browser": [
+        "tests/e2e/admin_portal_634.spec.mjs",
+        "tests/e2e/admin_portal_634.empty.spec.mjs",
+        "tests/e2e/admin_visual_qa.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/spaces/<id>/memory/short|mid (Space frame, Short/Mid reader)",
+      "view": "space-detail",
+      "samples": [
+        "#/spaces/alpha",
+        "#/spaces/alpha/short",
+        "#/spaces/alpha/mid",
+        "#/spaces/alpha/memory/short",
+        "#/spaces/alpha/memory/mid"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py",
+        "tests/test_admin_space_detail.py",
+        "tests/test_portal_read_only_access.py"
+      ],
+      "browser": [
+        "tests/e2e/admin_space_frame_781.spec.mjs",
+        "tests/e2e/admin_read_only_portal_598.spec.mjs",
+        "tests/e2e/admin_portal_634.acceptance.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/spaces/<id>/long/overview|ontology|graph|pending (LONG, Memory Vault) and #/spaces/<id>/documents[/jobs|graph|overview] (Documents); long/documents and long/jobs redirect there",
+      "view": "space-detail",
+      "samples": [
+        "#/spaces/alpha/long",
+        "#/spaces/alpha/long/overview",
+        "#/spaces/alpha/long/ontology",
+        "#/spaces/alpha/long/graph",
+        "#/spaces/alpha/long/pending",
+        "#/spaces/alpha/long/documents",
+        "#/spaces/alpha/long/jobs",
+        "#/spaces/alpha/documents",
+        "#/spaces/alpha/documents/jobs",
+        "#/spaces/alpha/documents/graph",
+        "#/spaces/alpha/documents/overview"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py",
+        "tests/test_admin_long_panels.py",
+        "tests/test_long_contract_gaps_605.py",
+        "tests/test_admin_ontology_782.py",
+        "tests/test_admin_documents_629.py"
+      ],
+      "browser": [
+        "tests/e2e/issue_631_long_overview.spec.mjs",
+        "tests/e2e/admin_ontology_782.spec.mjs",
+        "tests/e2e/admin_documents_629.spec.mjs",
+        "tests/e2e/admin_documents_origin_783.spec.mjs",
+        "tests/e2e/admin_ingestions_632.spec.mjs",
+        "tests/e2e/portal_graph_627.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/spaces/<id>/activity",
+      "view": "space-detail",
+      "samples": [
+        "#/spaces/alpha/activity"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py",
+        "tests/test_admin_space_detail.py",
+        "tests/test_admin_spaces_activity.py"
+      ],
+      "browser": [
+        "tests/e2e/admin_active_work_651.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/spaces/<id>/consolidation (embedded Consolidation fragment)",
+      "view": "space-detail",
+      "samples": [
+        "#/spaces/alpha/consolidation"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py",
+        "tests/test_admin_space_detail.py",
+        "tests/test_admin_consolidation_entries.py",
+        "tests/test_admin_consolidation_launcher.py",
+        "tests/test_admin_consolidation_result_rendering.py",
+        "tests/test_admin_consolidation_live_refresh.py"
+      ],
+      "browser": [
+        "tests/e2e/issue779_consolidation_tiles.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/spaces/<id>/rules",
+      "view": "space-detail",
+      "samples": [
+        "#/spaces/alpha/rules"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py",
+        "tests/test_admin_space_rules_review.py"
+      ],
+      "browser": [
+        "tests/e2e/admin_rules_review_603.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/spaces/<id>/access",
+      "view": "space-detail",
+      "samples": [
+        "#/spaces/alpha/access"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py",
+        "tests/test_admin_space_detail.py",
+        "tests/test_lm2_11_access_roles.py",
+        "tests/test_admin_ui_lm2_11.py"
+      ],
+      "browser": []
+    },
+    {
+      "route": "#/spaces/<id>/backups|maintenance (embedded Operator fragment, destructive controls incl. Space delete)",
+      "view": "space-detail",
+      "samples": [
+        "#/spaces/alpha/backups",
+        "#/spaces/alpha/maintenance"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py",
+        "tests/test_admin_space_detail.py",
+        "tests/test_admin_ui_p8_4.py",
+        "tests/test_admin_ui_p8_6.py"
+      ],
+      "browser": [
+        "tests/e2e/admin_read_only_portal_598.spec.mjs",
+        "tests/e2e/admin_visual_qa.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/account[/personal|agents|security|groups|projects] (Account, native browser session)",
+      "view": "account",
+      "samples": [
+        "#/account",
+        "#/account/personal",
+        "#/account/agents",
+        "#/account/security",
+        "#/account/groups",
+        "#/account/projects"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py"
+      ],
+      "browser": [
+        "tests/e2e/admin_identity_routes_1682.spec.mjs",
+        "tests/e2e/admin_single_login_portal_1593.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/identity[/users|agents|groups|providers|projects] (Identity & Groups, operator)",
+      "view": "identity",
+      "samples": [
+        "#/identity",
+        "#/identity/users",
+        "#/identity/agents",
+        "#/identity/groups",
+        "#/identity/providers",
+        "#/identity/projects"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py"
+      ],
+      "browser": [
+        "tests/e2e/admin_identity_routes_1682.spec.mjs",
+        "tests/e2e/admin_single_login_portal_1593.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/operator/tenants (Tenants, operator; the former #/identity/tenants opens it)",
+      "view": "tenants",
+      "samples": [
+        "#/operator/tenants",
+        "#/identity/tenants"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py"
+      ],
+      "browser": [
+        "tests/e2e/admin_identity_routes_1682.spec.mjs",
+        "tests/e2e/admin_single_login_portal_1593.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/operator/memory (Memory Operations, operator)",
+      "view": "memory-operations",
+      "samples": [
+        "#/operator/memory"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py"
+      ],
+      "browser": [
+        "tests/e2e/admin_identity_routes_1682.spec.mjs",
+        "tests/e2e/admin_single_login_portal_1593.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/mesh (Mesh overview)",
+      "view": "mesh",
+      "samples": [
+        "#/mesh"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py",
+        "tests/test_admin_mesh.py",
+        "tests/test_mesh_admin.py"
+      ],
+      "browser": [
+        "tests/e2e/admin_mesh.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/mesh/<id> (Mesh detail)",
+      "view": "mesh-detail",
+      "samples": [
+        "#/mesh/alpha"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py",
+        "tests/test_admin_mesh.py",
+        "tests/test_mesh_admin.py"
+      ],
+      "browser": [
+        "tests/e2e/admin_mesh.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/mesh/join/invitation[/<id>] (Mesh Join)",
+      "view": "mesh-join",
+      "samples": [
+        "#/mesh/join/invitation",
+        "#/mesh/join/invitation/alpha"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py",
+        "tests/test_admin_mesh.py",
+        "tests/test_mesh_join_604.py"
+      ],
+      "browser": [
+        "tests/e2e/admin_mesh.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/consolidation and #/consolidation/<id> (global Consolidation)",
+      "view": "consolidation",
+      "samples": [
+        "#/consolidation",
+        "#/consolidation/alpha"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py",
+        "tests/test_admin_consolidation_entries.py",
+        "tests/test_admin_consolidation_tiles.py",
+        "tests/test_admin_consolidation_launcher.py",
+        "tests/test_admin_consolidation_result_rendering.py",
+        "tests/test_admin_consolidation_live_refresh.py",
+        "tests/test_admin_ui_p8_4.py"
+      ],
+      "browser": [
+        "tests/e2e/issue779_consolidation_tiles.spec.mjs",
+        "tests/e2e/admin_portal_634.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/audit",
+      "view": "audit",
+      "samples": [
+        "#/audit"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py",
+        "tests/test_admin_ui_p8_6.py"
+      ],
+      "browser": [
+        "tests/e2e/admin_visual_qa.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/operator/operations (retired Operations view; bookmarks hand off to Spaces or scoped Activity)",
+      "view": "operations",
+      "samples": [
+        "#/operator/operations",
+        "#/operator/operations?window=24h&space=alpha"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_home.py",
+        "tests/test_dashboard_model.py",
+        "tests/test_dashboard_panels.py",
+        "tests/test_admin_consolidation_entries.py"
+      ],
+      "browser": [
+        "tests/e2e/operations_1458.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/analytics (Analytics, #1459: KPIs and statistical charts relocated from the Dashboard; scope in the fragment)",
+      "view": "analytics",
+      "samples": [
+        "#/analytics",
+        "#/analytics?window=24h&space=alpha"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_home.py",
+        "tests/test_dashboard_model.py"
+      ],
+      "browser": [
+        "tests/e2e/analytics_1459.spec.mjs",
+        "tests/e2e/analytics_1459_visual.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/operator/maintenance (Maintenance/GC; retired Backups bookmark opens Spaces)",
+      "view": "operator",
+      "samples": [
+        "#/operator",
+        "#/operator/backups",
+        "#/operator/maintenance"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py",
+        "tests/test_admin_ui_p8_4.py",
+        "tests/test_admin_ui_p8_6.py"
+      ],
+      "browser": [
+        "tests/e2e/admin_read_only_portal_598.spec.mjs",
+        "tests/e2e/admin_visual_qa.spec.mjs"
+      ]
+    },
+    {
+      "route": "#/operator/configuration (Configuration, effective settings and drafts)",
+      "view": "configuration",
+      "samples": [
+        "#/operator/configuration"
+      ],
+      "executed": [
+        "tests/test_admin_legacy_host.py",
+        "tests/test_admin_session_generation.py",
+        "tests/test_admin_console_security.py",
+        "tests/test_admin_portal_refresh.py",
+        "tests/test_operator_configuration.py",
+        "tests/test_upstream_configuration.py"
+      ],
+      "browser": [
+        "tests/e2e/configuration_1390.spec.mjs"
+      ]
+    },
+    {
+      "route": "/live (separate live viewer page, not hosted)",
+      "view": null,
+      "samples": [
+        "/live"
+      ],
+      "executed": [
+        "tests/test_bank_selection.py",
+        "tests/test_admin_console_security.py"
+      ],
+      "browser": [
+        "tests/e2e/live_bank_selection.spec.mjs"
+      ]
+    }
+  ]
+}

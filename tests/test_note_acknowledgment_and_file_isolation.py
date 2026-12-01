@@ -39,14 +39,18 @@ class RecordingStorage(WriteSinkFakeStorage):
         await super().delete(key)
 
     async def list_and_get(
-        self, prefix: str, exclude_keep: bool = True
+        self, prefix: str, exclude_keep: bool = True, *, nested: list | None = None
     ) -> list[dict[str, str]]:
-        return [
-            {"key": key, "content": content}
-            for key, content in sorted(self.objects.items())
+        keys = [
+            key
+            for key in sorted(self.objects)
             if key.startswith(prefix)
             and (not exclude_keep or not key.endswith(".keep"))
         ]
+        if nested is not None:
+            nested.extend(key for key in keys if "/" in key[len(prefix):])
+            keys = [key for key in keys if "/" not in key[len(prefix):]]
+        return [{"key": key, "content": self.objects[key]} for key in keys]
 
 
 def _service() -> ConsolidatorService:

@@ -37,6 +37,7 @@ Invariants protocole portés :
 
 from __future__ import annotations
 
+from ..core_catalog import catalog_mutation
 from collections.abc import Callable
 from datetime import datetime, timezone
 from enum import Enum
@@ -430,6 +431,7 @@ class NoteReplicationRuntime:
     # RECEIVER side — copie idempotente + anti-résurrection + curseur
     # ─────────────────────────────────────────────────────────────────
 
+    @catalog_mutation(attribute='_space_id')
     async def replicate_inbound(
         self, *, note: ReplicatedNote, event_id: str, event_ts: str
     ) -> ReplicationResult:
@@ -615,6 +617,7 @@ class NoteReplicationRuntime:
     # Reap post-tombstone (réordre note-first) — seam nommé, pas un afterthought
     # ─────────────────────────────────────────────────────────────────
 
+    @catalog_mutation(attribute='_space_id')
     async def reap_on_tombstone(self, note_id: str) -> bool:
         """
         Supprime la copie ``live/{filename}`` + le sidecar ``live/_origin/`` si
@@ -673,6 +676,7 @@ class NoteReplicationRuntime:
     # Resume — borne le replay sur le curseur d'event (jamais bank_version)
     # ─────────────────────────────────────────────────────────────────
 
+    @catalog_mutation(attribute='_space_id')
     async def resume_replication(
         self, *, origin_node_id: str, candidates: list[tuple[ReplicatedNote, str]]
     ) -> list[ReplicatedNote]:

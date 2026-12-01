@@ -20,13 +20,12 @@ class TokenManager:
     """
     Gestionnaire de tokens clients.
     
-    Les tokens permettent aux clients (QuoteFlow, Vela, etc.) de s'authentifier
-    auprès du service MCP Memory.
+    Clients use tokens to authenticate to the Graph MCP service.
     
     Structure du token dans Neo4j:
     (:Token {
         hash: "sha256_du_token",
-        client_name: "quoteflow",
+        client_name: "example-client",
         permissions: ["read", "write"],
         memory_ids: ["mem1", "mem2"],  # vide = accès à toutes
         created_at: datetime,
@@ -47,11 +46,11 @@ class TokenManager:
     
     @property
     def graph(self):
-        """Lazy-load du GraphService."""
-        if self._graph_service is None:
-            from ..core.graph import get_graph_service
-            self._graph_service = get_graph_service()
-        return self._graph_service
+        """Keep injected ownership; resolve the current implicit serving graph."""
+        if self._graph_service is not None:
+            return self._graph_service
+        from ..core.graph import get_graph_service
+        return get_graph_service()
     
     @staticmethod
     def _hash_token(token: str) -> str:
@@ -75,7 +74,7 @@ class TokenManager:
         Crée un nouveau token pour un client.
         
         Args:
-            client_name: Nom du client (ex: "quoteflow")
+            client_name: Client name (for example, "example-client").
             permissions: Liste des permissions (défaut: ["read", "write"])
             memory_ids: IDs des mémoires autorisées (vide = toutes)
             expires_in_days: Durée de validité en jours (None = pas d'expiration)
@@ -99,8 +98,8 @@ class TokenManager:
             expires_at = datetime.utcnow() + timedelta(days=expires_in_days)
         
         # Stocker dans Neo4j
-        async with self.graph.mutation_session("*") as session:
-            await self.graph._run_consumed(session,
+        async with self.graph.session() as session:
+            await session.run(
                 """
                 CREATE (t:Token {
                     hash: $hash,
@@ -127,6 +126,11 @@ class TokenManager:
         return token
     
     async def validate_token(self, token: str) -> Optional[TokenInfo]:
+        from hivemind_inference.selective_maintenance import operation
+        async with operation('graph', '*', 'read'):
+            return await self._validate_token(token)
+
+    async def _validate_token(self, token: str) -> Optional[TokenInfo]:
         """
         Valide un token et retourne ses informations.
         
@@ -186,7 +190,7 @@ class TokenManager:
         Returns:
             True si révoqué, False si non trouvé
         """
-        async with self.graph.mutation_session("*") as session:
+        async with self.graph.session() as session:
             result = await session.run(
                 """
                 MATCH (t:Token {hash: $hash})
@@ -269,7 +273,7 @@ class TokenManager:
         Returns:
             Dict avec les nouvelles memory_ids, ou None si token non trouvé
         """
-        async with self.graph.mutation_session("*") as session:
+        async with self.graph.session() as session:
             # Récupérer le token
             result = await session.run(
                 "MATCH (t:Token {hash: $hash, is_active: true}) RETURN t",
@@ -298,7 +302,7 @@ class TokenManager:
                 new_memories = sorted(memory_set)
             
             # Mettre à jour dans Neo4j
-            await self.graph._run_consumed(session,
+            await session.run(
                 """
                 MATCH (t:Token {hash: $hash})
                 SET t.memory_ids = $memory_ids, t.updated_at = datetime()
@@ -342,7 +346,7 @@ class TokenManager:
                 f"Invalid permissions: {invalid}. Valid values: {valid_permissions}"
             )
         
-        async with self.graph.mutation_session("*") as session:
+        async with self.graph.session() as session:
             # Récupérer le token
             result = await session.run(
                 "MATCH (t:Token {hash: $hash, is_active: true}) RETURN t",
@@ -357,7 +361,7 @@ class TokenManager:
             previous_permissions = list(node.get("permissions", []))
             
             # Mettre à jour dans Neo4j
-            await self.graph._run_consumed(session,
+            await session.run(
                 """
                 MATCH (t:Token {hash: $hash})
                 SET t.permissions = $permissions, t.updated_at = datetime()
@@ -382,7 +386,7 @@ class TokenManager:
         email: str
     ) -> Optional[dict]:
         """Met à jour l'email d'un token."""
-        async with self.graph.mutation_session("*") as session:
+        async with self.graph.session() as session:
             result = await session.run(
                 "MATCH (t:Token {hash: $hash, is_active: true}) RETURN t",
                 hash=token_hash
@@ -392,7 +396,7 @@ class TokenManager:
                 return None
             node = record["t"]
             previous_email = node.get("email")
-            await self.graph._run_consumed(session,
+            await session.run(
                 "MATCH (t:Token {hash: $hash}) SET t.email = $email, t.updated_at = datetime()",
                 hash=token_hash, email=email
             )

@@ -1,0 +1,56 @@
+/* Memory Operations (#2195): layout only. Colour, type and control paint come from the design system and the identity
+   screens' stylesheet; the one rule between settings uses the DS border token, as the validated mockup does. */
+
+/* A space row sits one step inside its project row (the validated mockup). */
+.hm-memops-space { padding-inline-start: var(--hm-space-300); }
+.hm-memops-project { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--hm-space-100); }
+/* The six column layout needs room beside the shell navigation. Switch to labelled
+   rows based on the space available to the table, including on small tablets. */
+.hm-memops-table { container: memory-operations / inline-size; }
+.hm-memops-table [data-slot="table-body"] > [data-slot="table-row"] { height: 44px; }
+@container memory-operations (max-width: 56rem) {
+  .hm-memops-table [data-slot="table-header"] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .hm-memops-table :is([data-slot="table"], [data-slot="table-body"]) { display: block; width: 100%; }
+  .hm-memops-table [data-slot="table-body"] > [data-slot="table-row"] {
+    display: flex; flex-wrap: wrap; align-items: center; height: auto; min-height: 44px;
+    gap: var(--hm-space-100) var(--hm-space-150); padding-block: var(--hm-space-150);
+    border-block-end: 1px solid var(--hm-color-border-default);
+  }
+  .hm-memops-table [data-slot="table-cell"] { display: block; min-width: 0; height: auto; padding: 0; border: 0; }
+  .hm-memops-table [data-slot="table-cell"]:first-child { flex-basis: 100%; }
+  .hm-memops-table [data-slot="table-cell"]:last-child:not(:first-child) { margin-inline-start: auto; }
+  .hm-memops-table [data-count-label]::before {
+    content: attr(data-count-label) " ";
+    color: var(--hm-color-text-subtle);
+  }
+}
+
+.hm-memops-drawer :is(h3, p) { margin: 0; }
+/* The 44 px pointer region of a 32 px control reaches 6 px beyond it: the drawer's first row (the tabs, Grant access…)
+   keeps that room below the drawer header, which would otherwise take those clicks (dashboard-reference 2.2). */
+.hm-memops-drawer { padding-block-start: var(--hm-space-100); }
+/* The tab list scrolls horizontally, so it clips its tabs' 44 px pointer regions: it keeps room for them, as the Space
+   frame's tab list does (space.css). */
+.hm-memops-drawer [data-slot="tabs-list"] { padding-block: var(--hm-space-075); }
+/* Its decorative indicator does not take the active tab's pointer region (identity.css does the same on the screen; the
+   drawer is rendered outside it). */
+.hm-memops-drawer [data-slot="tab-indicator"] { pointer-events: none; }
+
+.hm-memops-panel { display: grid; gap: var(--hm-space-200); padding-block-start: var(--hm-space-200); min-width: 0; }
+.hm-memops-setting + .hm-memops-setting { border-block-start: 1px solid var(--hm-color-border-default); padding-block-start: var(--hm-space-200); }
+.hm-memops-setting > div { min-width: 0; }
+/* The operations table holds four short columns in the 28rem drawer: names, counts and times stay on one line. */
+.hm-memops-operations :is([data-slot="table-cell"], [data-slot="table-head"]):not(:last-child) { white-space: nowrap; }
+
+.hm-memops-incidents ul { list-style: none; margin: 0; padding: 0; }
+.hm-memops-incidents li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) auto; align-items: center;
+  gap: var(--hm-space-200); min-height: 44px; padding: var(--hm-space-100) var(--hm-space-200); border-top: 1px solid var(--hm-color-border-default); }
+.hm-memops-incidents li .hm-identity-list { gap: var(--hm-space-025); }
+.hm-memops-incidents small { color: var(--hm-color-text-subtle); }
+.hm-memops-incidents [data-slot="card-header"] { display: flex; align-items: center; gap: var(--hm-space-150); padding: var(--hm-space-150) var(--hm-space-200); }
+.hm-memops-incidents [data-slot="card-panel"] { padding: 0; }
+@media (max-width: 767px) {
+  .hm-memops-incidents li { grid-template-columns: minmax(0, 1fr) auto; gap: var(--hm-space-050) var(--hm-space-100); }
+  .hm-memops-incidents li > :nth-child(2) { grid-column: 1; }
+  .hm-memops-incidents li > button { grid-column: 2; grid-row: 1 / span 2; }
+}

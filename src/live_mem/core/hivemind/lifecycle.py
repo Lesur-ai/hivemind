@@ -32,6 +32,7 @@ Invariants de sûreté portés ici :
 
 from __future__ import annotations
 
+from ..core_catalog import catalog_mutation
 import asyncio
 import hashlib
 import json
@@ -2268,12 +2269,17 @@ class BootstrapService:
                 continue
             merged[key] = value
         merged["space_id"] = target_space_id
+        # Import starts a new local lifecycle, never the source's identity or
+        # the blank target's earlier catalog/observations.
+        merged['catalog_incarnation'] = uuid.uuid4().hex
+        merged.pop('catalog_restore_origin', None)
         return json.dumps(merged, ensure_ascii=False, sort_keys=True, indent=2)
 
     # ------------------------------------------------------------------
     # Import
     # ------------------------------------------------------------------
 
+    @catalog_mutation(parameter='target_space_id', lifecycle=True)
     async def import_snapshot(
         self,
         target_space_id: str,
@@ -2334,6 +2340,7 @@ class BootstrapService:
                     f"{entry.path!r} (a peer never seeds node-local state)"
                 )
 
+        await self._require_analytics_generation(target_space_id)
         store = HivemindStateStore(storage=self._storage, space_id=target_space_id)
 
         # 3. UNSAFE avant le moindre write d'objet.
@@ -2512,6 +2519,7 @@ class BootstrapService:
             node_status=HiveNodeStatus.HEALTHY,
         )
 
+    @catalog_mutation(parameter='target_space_id', lifecycle=True)
     async def import_pending_snapshot(
         self,
         target_space_id: str,
@@ -2554,6 +2562,7 @@ class BootstrapService:
                     f"{entry.path!r} (a peer never seeds node-local state)"
                 )
 
+        await self._require_analytics_generation(target_space_id)
         store = HivemindStateStore(storage=self._storage, space_id=target_space_id)
 
         # 3. UNSAFE avant le moindre write d'objet.
@@ -2703,6 +2712,27 @@ class BootstrapService:
             node_status=HiveNodeStatus.UNSAFE,
         )
 
+    async def _require_analytics_generation(self, target_space_id: str) -> None:
+        """#694 (§6.6): the first write of an import is a new analytics generation.
+
+        The target keeps its own ``created_at`` (an identity field never taken
+        from the source), so the generation binds to it. Analytics stays
+        derived: this only refuses, before any write, when its generation
+        cannot be recorded, so imported or prior history is never re-exposed.
+        """
+
+        from .. import analytics
+
+        async def target_created_at():
+            raw = await self._storage.get(f"{target_space_id}/_meta.json")
+            return json.loads(raw).get("created_at") if raw else None
+
+        if not await analytics.require_new_generation(target_space_id, target_created_at):
+            raise BootstrapError(
+                f"{analytics.UNAVAILABLE_CODE}: import refused before any write; "
+                "retry once storage is healthy"
+            )
+
     async def _assert_blank_target(self, target_space_id: str) -> tuple[str, ...]:
         """Accept placeholders or the complete, untouched standard seed only.
 
@@ -2715,10 +2745,16 @@ class BootstrapService:
         prefix = f"{target_space_id}/"
         allowed = {"", "_meta.json", "_rules.md", "live/.keep", "bank/.keep"}
         seeds = {f"bank/{name}": content for name, content in STANDARD_BANK.items()}
-        # At most eleven placeholders; a twelfth unique object proves populated.
+        # One additional local native creation marker is allowed only after
+        # proving its active store incarnation; it never travels in a snapshot.
         objects = await self._storage.list_objects(
-            prefix, max_keys=len(allowed) + len(seeds) + 1,
+            prefix, max_keys=len(allowed) + len(seeds) + 2,
         )
+        if any(obj['Key'].startswith(prefix + '_prepare/') for obj in objects):
+            from ...mesh.authority_store import native_prepare_marker
+            marker = await native_prepare_marker(self._storage, target_space_id, objects)
+            if marker is not None:
+                allowed.add(marker)
         extras = {obj["Key"][len(prefix):] for obj in objects} - allowed
         if not extras:
             return ()

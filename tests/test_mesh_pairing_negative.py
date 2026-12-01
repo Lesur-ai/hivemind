@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 from dataclasses import replace
 
@@ -331,7 +332,7 @@ async def test_target_endpoint_update_keeps_accept_retry_idempotent() -> None:
     assert intent is not None and "source_endpoint" not in intent
 
 
-async def test_accept_retry_canonicalizes_legacy_https_endpoint_fields() -> None:
+async def test_accept_retry_canonicalizes_legacy_https_endpoint_fields(monkeypatch) -> None:
     a_service, b_service, _a_config, _b_config, _a_storage, _b_storage, _peers = (
         await _instances(148, 149)
     )
@@ -354,6 +355,17 @@ async def test_accept_retry_canonicalizes_legacy_https_endpoint_fields() -> None
         )
     )
 
+    from live_mem.mesh import authority_store
+    original_before_effect = authority_store.before_effect
+    admissions = []
+
+    def record_admission(service, owner):
+        if service is b_service:
+            admissions.append(owner)
+        return original_before_effect(service, owner)
+
+    monkeypatch.setattr(authority_store, "before_effect", record_admission)
+
     retried = await b_service.accept_invitation(
         invite["invitation_bytes"],
         SPACE,
@@ -366,6 +378,9 @@ async def test_accept_retry_canonicalizes_legacy_https_endpoint_fields() -> None
     assert migrated is not None
     assert migrated.source_endpoint == A_URL
     assert migrated.target_endpoint == "https://b.mesh.test"
+    assert len(admissions) == 2
+    expected_digest = hashlib.sha256(canonical_dumps(["read"])).hexdigest()
+    assert all(owner["scopes_digest"] == expected_digest for owner in admissions)
 
 
 async def test_accept_retry_does_not_reclassify_legacy_active_history() -> None:

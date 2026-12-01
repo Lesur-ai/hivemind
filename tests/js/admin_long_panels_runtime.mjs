@@ -28,6 +28,15 @@ function node(value = '') {
     };
 }
 
+// #2163: since #804 the shared scheduler reads a view only once its Date.now()
+// deadline is reached, so firing a fake timer advances this clock by the
+// timer's delay, as elapsed browser time would.
+let clockOffset = 0;
+class HarnessDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [Date.now() + clockOffset])); }
+    static now() { return Date.now() + clockOffset; }
+}
+
 const elements = {
     sdTierPanel: node(),
     sdAuxiliary: node(),
@@ -111,6 +120,7 @@ const context = {
     currentSessionGeneration: () => sessionGeneration,
     sessionGenerationIsCurrent: value => value === sessionGeneration,
     localStorage: { getItem: () => null, setItem() {} },
+    Date: HarnessDate,
     setTimeout(fn, ms) { const timer = { fn, ms }; timers.push(timer); return timer; },
     clearTimeout(timer) { if (timer) timer.cancelled = true; },
     openConsolidationLauncher(options) { launchers.push(options); },
@@ -169,7 +179,7 @@ async function settle() {
     }
 }
 
-for (const id of ['sdLongStatus', 'sdLongSnapshot', 'sdOntologyConfig', 'sdOntologyFreshness', 'sdOntologySelect', 'sdOntologyDefinition', 'sdOntologyDefinitionFreshness', 'sdOntologyValidation', 'sdDocumentsFreshness', 'sdDocumentsList', 'sdDocumentsPage', 'sdDocumentFreshness', 'sdDocumentContentFreshness', 'sdDocumentDetail', 'sdDocumentSelectionNotice', 'sdDocumentQuery', 'sdDocumentStatus', 'sdIngestFreshness', 'sdIngestCancelResult', 'sdIngestList', 'sdIngestPage', 'sdIngestDetailFreshness', 'sdIngestDetail', 'sdIngestStatus', 'sdIngestBatch']) elements[id] = node();
+for (const id of ['sdLongStatus', 'sdLongSnapshot', 'sdOntologyConfig', 'sdOntologyFreshness', 'sdOntologySelect', 'sdOntologyDefinition', 'sdOntologyDefinitionFreshness', 'sdOntologyValidation', 'sdDocumentsFreshness', 'sdDocumentsList', 'sdDocumentsPage', 'sdDocumentFreshness', 'sdDocumentContentFreshness', 'sdDocumentDetail', 'sdDocumentSelectionNotice', 'sdDocumentQuery', 'sdDocumentStatus', 'sdDocumentOrigin', 'sdIngestFreshness', 'sdIngestCancelResult', 'sdIngestList', 'sdIngestPage', 'sdIngestDetailFreshness', 'sdIngestDetail', 'sdIngestStatus', 'sdIngestBatch']) elements[id] = node();
 let docs = [{ document_id: 'doc-a', filename: '<a>.md', source_path: '/a', ingestion_status: 'succeeded', size_bytes: 15 }, { document_id: 'doc-b', filename: 'b.md', ingestion_status: 'cleanup_pending' }];
 let jobs = [{ job_id: 'job-a', status: 'running', filename: '<job>.md', current_step: 'extracting', progress_percent: 25, polling: { recommended: false } }];
 let statusJob = { ...jobs[0] }, overrides = {};
@@ -191,45 +201,112 @@ context.callTool = async (tool, args) => {
     default: throw new Error(`Unexpected tool ${tool}`);
     }
 };
-async function open(panel, permissions = ['admin']) {
+// #1693: the catalogue and the ingestion jobs belong to the Documents tab; the other panels to LONG.
+const tabOf = panel => ['documents', 'jobs'].includes(panel) ? 'documents' : 'long';
+async function open(panel, permissions = ['admin'], tab = tabOf(panel)) {
     context.__refresh.clearRoute(); context.AdminRouter.epoch++;
     for (const el of Object.values(elements)) { el.longMarkup = undefined; el.innerHTML = ''; }
-    context.__spaceDetail.render(node(), { spaceId: 'demo-space', tab: 'long', panel }, { epoch: context.AdminRouter.epoch, identity: { permissions } });
-    await settle(); return context.__spaceDetail.currentView();
+    context.__spaceDetail.render(node(), { spaceId: 'demo-space', tab, panel }, { epoch: context.AdminRouter.epoch, identity: { permissions } });
+    await settle();
+    const view = context.__spaceDetail.currentView();
+    return view;
 }
 async function tick() {
     const timer = timers.findLast(item => !item.cancelled);
-    assert.ok(timer, 'active ingestion has one shared-controller timer'); timer.cancelled = true; timer.fn(); await settle();
+    assert.ok(timer, 'active ingestion has one shared-controller timer'); timer.cancelled = true; clockOffset += timer.ms; timer.fn(); await settle();
 }
-for (const [panel, expected] of [
-    ['overview', ['space_info', 'graph_status']], ['graph', ['space_info', 'graph_status']],
-    ['ontology', ['space_info', 'graph_status', 'ontology_list']],
-    ['documents', ['space_info', 'long_document_list']], ['jobs', ['space_info', 'long_ingest_list']],
+for (const [panel, tab, expected] of [
+    ['overview', 'long', ['space_info', 'graph_status']], ['graph', 'long', ['space_info', 'graph_status']],
+    ['overview', 'documents', ['space_info', 'graph_status']], ['graph', 'documents', ['space_info', 'graph_status']],
+    ['documents', 'documents', ['space_info', 'long_document_list']], ['jobs', 'documents', ['space_info', 'long_ingest_list']],
 ]) {
     const before = calls.length;
-    await open(panel);
-    assert.match(elements.sdTierPanel.innerHTML, /Long memory panels/, 'five distinct LONG panels must be exposed');
+    await open(panel, ['admin'], tab);
+    assert.match(elements.sdTierPanel.innerHTML, tab === 'documents' ? /Documents panels/ : /Long memory panels/, tab + ' exposes its own distinct panels');
     const actual = calls.slice(before);
-    assert.deepEqual(actual.map(call => call.tool), expected, panel + ' reads only its displayed panel');
-    if (['overview', 'graph', 'ontology'].includes(panel)) assert.equal(actual[1].args.include_graph, panel === 'graph');
+    assert.deepEqual(actual.map(call => call.tool), expected, tab + '/' + panel + ' reads only its displayed panel');
+    if (['overview', 'graph'].includes(panel)) assert.equal(actual[1].args.include_graph, panel === 'graph');
+    // The tab, never a selector, fixes the graph: LONG reads the Memory Vault, Documents the documentary graph.
+    if (['overview', 'graph'].includes(panel)) {
+        assert.equal(actual[1].args.archive, tab === 'long' ? true : undefined, tab + '/' + panel + ' archive argument');
+        assert.doesNotMatch(elements.sdTierPanel.innerHTML, /Graph source|sd-graph-scope|aria-pressed/, 'no graph source selector');
+    }
     assert.equal(context.__refresh.state().available, panel === 'jobs', 'only ingestion jobs register automatic refresh');
 }
-let view = await open('ontology');
-assert.match(elements.sdOntologyConfig.innerHTML, /configured-not-in-catalog/);
-assert.equal(view.ontology.definition, undefined, 'catalog entry is not silently selected as the effective schema');
-elements.sdOntologySelect.value = 'test'; actions['sd-ontology-load'](); await settle();
-assert.equal(calls.at(-1).tool, 'ontology_get');
-assert.match(elements.sdOntologyDefinition.innerHTML, /&lt;img src=x&gt;/);
-assert.doesNotMatch(elements.sdOntologyDefinition.innerHTML, /<img/);
-actions['sd-ontology-validate'](); await settle();
-assert.equal(calls.at(-1).args.content_yaml, yaml);
-assert.match(elements.sdOntologyValidation.innerHTML, /Valid structure/);
-const originalDefinition = view.ontology.definition, oldDefinitionTime = view.ontology.definitionSuccess;
-overrides.ontology_get = { status: 'error', message: '<definition failed>' };
-actions['sd-ontology-load'](); await settle();
-assert.equal(view.ontology.definition, originalDefinition); assert.equal(view.ontology.definitionSuccess, oldDefinitionTime);
-assert.match(elements.sdOntologyDefinitionFreshness.innerHTML, /&lt;definition failed&gt;/);
+// Panels per tab: nothing is lost, and the moved panels live only under Documents.
+assert.deepEqual(Object.keys(await (async () => { await open('overview', ['admin'], 'long'); return JSON.parse(JSON.stringify(Object.fromEntries([...elements.sdTierPanel.innerHTML.matchAll(/data-panel="([a-z]+)"/g)].map(match => [match[1], 1])))); })()), ['overview', 'graph', 'pending']);
+assert.deepEqual(Object.keys(await (async () => { await open('documents', ['admin'], 'documents'); return JSON.parse(JSON.stringify(Object.fromEntries([...elements.sdTierPanel.innerHTML.matchAll(/data-panel="([a-z]+)"/g)].map(match => [match[1], 1])))); })()), ['documents', 'jobs', 'graph', 'overview']);
+// Navigation between the two tabs and their panels: every Space tab is selectable, and a panel goes to the tab that owns it.
+{
+    await open('overview', ['admin'], 'long');
+    for (const [action, input, from, destination] of [
+        ['sd-select-tab', { tab: 'documents' }, 'long', '/spaces/demo-space/documents'],
+        ['sd-select-tab', { tab: 'long' }, 'documents', '/spaces/demo-space/long/overview'],
+        ['sd-long-panel', { panel: 'documents' }, 'long', '/spaces/demo-space/documents'],
+        ['sd-long-panel', { panel: 'jobs' }, 'long', '/spaces/demo-space/documents/jobs'],
+        ['sd-long-panel', { panel: 'graph' }, 'documents', '/spaces/demo-space/documents/graph'],
+        ['sd-long-panel', { panel: 'graph' }, 'long', '/spaces/demo-space/long/graph'],
+        ['sd-long-panel', { panel: 'pending' }, 'documents', '/spaces/demo-space/long/pending'],
+        ['sd-long-panel', { panel: 'overview' }, 'documents', '/spaces/demo-space/documents/overview'],
+    ]) {
+        await open(from === 'documents' ? 'documents' : 'overview', ['admin'], from);
+        navigation.length = 0;
+        actions[action](input); await settle();
+        assert.deepEqual(navigation, [destination], `${action} ${JSON.stringify(input)} from ${from}`);
+        // A panel owned by another renderer leaves no stale focus request: the next legacy panel still loads.
+        const before = calls.length;
+        await open('overview', ['admin'], 'long');
+        assert.deepEqual(calls.slice(before).map(call => call.tool), ['space_info', 'graph_status'], `${action} ${JSON.stringify(input)}: the next LONG panel loads`);
+    }
+}
+// The graph follows the tab. LONG reads the Memory Vault whatever was loaded before, with a late documentary answer
+// fenced; an absent Vault is told apart from a LONG that is not bound; no write tool is ever called.
+let view = await open('overview');
+assert.equal(view.longArchive, true);
+const primaryGraph = view.longData;
+let releaseArchive;
+overrides.graph_status = args => args.archive ? new Promise(resolve => { releaseArchive = resolve; }) : primaryGraph;
+const graphScopeStart = calls.length;
+view = await open('overview');
+assert.equal(view.longData, null, 'no earlier destination is shown before the Vault answers');
+releaseArchive({ status: 'ok', archive: true, connected: true, reachable: true,
+    graph_stats: { document_count: 8, entity_count: 927, relation_count: 743 } }); await settle();
+assert.equal(view.longData.graph_stats.document_count, 8);
+assert.match(elements.sdLongSnapshot.innerHTML, /Memory Vault/);
+assert.doesNotMatch(elements.sdLongSnapshot.innerHTML, /sd-graph-push|sd-long-reindex/);
+const absent = { status: 'ok', archive: true, connected: false, reachable: false, reason: 'archive_not_configured' };
+for (const [documentary, wording] of [
+    [{ ...primaryGraph, connected: true, bound: undefined }, /No Memory Vault yet/],
+    [{ status: 'ok', connected: false, bound: false, embedded: true }, /LONG is not bound yet/],
+    [{ status: 'ok', connected: false }, /LONG memory is not connected/],
+    [{ status: 'error', message: 'down' }, /No Memory Vault yet/],
+]) {
+    overrides.graph_status = args => args.archive ? absent : documentary;
+    const before = calls.length;
+    view = await open('graph');
+    assert.equal(view.longArchive, true);
+    assert.equal(calls.at(-2).args.archive, true);
+    assert.deepEqual(calls.slice(before).map(call => call.tool), ['space_info', 'graph_status', 'graph_status'], 'one documentary read, only in the empty state');
+    assert.equal(calls.at(-1).args.archive, undefined, 'the documentary read keeps the default arguments');
+    assert.match(elements.sdLongSnapshot.innerHTML, wording);
+}
+assert.ok(calls.slice(graphScopeStart).every(call => ['space_info', 'graph_status'].includes(call.tool)));
 overrides = {};
+view = await open('graph', ['admin'], 'documents');
+assert.equal(view.longArchive, false);
+assert.equal(calls.at(-1).args.archive, undefined, 'default API arguments stay compatible');
+// #1874: the effective ontology is read in Settings (settingsOntology reader);
+// the LONG tab no longer offers an ontology panel or its actions.
+{
+    view = await open('overview');
+    for (const retired of ['sd-ontology-load', 'sd-ontology-select', 'sd-ontology-scope', 'sd-ontology-copy', 'sd-ontology-validate']) {
+        assert.equal(actions[retired], undefined, retired + ' is retired');
+    }
+    navigation.length = 0;
+    actions['sd-long-panel']({ panel: 'ontology' }); await settle();
+    assert.deepEqual(navigation, [], 'no LONG ontology panel remains to select');
+    assert.equal(calls.some(call => call.tool === 'ontology_get'), false, 'LONG never reads the ontology definition');
+}
 
 view = await open('documents');
 assert.match(elements.sdDocumentsList.innerHTML, /Partial catalog/);
@@ -253,6 +330,39 @@ overrides = {};
 elements.sdDocumentQuery.value = 'b'; elements.sdDocumentStatus.value = 'cleanup_pending';
 actions['sd-documents-apply'](); await settle();
 assert.equal(calls.at(-1).args.query, 'b'); assert.equal(calls.at(-1).args.status, 'cleanup_pending');
+assert.ok(!Object.hasOwn(calls.at(-1).args, 'origin'), 'no origin argument unless an origin is chosen');
+// #783: the origin scope is a server argument, resets the offset, and rows/detail show the returned field only.
+view.documents.offset = 50;
+elements.sdDocumentOrigin.value = 'mid_archive';
+overrides.long_document_list = { status: 'ok', documents: [{ ...docs[0], origin: 'mid_archive' }, { ...docs[1], origin: 'document' }, { ...docs[0], document_id: 'doc-x', origin: 'future_kind' }, { ...docs[0], document_id: 'doc-y' }], count: 4, total_count: 4, offset: 0, limit: 50 };
+actions['sd-documents-apply'](); await settle();
+assert.equal(calls.at(-1).args.origin, 'mid_archive'); assert.equal(calls.at(-1).args.offset, 0);
+assert.equal(calls.at(-1).args.query, 'b', 'other filters are preserved');
+assert.match(elements.sdDocumentsList.innerHTML, /data-origin="mid_archive"[^>]*>.*?MID archive/);
+assert.match(elements.sdDocumentsList.innerHTML, /data-origin="document"[^>]*>.*?Document</);
+assert.match(elements.sdDocumentsList.innerHTML, /Unknown origin.*?future_kind/);
+assert.match(elements.sdDocumentsList.innerHTML, /Origin not reported/);
+assert.match(elements.sdDocumentsList.innerHTML, /aria-label="Inspect [^"]*, MID archive/, 'homonyms stay distinguishable to assistive technology');
+// R1-F1: a partial read with no rows keeps the previous catalog, paging, timestamp and inspector.
+{
+    const before = { list: view.documents.list, success: view.documents.success, filters: view.documents.listFilters };
+    actions['sd-document-inspect']({ key: 'id:doc-a' }); await settle();
+    const selectedBefore = view.documents.selected;
+    assert.ok(selectedBefore, 'a document is selected before the partial read');
+    overrides.long_document_list = { status: 'ok', documents: [], count: 0, total_count: 0, offset: 0, limit: 50, partial: true, warnings: ['archive unavailable'] };
+    actions['sd-long-refresh'](); await settle();
+    assert.equal(view.documents.list, before.list); assert.equal(view.documents.success, before.success);
+    assert.equal(view.documents.listFilters, before.filters); assert.equal(view.documents.selected, selectedBefore);
+    assert.match(view.documents.error, /previous result is retained/);
+    assert.match(elements.sdDocumentsList.innerHTML, /data-origin="mid_archive"/, 'rows stay visible');
+    actions['sd-document-close']?.(); await settle();
+}
+elements.sdDocumentOrigin.value = '';
+overrides = {};
+actions['sd-documents-apply'](); await settle();
+assert.ok(!Object.hasOwn(calls.at(-1).args, 'origin'));
+elements.sdDocumentQuery.value = 'b'; elements.sdDocumentStatus.value = 'cleanup_pending';
+actions['sd-documents-apply'](); await settle();
 const firstDocumentPage = elements.sdDocumentsPage.innerHTML;
 overrides.long_document_list = { status: 'error', message: 'next page failed' };
 actions['sd-documents-page']({ step: '1' }); await settle();
@@ -517,20 +627,20 @@ await open('graph');
 assert.match(elements.sdLongSnapshot.innerHTML, /No nodes in this graph view/);
 assert.match(elements.sdLongSnapshot.innerHTML, /Explore your documents or check LONG status in Overview/);
 assert.doesNotMatch(elements.sdLongSnapshot.innerHTML, /Refresh after an ingestion/);
-for (const status of ['not_found', 'read_only', 'rate_limited']) {
+for (const status of ['read_only', 'not_found', 'rate_limited']) {
     overrides.graph_status = { status, message: '<status failed>', ...(status === 'not_found' ? {} : { mid_automation: { compaction_enabled: true, archive_enabled: false }, mid_archive_projection: { pending: 2 } }) };
-    for (const panel of ['overview', 'graph', 'ontology']) {
+    for (const panel of ['overview', 'graph']) {
         view = await open(panel);
-        const html = elements[panel === 'ontology' ? 'sdOntologyConfig' : 'sdLongSnapshot'].innerHTML;
+        const html = elements.sdLongSnapshot.innerHTML;
         assert.match(html, status === 'not_found' ? /Space not found/ : /<unavailable>/, `${panel} retains ${status}`);
         assert.doesNotMatch(html, /Configured ontology is not reported/);
         assert.equal(view.longSuccess, null);
     }
 }
-for (const panel of ['overview', 'graph', 'ontology']) {
+for (const panel of ['overview', 'graph']) {
     overrides = {}; view = await open(panel);
     const goodLongData = view.longData, goodLongDate = view.longSuccess;
-    const region = panel === 'ontology' ? 'sdOntologyConfig' : 'sdLongSnapshot';
+    const region = 'sdLongSnapshot';
     const goodMarkup = elements[region].innerHTML;
     overrides.graph_status = { status: 'rate_limited', message: '<try later>', mid_automation: { compaction_enabled: false, archive_enabled: true }, mid_archive_projection: { pending: 9 } };
     actions['sd-long-refresh'](); await settle();
@@ -541,9 +651,6 @@ for (const panel of ['overview', 'graph', 'ontology']) {
     assert.match(elements.sdLongStatus.innerHTML, new RegExp(goodLongDate));
     if (panel === 'overview') assert.match(elements.sdLongSnapshot.innerHTML, /MID → LONG automation/);
 }
-overrides.graph_status = { status: 'ok', connected: true };
-view = await open('ontology');
-assert.match(elements.sdOntologyConfig.innerHTML, /Configured ontology is not reported/);
 overrides = {};
 
 // PR642 F1: shrinking totals are recoverable only by an explicit valid action.
@@ -614,4 +721,57 @@ sessionGeneration++; context.__refresh.endSession(); resolveOld({ status: 'ok', 
 assert.equal(view.documents.detail, null, 'old-session metadata cannot paint');
 overrides = {}; view = await open('jobs');
 assert.match(view.ingestions.error, /Sign out and sign in again/);
+// #1204 gap: prior modal tests cannot invoke a detached React confirmation.
+// Reuse the same controller/refresh harness, attaching only its presentation port.
+let jobsSnapshot;
+context.HivemindLegacyHost = { jobsView: { external: () => true, publish(value) { jobsSnapshot = value; } } };
+elements.sdJobsReactHost = node();
+context.__refresh.beginSession();
+view = await open('jobs');
+view.ingestions.cancelResult = { status: '__proto__', job_id: 'job-a' };
+context.__spaceDetail.renderTier(view);
+assert.equal(jobsSnapshot.cancelResult.label, 'Cancellation not confirmed', 'unknown cancellation status never resolves a prototype property');
+assert.deepEqual(Array.from(jobsSnapshot.statusOptions, option => option.label), ['Any status', 'Queued', 'Running', 'Succeeded', 'Failed', 'Cancelled', 'Skipped', 'Changed · skipped']);
+actions['sd-ingest-cancel']({ jobId: 'job-a' });
+let confirmation = jobsSnapshot.confirmation;
+before = calls.length;
+confirmation.dismiss();
+assert.equal(await confirmation.submit(), false, 'dismissed DS confirmation is unusable');
+assert.equal(calls.length, before);
+actions['sd-ingest-cancel']({ jobId: 'job-a' });
+confirmation = jobsSnapshot.confirmation;
+view.ingestions.archive = true;
+assert.equal(await confirmation.submit(), false, 'DS confirmation rechecks the primary-memory scope');
+assert.equal(calls.length, before);
+view.ingestions.archive = false;
+confirmation.dismiss();
+actions['sd-ingest-cancel']({ jobId: 'job-a' });
+confirmation = jobsSnapshot.confirmation;
+context.AdminRouter.epoch++;
+assert.equal(await confirmation.submit(), false, 'old-route DS confirmation cannot mutate');
+assert.equal(calls.length, before);
+view = await open('jobs');
+actions['sd-ingest-cancel']({ jobId: 'job-a' });
+confirmation = jobsSnapshot.confirmation;
+before = calls.length;
+sessionGeneration++;
+assert.equal(await confirmation.submit(), false, 'old-session DS confirmation cannot mutate');
+assert.equal(calls.length, before);
+// #1871: in the React shell the status sits beside its content, so these pages offer no status panel. The
+// document without a React LONG presentation keeps its complete overview.
+{
+    const tabsOf = () => Object.values(elements).map(el => String(el.innerHTML)).join('').match(/sdLongTab-[a-z]+/g) || [];
+    const keep = context.HivemindLegacyHost;
+    context.HivemindLegacyHost = { ...keep, longView: { external: () => true } };
+    await open('graph', ['admin'], 'long');
+    // #1874: the ontology panel left LONG for Space Settings.
+    assert.deepEqual([...new Set(tabsOf())], ['sdLongTab-graph']);
+    // #1872: pending/jobs aliases now map to Activity (real host oracle in admin_legacy_host_runtime); legacy controllers and guards above remain covered.
+    await open('graph', ['admin'], 'documents');
+    assert.deepEqual([...new Set(tabsOf())], ['sdLongTab-documents', 'sdLongTab-graph']);
+    assert.notEqual((await open('overview', ['admin'], 'long')).longPanel, 'overview', 'the status panel is not selectable');
+    context.HivemindLegacyHost = keep;
+    await open('graph', ['admin'], 'long');
+    assert.deepEqual([...new Set(tabsOf())], ['sdLongTab-overview', 'sdLongTab-graph', 'sdLongTab-pending']);
+}
 console.log('admin LONG panels runtime: ok');

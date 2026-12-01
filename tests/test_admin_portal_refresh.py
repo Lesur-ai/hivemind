@@ -24,6 +24,7 @@ def test_portal_refresh_runtime():
 
 @pytest.mark.parametrize("old,new", [
     ("AdminRouter.epoch === owner.epoch", "true"),
+    ("sessionActive && !document.hidden && healthFlight === flight", "true"),
     ("sessionGenerationIsCurrent(owner.sessionGeneration)", "true"),
     ("if (owner.flight) return owner.flight;", "// mutant: allow concurrent reads"),
     ("if (document.hidden) {\n            if (!automatic) owner.manualPending = true;\n            return Promise.resolve();\n        }", ""),
@@ -32,6 +33,9 @@ def test_portal_refresh_runtime():
     ("|| result?.skipped === true", ""),
     ("Object.keys(value).length === 2", "true"),
     ("owner.automaticGeneration === automaticGeneration", "true"),
+    ("request === undefined ? { automatic, isCurrent } : { automatic, isCurrent, request }", "{ automatic, isCurrent, request }"),
+    ("refresh: request => run(current, false, request)", "refresh: request => run(current, false)"),
+    ("run(owner, true).catch(() => {});\n            schedule(current);", "run(owner, true, { memory: ['short'] }).catch(() => {});\n            schedule(current);"),
 ])
 def test_portal_refresh_guards_are_mutation_proven(tmp_path, old, new):
     source = SOURCE.read_text()

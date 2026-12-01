@@ -24,6 +24,7 @@ Voir AUTH_AND_COLLABORATION.md pour la matrice des permissions.
 """
 
 import re
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Mapping, Optional, Protocol, runtime_checkable
 
@@ -35,6 +36,9 @@ from ..core.memory_id import reserved_space_error
 # POST into the SDK request context, including ``scope["state"]``.  Unlike the
 # session task's contextvars, this state therefore follows the current call.
 REQUEST_TOKEN_INFO_STATE_KEY = "live_mem.token_info"
+# LOCAL-2 (#756): the ``local_declared`` caller the ``off`` ingress attached to
+# this exact request. Kept apart from the token snapshot, which it never is.
+LOCAL_CALLER_STATE_KEY = "live_mem.local_caller"
 
 _REQUEST_TOKEN_SCALAR_FIELDS = (
     "type",
@@ -44,6 +48,15 @@ _REQUEST_TOKEN_SCALAR_FIELDS = (
     "created_at",
     "expires_at",
     "last_used_at",
+    "mode",
+    "credential_id",
+    "tenant_id",
+    "agent_id",
+    "association_revision",
+    "capability_id",
+    "session_id",
+    "user_id",
+    "binding_id",
 )
 
 # VULN-08 fix : regex de validation du space_id, appliquée dans check_access()
@@ -133,6 +146,67 @@ def request_token_info_from_request(request: Any) -> Optional[dict[str, Any]]:
 _mcp_request_identity: ContextVar[tuple[bool, Optional[dict[str, Any]]]] = ContextVar(
     "mcp_request_identity", default=(False, None)
 )
+_mcp_request_local_caller: ContextVar[Any] = ContextVar("mcp_request_local_caller", default=None)
+_current_local_caller: ContextVar[Any] = ContextVar("current_local_caller", default=None)
+
+
+def local_caller_from_request(request: Any) -> Any:
+    """The ingress caller attached to a request's scope, failing closed."""
+    from ..core.local_mode import LocalCaller, local_mode_active
+
+    scope = getattr(request, "scope", request)
+    state = scope.get("state") if isinstance(scope, Mapping) else None
+    caller = state.get(LOCAL_CALLER_STATE_KEY) if isinstance(state, Mapping) else None
+    return caller if type(caller) is LocalCaller and local_mode_active() else None
+
+
+@contextmanager
+def local_caller_scope(caller):
+    """Bind the ingress caller for one non-MCP request (REST routes)."""
+    token = _current_local_caller.set(caller)
+    try:
+        yield
+    finally:
+        _current_local_caller.reset(token)
+
+
+def detached_local_context():
+    """A copy of the current context without any request-bound local caller.
+
+    Long-lived workers created during a request must never inherit that
+    request's caller: their identity is only the provenance captured per job.
+    """
+    import contextvars
+
+    context = contextvars.copy_context()
+    context.run(_current_local_caller.set, None)
+    context.run(_mcp_request_local_caller.set, None)
+    context.run(_managed_commit.set, None)
+    from ..core.auth_maintenance import current_maintenance
+    context.run(current_maintenance.set, None)
+    return context
+
+
+def get_local_caller() -> Any:
+    """The ``local_declared`` caller of the current request, else ``None``.
+
+    Inside an MCP call it is the value rebound from that exact request, never a
+    session contextvar; elsewhere it is the ingress-bound request value. Only an
+    ``off`` process can have one.
+    """
+    from ..core.local_mode import LocalCaller, local_mode_active
+
+    has_mcp_context, _ = _mcp_request_identity.get()
+    caller = _mcp_request_local_caller.get() if has_mcp_context else _current_local_caller.get()
+    return caller if type(caller) is LocalCaller and local_mode_active() else None
+
+
+def is_local(token_info: Optional[Mapping[str, Any]]) -> bool:
+    """A genuine local projection: its type AND a bound ingress caller."""
+    from ..core.local_mode import LOCAL_TYPE
+
+    return (isinstance(token_info, Mapping) and token_info.get("type") == LOCAL_TYPE
+            and get_local_caller() is not None)
 
 
 async def bind_mcp_request_identity(context, call_next):
@@ -140,12 +214,15 @@ async def bind_mcp_request_identity(context, call_next):
 
     Applies to legacy sessions and modern stateless requests alike. Missing
     request/state stays an MCP request with no identity, never a console call.
+    The local caller is rebound from the same request (LOCAL-2, §4.1).
     """
     identity = request_token_info_from_request(context.request)
     token = _mcp_request_identity.set((True, identity))
+    local = _mcp_request_local_caller.set(local_caller_from_request(context.request))
     try:
         return await call_next(context)
     finally:
+        _mcp_request_local_caller.reset(local)
         _mcp_request_identity.reset(token)
 
 
@@ -209,7 +286,276 @@ def invalidate_token_in_store(token_hash: str) -> None:
     _invalidated_token_hashes.add(token_hash)
 
 
+# #797: the type of a legacy credential served by the former v3 Core. The
+# authority store never issues one (#1731); such a snapshot fails closed.
+LEGACY_V3_TYPE = "auth17-legacy"
+
+def current_projection(token_info: Optional[Mapping[str, Any]]) -> Optional[dict]:
+    """Return ``token_info`` with current rights, failing closed.
+
+    Non-legacy-v3 identities are returned unchanged.  The authority store
+    never issues a legacy v3 identity (#1731): one yields ``None`` exactly like
+    a missing identity.
+    """
+    if not isinstance(token_info, Mapping) or token_info.get("type") != LEGACY_V3_TYPE:
+        return token_info
+    return None
+
+
+def current_credential(token_info: Optional[Mapping[str, Any]]) -> Optional[dict]:
+    """Current view of a credential captured earlier in a request, failing closed.
+
+    A v2 token whose hash was invalidated (revoked, rescoped) is refused and
+    otherwise replaced by the middleware's fresh copy; a legacy v3 identity is
+    re-projected. Managed, local and bootstrap identities are returned as
+    they are: their decisions already consult current state. Used by reads
+    that re-check authority after awaiting storage (#1457).
+    """
+    if not isinstance(token_info, Mapping):
+        return None
+    token_hash = token_info.get("token_hash")
+    if token_hash:
+        if token_hash in _invalidated_token_hashes:
+            return None
+        token_info = _fresh_token_store.get(token_hash, token_info)
+    return current_projection(token_info)
+
+
+def listing_authority_revision(token_info: Optional[Mapping[str, Any]]):
+    """Current retained AUTH17 revision, never a substitute for ingress/root I/O.
+
+    Equal effective rights do not prove an unchanged authority history (ABA).
+    The catalog hashes this marker and rechecks it after asynchronous reads.
+    """
+    if not is_native(token_info):
+        return None
+    from ..core.auth_runtime import get_auth_runtime
+    runtime = get_auth_runtime()
+    if runtime is None:
+        return 'unavailable'
+    try:
+        return (runtime.state, runtime.authority_snapshot().store_version)
+    except Exception:
+        return 'unavailable'
+
+
+async def read_authority(call, /, *args, **kwargs):
+    """Evaluate a synchronous policy read without store IO on the event loop."""
+    from ..core.auth_runtime import get_auth_runtime
+    from hivemind_authority.loader import offload_read
+    runtime = get_auth_runtime()
+    return await offload_read(getattr(runtime, 'authority', None), call, *args, **kwargs)
+
+
+def listable_space_ids(token_info: Mapping[str, Any]) -> Optional[list]:
+    """Space filter for listings: ``None`` for the v2 admin bypass and local mode.
+
+    Under ``off`` every common space is listable; sealed spaces are removed by
+    the listing itself (``space_visible``), never by this allowlist.
+    """
+    if is_local(token_info):
+        return None
+    if is_native(token_info):
+        return managed_spaces(token_info)
+    if "admin" in token_info.get("permissions", []) and token_info.get("type") != LEGACY_V3_TYPE:
+        return None
+    return list(token_info.get("allowed_resources", []) or [])
+
+
+# #1257: a managed AUTH17 credential. It carries no v2 permission list: every
+# decision re-evaluates its current resource rights on the retained registry.
+# The global write/manage/admin checks keep denying it, so a handler that was
+# not explicitly opened to managed callers fails closed.
+MANAGED_TYPE = "auth17"
+
+
+def is_managed(token_info: Optional[Mapping[str, Any]]) -> bool:
+    return isinstance(token_info, Mapping) and token_info.get("type") == MANAGED_TYPE and token_info.get("mode") == "managed"
+
+
+# #1592: the single browser session admitted on Portal API routes. It is a
+# native identity under the existing route classification: per-space rights
+# come from the session and the user's current grants; a function no native
+# identity can perform answers SESSION_UNAVAILABLE, distinct from a rights
+# refusal (ACCESS_DENIED). It never becomes an agent or a legacy admin.
+SESSION_UNAVAILABLE = "auth17_session_unavailable"
+ACCESS_DENIED = "access_denied"
+
+
+def is_browser(token_info: Optional[Mapping[str, Any]]) -> bool:
+    return isinstance(token_info, Mapping) and token_info.get("type") == MANAGED_TYPE and token_info.get("mode") == "browser"
+
+
+def is_native(token_info: Optional[Mapping[str, Any]]) -> bool:
+    """A native identity whose rights are per resource: an agent or a browser session."""
+    return is_managed(token_info) or is_browser(token_info)
+
+
+def session_unavailable(name: str) -> dict:
+    return {"status": "error", "code": SESSION_UNAVAILABLE,
+            "message": f"'{name}' is not yet available to a signed-in browser session"}
+
+
+# #1618: the deployment-operator tool the tool gate admitted for the current
+# browser call. Only ``enter_browser_operator`` sets it, around one handler, for
+# the closed ``BROWSER_OPERATOR_TOOLS`` names; ``check_admin_permission`` and
+# ``check_manage_permission`` consult it for a browser identity and re-read the
+# live operator capability each time (the same idiom as ``_managed_commit``).
+_browser_operator_tool: ContextVar[Optional[str]] = ContextVar("browser_operator_tool", default=None)
+
+
+def enter_browser_operator(tool: str):
+    """Admit this call's handler to the operator checks; ``None`` when not applicable."""
+    from ..tools.exposure import browser_operator_tool
+
+    if is_browser(get_effective_token_info()) and browser_operator_tool(tool):
+        return _browser_operator_tool.set(tool)
+    return None
+
+
+def leave_browser_operator(token) -> None:
+    if token is not None:
+        _browser_operator_tool.reset(token)
+
+
+def browser_operator_refusal(tool: Optional[str]) -> Optional[dict]:
+    """``None`` only for a browser session that is a deployment operator *now*.
+
+    The session, its operator scope and the user's deployment grant are read from
+    the current Root on every call, so revocation, logout and expiry apply at once.
+    A tool outside the closed set is "unavailable", never a rights decision; an
+    admitted tool refused here is a rights refusal (``access_denied``).
+    """
+    from ..core.auth_runtime import get_auth_runtime
+    from ..tools.exposure import browser_operator_tool
+
+    info = _get_effective_token_info()
+    if not tool or not is_browser(info) or not browser_operator_tool(tool):
+        return session_unavailable(str(tool or "administration"))
+    runtime = get_auth_runtime()
+    try:
+        operator = runtime is not None and runtime.browser_operator(dict(info))
+    except Exception:
+        operator = False  # any refusal of the authority view is "not an operator"
+    if operator:
+        return None
+    return {"status": "error", "code": ACCESS_DENIED,
+            "message": "This function needs deployment operator access"}
+
+
+def managed_actions(token_info: Mapping[str, Any], space_id: str,
+                    actions: tuple = ("read", "write", "manage")) -> frozenset:
+    """Current ``actions`` of a managed request on ``space_id``; any refusal is none."""
+    from ..core.auth_runtime import get_auth_runtime
+
+    runtime = get_auth_runtime()
+    if runtime is None:
+        return frozenset()
+    try:
+        if is_browser(token_info):
+            return runtime.browser_actions(dict(token_info), space_id, actions)
+        return runtime.managed_actions(dict(token_info), space_id, actions)
+    except Exception:
+        return frozenset()
+
+
+def session_space_actions(space_id: str) -> Optional[list]:
+    """Current actions of the signed-in session on ``space_id`` (#1612), else ``None``.
+
+    Presentation only: it lets the Portal show the controls this person may
+    use on this space. Every commit re-reads the rights and decides again.
+    """
+    info = get_effective_token_info()
+    if not is_browser(info):
+        return None
+    return sorted(managed_actions(info, space_id))
+
+
+def managed_spaces(token_info: Mapping[str, Any]) -> list:
+    """Spaces a managed request may currently read; any refusal is none."""
+    from ..core.auth_runtime import get_auth_runtime
+
+    runtime = get_auth_runtime()
+    if runtime is None:
+        return []
+    try:
+        if is_browser(token_info):
+            return list(runtime.browser_spaces(dict(token_info)))
+        return list(runtime.managed_spaces(dict(token_info)))
+    except Exception:
+        return []
+
+
+# #1259: the one space and level a gated managed mutation call was admitted for.
+# Set only by the managed gate around the handler; the durable sink and the
+# write/manage checks honour it for exactly that call.
+# #1281: the managed caller a Graph mutation is admitted for; the bridge sends
+# it (plus the resolved memory) to the embedded native Graph only.
+_graph_caller: ContextVar[Optional[dict]] = ContextVar("auth17_graph_caller", default=None)
+
+
+@contextmanager
+def graph_caller_scope(caller):
+    token = _graph_caller.set(dict(caller))
+    try:
+        yield
+    finally:
+        _graph_caller.reset(token)
+
+
+def graph_caller() -> Optional[dict]:
+    """The bridged managed caller of the current Graph mutation, or ``None``."""
+    return _graph_caller.get()
+
+
+# #1592 (R1-F2): the browser session of a LONG read. It
+# goes only to the embedded native Graph with Core's own transport, which has
+# Core re-check the session's current read right on every proof; read only.
+_graph_session_caller: ContextVar[Optional[dict]] = ContextVar("auth17_graph_session_caller", default=None)
+
+
+@contextmanager
+def graph_session_caller_scope(caller):
+    token = _graph_session_caller.set(dict(caller))
+    try:
+        yield
+    finally:
+        _graph_session_caller.reset(token)
+
+
+def graph_session_caller() -> Optional[dict]:
+    return _graph_session_caller.get()
+
+
+_managed_commit: ContextVar[Optional[tuple]] = ContextVar("managed_commit", default=None)
+
+
+def managed_commit_scope() -> Optional[tuple]:
+    """``(space_id, level)`` of the current gated managed mutation, else ``None``."""
+    return _managed_commit.get() if is_native(get_effective_token_info()) else None
+
+
+def _managed_commit_allows(level: str) -> bool:
+    scope = managed_commit_scope()
+    return scope is not None and scope[1] == level
+
+
+def managed_space_actions(space_id: str) -> frozenset:
+    """Current actions of the effective request on ``space_id`` when managed."""
+    info = get_effective_token_info()
+    return managed_actions(info, space_id) if is_managed(info) else frozenset()
+
+
 def get_effective_token_info() -> Optional[dict]:
+    caller = get_local_caller()
+    if caller is not None:
+        # A label with no permission and no resource; local branches below
+        # grant profile L, every other reader of this dict fails closed.
+        return caller.token_view()
+    return current_projection(_effective_token_snapshot())
+
+
+def _effective_token_snapshot() -> Optional[dict]:
     """Retourne le token_info le plus frais disponible.
 
     Le contextvar peut être stale (figé à l'initialisation de la session
@@ -275,6 +621,7 @@ def _evaluate_access(
         ``None`` if access is allowed; otherwise a
         ``{"status": "error", "message": ...}`` dict.
     """
+    token_info = current_projection(token_info)
     # Pas de token → accès refusé
     if token_info is None:
         return {"status": "error", "message": "Authentication required"}
@@ -291,8 +638,27 @@ def _evaluate_access(
     if namespace_error is not None:
         return namespace_error
 
-    # Admin → accès total (pas de restriction par espace)
-    if "admin" in token_info.get("permissions", []):
+    # LOCAL-2 (§5): profile L on every common space; a sealed space is the
+    # uniform ``space_unavailable``. A forged ``local_declared`` dict without
+    # the ingress caller falls through to the allowlist below and is denied.
+    if is_local(token_info):
+        from ..core.local_mode import space_unavailable, space_visible
+        return None if space_visible(resource_id) else space_unavailable()
+
+    # #1257: a managed request reads a space only with its current resource
+    # read right; a missing and a forbidden space get the same refusal.
+    if is_native(token_info):
+        if "read" in managed_actions(token_info, resource_id, ("read",)):
+            return None
+        return {
+            "status": "error",
+            **({"code": ACCESS_DENIED} if is_browser(token_info) else {}),
+            "message": f"Access denied to space '{resource_id}'",
+        }
+
+    # Admin → accès total (pas de restriction par espace).  A legacy v3
+    # identity has no bypass: its current list is already fence-filtered.
+    if "admin" in token_info.get("permissions", []) and token_info.get("type") != LEGACY_V3_TYPE:
         return None
 
     # Vérifier que l'espace est dans la liste autorisée
@@ -343,10 +709,29 @@ def check_write_permission() -> Optional[dict]:
     Returns:
         None si OK, dict {"status": "error", ...} si refusé
     """
-    token_info = _get_effective_token_info()
+    if _managed_commit_allows("write"):
+        return None
+    return write_permission_error(_get_effective_token_info())
 
+
+def write_permission_error(token_info: Optional[dict]) -> Optional[dict]:
+    """Évalue la permission d'écriture sur un instantané de token donné.
+
+    Même règle et mêmes messages que :func:`check_write_permission`, pour un
+    appelant qui doit décider sur une identité capturée à un instant précis
+    (``/api/tool``, #598 : palier décidé après réception complète du corps).
+    """
+    token_info = current_projection(token_info)
     if token_info is None:
         return {"status": "error", "message": "Authentication required"}
+    if is_local(token_info):
+        return None  # Profile L writes; the tool gate already refused non-L tools.
+    if is_browser(token_info):
+        # #1612: only inside the gated call that admitted this exact space and
+        # level (write, or manage which covers it); never ambient.
+        if _managed_commit_allows("write") or _managed_commit_allows("manage"):
+            return None
+        return session_unavailable("write")
 
     permissions = token_info.get("permissions", [])
     if "write" in permissions or "manage" in permissions or "admin" in permissions:
@@ -375,9 +760,22 @@ def check_manage_permission() -> Optional[dict]:
 
     if token_info is None:
         return {"status": "error", "message": "Authentication required"}
+    if is_local(token_info):
+        # Profile L includes the destructive common-space tools with their
+        # existing confirmations; registry/IAM tools are refused at the gate.
+        return None
 
+    if is_browser(token_info):
+        # #1612: inside the gated call that admitted this exact space and level.
+        if _managed_commit_allows("manage"):
+            return None
+        # Otherwise only the operator tool the gate admitted for this call (#1618).
+        admitted = _browser_operator_tool.get()
+        return browser_operator_refusal(admitted) if admitted else session_unavailable("manage")
     permissions = token_info.get("permissions", [])
     if "manage" in permissions or "admin" in permissions:
+        return None
+    if _managed_commit_allows("manage"):
         return None
 
     return {
@@ -401,6 +799,26 @@ def check_admin_permission() -> Optional[dict]:
 
     if token_info is None:
         return {"status": "error", "message": "Authentication required"}
+    if is_local(token_info):
+        # Profile L never includes deployment-wide administrator authority.
+        return {"status": "error", "code": "not_applicable_in_local_mode",
+                "message": "Administrator operations are not applicable in local mode"}
+    if is_browser(token_info):
+        # Deployment operator rights act through native operator routes, never
+        # as a legacy administrator (#1592). The one exception is the operator
+        # tool the gate admitted for this call, decided on the live capability
+        # (#1618); any other handler still answers "unavailable".
+        admitted = _browser_operator_tool.get()
+        return browser_operator_refusal(admitted) if admitted else session_unavailable("administration")
+
+    if is_native(token_info):
+        from ..core.auth_runtime import get_auth_runtime
+        try:
+            runtime = get_auth_runtime()
+            if runtime is not None and runtime.managed_operator(dict(token_info)):
+                return None
+        except Exception:
+            pass
 
     permissions = token_info.get("permissions", [])
     if "admin" in permissions:
@@ -428,6 +846,19 @@ def safe_error(exception: Exception, context: str = "") -> dict:
     """
     import logging
     from ..config import get_settings
+
+    from ..core.local_mode import local_mode_active
+    from ..core.store_effect_guard import MaintenanceRefusal
+    if isinstance(exception, MaintenanceRefusal) and local_mode_active():
+        # #2962: under ``off`` a write refused by the maintenance pause (a
+        # complete backup or restore) gets its closed, retryable answer; the
+        # codes are fixed and carry nothing sensitive.
+        from ..core.local_mode import paused_answer
+        if str(exception) == "maintenance_paused":
+            return paused_answer()
+        return {"status": "error", "code": str(exception), "message": {
+            "space_unavailable": "Nothing was written: this space is not available.",
+        }.get(str(exception), "Nothing was written: the maintenance state could not be read.")}
 
     logger = logging.getLogger("live_mem.tools")
     logger.exception("Error in %s: %s", context or "MCP tool", exception)
@@ -581,6 +1012,7 @@ class MonoTenantSpaceAllowlistProvider:
     ALLOWED_ACTIONS: frozenset[str] = frozenset(
         {
             # ---- admin tools ----
+            "admin_configuration",
             "admin_audit_recent",
             "admin_bulk_update_tokens",
             "admin_create_token",
@@ -605,6 +1037,10 @@ class MonoTenantSpaceAllowlistProvider:
             "bank_delete",
             "bank_list",
             "bank_read",
+            "journal_query",
+            "short_trash_list",
+            "short_trash_read",
+            "short_trash_restore",
             "bank_read_all",
             "bank_repair",
             "bank_stale_spaces",
@@ -627,8 +1063,11 @@ class MonoTenantSpaceAllowlistProvider:
             "long_ingest_status",
             "long_ingest_list",
             "long_ingest_cancel",
+            "long_pending_list",
             "long_query",
             "long_reindex",
+            "long_archive_reindex",
+            "long_ontology_set",
             "ontology_list",
             "ontology_get",
             "ontology_validate",
@@ -636,6 +1075,11 @@ class MonoTenantSpaceAllowlistProvider:
             "space_create",
             "space_delete",
             "space_export",
+            "space_activity_operations",
+            "space_activity_summary",
+            "space_hourly_sources",
+            "space_hourly_summaries",
+            "space_auto_consolidation",
             "space_info",
             "space_invite_token",
             "space_list",

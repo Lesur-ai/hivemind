@@ -248,10 +248,36 @@ async def test_adr0022_provisioning_is_discovered_only_at_manage_or_admin(
         space_id="new",
         description="new",
         rules="# Rules",
-        owner="",
+        display_name="",
+        ontology="auto",
+        ontology_yaml=None,
         actor_token_hash="sha256:" + "8" * 64,
         bootstrap_admin=False,
     )
+    # #2810: the free owner label is removed from the space tool contract.
+    tools = {tool.name: tool.parameters["properties"] for tool in exposed_mcp._tool_manager.list_tools()}
+    assert "owner" not in tools["space_create"] and "owner" not in tools["space_update"]
+    assert "owners" not in tools["space_list"]
+    assert "owner" not in json.dumps(tools["space_list"]["sort"])
+    # #2810: a removed argument is refused on the real MCP call path, never dropped.
+    service.create.reset_mock()
+    manage = _identity("manage", hash_char="8")
+    for name, arguments in (
+        ("space_create", {"space_id": "new", "description": "new", "owner": "Alice"}),
+        ("space_create", {"space_id": "new", "description": "new", "created_by": "Alice"}),
+        ("space_update", {"space_id": "new", "owner": "Alice"}),
+        ("space_list", {"owners": ["Alice"]}),
+    ):
+        try:
+            result = await _call_result(exposed_mcp, name, arguments, manage)
+        except Exception as error:  # the SDK may raise the protocol error itself
+            assert "Unexpected argument" in str(error)
+        else:
+            assert result.isError, (name, arguments)
+            assert "Unexpected argument" in json.dumps(result.model_dump(mode="json"))
+    service.create.assert_not_awaited()
+    for name in ("space_create", "space_update", "space_list"):
+        assert exposed_mcp._tool_manager._tools[name].parameters["additionalProperties"] is False
 
 
 @pytest.mark.asyncio
@@ -402,6 +428,8 @@ async def test_system_about_keeps_projection_through_direct_console_proxy(
     names = [tool["name"] for tool in payload["tools"]]
     assert payload["tools_count"] == len(names)
     assert names == DISCOVERY_FIXTURE["discovery"]["write"]
+    # #2500: the console proxy answers the 1.7 capability like MCP does.
+    assert payload["capabilities"]["short_write_receipts"] == {"version": 1, "available": False}
 
 
 def test_current_agent_name_prefers_fresh_request_identity_over_stale_session() -> None:
@@ -461,6 +489,75 @@ async def test_hidden_historical_alias_is_callable_and_refuses_identically(
     assert allowed["status"] == "ok"
     assert denied_alias == denied_canonical
     assert denied_alias["status"] == "error"
+
+
+# #2171: the read tools counted per tier, decided one by one; aliases share the
+# handler. Every other registered name is not a memory read.
+COUNTED_READS = {
+    "short_read": "short_read", "live_read": "short_read",
+    "short_search": "short_search", "live_search": "short_search",
+    "mid_read": "mid_read", "bank_read": "mid_read",
+    "mid_read_all": "mid_read_all", "bank_read_all": "mid_read_all",
+    "mid_list": "mid_list", "bank_list": "mid_list",
+    "space_summary": "space_summary",
+    "long_query": "long_query",
+}
+
+
+def test_only_the_memory_read_tools_count_reads(exposed_mcp: HivemindMCPServer) -> None:
+    tools = exposed_mcp._tool_manager._tools
+    counting = {name: getattr(tool.fn, "__counts_reads__", None) for name, tool in tools.items()}
+    assert {n: c for n, c in counting.items() if c} == COUNTED_READS
+    assert "space_rules" in tools and counting["space_rules"] is None
+
+
+@pytest.mark.asyncio
+async def test_agent_reads_are_counted_and_portal_views_are_not(
+    exposed_mcp: HivemindMCPServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from live_mem.core import analytics
+
+    counted = []
+    status = {"value": "ok"}
+
+    class FakeLiveService:
+        async def read_notes(self, *args, **kwargs):
+            return {"status": status["value"], "notes": [], "total": 0}
+
+    meter = SimpleNamespace(count_read=lambda space, tier: counted.append((space, tier)))
+    monkeypatch.setattr(analytics, "get_writer", lambda: SimpleNamespace(usage=meter))
+    monkeypatch.setattr("live_mem.core.live.get_live_service", lambda: FakeLiveService())
+    agent = _identity("read", allowed=("proj",))
+    for name in ("short_read", "live_read"):  # canonical and alias, over MCP
+        assert _call_payload(await _call_result(exposed_mcp, name, {"space_id": "proj"}, agent))["status"] == "ok"
+    assert counted == [("proj", 0), ("proj", 0)]
+    # Refused (no right on the space) and failed reads are not reads.
+    await _call_result(exposed_mcp, "short_read", {"space_id": "proj"}, _identity("read", allowed=()))
+    status["value"] = "error"
+    await _call_result(exposed_mcp, "short_read", {"space_id": "proj"}, agent)
+    status["value"] = "ok"
+    assert len(counted) == 2
+    # The Portal tool proxy: the same handler, never counted.
+    token = current_token_info.set(agent)
+    try:
+        assert (await call_tool_direct("short_read", {"space_id": "proj"}))["status"] == "ok"
+    finally:
+        current_token_info.reset(token)
+    assert len(counted) == 2
+    # A browser session is a Portal identity, whatever the path.
+    from live_mem.core.analytics import activity
+
+    monkeypatch.setattr("live_mem.auth.context.get_effective_token_info",
+                        lambda: {"type": auth_context.MANAGED_TYPE, "mode": "browser"})
+    activity.observe_read("short_read", "proj", {"status": "ok"})
+    assert len(counted) == 2
+    # A counting failure never reaches the read.
+    monkeypatch.setattr("live_mem.auth.context.get_effective_token_info", lambda: agent)
+    meter.count_read = lambda space, tier: (_ for _ in ()).throw(RuntimeError("meter down"))
+    assert _call_payload(await _call_result(exposed_mcp, "short_read", {"space_id": "proj"}, agent))["status"] == "ok"
 
 
 @pytest.mark.asyncio
@@ -591,6 +688,32 @@ async def test_hidden_write_manage_and_destructive_operators_keep_live_guards(
 
 
 @pytest.mark.asyncio
+async def test_auto_consolidation_setting_checks_scope_and_manage_before_service(exposed_mcp, monkeypatch):
+    from types import SimpleNamespace
+    from live_mem.core.mid_automation import AutomaticConsolidationRefused
+    service = SimpleNamespace(configure=AsyncMock(return_value={'status': 'ok', 'threshold': 50, 'source': 'space'}))
+    monkeypatch.setattr('live_mem.core.mid_automation.get_auto_consolidation_service', lambda: service)
+    for identity in (_identity('read'), _identity('write'), _identity('manage', allowed=('other',))):
+        denied = _call_payload(await _call_result(exposed_mcp, 'space_auto_consolidation',
+            {'space_id': 'proj', 'threshold': 50}, identity))
+        assert denied['status'] == 'error'
+        service.configure.assert_not_awaited()
+    allowed = _call_payload(await _call_result(exposed_mcp, 'space_auto_consolidation',
+        {'space_id': 'proj', 'threshold': 'default'}, _identity('manage')))
+    assert allowed['status'] == 'ok'
+    # #1390 adds optional conflict detection and a final authority callback.
+    # Preserve the original exact space/threshold oracle and verify both guards.
+    assert service.configure.await_count == 1
+    assert service.configure.await_args.args == ('proj', 'default')
+    assert service.configure.await_args.kwargs['expected'] is None
+    assert service.configure.await_args.kwargs['authorize']()['status'] == 'error'  # request context has ended
+    service.configure.side_effect = AutomaticConsolidationRefused('automatic_state_unverified')
+    unknown = _call_payload(await _call_result(exposed_mcp, 'space_auto_consolidation',
+        {'space_id': 'proj', 'threshold': 50}, _identity('manage')))
+    assert unknown['status'] == 'unknown' and unknown['reason'] == 'automatic_state_unverified'
+
+
+@pytest.mark.asyncio
 async def test_auth_middleware_attaches_isolated_sanitized_request_snapshots(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -601,8 +724,8 @@ async def test_auth_middleware_attaches_isolated_sanitized_request_snapshots(
 
     middleware = AuthMiddleware(app)
     identities = {
-        "secret-read": _identity("read", hash_char="4"),
-        "secret-admin": _identity("admin", hash_char="5"),
+        "secret-read": _identity("read", hash_char="4") | {"tenant_id": "tenant-a"},
+        "secret-admin": _identity("admin", hash_char="5") | {"tenant_id": "tenant-b"},
     }
     both_entered = asyncio.Event()
     entered = 0
@@ -642,6 +765,8 @@ async def test_auth_middleware_attaches_isolated_sanitized_request_snapshots(
 
     assert captured["/mcp/read"]["permissions"] == ["read"]
     assert captured["/mcp/admin"]["permissions"] == ["admin"]
+    assert captured["/mcp/read"]["tenant_id"] == "tenant-a"
+    assert captured["/mcp/admin"]["tenant_id"] == "tenant-b"
     assert "secret-read" not in repr(captured)
     assert "secret-admin" not in repr(captured)
 
@@ -866,6 +991,11 @@ def test_generated_fixture_docs_and_console_mapping_match_registry() -> None:
         == COMPLETE_FIXTURE["historical_count"]
     )
     assert DISCOVERY_FIXTURE == manifest
+    # #2916: the local (``off``) projection is generated from the same function
+    # that serves local tools/list, and lives outside the authenticated profiles.
+    from live_mem.tools.exposure import local_discovery_names
+    assert DISCOVERY_FIXTURE["local_discovery"] == list(local_discovery_names())
+    assert set(DISCOVERY_FIXTURE["discovery"]) == {"read", "write", "manage", "admin"}
     result = subprocess.run(
         [sys.executable, "scripts/generate_tool_exposure.py", "--check"],
         cwd=ROOT,
@@ -886,6 +1016,14 @@ def test_generated_fixture_docs_and_console_mapping_match_registry() -> None:
     serialized = generated_js.split("Object.freeze(", 1)[1].rsplit(");", 1)[0]
     capabilities = json.loads(serialized)
     assert set(capabilities) == set(registered_exposure_names())
+    # #2500: the receipted SHORT tools are not registered on the 1.7 line, so
+    # neither the registry, the discovery fixture nor the console data names
+    # them. The explicit check survives a regenerated fixture.
+    receipted = {"short_note_once", "short_note_receipt"}
+    assert DISCOVERY_FIXTURE["line_unavailable"] == ["short_note_once", "short_note_receipt"]
+    assert not receipted & {entry["canonical_name"] for entry in DISCOVERY_FIXTURE["entries"]}
+    assert not receipted & set(registered_exposure_names())
+    assert not receipted & set(capabilities)
 
     literal_calls: set[str] = set()
     for path in (ROOT / "src" / "live_mem" / "static" / "js").rglob("*.js"):
@@ -894,9 +1032,10 @@ def test_generated_fixture_docs_and_console_mapping_match_registry() -> None:
         )
     assert literal_calls <= set(capabilities)
 
-    admin_html = (ROOT / "src" / "live_mem" / "static" / "admin.html").read_text()
+    admin_html = (ROOT / "src" / "live_mem" / "static" / "admin-react.html").read_text()
+    # #1195: toolCapabilityHint moved to the legacy island host, which loads first.
     assert admin_html.index("admin-tool-capabilities.generated.js") < admin_html.index(
-        "admin-app.js"
+        "admin/legacy-host.js"
     )
     operator_js = (
         ROOT
@@ -907,5 +1046,6 @@ def test_generated_fixture_docs_and_console_mapping_match_registry() -> None:
         / "admin"
         / "views-operator.js"
     ).read_text()
-    assert "toolCapabilityHint('bank_compact'" in operator_js
+    # #1874: compaction moved to Space Settings; the GC hint still gates the all-spaces backup.
+    assert "toolCapabilityHint('bank_compact'" not in operator_js
     assert "toolCapabilityHint('admin_gc_notes'" in operator_js

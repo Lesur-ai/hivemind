@@ -33,10 +33,10 @@ _EMBEDDED_URL = "http://graph-memory:8002"
 _META_KEY = f"{_SPACE_ID}/_meta.json"
 
 
-def _tool_and_registration_count():
+def _tool_and_registration_count(name="long_reindex"):
     mcp = MCPServer(name="test-reindex-tool")
     count = graph_tools.register(mcp)
-    return mcp._tool_manager._tools["long_reindex"], count
+    return mcp._tool_manager._tools[name], count
 
 
 def _embedded_meta() -> dict:
@@ -81,28 +81,29 @@ def _uncertain_result(reason: str) -> dict:
     return result
 
 
-def test_long_reindex_is_direct_hidden_non_idempotent_operator_tool() -> None:
-    tool, count = _tool_and_registration_count()
+@pytest.mark.parametrize("name", ["long_reindex", "long_archive_reindex"])
+def test_long_reindex_is_direct_hidden_non_idempotent_operator_tool(name) -> None:
+    tool, count = _tool_and_registration_count(name)
 
-    assert count == 16
+    assert count == 19
     assert tool.annotations.read_only_hint is False
     assert tool.annotations.idempotent_hint is False
-    assert "long_reindex" not in ALIAS_MAP
-    assert "long_reindex" not in ALIAS_MAP.values()
+    assert name not in ALIAS_MAP
+    assert name not in ALIAS_MAP.values()
 
     exposure = next(
-        entry for entry in TOOL_EXPOSURES if entry.canonical_name == "long_reindex"
+        entry for entry in TOOL_EXPOSURES if entry.canonical_name == name
     )
     assert exposure.audience is ToolAudience.OPERATOR
     assert exposure.minimum_permission is ToolPermission.MANAGE
     assert exposure.operation is ToolOperation.MUTATION
     assert exposure.space_scope_argument == "space_id"
     assert all(
-        "long_reindex" not in names
+        name not in names
         for names in DISCOVERY_NAMES_BY_PERMISSION.values()
     )
-    assert len(DISCOVERY_NAMES_BY_PERMISSION[ToolPermission.ADMIN]) == 24
-    assert "long_reindex" in MonoTenantSpaceAllowlistProvider.ALLOWED_ACTIONS
+    assert len(DISCOVERY_NAMES_BY_PERMISSION[ToolPermission.ADMIN]) == 28
+    assert name in MonoTenantSpaceAllowlistProvider.ALLOWED_ACTIONS
 
 
 async def test_tool_checks_access_then_manage_before_engine_resolution(
@@ -149,11 +150,13 @@ async def test_tool_checks_access_then_manage_before_engine_resolution(
 
 
 @pytest.mark.parametrize("denied_gate", ["access", "manage"])
+@pytest.mark.parametrize("name", ["long_reindex", "long_archive_reindex"])
 async def test_denied_tool_gate_prevents_engine_resolution(
     monkeypatch: pytest.MonkeyPatch,
     denied_gate: str,
+    name: str,
 ) -> None:
-    tool, _ = _tool_and_registration_count()
+    tool, _ = _tool_and_registration_count(name)
     events: list[str] = []
     denied = {"status": "error", "message": f"{denied_gate} denied"}
 
@@ -573,12 +576,17 @@ async def test_bridge_rechecks_binding_before_constructing_client() -> None:
     class _RacingStorage:
         def __init__(self) -> None:
             self.reads = 0
+            self.raw_reads = 0
+
+        async def get(self, key: str) -> str:
+            assert key == _META_KEY
+            self.raw_reads += 1
+            source = embedded if self.raw_reads == 1 else explicit
+            return json.dumps(source)
 
         async def get_json(self, key: str) -> dict:
-            assert key == _META_KEY
             self.reads += 1
-            source = embedded if self.reads == 1 else explicit
-            return json.loads(json.dumps(source))
+            return json.loads(await self.get(key))
 
     storage = _RacingStorage()
     factory = FakeGraphTransport.factory()
@@ -595,6 +603,7 @@ async def test_bridge_rechecks_binding_before_constructing_client() -> None:
     assert result["status"] == "error"
     assert result["reason"] == "unsupported_runtime"
     assert storage.reads == 2
+    assert storage.raw_reads == 3
     assert factory.instances == []
 
 

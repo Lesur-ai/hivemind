@@ -12,12 +12,14 @@ Usage :
     print(settings.s3_bucket_name)
 """
 
+import json
 import logging
 import re
 from functools import lru_cache
+from typing import Annotated
 
-from pydantic import field_validator, model_validator
-from pydantic_settings import BaseSettings
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode
 
 from .core.models import EMBEDDED_TOKEN_SENTINEL
 
@@ -50,6 +52,10 @@ def display_proxy_url(proxy_url: str) -> str:
 # du service graph-memory embarqué.
 _URL_IN_TEXT_RE = re.compile(r"https?://[^\s\"'<>]+")
 _URL_USERINFO_RE = re.compile(r"^(https?://)[^/\s]*@")
+
+# Same grammar as core.space.SPACE_ID_REGEX; duplicated here because the
+# settings module must not import the storage/space layer at startup.
+_ARCHIVE_SPACE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)
 
 
 def _redact_one_url(match: "re.Match") -> str:
@@ -109,10 +115,86 @@ class Settings(BaseSettings):
             )
         return value
 
+    # ─── Local mode without auth (LOCAL-0 §2 / LOCAL-1 #755) ───
+    # ``on`` (default) keeps every credential check. ``off`` is admitted only
+    # with a qualified loopback ingress profile; see local_ingress.py. The two
+    # local settings are kept as raw strings so that their grammar is checked
+    # exactly instead of being coerced by Pydantic.
+    hivemind_auth: str = "on"
+    hivemind_local_ingress: str = ""
+    hivemind_local_port: str = ""
+
+    @field_validator("hivemind_auth", mode="before")
+    @classmethod
+    def _validate_auth_mode(cls, value: object) -> str:
+        if type(value) is not str or value not in {"on", "off"}:
+            raise ValueError("HIVEMIND_AUTH must be exactly 'on' or 'off'")
+        return value
+
     # ─── Auth ──────────────────────────────────────────────────
     # Clé bootstrap pour le premier accès admin.
     # ⚠️ Changer impérativement en production !
     admin_bootstrap_key: str = "change_me_in_production"
+    authority_backend: str = "sqlite"
+    authority_store_path: str = "/data/core/authority.sqlite"
+    authority_postgres_dsn_file: str | None = Field(default=None, repr=False, exclude=True)
+    authority_postgres_schema: str = "hivemind_authority"
+    authority_image_digest: str = ""
+    authority_audit_prefix: str = "_system/audit/"
+    auth_runtime_install_file: str | None = None
+    auth_runtime_oidc_install_file: str | None = None
+    # AUTH-5a OAuth authorization-server policy (closed JSON); unset keeps OAuth off.
+    auth_runtime_oauth_policy_file: str | None = None
+    # #1760 store-mode OIDC connection configuration (TOML path); secrets are
+    # referenced (env:/sealed:), never inlined. Unset: no configured connection.
+    auth_oidc_connections_file: str | None = None
+    auth_browser_session_seconds: int = Field(default=2592000, ge=300, le=31536000)
+    auth_browser_session_absolute_seconds: int = Field(default=7776000, ge=300, le=31536000)
+    auth_browser_trusted_proxies: list[str] = Field(default_factory=list)
+    auth_browser_sessions_per_user: int = Field(default=8, ge=2, le=128)
+    auth_browser_sessions_total: int = Field(default=256, ge=2, le=1000)
+    # #1665: how long one fresh authentication confirmation lets a browser
+    # session run destructive and deployment-operator actions.
+    auth_browser_step_up_seconds: int = Field(default=900, ge=60, le=3600)
+    # #1571: OIDC connections explicitly using standard SSO; every other
+    # connection keeps strict recent-IdP-authentication.
+    auth_oidc_standard_sso_connections: list[str] = Field(default_factory=list, max_length=32)
+
+    @field_validator("auth_oidc_standard_sso_connections")
+    @classmethod
+    def standard_sso_connections(cls, value):
+        from hivemind_identity.values import canonical_uuid
+        for connection_id in value:
+            canonical_uuid(connection_id)
+        if len(set(value)) != len(value):
+            raise ValueError("AUTH_OIDC_STANDARD_SSO_CONNECTIONS must not repeat a connection")
+        return value
+
+    @model_validator(mode="after")
+    def browser_session_capacity(self):
+        if self.auth_browser_session_seconds > self.auth_browser_session_absolute_seconds:
+            raise ValueError("AUTH_BROWSER_SESSION_SECONDS must not exceed AUTH_BROWSER_SESSION_ABSOLUTE_SECONDS")
+        if self.auth_browser_sessions_per_user >= self.auth_browser_sessions_total:
+            raise ValueError("AUTH_BROWSER_SESSIONS_TOTAL must exceed AUTH_BROWSER_SESSIONS_PER_USER")
+        return self
+
+    @field_validator("auth_browser_trusted_proxies")
+    @classmethod
+    def browser_proxy_networks(cls, value):
+        import ipaddress
+        for network in value:
+            ipaddress.ip_network(network, strict=False)
+        return value
+
+    # Selection is captured by get_storage; authentication never selects storage.
+    storage_backend: str = "s3"
+    sqlite_path: str = ""
+    sqlite_deployment_id: str = ""
+    sqlite_create: bool = False
+    sqlite_busy_timeout_ms: int = 2000
+    # LS3: machine-only listener serving Core authority observations to Graph.
+    # Opened only with SQLite; never published by the WAF or Compose.
+    hivemind_internal_port: int = 8003
 
     # ─── S3 — Stockage objets ─────────────────────────────────
     # Live Memory supporte deux modes de signature S3 :
@@ -156,20 +238,14 @@ class Settings(BaseSettings):
     # en 0600 pour survivre aux redémarrages. Local-only, hors de tout espace S3.
     long_embedded_token_file: str = "/data/secrets/long_embedded_token"
 
-    # Private directory of the selective-maintenance controller state (#1420).
-    # Deliberately NOT under /data/secrets: the one-shot volume initializer
-    # accepts an exact entry grammar there and would refuse the next start.
-    # The image creates this directory (0700, service user); it survives a
-    # container restart, not a re-creation. Empty = memory only (tests).
-    maintenance_state_dir: str = "/var/lib/hivemind-maintenance"
-
     # ─── Proxy HTTP sortant ───────────────────────────────────
     # Variable custom (pas HTTP_PROXY/HTTPS_PROXY) pour ne pas affecter
     # toutes les libs Python qui lisent automatiquement les vars d'env OS.
     # Injecté manuellement dans boto3 (S3) et httpx (LLM). Le service
     # graph-memory embarqué lit la MÊME variable pour son propre egress
     # Internet (P12-3, #268). Le pont interne Hivemind→graph-memory
-    # (streamablehttp_client) reste toujours direct.
+    # (streamable_http_client du SDK MCP 2, sur un client HTTPX2 dédié)
+    # reste toujours direct.
     proxy_url: str | None = None
 
     @field_validator("proxy_url", mode="before")
@@ -204,6 +280,9 @@ class Settings(BaseSettings):
     # Ex: RULES/live-mem.standard.memory.bank.md (relatif au CWD)
     # ou /app/RULES/live-mem.standard.memory.bank.md (absolu dans Docker)
     default_rules_file: str = ""
+    # Personal provisioning has its own default; project rules must not leak
+    # into the owner's cross-activity memory.
+    personal_rules_file: str = ""
 
     # ─── Consolidation ────────────────────────────────────────
     # Per-call LLM timeout in seconds. The 1800 s (30 min) default allows
@@ -212,14 +291,13 @@ class Settings(BaseSettings):
     consolidation_timeout: int = 1800
     # Retries after the initial call, with delays of 60/120/300 seconds.
     consolidation_transient_retries: int = 3
-    # LM2-14 fix : limite revue à la baisse pour brider la conso budget LLM.
-    # 200 = ~1 MB d'input LLM si chaque note fait 5 KB ; ~10 MB si 50 KB.
-    # Les tailles bank sont signalées avant consolidation ; la compaction
-    # automatique vient ensuite. Une note massive reste
-    # bornée par MAX_NOTE_CONTENT_SIZE (100 KB) côté live.py.
-    consolidation_max_notes: int = 200  # Max notes traitées par consolidation
+    # Exact GC allowlists retain the historical processing ceiling. Ordinary
+    # runs consume all eligible notes in small batches; per-note size, context
+    # and backend safety bounds still apply.
+    consolidation_max_notes: int = 200  # Exact GC selection ceiling; ordinary runs use all eligible notes.
     # Notes per LLM batch. The internal default is 3; the deployment example
-    # selects 2 explicitly through CONSOLIDATION_BATCH_SIZE.
+    # selects 2 explicitly through CONSOLIDATION_BATCH_SIZE, and
+    # configure_dev_env.py --local writes 5 for the local profile (#2917).
     consolidation_batch_size: int = 3
     # LM2-18 fix : cooldown entre deux consolidations du même space.
     # Empêche un agent write de boucler sur bank_consolidate et de
@@ -227,6 +305,9 @@ class Settings(BaseSettings):
     # 60s = ~1 consolidation/min/space max, largement suffisant pour
     # un flux de travail humain. Mettre à 0 pour désactiver (déconseillé).
     consolidation_cooldown_seconds: int = 60
+    # Automatic admission threshold, not a processing cap. 0 disables the
+    # instance default; a space can override it or inherit this value.
+    auto_consolidation_threshold: int = 50
 
     # Issue #17 — Post-consolidation validation pass (opt-in).
     # When enabled, after each consolidated batch the server counts the
@@ -251,6 +332,77 @@ class Settings(BaseSettings):
     # Independent operator opt-outs; raw preimages remain retained either way.
     mid_auto_compact: bool = True
     mid_auto_archive: bool = True
+    # #1993: exact space IDs admitted to the automatic MID-to-LONG transfer.
+    # Unset (None) keeps every eligible space; an explicit [] admits none.
+    # MID_AUTO_ARCHIVE=false still pauses every space. NoDecode keeps the raw
+    # environment text so `null`, an empty value or malformed JSON is refused
+    # instead of silently becoming the unrestricted default.
+    mid_auto_archive_spaces: Annotated[list[str] | None, NoDecode] = None
+
+    @classmethod
+    def settings_customise_sources(cls, settings_cls, init_settings, env_settings,
+                                   dotenv_settings, file_secret_settings):
+        # python-dotenv reads a bare `MID_AUTO_ARCHIVE_SPACES` line (no `=`) as
+        # None, which the source then drops as unset. For this allowlist, unset
+        # means every space, so a present-but-valueless key must stop startup
+        # here, before field validation can no longer tell it apart (#1993).
+        loaded = getattr(dotenv_settings, "env_vars", None) or {}
+        if "mid_auto_archive_spaces" in loaded and loaded["mid_auto_archive_spaces"] is None:
+            raise ValueError("MID_AUTO_ARCHIVE_SPACES must be a JSON list of space IDs")
+        return init_settings, env_settings, dotenv_settings, file_secret_settings
+
+    @field_validator("mid_auto_archive_spaces", mode="before")
+    @classmethod
+    def _archive_spaces_text(cls, value):
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                raise ValueError("MID_AUTO_ARCHIVE_SPACES must be a JSON list of space IDs") from None
+            # A decoded `null` or scalar is not an absent setting.
+            if not isinstance(value, list):
+                raise ValueError("MID_AUTO_ARCHIVE_SPACES must be a JSON list of space IDs")
+        return value
+
+    @field_validator("mid_auto_archive_spaces")
+    @classmethod
+    def _archive_spaces(cls, value):
+        if value is None:
+            return None
+        for space_id in value:
+            if not _ARCHIVE_SPACE_ID_RE.fullmatch(space_id):
+                raise ValueError("MID_AUTO_ARCHIVE_SPACES contains an invalid space ID")
+        if len(set(value)) != len(value):
+            raise ValueError("MID_AUTO_ARCHIVE_SPACES must not repeat a space ID")
+        return value
+
+    # Private instance volume; mandatory on both object backends.
+    operational_directory: str = "/data/operational"
+
+    # ─── Portal analytics history (1.7.0, ADR-0032) ───────────
+    # Derived instance-local records under _system/analytics/v1/. When false
+    # nothing is collected; re-enabling starts a new history for every space.
+    analytics_enabled: bool = True
+    # Days of analytics kept before deletion by age (31-400; 62 covers two
+    # consecutive 30-day windows).
+    analytics_retention_days: int = 62
+    # Hourly space summaries (1.7.0, #1456): opt-in background inference over
+    # completed UTC hours, stored as derived objects under _system/hourly/v1/.
+    # Requires analytics; never runs with HIVEMIND_AUTH=off.
+    hourly_summaries_enabled: bool = False
+    # Days a derived summary may be served (1-62); sources are rechecked on read.
+    hourly_summaries_retention_days: int = 30
+    # Concurrent provider requests of the worker (1-4).
+    hourly_summaries_concurrency: int = 1
+
+    # Independent HTTP archive download/import capacities, per Core process.
+    # Frozen at startup; creation and detached restore work retain their own guards.
+    backup_transfer_concurrency: int = Field(default=1, ge=1)
+
+    # ─── SHORT trash (1.7.0, #1211) ───────────────────────────
+    # Whole days a SHORT note consumed by consolidation stays restorable,
+    # counted from its entry into the trash. One value for every space.
+    short_trash_retention_days: int = 30
     # Existing UTF-8 threshold is also used after successful consolidation.
     # It is not a hard size cap. COMPACT_THRESHOLD remains a removed legacy key.
     bank_file_max_size: int = (
@@ -316,45 +468,68 @@ class Settings(BaseSettings):
                 f"MCP_SERVER_PORT={self.mcp_server_port} out of range [1, 65535]"
             )
 
-        # S3: all-or-nothing (all three must be set, or none)
-        s3_fields = [
-            self.s3_endpoint_url,
-            self.s3_access_key_id,
-            self.s3_secret_access_key,
-        ]
-        s3_set = [bool(f) for f in s3_fields]
-        if any(s3_set) and not all(s3_set):
-            errors.append(
-                "S3 partially configured — set all of S3_ENDPOINT_URL, "
-                "S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY or none"
-            )
-
-        # S3 endpoint URL format
-        if self.s3_endpoint_url and not self.s3_endpoint_url.startswith(
-            ("http://", "https://")
-        ):
-            errors.append(
-                f"S3_ENDPOINT_URL must start with http:// or https://, "
-                f"got '{self.s3_endpoint_url[:50]}'"
-            )
-
-        # Bucket name: S3 naming rules (3-63 chars, lowercase, no underscore)
-        if self.s3_bucket_name:
-            import re
-
-            if not re.match(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", self.s3_bucket_name):
-                _logger.warning(
-                    "S3_BUCKET_NAME='%s' may not be a valid S3 bucket name",
-                    self.s3_bucket_name,
+        if self.storage_backend not in {"s3", "sqlite"}:
+            errors.append("STORAGE_BACKEND must be exactly s3 or sqlite")
+        if self.storage_backend == "sqlite":
+            from pathlib import Path
+            from uuid import UUID
+            if not self.sqlite_path or not Path(self.sqlite_path).is_absolute():
+                errors.append("SQLITE_PATH must be an absolute persistent file path")
+            try:
+                if str(UUID(self.sqlite_deployment_id)) != self.sqlite_deployment_id:
+                    raise ValueError
+            except ValueError:
+                errors.append("SQLITE_DEPLOYMENT_ID must be a canonical UUID")
+            if not 1 <= self.sqlite_busy_timeout_ms <= 10000:
+                errors.append("SQLITE_BUSY_TIMEOUT_MS must be between 1 and 10000")
+            if any((self.s3_endpoint_url, self.s3_access_key_id, self.s3_secret_access_key,
+                    self.s3_sse, self.s3_sse_kms_key_id)):
+                errors.append("SQLite requires S3 endpoint, credentials and SSE settings to be unset; migration is explicit")
+            if self.hivemind_mesh_enabled != "false":
+                errors.append("SQLite requires HIVEMIND_MESH_ENABLED=false")
+            if (not 1 <= self.hivemind_internal_port <= 65535
+                    or self.hivemind_internal_port == self.mcp_server_port):
+                errors.append("HIVEMIND_INTERNAL_PORT must be a port distinct from MCP_SERVER_PORT")
+        else:
+            # S3: all-or-nothing (all three must be set, or none)
+            s3_fields = [
+                self.s3_endpoint_url,
+                self.s3_access_key_id,
+                self.s3_secret_access_key,
+            ]
+            s3_set = [bool(f) for f in s3_fields]
+            if any(s3_set) and not all(s3_set):
+                errors.append(
+                    "S3 partially configured — set all of S3_ENDPOINT_URL, "
+                    "S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY or none"
                 )
 
-        # S3 signature mode
-        if self.s3_signature_mode not in ("dual", "sigv4"):
-            errors.append(
-                f"S3_SIGNATURE_MODE='{self.s3_signature_mode}' invalid — "
-                "must be 'dual' (Dell ECS Cloud Temple) or 'sigv4' "
-                "(MinIO / AWS S3 / other S3-compatible providers)"
-            )
+            # S3 endpoint URL format
+            if self.s3_endpoint_url and not self.s3_endpoint_url.startswith(
+                ("http://", "https://")
+            ):
+                errors.append(
+                    f"S3_ENDPOINT_URL must start with http:// or https://, "
+                    f"got '{self.s3_endpoint_url[:50]}'"
+                )
+
+            # Bucket name: S3 naming rules (3-63 chars, lowercase, no underscore)
+            if self.s3_bucket_name:
+                import re
+
+                if not re.match(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", self.s3_bucket_name):
+                    _logger.warning(
+                        "S3_BUCKET_NAME='%s' may not be a valid S3 bucket name",
+                        self.s3_bucket_name,
+                    )
+
+            # S3 signature mode
+            if self.s3_signature_mode not in ("dual", "sigv4"):
+                errors.append(
+                    f"S3_SIGNATURE_MODE='{self.s3_signature_mode}' invalid — "
+                    "must be 'dual' (Dell ECS Cloud Temple) or 'sigv4' "
+                    "(MinIO / AWS S3 / other S3-compatible providers)"
+                )
 
         # LLM: API key without URL or vice versa
         if bool(self.llmaas_api_url) != bool(self.llmaas_api_key):
@@ -386,6 +561,8 @@ class Settings(BaseSettings):
             errors.append(
                 f"CONSOLIDATION_TIMEOUT={self.consolidation_timeout} too low (min 10s)"
             )
+        if self.auto_consolidation_threshold < 0:
+            errors.append("AUTO_CONSOLIDATION_THRESHOLD must be >=0")
         if self.consolidation_max_notes < 1:
             errors.append(
                 f"CONSOLIDATION_MAX_NOTES={self.consolidation_max_notes} must be ≥1"
@@ -432,6 +609,30 @@ class Settings(BaseSettings):
                 f"RESPONSE_MAX_BYTES={self.response_max_bytes} too low (min 1024)"
             )
 
+        if not 1 <= self.short_trash_retention_days <= 3650:
+            errors.append(
+                "SHORT_TRASH_RETENTION_DAYS="
+                f"{self.short_trash_retention_days} out of range [1, 3650]"
+            )
+
+        if not 31 <= self.analytics_retention_days <= 400:
+            errors.append(
+                "ANALYTICS_RETENTION_DAYS="
+                f"{self.analytics_retention_days} out of range [31, 400]"
+            )
+
+        if not 1 <= self.hourly_summaries_retention_days <= 62:
+            errors.append(
+                "HOURLY_SUMMARIES_RETENTION_DAYS="
+                f"{self.hourly_summaries_retention_days} out of range [1, 62]"
+            )
+
+        if not 1 <= self.hourly_summaries_concurrency <= 4:
+            errors.append(
+                "HOURLY_SUMMARIES_CONCURRENCY="
+                f"{self.hourly_summaries_concurrency} out of range [1, 4]"
+            )
+
         # The 500-entry ceiling pairs with the ring's 900-byte hard entry
         # budget, keeping a full snapshot below the default 512 KiB response.
         if not (1 <= self.admin_audit_ring_size <= 500):
@@ -440,11 +641,84 @@ class Settings(BaseSettings):
                 f"{self.admin_audit_ring_size} out of range [1, 500]"
             )
 
+        errors.extend(self._local_mode_errors())
+
         if errors:
             msg = "Configuration errors at startup:\n  - " + "\n  - ".join(errors)
             raise ValueError(msg)
 
         return self
+
+    def _local_mode_errors(self) -> list[str]:
+        """LOCAL-0 §2 configuration refusals; there is no warning-only path."""
+        if self.hivemind_auth == "on":
+            if self.hivemind_local_ingress or self.hivemind_local_port:
+                return [
+                    "HIVEMIND_LOCAL_INGRESS and HIVEMIND_LOCAL_PORT apply only "
+                    "with HIVEMIND_AUTH=off; unset them or select off explicitly"
+                ]
+            return []
+        errors = []
+        if self.auth_browser_trusted_proxies:
+            errors.append("HIVEMIND_AUTH=off accepts no forwarded proxy trust")
+        if self.auth_runtime_oidc_install_file:
+            errors.append(
+                "HIVEMIND_AUTH=off requires no identity provider; "
+                "unset AUTH_RUNTIME_OIDC_INSTALL_FILE"
+            )
+        if self.auth_oidc_connections_file:
+            errors.append(
+                "HIVEMIND_AUTH=off requires no identity provider; "
+                "unset AUTH_OIDC_CONNECTIONS_FILE"
+            )
+        if self.auth_oidc_standard_sso_connections:
+            errors.append(
+                "HIVEMIND_AUTH=off requires no identity provider; "
+                "unset AUTH_OIDC_STANDARD_SSO_CONNECTIONS"
+            )
+        if self.auth_runtime_oauth_policy_file:
+            errors.append(
+                "HIVEMIND_AUTH=off exposes no OAuth authorization server; "
+                "unset AUTH_RUNTIME_OAUTH_POLICY_FILE"
+            )
+        if self.hivemind_local_ingress not in LOCAL_INGRESS_PROFILES:
+            errors.append(
+                "HIVEMIND_AUTH=off requires HIVEMIND_LOCAL_INGRESS to be exactly "
+                "'loopback-bind' or 'container-loopback-publish'"
+            )
+        port = self.hivemind_local_port
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
+            errors.append(
+                "HIVEMIND_AUTH=off requires HIVEMIND_LOCAL_PORT to be the "
+                "client-facing TCP port (1-65535)"
+            )
+        elif port == "80":
+            errors.append(
+                "HIVEMIND_LOCAL_PORT=80 is not supported: local Host and Origin "
+                "validation requires an explicit non-default port"
+            )
+        if self.hivemind_local_ingress == "loopback-bind":
+            # IPv6 loopback is not qualified by LOCAL-1; names such as
+            # ``localhost`` may resolve to several or non-loopback addresses.
+            if self.mcp_server_host != "127.0.0.1":
+                errors.append(
+                    "HIVEMIND_LOCAL_INGRESS=loopback-bind requires "
+                    "MCP_SERVER_HOST to be exactly 127.0.0.1"
+                )
+            if port != str(self.mcp_server_port):
+                errors.append(
+                    "HIVEMIND_LOCAL_INGRESS=loopback-bind requires "
+                    "HIVEMIND_LOCAL_PORT to equal MCP_SERVER_PORT"
+                )
+        if self.hivemind_mesh_enabled != "false":
+            errors.append(
+                "HIVEMIND_AUTH=off requires Project Mesh to be disabled "
+                "explicitly with HIVEMIND_MESH_ENABLED=false"
+            )
+        return errors
+
+
+LOCAL_INGRESS_PROFILES = frozenset({"loopback-bind", "container-loopback-publish"})
 
 
 @lru_cache()

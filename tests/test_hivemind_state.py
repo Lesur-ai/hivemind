@@ -75,6 +75,15 @@ class FakeStorage:
         self.get_calls += 1
         return self.objects.get(key)
 
+    async def read_exact_bytes(self, key: str, *, max_bytes: int) -> bytes | None:
+        raw = await self.get(key)
+        if raw is None:
+            return None
+        data = raw.encode("utf8")
+        if len(data) > max_bytes:
+            raise ValueError("bounded read")
+        return data
+
     async def get_json(self, key: str) -> dict | None:
         raw = await self.get(key)
         return None if raw is None else json.loads(raw)

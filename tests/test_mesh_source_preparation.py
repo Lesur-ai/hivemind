@@ -142,7 +142,6 @@ async def _create_product_space(
         SPACE,
         "Existing product space",
         "# Rules\nKeep durable source content.",
-        owner="operator",
         bootstrap_admin=True,
     )
     assert created["status"] == "created"
@@ -192,6 +191,14 @@ async def test_real_space_create_prepare_invite_preserves_business_bytes(
 ) -> None:
     storage = FakeStorage()
     business_before = await _create_product_space(monkeypatch, storage)
+    # #1363: retained local consolidation sources never enter Mesh bootstrap.
+    journal_key = f"{SPACE}/journal/{'a' * 64}.prepare.json"
+    await storage.put(journal_key, '{"local_only":"retained source"}')
+    business_before[journal_key] = storage.objects[journal_key]
+    # #1211: the recoverable SHORT trash is local space data as well.
+    trash_key = f"{SPACE}/trash/20261028T000000-{'b' * 64}.json"
+    await storage.put(trash_key, '{"local_only":"consumed source"}')
+    business_before[trash_key] = storage.objects[trash_key]
     service = _service(storage)
 
     before = await service.inspect_source_eligibility(SPACE)
@@ -240,6 +247,9 @@ async def test_real_space_create_prepare_invite_preserves_business_bytes(
         if key.startswith(f"{SPACE}/") and "/_hivemind/" not in key
     }
     assert business_after == business_before
+    exported, entries = await BootstrapService(storage)._collect_shared_export_files(SPACE)
+    assert not any(path.startswith(('journal/', 'trash/')) for path in exported)
+    assert not any(entry.path.startswith(('journal/', 'trash/')) for entry in entries)
 
     writes_before_retry = storage.put_calls
     retried = await _prepare(service)
@@ -622,7 +632,6 @@ async def test_complete_provenance_allows_idempotent_create_but_not_recreation(
         SPACE,
         "Existing product space",
         "# Rules\nKeep durable source content.",
-        owner="operator",
         bootstrap_admin=True,
     )
     assert existing["status"] == "already_exists"
@@ -637,7 +646,6 @@ async def test_complete_provenance_allows_idempotent_create_but_not_recreation(
             SPACE,
             "Recreated product space",
             "# Rules\nMust not be recreated locally.",
-            owner="operator",
             bootstrap_admin=True,
         )
     assert exc.value.code == "direct_local_forbidden"
@@ -798,6 +806,124 @@ async def test_prepare_preflight_object_limit_is_zero_mutation(
     assert storage.snapshot() == before
     assert storage.put_calls == puts_before
     assert await service.store.get_source_preparation(SPACE) is None
+
+
+_RECEIPT_ROOT = f"{SPACE}/_short_write_receipts/v1/{'a' * 64}/"
+
+
+@pytest.mark.parametrize(
+    "critical",
+    [
+        f"{_RECEIPT_ROOT}7a1e2c3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d/{'b' * 64}/admission.json",
+        f"{_RECEIPT_ROOT}7a1e2c3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d/{'b' * 64}/terminal.json",
+        f"{_RECEIPT_ROOT}stray.bin",
+    ],
+)
+async def test_a_space_holding_short_write_receipts_is_not_prepared_for_mesh(
+    monkeypatch: pytest.MonkeyPatch, critical: str
+) -> None:
+    """#1348: receipts have no Mesh protocol, so preparation refuses before any state change."""
+    storage = FakeStorage()
+    await _create_product_space(monkeypatch, storage)
+    await storage.put(critical, "{}")
+    service = _service(storage)
+    readiness = await service.inspect_source_eligibility(SPACE)
+    before = storage.snapshot()
+    puts_before = storage.put_calls
+
+    with pytest.raises(MeshPairingServiceError) as exc:
+        await service.prepare_source(
+            SPACE, expected_state_token=readiness["state_token"], quiesced=True
+        )
+
+    assert exc.value.code == "source_has_short_write_receipts"
+    assert storage.snapshot() == before
+    assert storage.put_calls == puts_before
+    assert await service.store.get_source_preparation(SPACE) is None
+
+
+async def test_the_time_fence_alone_does_not_block_mesh_preparation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    storage = FakeStorage()
+    await _create_product_space(monkeypatch, storage)
+    await storage.put(f"{_RECEIPT_ROOT}fence.json", "{}")
+
+    result = await _prepare(_service(storage))
+
+    assert result["result"] == "prepared"
+
+
+async def _seed_expired_receipts(storage: FakeStorage) -> str:
+    event = f"{_RECEIPT_ROOT}7a1e2c3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d/{'b' * 64}/"
+    for name in ("admission.json", "terminal.json"):
+        await storage.put(event + name, "{}")
+    await storage.put(f"{_RECEIPT_ROOT}fence.json", "{}")
+    return event
+
+
+async def test_mesh_preparation_first_collects_expired_receipts_and_proceeds_when_none_remain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1348: the service is asked, under the lifecycle lock already held, to collect what has expired."""
+    from types import SimpleNamespace
+
+    from live_mem.core import auth_runtime
+    from live_mem.core.short_event import MAX_EVENTS_PER_SPACE
+
+    storage = FakeStorage()
+    await _create_product_space(monkeypatch, storage)
+    await _seed_expired_receipts(storage)
+    calls = []
+
+    async def reclaim_locked(space_id, **kwargs):
+        calls.append((space_id, kwargs))
+        for key in [k for k in storage.snapshot() if "/_short_write_receipts/" in k]:
+            await storage.delete(key)
+
+    monkeypatch.setattr(
+        auth_runtime,
+        "get_auth_runtime",
+        lambda: SimpleNamespace(short_receipts=SimpleNamespace(reclaim_locked=reclaim_locked)),
+    )
+
+    result = await _prepare(_service(storage))
+
+    assert result["result"] == "prepared"
+    assert calls == [(SPACE, dict(limit=MAX_EVENTS_PER_SPACE, examine=MAX_EVENTS_PER_SPACE))]
+    assert not [k for k in storage.snapshot() if "/_short_write_receipts/" in k]
+
+
+async def test_a_failing_collection_never_lets_mesh_preparation_proceed_over_receipts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from live_mem.core import auth_runtime
+
+    storage = FakeStorage()
+    await _create_product_space(monkeypatch, storage)
+    await _seed_expired_receipts(storage)
+
+    async def reclaim_locked(space_id, **kwargs):
+        raise RuntimeError("storage is down")
+
+    monkeypatch.setattr(
+        auth_runtime,
+        "get_auth_runtime",
+        lambda: SimpleNamespace(short_receipts=SimpleNamespace(reclaim_locked=reclaim_locked)),
+    )
+    service = _service(storage)
+    readiness = await service.inspect_source_eligibility(SPACE)
+    before = storage.snapshot()
+
+    with pytest.raises(MeshPairingServiceError) as exc:
+        await service.prepare_source(
+            SPACE, expected_state_token=readiness["state_token"], quiesced=True
+        )
+
+    assert exc.value.code == "source_has_short_write_receipts"
+    assert storage.snapshot() == before
 
 
 async def test_prepare_preflight_byte_limit_exact_boundary(

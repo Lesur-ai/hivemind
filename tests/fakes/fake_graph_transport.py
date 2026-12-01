@@ -196,7 +196,10 @@ class FakeGraphTransport:
         )
         return self._resolve(tool_name, arguments)
 
-    async def call_tools_batch(self, calls: list[tuple[str, dict]]) -> list[dict]:
+    async def call_library_tool(self, tool_name: str, arguments: dict) -> dict:
+        return await self.call_tool(tool_name, arguments)
+
+    async def call_tools_batch(self, calls: list[tuple[str, dict]], on_result=None) -> list[dict]:
         results: list[dict] = []
         for tool_name, arguments in calls:
             self.calls.append(
@@ -207,6 +210,8 @@ class FakeGraphTransport:
                 )
             )
             results.append(self._resolve(tool_name, arguments))
+            if on_result is not None:  # mirrors GraphMemoryClient: delivered as each reply is obtained
+                on_result(len(results) - 1, results[-1])
         return results
 
     async def __aenter__(self) -> "FakeGraphTransport":

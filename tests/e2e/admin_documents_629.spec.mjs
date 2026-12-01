@@ -4,6 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { PORTAL_ENTRY, REACT_ENTRY, chooseDocumentFilter, documentFilter, expectDocumentFilter, refreshLongPanel, smallTouchTargets } from './fixtures/portal-entry.mjs';
+
+// #1520 preserves this complete legacy-renderer oracle on the legacy entry.
+// React composition equivalents: SV-BASE/ACTIVITY/SHORT/MID/LONG/SETTINGS and SWITCH.
+test.skip(REACT_ENTRY, 'Legacy Space renderer; selected React route uses the accepted Space V2 module suites');
 
 const STATIC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../src/live_mem/static');
 const ORIGIN = 'http://documents-629.e2e';
@@ -38,14 +43,14 @@ async function setup(page, options = {}) {
             default: return json({ status: 'error', message: `Unexpected tool: ${call.tool}` });
             }
         }
-        const rel = p === '/admin.html' ? 'admin.html' : p.startsWith('/static/') ? p.slice(8) : '';
+        const rel = p === '/' ? PORTAL_ENTRY : p.startsWith('/static/') ? p.slice(8) : '';
         const override = rel === 'js/admin/views-space-detail.js' ? process.env.HIVEMIND_QA629_VIEW : rel === 'css/admin.css' ? process.env.HIVEMIND_QA629_CSS : null;
         const file = path.join(STATIC, rel);
         if (override) return route.fulfill({ status: 200, contentType: MIME[path.extname(file)], body: fs.readFileSync(override) });
         if (rel && file.startsWith(STATIC + path.sep) && fs.existsSync(file) && fs.statSync(file).isFile()) return route.fulfill({ status: 200, contentType: MIME[path.extname(file)], body: fs.readFileSync(file) });
         return route.fulfill({ status: 404, body: '' });
     });
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/long/documents`);
+    await page.goto(`${ORIGIN}/#/spaces/demo/documents`);
     if (options.list?.status === 'error') await expect(page.locator('#sdDocumentsFreshness')).toContainText(options.list.message);
     else await expect(page.locator('#sdDocumentsList')).toContainText(options.list?.documents?.length === 0 ? 'No documents' : 'systemPatterns.md');
     return state;
@@ -71,6 +76,9 @@ async function capture(page, info, name) {
 
 const inspect = (page, index) => page.locator(`[data-action="sd-document-inspect"][data-key="id:document-${index}"]`);
 const prev = page => page.locator('[data-action="sd-documents-page"][data-step="-1"]');
+// The status marker of a row: the legacy dot, or the design system Lozenge in the React entry.
+const statusMarks = page => page.locator(REACT_ENTRY ? '#sdDocumentsList .hm-documents-status' : '#sdDocumentsList .status-dot-wrap');
+const copyButtons = page => page.locator(REACT_ENTRY ? '#sdDocumentsList [data-action="copy-value"]' : '#sdDocumentsList .copy-btn');
 const next = page => page.locator('[data-action="sd-documents-page"][data-step="1"]');
 
 for (const [label, width, height, scale] of [['desktop', 1440, 900, 1], ['tablet', 768, 1024, 1], ['mobile', 390, 844, 1], ['zoom200', 720, 450, 2]]) {
@@ -84,11 +92,12 @@ for (const [label, width, height, scale] of [['desktop', 1440, 900, 1], ['tablet
         await expect(page.locator('#sdDocumentsPagination')).toHaveCount(1);
         await expect(page.locator('#sdDocumentsPagination')).toBeHidden();
         await expect(page.locator('#sdDocumentDetail')).toHaveCount(0);
-        await expect(page.locator('#sdDocumentStatus')).toHaveJSProperty('tagName', 'SELECT');
+        if (REACT_ENTRY) await expect(documentFilter(page, 'status')).toHaveAccessibleName('Status');
+        else await expect(page.locator('#sdDocumentStatus')).toHaveJSProperty('tagName', 'SELECT');
         await expect(page.locator('#sdDocumentsList')).toContainText('version-01');
         await expect(page.locator('#sdDocumentsList')).toContainText('version-50');
         await expect(page.locator('#sdDocumentsList')).toContainText('future_status');
-        await expect(page.locator('#sdDocumentsList .status-dot')).toHaveCount(50);
+        await expect(statusMarks(page)).toHaveCount(50);
         await expect(page.locator('#sdDocumentsList .sd-document-path [title]').first()).toHaveAttribute('title', documents[0].source_path);
         for (const index of [0, 49]) {
             await inspect(page, index).focus(); await page.keyboard.press('Enter');
@@ -97,7 +106,13 @@ for (const [label, width, height, scale] of [['desktop', 1440, 900, 1], ['tablet
             await expect(page.locator('#sdDocumentDetail')).toContainText('Text length');
             expect(state.calls.filter(c => c.tool === 'long_document_get').at(-1).arguments.include_content).toBe(false);
             await expect(inspect(page, index)).toHaveAttribute('aria-expanded', 'true');
-            if (width >= 1200) {
+            if (REACT_ENTRY) {
+                // The design system Drawer holds the detail at every width and traps focus.
+                const dialog = page.getByRole('dialog', { name: 'Document details' }); await expect(dialog).toBeVisible();
+                await expect(page.locator('#sdDocumentInspector')).toBeVisible();
+                // Base UI focus guards hand focus back asynchronously, so containment is polled after each Tab.
+                for (let i = 0; i < 12; i++) { await page.keyboard.press('Tab'); await expect.poll(() => dialog.evaluate(d => d.contains(document.activeElement))).toBe(true); }
+            } else if (width >= 1200) {
                 const list = await page.locator('#sdDocumentsList').boundingBox();
                 const detail = await page.locator('#sdDocumentInspector').boundingBox();
                 expect(detail.x).toBeGreaterThanOrEqual(list.x + list.width);
@@ -114,8 +129,13 @@ for (const [label, width, height, scale] of [['desktop', 1440, 900, 1], ['tablet
         }
         expect(state.calls.filter(c => c.tool === 'long_document_get' && c.arguments.include_content)).toHaveLength(0);
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-        if (width < 768) expect((await inspect(page, 49).boundingBox()).height).toBeGreaterThanOrEqual(44);
-        if (width < 768) for (const copy of await page.locator('#sdDocumentsList .copy-btn').all()) expect((await copy.boundingBox()).height).toBeGreaterThanOrEqual(44);
+        if (REACT_ENTRY) {
+            // Paint sizes are the catalogue's; the pointer region of every control reaches 44px.
+            expect(await smallTouchTargets(page, '#sdDocumentsList button, #sdDocumentsList a', { chrome: true })).toEqual([]);
+        } else {
+            if (width < 768) expect((await inspect(page, 49).boundingBox()).height).toBeGreaterThanOrEqual(44);
+            if (width < 768) for (const copy of await copyButtons(page).all()) expect((await copy.boundingBox()).height).toBeGreaterThanOrEqual(44);
+        }
         expect(state.calls.every(c => ['system_whoami', 'space_info', 'long_document_list', 'long_document_get'].includes(c.tool))).toBe(true);
         await context.close();
     });
@@ -131,9 +151,16 @@ test('open inspector follows viewport changes without rereading metadata or cont
     await expect(page.getByRole('dialog')).toBeVisible();
     await expect(page.locator('#sdDocumentDetail')).toContainText('ingest-49');
     await page.setViewportSize({ width: 1440, height: 900 });
-    await expect(page.getByRole('dialog')).toHaveCount(0);
-    await expect(page.locator('#sdDocumentHost #sdDocumentInspector')).toBeVisible();
-    await expect(page.locator('#sdDocumentInspectorTitle')).toBeFocused();
+    if (REACT_ENTRY) {
+        // One Drawer serves every width, so a viewport change keeps it open and focused inside.
+        await expect(page.getByRole('dialog', { name: 'Document details' })).toBeVisible();
+        expect(await page.getByRole('dialog').evaluate(d => d.contains(document.activeElement))).toBe(true);
+    } else {
+        await expect(page.getByRole('dialog')).toHaveCount(0);
+        await expect(page.locator('#sdDocumentHost #sdDocumentInspector')).toBeVisible();
+        await expect(page.locator('#sdDocumentInspectorTitle')).toBeFocused();
+    }
+    await expect(page.locator('#sdDocumentDetail')).toContainText('ingest-49');
     expect(state.calls.filter(call => call.tool === 'long_document_get')).toHaveLength(reads);
     await page.keyboard.press('Escape');
     await expect(inspect(page, 49)).toBeFocused();
@@ -182,7 +209,7 @@ for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
         await expect(page.locator('#sdDocumentDetail')).toHaveCount(0);
         await expect(page.locator('#sdDocumentsList')).toContainText('No documents in this catalog');
         await expect(page.locator('#sdDocumentsList')).toContainText('View the overview for this space’s long memory status.');
-        await expect(page.locator('#sdDocumentsList a')).toHaveAttribute('href', '#/spaces/demo/long/overview');
+        await expect(page.locator('#sdDocumentsList a')).toHaveAttribute('href', '#/spaces/demo/documents/overview');
         await expect(page.getByRole('button', { name: 'Clear filters', exact: true })).toHaveCount(0);
         // Hidden controls must still reject direct/programmatic dispatch.
         const reads = state.calls.length;
@@ -190,7 +217,7 @@ for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
         expect(state.calls).toHaveLength(reads);
         await capture(page, info, `${width}-empty`);
         await page.locator('#sdDocumentQuery').fill('absent');
-        await page.locator('#sdDocumentStatus').selectOption('cleanup_pending');
+        await chooseDocumentFilter(page, 'status', 'cleanup_pending');
         await page.getByRole('button', { name: 'Apply filters', exact: true }).click();
         await expect(page.locator('#sdDocumentsList')).toContainText('No documents match these filters');
         await expect(page.locator('#sdDocumentsList')).not.toContainText('No documents in this catalog');
@@ -202,7 +229,7 @@ for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
         await clear.focus(); await page.keyboard.press('Enter');
         await expect(page.locator('#sdDocumentsList')).toContainText('No documents in this catalog');
         await expect(page.locator('#sdDocumentQuery')).toHaveValue('');
-        await expect(page.locator('#sdDocumentStatus')).toHaveValue('');
+        await expectDocumentFilter(page, 'status', '', expect);
         await expect(page.locator('#sdDocumentQuery')).toBeFocused();
         expect(state.calls.at(-1).arguments).toMatchObject({ offset: 0, query: '', status: '' });
         state.list = { ...state.list, partial: true, warnings: ['<partial catalog>'] };
@@ -243,10 +270,14 @@ test('empty responses use accepted filters, clear real selections and guard hidd
     await page.getByRole('button', { name: 'Clear filters', exact: true }).click();
     await expect(page.locator('#sdDocumentsList')).toContainText('version-01');
     await expect(page.locator('#sdDocumentsPagination')).toBeHidden();
-    await inspect(page, 0).click(); await expect(page.locator('#sdDocumentDetail')).toContainText('ingest-0');
-    state.list = { status: 'ok', documents: [], offset: 0, count: 0, limit: 50, total_count: 0 };
+    // The filter is accepted before the inspector opens: the React Drawer is modal, so the
+    // controls behind it cannot be reached, and a later refresh repeats the accepted filter.
     await page.locator('#sdDocumentQuery').fill('absent');
     await page.getByRole('button', { name: 'Apply filters', exact: true }).click();
+    await expect.poll(() => state.calls.at(-1).arguments.query).toBe('absent');
+    await inspect(page, 0).click(); await expect(page.locator('#sdDocumentDetail')).toContainText('ingest-0');
+    state.list = { status: 'ok', documents: [], offset: 0, count: 0, limit: 50, total_count: 0 };
+    await refreshLongPanel(page);
     await expect(page.locator('#sdDocumentsList')).toContainText('No documents match these filters');
     await expect(page.locator('#sdDocumentInspector')).toHaveCount(0);
     await expect(page.locator('#sdDocumentQuery')).toBeFocused();
@@ -293,19 +324,19 @@ test('narrow detail closes on route/session change and discards the pending sour
     await expect(page.getByRole('dialog')).toHaveCount(0);
     resolve({ status: 'ok', document: { ...documents[0], filename: 'OLD-ROUTE-DOCUMENT' } });
     await expect(page.locator('body')).not.toContainText('OLD-ROUTE-DOCUMENT');
-    await page.evaluate(() => { location.hash = '#/spaces/demo/long/documents'; });
+    await page.evaluate(() => { location.hash = '#/spaces/demo/documents'; });
     await expect(page.locator('#sdDocumentsList')).toContainText('version-01');
     resolve = null; await inspect(page, 0).click(); await expect.poll(() => Boolean(resolve)).toBe(true);
     await page.evaluate(() => { _invalidateSessionGeneration(); wipeSession(); showLogin(); });
     resolve({ status: 'ok', document: { ...documents[0], filename: 'OLD-SESSION-DOCUMENT' } });
     await expect(page.getByRole('dialog')).toHaveCount(0);
     await expect(page.locator('body')).not.toContainText('OLD-SESSION-DOCUMENT');
-    await expect(page.locator('#loginToken')).toBeVisible();
+    await expect(page.locator('#loginOverlay .hm-shell-login-panel')).toBeVisible();
 });
 
 test('controlled filters, page bounds, malformed metadata and empty/failed catalog', async ({ page }, info) => {
     const state = await setup(page);
-    await page.locator('#sdDocumentQuery').fill('version-50'); await page.locator('#sdDocumentStatus').selectOption('cleanup_pending');
+    await page.locator('#sdDocumentQuery').fill('version-50'); await chooseDocumentFilter(page, 'status', 'cleanup_pending');
     state.list = { status: 'ok', documents: [documents[49]], count: 1, total_count: 1, limit: 50, offset: 0, partial: true, warnings: ['<catalog warning>'] };
     await page.getByRole('button', { name: 'Apply filters', exact: true }).click();
     await expect(page.locator('#sdDocumentsList')).toContainText('Partial catalog response');
@@ -339,29 +370,38 @@ test('R1 F1: persisted statuses, attention and contained future labels', async (
     rows.push({ ...documents[4], ingestion_status: 'unknown_future_status_with_a_long_value' });
     rows.push({ ...documents[5], ingestion_status: 'unknown' });
     const state = await setup(page, { list: { status: 'ok', documents: rows, count: 6, total_count: 6, offset: 0, limit: 50 } });
-    expect(await page.locator('#sdDocumentStatus option').evaluateAll(items => items.map(item => item.value))).toEqual(['', ...persisted]);
+    if (REACT_ENTRY) {
+        await documentFilter(page, 'status').click();
+        await expect(page.getByRole('listbox').getByRole('option')).toHaveText(['Any status', 'Running', 'Succeeded', 'Deprecated', 'Cleanup pending']);
+        await page.keyboard.press('Escape');
+    } else expect(await page.locator('#sdDocumentStatus option').evaluateAll(items => items.map(item => item.value))).toEqual(['', ...persisted]);
     for (const status of persisted) {
         state.list = { status: 'ok', documents: rows.filter(item => item.ingestion_status === status), count: 1, total_count: 1, offset: 0, limit: 50 };
-        await page.locator('#sdDocumentStatus').selectOption(status);
+        await chooseDocumentFilter(page, 'status', status);
         await page.getByRole('button', { name: 'Apply filters', exact: true }).click();
         await expect(page.locator('#sdDocumentsList tbody tr')).toHaveCount(1);
-        expect(state.calls.at(-1).arguments.status).toBe(status);
+        // The previous filter also has one row; wait for this request itself.
+        await expect.poll(() => state.calls.at(-1)).toMatchObject({ tool: 'long_document_list', arguments: { status } });
     }
-    await expect(page.locator('#sdDocumentsList .status-dot-wrap')).toContainText('Cleanup pending');
-    await expect(page.locator('#sdDocumentsList .status-dot')).toHaveClass(/warn/);
+    await expect(statusMarks(page)).toContainText('Cleanup pending');
+    if (REACT_ENTRY) await expect(statusMarks(page)).toHaveAttribute('data-severity', 'warn');
+    else await expect(page.locator('#sdDocumentsList .status-dot')).toHaveClass(/warn/);
     state.list = { status: 'ok', documents: rows, count: 6, total_count: 6, offset: 0, limit: 50 };
-    await page.locator('#sdDocumentStatus').selectOption('');
+    await chooseDocumentFilter(page, 'status', '');
     await page.getByRole('button', { name: 'Apply filters', exact: true }).click();
-    await expect(page.locator('#sdDocumentsList .status-dot-label').nth(4)).toHaveText(rows[4].ingestion_status);
-    await expect(page.locator('#sdDocumentsList .status-dot-label').nth(5)).toHaveText('Unknown');
-    await expect(page.locator('#sdDocumentsList .status-dot').nth(4)).toHaveClass(/neutral/);
+    const statusLabels = page.locator(REACT_ENTRY ? '#sdDocumentsList .hm-documents-status' : '#sdDocumentsList .status-dot-label');
+    await expect(statusLabels.nth(4)).toHaveText(rows[4].ingestion_status);
+    await expect(statusLabels.nth(5)).toHaveText('Unknown');
+    if (REACT_ENTRY) await expect(statusMarks(page).nth(4)).toHaveAttribute('data-severity', 'neutral');
+    else await expect(page.locator('#sdDocumentsList .status-dot').nth(4)).toHaveClass(/neutral/);
     const measurements = [];
     const contained = async (presentation) => {
         for (const index of [3, 4, 5]) {
             const cell = page.locator('#sdDocumentsList tbody tr').nth(index).locator('td').nth(1);
             const geometry = await cell.evaluate(el => {
-                const rect = el.getBoundingClientRect(), badge = el.querySelector('.status-dot-wrap').getBoundingClientRect();
-                const range = document.createRange(); range.selectNodeContents(el.querySelector('.status-dot-wrap'));
+                const mark = el.querySelector('.status-dot-wrap, .hm-documents-status');
+                const rect = el.getBoundingClientRect(), badge = mark.getBoundingClientRect();
+                const range = document.createRange(); range.selectNodeContents(mark);
                 return { cell: { left: rect.left, right: rect.right }, badge: { left: badge.left, right: badge.right }, text: [...range.getClientRects()].map(r => ({ left: r.left, right: r.right })) };
             });
             measurements.push({ presentation, status: rows[index].ingestion_status, viewport: page.viewportSize(), ...geometry });
@@ -394,7 +434,7 @@ for (const width of [1440, 390]) test(`R1 F2: ${width}px shrink 51 to 50 recover
     for (const filtered of [false, true]) {
         if (filtered) {
             await page.locator('#sdDocumentQuery').fill('systemPatterns');
-            await page.locator('#sdDocumentStatus').selectOption('succeeded');
+            await chooseDocumentFilter(page, 'status', 'succeeded');
             await page.getByRole('button', { name: 'Apply filters', exact: true }).click();
         }
         state.list = { status: 'ok', documents: [documents[49]], count: 1, total_count: 51, offset: 50, limit: 50 };
@@ -435,15 +475,29 @@ test('R1 L1: homonym row actions identify source and version accessibly', async 
 test('R1 L2: off-page reading remains labelled with stable content and scroll', async ({ page }, info) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     const state = await setup(page, { content: { status: 'ok', document: documents[0], content: 'Retained reading\n'.repeat(150), content_format: 'text' } });
+    // The React Drawer is modal: the filter is accepted before it opens and the page then refreshes itself.
+    if (REACT_ENTRY) {
+        await page.locator('#sdDocumentQuery').fill('version-50'); await page.getByRole('button', { name: 'Apply filters', exact: true }).click();
+        await expect.poll(() => state.calls.at(-1).arguments.query).toBe('version-50');
+    }
     await inspect(page, 0).click(); await page.getByRole('button', { name: 'Load content', exact: true }).click();
     await expect(page.locator('#sdDocumentDetail')).toContainText('Retained reading');
-    await page.locator('#sdDocumentDetail').evaluate(el => { el.scrollTop = 100; window.retainedReader = el; });
+    // The reading scrolls in the element that overflows: the detail itself, or the Drawer panel around it.
+    await page.locator('#sdDocumentDetail').evaluate(el => {
+        let scroller = el;
+        while (scroller && scroller.scrollHeight <= scroller.clientHeight) scroller = scroller.parentElement;
+        scroller.scrollTop = 100; window.retainedReader = el; window.retainedScroller = scroller; window.retainedTop = el.getBoundingClientRect().top;
+    });
     const gets = state.calls.filter(c => c.tool === 'long_document_get').length;
     state.list = { status: 'ok', documents: [documents[49]], count: 1, total_count: 1, offset: 0, limit: 50 };
-    await page.locator('#sdDocumentQuery').fill('version-50'); await page.getByRole('button', { name: 'Apply filters', exact: true }).click();
+    if (REACT_ENTRY) await refreshLongPanel(page);
+    else { await page.locator('#sdDocumentQuery').fill('version-50'); await page.getByRole('button', { name: 'Apply filters', exact: true }).click(); }
     await expect(page.locator('#sdDocumentSelectionNotice')).toContainText('not in the shown catalog page');
     await expect(page.locator('#sdDocumentSelectionNotice')).not.toContainText('deleted');
-    expect(await page.locator('#sdDocumentDetail').evaluate(el => el === window.retainedReader && el.scrollTop === 100)).toBe(true);
+    // In the Drawer the notice sits above the reading inside the same scroller, so the browser
+    // keeps the reading where it was on screen instead of keeping the offset.
+    expect(await page.locator('#sdDocumentDetail').evaluate((el, react) => el === window.retainedReader
+        && (react ? Math.abs(el.getBoundingClientRect().top - window.retainedTop) <= 1 : window.retainedScroller.scrollTop === 100), REACT_ENTRY)).toBe(true);
     expect(state.calls.filter(c => c.tool === 'long_document_get')).toHaveLength(gets);
     await capture(page, info, 'r1-L2-desktop-retained-reading');
     await page.setViewportSize({ width: 390, height: 844 });
@@ -454,7 +508,7 @@ test('R1 L2: off-page reading remains labelled with stable content and scroll', 
     await capture(page, info, 'r1-L2-mobile-retained-reading');
     await page.setViewportSize({ width: 1440, height: 900 });
     state.list = { status: 'ok', documents, count: 50, total_count: 50, offset: 0, limit: 50 };
-    await page.getByRole('button', { name: 'Refresh', exact: true }).last().click();
+    if (REACT_ENTRY) await refreshLongPanel(page); else await page.getByRole('button', { name: 'Refresh', exact: true }).last().click();
     await expect(page.locator('#sdDocumentSelectionNotice')).toBeEmpty();
     await expect(inspect(page, 0)).toHaveAttribute('aria-expanded', 'true');
 });

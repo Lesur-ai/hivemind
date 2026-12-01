@@ -1,7 +1,10 @@
 """Evidence must prove that bounded CI shards ran the complete collected suite."""
 
 from copy import deepcopy
+import os
+from pathlib import Path
 import sys
+import tempfile
 
 import pytest
 
@@ -11,6 +14,19 @@ from scripts.ci_pytest_shards import ShardError, make_plan, validate_plan, verif
 SOURCE = "a" * 40
 DIGEST = "b" * 64
 NODES = [f"tests/test_example.py::test_case[{index}]" for index in range(12)]
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _private_only(relative):
+    """Return a private CI file, skipping only in the staged public tree (#3090).
+
+    The public export excludes these files and release/public-overlay alike, so
+    the overlay's absence identifies the public tree: a file missing from the
+    private tree still fails instead of skipping.
+    """
+    if not (ROOT / "release/public-overlay").is_dir():
+        pytest.skip(f"{relative} is private-only (absent from the public release tree)")
+    return ROOT / relative
 
 
 def plan():
@@ -81,6 +97,15 @@ def test_balancing_is_disjoint_complete_and_keeps_original_relative_order():
                       mode="coverage", weights=costs, capacities=[1, 1, 1, 1])
     assert equal == default, "the existing default LPT assignment must stay exact"
 
+    # #1050: the same relative capacities place plain shards the same way, so
+    # the light lane's complete plain suite follows the cohort matrix.
+    plain = make_plan(NODES, 4, source_sha=SOURCE, source_digest=DIGEST,
+                      mode="plain", weights=costs, capacities=[2, 1, 1, 2])
+    assert [row["nodeids"] for row in plain["shards"]] == [row["nodeids"] for row in weighted["shards"]]
+    assert plain["mode"] == "plain" and plain != weighted
+    assert plain != make_plan(NODES, 4, source_sha=SOURCE, source_digest=DIGEST, mode="plain", weights=costs), \
+        "capacities must change plain placement, or the light lane ignores the cohorts"
+
     policy = {"schema_version": 1, "cohorts": [
         {"group": "org/internal-fast", "shards": 2, "capacity": 2},
         {"group": "org/internal-slow", "shards": 2, "capacity": 1},
@@ -108,7 +133,9 @@ def test_changed_or_incomplete_plan_fails_closed(mutate):
         validate_plan(value)
 
 
-@pytest.mark.parametrize(("mutate", "message"), [
+# One damaged result row; the aggregate and (#2995) a single worker's own
+# check share these oracles.
+_RESULT_DAMAGE = [
     (lambda rows: rows.pop(), "missing or extra shard"),
     (lambda rows: rows.append(deepcopy(rows[0])), "missing or extra shard"),
     (lambda rows: rows[0].update(source_sha="c" * 40), "mismatched source_sha"),
@@ -124,7 +151,12 @@ def test_changed_or_incomplete_plan_fails_closed(mutate):
     (lambda rows: rows[0]["cases"].append({"nodeid": "tests/test_extra.py::test_extra", "outcome": "passed"}), "partial or extra case"),
     (lambda rows: rows[0]["cases"][0].update(outcome="failed"), "failed/error case"),
     (lambda rows: rows[0].update(index=True), "invalid or duplicated result index"),
-])
+]
+# Damage only the aggregate can see: the other workers' rows.
+_AGGREGATE_ONLY_DAMAGE = {"missing or extra shard", "invalid or duplicated result index"}
+
+
+@pytest.mark.parametrize(("mutate", "message"), _RESULT_DAMAGE)
 def test_missing_duplicate_stale_failed_or_partial_result_fails_closed(mutate, message):
     value = plan()
     rows = results(value)
@@ -132,6 +164,41 @@ def test_missing_duplicate_stale_failed_or_partial_result_fails_closed(mutate, m
     mutate(rows)
     with pytest.raises(ShardError, match=message):
         verify_results(value, rows, SOURCE, DIGEST)
+
+
+@pytest.mark.parametrize(("mutate", "message"), [
+    *((mutate, message) for mutate, message in _RESULT_DAMAGE if message not in _AGGREGATE_ONLY_DAMAGE),
+    (lambda rows: rows[0].update(index=1), "result is not the assigned shard"),
+    (lambda rows: rows[0].update(index=True), "result is not the assigned shard"),
+    (lambda rows: rows[0].update(schema_version=1), "invalid result schema"),
+])
+def test_single_worker_check_applies_the_aggregate_row_oracles(mutate, message):
+    """#2995: an ARM64 worker proves its own partition with the same row checks."""
+    from scripts.ci_pytest_shards import verify_shard
+    value = plan()
+    rows = results(value)
+    assert verify_shard(value, rows[0], 0, SOURCE, DIGEST, value["plan_digest"]) == 1.0
+    mutate(rows)
+    with pytest.raises(ShardError, match=message):
+        verify_shard(value, rows[0], 0, SOURCE, DIGEST, value["plan_digest"])
+
+
+@pytest.mark.parametrize(("arguments", "message"), [
+    (dict(expected_plan_digest="c" * 64), "plan differs from the collection job's plan"),
+    (dict(expected_plan_digest=None), "plan differs from the collection job's plan"),
+    (dict(expected_source="c" * 40), "stale source plan"),
+    (dict(expected_digest="c" * 64), "stale source plan"),
+    (dict(index=4), "invalid shard index"),
+    (dict(index=-1), "invalid shard index"),
+])
+def test_single_worker_check_is_bound_to_the_collection_job_plan(arguments, message):
+    from scripts.ci_pytest_shards import verify_shard
+    value = plan()
+    row = results(value)[0]
+    call = dict(index=0, expected_source=SOURCE, expected_digest=DIGEST, expected_plan_digest=value["plan_digest"])
+    assert verify_shard(value, row, **call) == 1.0
+    with pytest.raises(ShardError, match=message):
+        verify_shard(value, row, **{**call, **arguments})
 
 
 def _attempt_rows(value):
@@ -218,9 +285,13 @@ def test_a_case_that_cannot_fit_the_test_budget_is_rejected():
         with pytest.raises(ShardError, match="capacit"):
             make_plan(NODES, 4, source_sha=SOURCE, source_digest=DIGEST,
                       mode="coverage", capacities=capacities)
-    with pytest.raises(ShardError, match="coverage"):
-        make_plan(NODES, 4, source_sha=SOURCE, source_digest=DIGEST,
-                  mode="plain", capacities=[1, 1, 1, 1])
+    # #1050: plain shards take relative capacities exactly like coverage shards;
+    # invalid capacities stay refused and uniform ones keep the default LPT plan.
+    for capacities in ([1, 1, 1], [1, 1, 1, 0], [1, 1, 1, "1"], (1, 1, 1, 1)):
+        with pytest.raises(ShardError, match="capacit"):
+            make_plan(NODES, 4, source_sha=SOURCE, source_digest=DIGEST, mode="plain", capacities=capacities)
+    uniform = make_plan(NODES, 4, source_sha=SOURCE, source_digest=DIGEST, mode="plain", capacities=[1, 1, 1, 1])
+    assert uniform == make_plan(NODES, 4, source_sha=SOURCE, source_digest=DIGEST, mode="plain")
 
     from scripts import ci_pytest_shards as runner
 
@@ -250,16 +321,6 @@ def test_a_case_that_cannot_fit_the_test_budget_is_rejected():
                           (valid, True), (valid, 0), (valid, 65)):
         with pytest.raises(ShardError, match="capacity policy|cohort"):
             runner.capacity_policy(mutant, count)
-
-
-@pytest.mark.parametrize("capacity", [True, -1, float("nan"), float("inf")])
-def test_invalid_shard_capacity_fails_closed(capacity):
-    # #1007 (port of #910): the capacity half of 1.7.0's
-    # test_invalid_module_cost_fails_closed; capacity has no seconds ceiling.
-    with pytest.raises(ShardError, match="capacit"):
-        make_plan(NODES, 4, source_sha=SOURCE, source_digest=DIGEST,
-                  mode="coverage", capacities=[1, 1, 1, capacity])
-
 
 
 
@@ -335,8 +396,13 @@ def _assert_real_branch_coverage_shards(tmp_path, data_only=False):
     assert invalid.returncode == 2 and 'capacity policy' in invalid.stderr
     capacity_path.write_bytes(policy_bytes)
     evidence = tmp_path / 'results'
-    for index in range(2):
-        runner.run_shard(root, value, index, evidence / str(index))
+    # Missing HOME must not prevent the normal private TMPDIR candidate.
+    def missing_home():
+        raise RuntimeError("home is unavailable")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(runner.Path, "home", missing_home)
+        for index in range(2):
+            runner.run_shard(root, value, index, evidence / str(index))
     output = tmp_path / 'aggregate'
     aggregate = runner.aggregate
     if data_only:
@@ -365,6 +431,88 @@ def _assert_real_branch_coverage_shards(tmp_path, data_only=False):
     xml.write_bytes(xml.read_bytes() + b' ')
     with pytest.raises(runner.ShardError, match='corrupt JUnit'):
         aggregate(root, value, evidence, tmp_path / 'corrupt-junit', head)
+
+
+def test_shard_temp_root_is_the_first_durable_local_candidate(tmp_path, monkeypatch, capsys):
+    # #1501: tmpfs and overlay temp roots made every Core startup refuse the
+    # mandatory operational store; the shard must pick a durable local disk.
+    from hivemind_storage.sqlite import StoreError
+    from scripts.ci_pytest_shards import durable_temp_root
+
+    # Model a private outer chain for this synthetic filesystem. CI runners
+    # may themselves live under a shared _work directory, in which case BOTH
+    # candidates below have an unsafe ancestor and the first is correctly kept.
+    # Keep real stat results inside the fixture so its shared/sticky/foreign
+    # ownership assertions still exercise the production ancestry predicate.
+    host_stat = os.stat
+    fixture_root = tmp_path.resolve()
+
+    def fixture_stat(path, *args, **kwargs):
+        info = host_stat(path, *args, **kwargs)
+        if not Path(path).is_absolute() or Path(path).is_relative_to(fixture_root):
+            return info
+        values = list(info)
+        values[0] &= ~0o022
+        values[4] = os.getuid()
+        return os.stat_result(values)
+
+    monkeypatch.setattr(os, 'stat', fixture_stat)
+    tmpfs, overlay, disk = (tmp_path / name for name in ('tmpfs', 'overlay', 'disk'))
+    kinds = {tmpfs: StoreError('store_filesystem'), overlay: 'overlay', disk: 'local'}
+    for candidate in (tmpfs, overlay, disk):
+        candidate.mkdir(mode=0o700)  # owned fixtures, independent of the runner umask
+
+    def classify(path):
+        kind = kinds[path.parent]
+        if isinstance(kind, Exception):
+            raise kind
+        return kind
+
+    missing = tmp_path / 'uncreated-cache-parent' / 'cache'
+    kinds[missing] = 'local'
+    assert durable_temp_root((missing, disk), classify) == disk.resolve() / 'hivemind-pytest'
+    assert not missing.parent.exists(), 'temporary selection must not create implicit cache ancestors'
+    chosen = durable_temp_root((None, tmpfs, overlay, disk), classify)
+    assert chosen == disk.resolve() / 'hivemind-pytest' and chosen.is_dir()
+    assert chosen.stat().st_mode & 0o077 == 0
+    with pytest.raises(ShardError, match=r'no durable local temporary directory among '
+                       r'.*tmpfs \(not durable\), .*overlay \(not durable\); point TMPDIR'):
+        durable_temp_root((tmpfs, overlay), classify)
+    # #1539: a durable root under a parent another user can write yields to a
+    # private one (the plugin checkpoint store refuses it); the real predicate decides.
+    from scripts.ci_pytest_shards import private_chain, unsafe_ancestor
+    shared = tmp_path / 'shared'
+    kinds[shared] = 'local'
+    shared.mkdir()
+    shared.chmod(0o775)
+    assert durable_temp_root((shared, disk), classify) == disk.resolve() / 'hivemind-pytest'
+    assert not private_chain(shared / 'hivemind-pytest')
+    assert unsafe_ancestor(shared / 'hivemind-pytest') == shared.resolve()
+    # Runners whose every durable root sits under a shared parent keep running
+    # the suite there, naming the ancestor; only tmpfs-like roots stay fatal.
+    capsys.readouterr()
+    assert durable_temp_root((tmpfs, shared), classify) == shared.resolve() / 'hivemind-pytest'
+    warning = capsys.readouterr().err
+    assert f'{shared.resolve()} is owned or writable by another user' in warning
+    shared.chmod(0o1777)
+    assert private_chain(shared / 'hivemind-pytest'), 'a sticky shared parent (/tmp) stays acceptable'
+    assert durable_temp_root((shared, disk), classify) == shared.resolve() / 'hivemind-pytest'
+    # Another user's directory in the chain is refused whatever its mode.
+    import scripts.ci_pytest_shards as shards
+    real_stat, foreign = os.stat, shared.resolve()
+
+    def stat_as_other_owner(path, *args, **kwargs):
+        info = real_stat(path, *args, **kwargs)
+        if Path(path) != foreign:
+            return info
+        values = list(info)
+        values[4] = os.getuid() + 1  # st_uid
+        return os.stat_result(values)
+    monkeypatch.setattr(shards.os, 'stat', stat_as_other_owner)
+    assert not private_chain(shared / 'hivemind-pytest')
+    monkeypatch.undo()
+    # The real guards accept this host's temporary directory.
+    assert durable_temp_root((tmp_path,)) == tmp_path.resolve() / 'hivemind-pytest'
 
 
 def test_timeout_terminates_only_its_owned_process_group(tmp_path):
@@ -401,6 +549,7 @@ def test_complete_collection_retains_the_inherited_nested_runner_guard(tmp_path,
     def complete_collect(command, root, **kwargs):
         assert kwargs['seconds'] == 90 and kwargs['capture'] is True
         assert '--collect-only' in command and '--strict-markers' in command
+        assert '--assert=plain' in command, 'collection must avoid unused assertion rewriting'
         return original_owned_run(command, root, **kwargs)
     with monkeypatch.context() as patch:
         patch.setattr(runner, 'owned_run', complete_collect)
@@ -469,6 +618,28 @@ def test_sentinel_definition_expands_all_current_parameters_without_filtering_co
     assert value["selection_policy_digest"] == digest(sentinel_policy())
     assert value["collection_digest"] == digest(nodes[:-1])
     assert verify_results(value, results(value), SOURCE, DIGEST) == 2.0
+
+    import ast
+    import json
+    from pathlib import Path
+    from scripts.ci_pytest_shards import select_sentinels
+    root = Path(__file__).resolve().parents[1]
+    # #1731: the former ledger example was deleted; any parametrized real sentinel proves the rule.
+    definition = "tests/test_embedded_secret.py::test_process_death_publication_boundaries_recover"
+    module = ast.parse((root / "tests/test_embedded_secret.py").read_text())
+    function = next(n for n in module.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == definition.split("::")[1])
+    decorator = next(n for n in function.decorator_list if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "parametrize")
+    assert ast.literal_eval(decorator.args[1]) == [("temp", 91), ("publish", 92)]
+    real_nodes = [definition + "[" + stage + "-" + str(code) + "]" for stage, code in ast.literal_eval(decorator.args[1])]
+    # #3090: the module and the selection rule are exported, so the real
+    # parameters are checked in both trees; only the policy row is private.
+    candidates = [*real_nodes, "tests/test_other.py::test_other"]
+    witness = {"definition_id": definition, "reason": "Real parametrized sentinel"}
+    assert select_sentinels(candidates, {"schema_version": 1, "definitions": [witness]}) == real_nodes
+    policy = json.loads(_private_only(".github/ci-plain-sentinels.json").read_text())
+    row = next(row for row in policy["definitions"] if row["definition_id"] == definition)
+    assert row["reason"].strip()
+    assert select_sentinels(candidates, {"schema_version": 1, "definitions": [row]}) == real_nodes
 
 
 @pytest.mark.parametrize("policy", [
@@ -589,6 +760,24 @@ def test_real_sentinel_workers_and_aggregate_preserve_full_collection(tmp_path, 
 
     root, head, nodes, value = _sentinel_checkout(tmp_path)
     assert len(nodes) == 4 and len(value["nodeids"]) == 3
+    original_owned_run = runner.owned_run
+    def rewritten_collection(command, root, **kwargs):
+        assert '--collect-only' in command and '--assert=plain' in command
+        return original_owned_run([arg for arg in command if arg != '--assert=plain'], root, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, 'owned_run', rewritten_collection)
+        assert runner.collect(root) == nodes, 'collection mode must preserve parametrized node IDs'
+    executions = []
+    def observe(command, root, **kwargs):
+        if '--collect-only' in command:
+            assert '--assert=plain' in command and kwargs['seconds'] == 90
+        else:
+            assert not any(arg.startswith('--assert') for arg in command), 'execution keeps pytest assertion rewriting'
+            # #1501: the shard's pytest temp root is the selected durable disk.
+            assert kwargs['env']['TMPDIR'] == str(runner.durable_temp_root((tempfile.gettempdir(),)))
+            executions.append(command)
+        return original_owned_run(command, root, **kwargs)
+    monkeypatch.setattr(runner, 'owned_run', observe)
     evidence = tmp_path / "results"
     # #1061: each worker records the workflow attempt that produced its result.
     for attempt in ("0", "01", "x", ""):
@@ -618,6 +807,22 @@ def test_real_sentinel_workers_and_aggregate_preserve_full_collection(tmp_path, 
     assert summary["cases"] == 3 and summary["full_collection_digest"] == runner.digest(nodes)
     assert {row["nodeid"] for row in runner.junit_cases(output / "pytest.xml", value["nodeids"])} == set(value["nodeids"])
     assert not (output / "coverage.json").exists()
+    # Two shard workers plus the local run without a workflow attempt (#1061).
+    assert len(executions) == 3
+    # #2995: each worker checks its own real evidence against the collection
+    # job's plan digest; the other worker's result, a stale digest or a
+    # rewritten JUnit report fail closed.
+    for index in range(2):
+        assert runner.verify_shard_evidence(root, value, evidence / str(index), index, head, value["plan_digest"]) >= 0
+    with pytest.raises(ShardError, match="result is not the assigned shard"):
+        runner.verify_shard_evidence(root, value, evidence / "1", 0, head, value["plan_digest"])
+    with pytest.raises(ShardError, match="plan differs from the collection job's plan"):
+        runner.verify_shard_evidence(root, value, evidence / "0", 0, head, "c" * 64)
+    forged = tmp_path / "forged-junit"
+    shutil.copytree(evidence / "0", forged)
+    (forged / "pytest.xml").write_text((forged / "pytest.xml").read_text().replace("<testcase", "<testcase ", 1))
+    with pytest.raises(ShardError, match="corrupt JUnit evidence"):
+        runner.verify_shard_evidence(root, value, forged, 0, head, value["plan_digest"])
 
 
 def test_sentinel_policy_is_restricted_to_the_canonical_regular_tracked_file(tmp_path):
@@ -709,6 +914,50 @@ def test_embedded_coverage_fixture_does_not_change_outer_coverage_paths(tmp_path
     assert all(not PurePosixPath(name).is_absolute() and ".." not in PurePosixPath(name).parts for name in data.measured_files())
 
 
+def test_new_case_module_cost_is_used_without_overriding_exact_measurement():
+    nodes=['tests/test_archive.py::test_measured','tests/test_archive.py::test_new_case',
+           'tests/test_other.py::test_unprofiled']
+    value=make_plan(nodes,2,source_sha=SOURCE,source_digest=DIGEST,mode='plain',
+        weights={nodes[0]:2.0,'tests/test_archive.py':100.0})
+    estimates=sorted(row['estimated_seconds'] for row in value['shards'])
+    assert estimates==[2.1,100.0]
+    assert sorted(n for row in value['shards'] for n in row['nodeids'])==sorted(nodes)
+    verify_results(value,results(value),SOURCE,DIGEST)
+
+    def refuses_optimistic_overrides(calibration):
+        for field, value in [('default_seconds', 0.1), ('overhead_seconds', float('nan')), ('uncertainty_factor', 0.5)]:
+            optimistic = dict(calibration, **{field: value})
+            with pytest.raises(ShardError):
+                make_plan(nodes, 2, source_sha=SOURCE, source_digest=DIGEST, mode='plain',
+                          impact_selection={'schema_version': 1, 'selectors': nodes}, impact_calibration=optimistic)
+
+    # #3090: the floors live in the exported planner, so they are checked in
+    # both trees on a valid calibration, then on the checked-in private one.
+    refuses_optimistic_overrides({'default_seconds': 57, 'overhead_seconds': 60, 'uncertainty_factor': 2.1})
+    import json
+    profile = json.loads(_private_only('.github/ci-pr-test-durations.json').read_text())
+    calibration = profile['impact_calibration']
+    assert calibration['default_seconds'] >= 57
+    assert calibration['overhead_seconds'] >= 60
+    assert calibration['uncertainty_factor'] >= 2.1
+    provenance = profile['plain_calibration']
+    assert provenance['mode'] == 'plain' and provenance['runtime']['python'] == [3, 14, 8]
+    assert len(provenance['receipts']) == 128 and provenance['module_sample_count'] == 389
+    refuses_optimistic_overrides(calibration)
+
+
+@pytest.mark.parametrize('cost',[True,-1,float('nan'),float('inf'),1681])
+def test_invalid_module_cost_fails_closed(cost):
+    with pytest.raises(ShardError):
+        make_plan(NODES,4,source_sha=SOURCE,source_digest=DIGEST,mode='plain',
+            weights={'tests/test_example.py':cost})
+    if cost != 1681:  # Capacity has no seconds ceiling; only weights do.
+        with pytest.raises(ShardError, match="capacit"):
+            make_plan(NODES, 4, source_sha=SOURCE, source_digest=DIGEST,
+                      mode='coverage', capacities=[1, 1, 1, cost])
+
+
+
 @pytest.mark.parametrize("seconds", [421, 840, 1680])
 def test_doubled_budget_accepts_complete_shard_evidence_through_twenty_eight_minutes(seconds):
     value = make_plan(NODES, 4, source_sha=SOURCE, source_digest=DIGEST,
@@ -782,12 +1031,87 @@ def test_impact_plan_selects_owned_cases_and_sizes_shards_by_volume(monkeypatch)
     small = make_plan(nodes, 64, source_sha=SOURCE, source_digest=DIGEST, mode="plain",
                       impact_selection={"schema_version": 1, "selectors": ["tests/test_other.py"]})
     assert small["nodeids"] == ["tests/test_other.py::test_other"] and len(small["shards"]) == 1
+    # #1209 gap: capacity envelope, workload-sized active prefix, no empty
+    # workers, independent elapsed fit and visible unknown-history accounting.
+    calibration = {"default_seconds": 20, "overhead_seconds": 60, "uncertainty_factor": 1.25}
+    details = {}
+    weighted = make_plan(nodes, 8, source_sha=SOURCE, source_digest=DIGEST, mode="plain",
+                         weights=dict.fromkeys(nodes, 75), impact_selection=selection,
+                         capacities=[0.3, 1, 0.5, 1, 0.5, 0.3, 0.5, 0.5],
+                         impact_calibration=calibration, diagnostics=details)
+    assert details["slots"] == [1, 3, 2, 4, 6]
+    assert len(weighted["shards"]) == 5
+    assert details["fallback_counts"] == {"exact": 13, "definition": 0, "module": 0, "global": 0}
+    assert details["target_met"] and max(details["predicted_seconds"]) <= 1680
+    assert all(row["nodeids"] for row in weighted["shards"])
+    assert weighted["nodeids"] == value["nodeids"]
+    assert weighted == make_plan(nodes, 8, source_sha=SOURCE, source_digest=DIGEST, mode="plain",
+                                 weights=dict.fromkeys(nodes, 75), impact_selection=selection,
+                                 capacities=[0.3, 1, 0.5, 1, 0.5, 0.3, 0.5, 0.5],
+                                 impact_calibration=calibration)
+    capped = {}
+    make_plan(nodes, 2, source_sha=SOURCE, source_digest=DIGEST, mode="plain",
+              weights=weights, impact_selection=selection, capacities=[1, 0.5],
+              impact_calibration=calibration, diagnostics=capped)
+    assert not capped["target_met"] and capped["slots"] == [0, 1]
+    unknown = {}
+    small = make_plan(nodes, 8, source_sha=SOURCE, source_digest=DIGEST, mode="plain",
+                      impact_selection={"schema_version": 1, "selectors": ["tests/test_other.py"]},
+                      capacities=[0.3, 1, 0.5, 1, 0.5, 0.3, 0.5, 0.5],
+                      impact_calibration=calibration, diagnostics=unknown)
+    assert unknown["slots"] == [1] and len(small["shards"]) == 1
+    assert small["shards"][0]["estimated_seconds"] == 20
+    assert unknown["fallback_counts"] == {"exact": 0, "definition": 0, "module": 0, "global": 1}
+    assert unknown["predicted_seconds"] == [85]
+    # A heavy indivisible case cannot be hidden on a slower slot, or admitted
+    # using reference seconds while omitting overhead and uncertainty.
+    with pytest.raises(ShardError, match="process budget"):
+        make_plan(nodes, 2, source_sha=SOURCE, source_digest=DIGEST, mode="plain",
+                  weights=dict.fromkeys(nodes, 700), impact_selection=selection,
+                  capacities=[0.5, 0.3], impact_calibration=calibration)
+    # A very slow last slot must not make a feasible fast-prefix plan fail.
+    feasible = {}
+    packed = make_plan(nodes[:2], 2, source_sha=SOURCE, source_digest=DIGEST, mode='plain',
+                       weights=dict.fromkeys(nodes[:2], 400), capacities=[1, 0.01],
+                       impact_selection={'schema_version': 1, 'selectors': nodes[:2]}, diagnostics=feasible)
+    assert len(packed['shards']) == 1 and feasible['slots'] == [0]
+    assert feasible['predicted_seconds'] == [800] and not feasible['target_met']
+    # R1 F1: a measured heavy module sibling must not price every new cheap
+    # parameter at the module tail, or refuse ordinary new-module selections.
+    family = 'tests/test_family.py::test_parameter'
+    fresh = [f'{family}[new-{i}]' for i in range(100)]
+    inherited = make_plan(fresh, 62, source_sha=SOURCE, source_digest=DIGEST, mode='plain',
+                         weights={family + '[old]': 0.02, 'tests/test_family.py::test_heavy': 1000,
+                                  'tests/test_family.py': 1000},
+                         impact_selection={'schema_version': 1, 'selectors': fresh},
+                         impact_calibration=calibration)
+    assert len(inherited['shards']) == 1
+    assert inherited['shards'][0]['estimated_seconds'] == 2
     # Workers re-collect: an unchanged collection passes, a changed one fails closed.
+    # #3090: kept before the private calibration below so the public tree runs it.
     monkeypatch.setattr(shards, "collect", lambda root: list(nodes))
     verify_collection(None, value)
     monkeypatch.setattr(shards, "collect", lambda root: [*nodes, "tests/test_new.py::test_new"])
     with pytest.raises(ShardError, match="full collection changed"):
         verify_collection(None, value)
+    import json
+    real = json.loads(_private_only('.github/ci-pr-test-durations.json').read_text())
+    policy = json.loads(_private_only('.github/ci-private-shards.json').read_text())
+    policy.pop('control_label', None)
+    count = sum(cohort['shards'] for cohort in policy['cohorts'])
+    capacities, _ = shards.capacity_policy(policy, count)
+    for module, size in [('tests/test_new_historyless.py', 500),
+                         ('tests/test_auth_history_index_additions.py', 25)]:
+        unseen = [f'{module}::test_new_{i}' for i in range(size)]
+        proof = {}
+        planned = make_plan(unseen, count, source_sha=SOURCE, source_digest=DIGEST, mode='plain',
+                            weights=real['plain'], capacities=capacities,
+                            impact_selection={'schema_version': 1, 'selectors': unseen},
+                            impact_calibration=real['impact_calibration'], diagnostics=proof)
+        assert 1 <= len(planned['shards']) < count
+        assert sorted(n for row in planned['shards'] for n in row['nodeids']) == sorted(unseen)
+        assert max(proof['predicted_seconds']) <= 1680
+        assert max(proof['unknown_reserve_seconds']) > 0
 
 
 @pytest.mark.parametrize("selection", [
@@ -807,6 +1131,12 @@ def test_invalid_or_empty_impact_selection_fails_closed(selection):
 
 
 def test_impact_selection_tolerates_only_an_existing_module_without_cases():
+    from scripts.ci_pytest_shards import select_impact
+    nested = ['tests/test_prefix.py::TestGroup::test_case[a::b]',
+              'tests/test_prefix.py::TestOther::test_case[a]',
+              'tests/test_prefix.py::TestGroup::test_second']
+    assert select_impact(nested, {'schema_version': 1, 'selectors': ['tests/test_prefix.py::TestGroup']}) == [nested[0], nested[2]]
+    assert select_impact(nested, {'schema_version': 1, 'selectors': [nested[1], 'tests/test_prefix.py::TestGroup::test_case']}) == nested[:2]
     """A test_* helper module collects nothing; a vanished module never shrinks the run."""
     selection = {"schema_version": 1, "selectors": ["tests/test_example.py", "tests/test_helper_policy.py"]}
     value = make_plan(NODES, 4, source_sha=SOURCE, source_digest=DIGEST, mode="plain",
@@ -844,36 +1174,33 @@ def test_impact_cli_counts_only_tracked_helper_modules_as_existing(tmp_path, mon
         selection.write_text('{"schema_version": 1, "selectors": ["tests/test_example.py", "%s"]}' % noncanonical)
         (tmp_path / "plan.json").unlink(missing_ok=True)
         assert shards.main() == 2, noncanonical
+    # R1 F2: budget refusal has its own source-bound receipt/status, and the
+    # next successful plan must not inherit a stale refusal artifact.
+    import json
+    selection.write_text(json.dumps({'schema_version': 1, 'selectors': NODES}))
+    weights = tmp_path / 'weights.json'
+    weights.write_text(json.dumps({'plain': dict.fromkeys(NODES, 1000)}))
+    monkeypatch.setattr(sys, 'argv', [*sys.argv, '--weights', str(weights)])
+    assert shards.main() == 3
+    refused = json.loads((tmp_path / 'plan.impact-refused.json').read_text())
+    assert refused['reason'] == 'impact-budget-unschedulable'
+    assert refused['source_sha'] == SOURCE and refused['source_digest'] == DIGEST
+    assert refused['largest_case']['cost_source'] == 'exact'
+    assert refused['collection_digest'] == shards.digest(NODES)
+    assert refused['receipt_digest'] == shards.digest({k: v for k, v in refused.items() if k != 'receipt_digest'})
+    weights.write_text(json.dumps({'plain': dict.fromkeys(NODES, 1)}))
+    assert shards.main() == 0 and not (tmp_path / 'plan.impact-refused.json').exists()
 
 
 def test_impact_scope_is_plain_only_and_cannot_combine_with_another_selection():
     selection = {"schema_version": 1, "selectors": ["tests/test_example.py"]}
-    with pytest.raises(ShardError, match="uniform plain"):
+    with pytest.raises(ShardError, match="plain mode"):
         make_plan(NODES, 4, source_sha=SOURCE, source_digest=DIGEST, mode="coverage", impact_selection=selection)
-    with pytest.raises(ShardError, match="uniform plain"):
+    with pytest.raises(ShardError, match="plain mode"):
         make_plan(NODES, 4, source_sha=SOURCE, source_digest=DIGEST, mode="plain",
-                  impact_selection=selection, capacities=[1.0] * 4)
+                  impact_selection=selection, selection_policy={})
     value = make_plan(NODES, 4, source_sha=SOURCE, source_digest=DIGEST, mode="plain", impact_selection=selection)
     forged = deepcopy(value)
     forged["scope"] = "complete"
     with pytest.raises(ShardError):
         validate_plan(forged)
-
-
-def test_new_case_module_cost_is_used_without_overriding_exact_measurement():
-    nodes=['tests/test_archive.py::test_measured','tests/test_archive.py::test_new_case',
-           'tests/test_other.py::test_unprofiled']
-    value=make_plan(nodes,2,source_sha=SOURCE,source_digest=DIGEST,mode='plain',
-        weights={nodes[0]:2.0,'tests/test_archive.py':100.0})
-    estimates=sorted(row['estimated_seconds'] for row in value['shards'])
-    assert estimates==[2.1,100.0]
-    assert sorted(n for row in value['shards'] for n in row['nodeids'])==sorted(nodes)
-    verify_results(value,results(value),SOURCE,DIGEST)
-
-
-@pytest.mark.parametrize('cost',[True,-1,float('nan'),float('inf'),1681])
-def test_invalid_module_cost_fails_closed(cost):
-    # The capacity half already has its 1.6 guard above; keep these cases on weights.
-    with pytest.raises(ShardError):
-        make_plan(NODES,4,source_sha=SOURCE,source_digest=DIGEST,mode='plain',
-            weights={'tests/test_example.py':cost})

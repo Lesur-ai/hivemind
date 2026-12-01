@@ -20,6 +20,7 @@ from collections import defaultdict
 from contextvars import ContextVar
 
 from .auth.context import current_token_info
+from .core import analytics
 
 # ─────────────────────────────────────────────────────────────
 # Shared context: request ID accessible from any async context
@@ -131,6 +132,8 @@ class MetricsMiddleware:
             self._status_codes[status_code] += 1
             if status_code >= 400:
                 self._error_count[bucket] += 1
+            # Durable per-interval deltas (#694); in-memory and non-raising.
+            analytics.observe_http(bucket, status_code, elapsed)
 
     # HM-02 : ensemble FIXE de paths connus conservés tels quels comme labels.
     # Tout le reste est templatisé ou collapsé, pour borner la cardinalité.
@@ -140,6 +143,7 @@ class MetricsMiddleware:
             "/health",
             "/live",
             "/live/",
+            "/",
             "/admin",
             "/admin/",
             "/favicon.ico",
@@ -344,10 +348,12 @@ class ResponseLimitMiddleware:
         *,
         max_bytes: int = 512 * 1024,
         exclude_paths: tuple[str, ...] = ("/mcp",),
+        path_limits: dict[str, int | None] | None = None,
     ):
         self.app = app
         self.max_bytes = max_bytes
         self.exclude_paths = exclude_paths
+        self.path_limits = dict(path_limits or {})
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -357,6 +363,12 @@ class ResponseLimitMiddleware:
         if any(path.startswith(p) for p in self.exclude_paths):
             return await self.app(scope, receive, send)
 
+        max_bytes = self.path_limits.get(path, self.max_bytes)
+        if max_bytes is None:
+            # Explicit exact-path streaming exemption; ordinary paths still
+            # retain their default buffered-response protection.
+            return await self.app(scope, receive, send)
+
         body_parts: list[bytes] = []
         total_size = 0
         truncated = False
@@ -364,6 +376,11 @@ class ResponseLimitMiddleware:
 
         async def buffered_send(message):
             nonlocal total_size, truncated, headers_sent
+
+            if path == '/api/tool' and scope.get('hivemind.full_document_response') is True:
+                # Set only by the successful authorized document dispatcher,
+                # after it has received the complete tool result.
+                return await send(message)
 
             if message["type"] == "http.response.start":
                 # Store start message, we'll send it when we have the body
@@ -375,7 +392,7 @@ class ResponseLimitMiddleware:
                 more_body = message.get("more_body", False)
 
                 if not truncated:
-                    remaining = self.max_bytes - total_size
+                    remaining = max_bytes - total_size
                     if len(chunk) > remaining:
                         chunk = chunk[:remaining]
                         truncated = True
@@ -404,7 +421,7 @@ class ResponseLimitMiddleware:
                                 {
                                     "_truncated": True,
                                     "_message": (
-                                        f"Response exceeded {self.max_bytes} bytes "
+                                        f"Response exceeded {max_bytes} bytes "
                                         f"and was truncated. Use more specific "
                                         f"queries to reduce response size."
                                     ),
@@ -417,7 +434,7 @@ class ResponseLimitMiddleware:
                             scope.get("method", "?"),
                             scope.get("path", "?"),
                             total_size,
-                            self.max_bytes,
+                            max_bytes,
                         )
 
                     # Update content-length
@@ -509,5 +526,12 @@ class AuditMiddleware:
             from .auth.middleware import _client_ip_from_scope
 
             entry["client_ip"] = _client_ip_from_scope(scope)
+            # LOCAL-2 (§4.4): an ``off`` request is audited with its closed
+            # declared provenance, never as an authenticated principal.
+            from .auth.context import local_caller_from_request
+            local_caller = local_caller_from_request(scope)
+            if local_caller is not None:
+                entry.update(client=local_caller.declared_agent, auth_type="local_declared",
+                             provenance=local_caller.submission())
 
             audit_logger.info(json.dumps(entry, ensure_ascii=False))

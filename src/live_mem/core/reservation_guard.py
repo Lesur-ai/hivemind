@@ -27,6 +27,7 @@ downgrade a former source into a local writer.
 """
 
 from __future__ import annotations
+from hivemind_authority.loader import offload_read
 
 import base64
 import hashlib
@@ -355,10 +356,21 @@ async def assert_direct_local_allowed(space_id: str) -> None:
     """Refuse prospective DIRECT_LOCAL authority with durable Mesh provenance.
 
     Callers invoke this only after the current route resolves DIRECT_LOCAL.
-    With no checker registered it is a zero-I/O no-op. Server startup keeps a
-    core-only durable checker active even when Mesh is disabled.
+    Store binding also seals SQL-only crash prefixes before physical ownership.
+    Server startup keeps the physical checker active when Mesh is disabled.
     """
 
+    from .auth_runtime import get_auth_runtime
+    runtime = get_auth_runtime()
+    if runtime is not None and getattr(runtime, 'authority', None) is not None:
+        try:
+            bound = (await offload_read(runtime.authority, runtime.authority.read, None, lambda q: any(
+                (row := q.scoped(tenant['tenant_id']).get('spaces', (space_id,))) is not None and row['mesh_bound']
+                for tenant in q.scan('tenants'))))
+        except Exception:
+            raise DirectLocalProvenanceError(space_id) from None
+        if bound:
+            raise DirectLocalProvenanceError(space_id)
     checker = _direct_local_checker
     if checker is None:
         return

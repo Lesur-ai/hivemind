@@ -1,13 +1,13 @@
 """Standard bootstrap and compaction-to-edit regression witnesses."""
 
 from pathlib import Path
-from types import SimpleNamespace
 import hashlib
 import json
 
 import pytest
 
 from live_mem.auth import context as auth_context
+from live_mem.config import get_settings as _shipped_settings
 from live_mem.core import consolidator as normal
 from live_mem.core import space as spaces
 from live_mem.core.space import SpaceService
@@ -16,6 +16,12 @@ from live_mem.core.write_sink import DirectLocalWriteSink
 from live_mem.core.engines import EngineRegistry
 from tests.test_lm2_11_access_roles import wired, _handler
 from tests.test_consolidator_compaction import make_service, RecordingChat
+
+
+def _rules_settings(default_rules_file):
+    """The real settings with only the rules path replaced: on 1.7.0, space
+    creation also reads the AUTH runtime and MCP settings (#1082)."""
+    return _shipped_settings().model_copy(update={"default_rules_file": default_rules_file})
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,7 +42,7 @@ def test_standard_rules_fingerprint_matches_shipped_content():
 async def test_mcp_default_space_has_verified_standard_bank(wired, monkeypatch, configured):
     storage, _ = wired
     monkeypatch.chdir(RUN_ROOT)
-    monkeypatch.setattr("live_mem.config.get_settings", lambda: SimpleNamespace(default_rules_file=configured))
+    monkeypatch.setattr("live_mem.config.get_settings", lambda: _rules_settings(configured))
     actor = {"type": "bootstrap", "permissions": ["admin"], "client_name": "admin"}
     token = auth_context.current_token_info.set(actor)
     try:
@@ -56,7 +62,7 @@ async def test_mcp_default_space_has_verified_standard_bank(wired, monkeypatch, 
 async def test_default_seed_failure_retries_additively_without_commit(wired, monkeypatch):
     storage, _ = wired
     monkeypatch.chdir(RUN_ROOT)
-    monkeypatch.setattr("live_mem.config.get_settings", lambda: SimpleNamespace(default_rules_file=""))
+    monkeypatch.setattr("live_mem.config.get_settings", lambda: _rules_settings(""))
     key = "fresh/bank/progress.md"
     storage.fail_before_put.add(key)
     first = await SpaceService().create("fresh", "Synthetic", "", bootstrap_admin=True)
@@ -77,9 +83,26 @@ async def test_explicit_rules_are_not_replaced_or_standard_seeded(wired):
     assert not any(k.endswith(".md") for k in storage.objects if k.startswith("custom/bank/"))
 
 
+async def test_explicit_standard_rules_seed_the_standard_bank(wired):
+    # Port of public Lesur-ai/hivemind#158 (#2797): the seed follows rule
+    # content, so the DEPLOYMENT.md walkthrough's explicit --rules-file gets
+    # the same verified bank as a space created without rules.
+    from live_mem.core.bank_template import STANDARD_BANK
+    storage, _ = wired
+    rules = STANDARD.read_text(encoding="utf-8")
+    result = await SpaceService().create("fresh", "Synthetic", rules, bootstrap_admin=True)
+    assert result["status"] == "created"
+    assert storage.objects["fresh/_rules.md"] == rules
+    files = {key.removeprefix("fresh/bank/") for key in storage.objects if key.startswith("fresh/bank/") and not key.endswith(".keep")}
+    assert files == FILENAMES
+    for filename in files:
+        assert storage.objects[f"fresh/bank/{filename}"] == STANDARD_BANK[filename]
+        assert storage.events.index(f"put:fresh/bank/{filename}") < storage.events.index("put:fresh/_meta.json")
+
+
 async def test_invalid_custom_default_path_does_not_mutate(wired, monkeypatch, tmp_path):
     storage, _ = wired
-    monkeypatch.setattr("live_mem.config.get_settings", lambda: SimpleNamespace(default_rules_file=str(tmp_path / "missing.md")))
+    monkeypatch.setattr("live_mem.config.get_settings", lambda: _rules_settings(str(tmp_path / "missing.md")))
     result = await SpaceService().create("fresh", "Synthetic", "", bootstrap_admin=True)
     assert result["status"] == "error" and "not found" in result["message"]
     assert storage.objects == {}
@@ -89,7 +112,7 @@ async def test_custom_default_file_keeps_its_dynamic_structure(wired, monkeypatc
     storage, _ = wired
     rules_path = tmp_path / "custom.md"
     rules_path.write_text("# Custom rules\nOnly maintain index.md.\n")
-    monkeypatch.setattr("live_mem.config.get_settings", lambda: SimpleNamespace(default_rules_file=str(rules_path)))
+    monkeypatch.setattr("live_mem.config.get_settings", lambda: _rules_settings(str(rules_path)))
     result = await SpaceService().create("custom", "Synthetic", "", bootstrap_admin=True)
     assert result["status"] == "created"
     assert storage.objects["custom/_rules.md"] == rules_path.read_text()
@@ -99,7 +122,7 @@ async def test_custom_default_file_keeps_its_dynamic_structure(wired, monkeypatc
 async def test_unverified_seed_never_commits_and_conflicting_retry_is_refused(wired, monkeypatch):
     storage, _ = wired
     monkeypatch.chdir(RUN_ROOT)
-    monkeypatch.setattr("live_mem.config.get_settings", lambda: SimpleNamespace(default_rules_file=""))
+    monkeypatch.setattr("live_mem.config.get_settings", lambda: _rules_settings(""))
     original_put = storage.put
     async def corrupt_seed(key, content, content_type="text/plain"):
         await original_put(key, "conflicting bytes" if key == "fresh/bank/progress.md" else content, content_type)
@@ -176,7 +199,7 @@ async def test_actual_compaction_body_can_be_edited_on_next_consolidation():
 async def test_create_consolidate_compact_consolidate_transaction_cycle(wired, monkeypatch):
     storage, _ = wired
     monkeypatch.chdir(RUN_ROOT)
-    monkeypatch.setattr("live_mem.config.get_settings", lambda: SimpleNamespace(default_rules_file=""))
+    monkeypatch.setattr("live_mem.config.get_settings", lambda: _rules_settings(""))
     assert (await SpaceService().create("fresh", "Synthetic", "", bootstrap_admin=True))["status"] == "created"
     monkeypatch.setattr(normal, "get_storage", lambda: storage)
     service = make_service(max_size=120)
@@ -227,7 +250,7 @@ async def test_create_consolidate_compact_consolidate_transaction_cycle(wired, m
 async def test_standard_rules_at_absolute_path_seed_from_another_cwd(wired, monkeypatch, tmp_path):
     storage, _ = wired
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr('live_mem.config.get_settings', lambda: SimpleNamespace(default_rules_file=str(STANDARD)))
+    monkeypatch.setattr('live_mem.config.get_settings', lambda: _rules_settings(str(STANDARD)))
     assert (await SpaceService().create('fresh', 'Synthetic', bootstrap_admin=True))['status'] == 'created'
     assert {k.split('/')[-1] for k in storage.objects if k.startswith('fresh/bank/') and not k.endswith('.keep')} == FILENAMES
 
@@ -237,12 +260,12 @@ async def test_custom_rules_over_shipped_path_do_not_seed(wired, monkeypatch, tm
     custom = tmp_path / 'RULES/live-mem.standard.memory.bank.md'
     custom.parent.mkdir(); custom.write_text('# Custom\nOnly index.md.\n')
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr('live_mem.config.get_settings', lambda: SimpleNamespace(default_rules_file=''))
+    monkeypatch.setattr('live_mem.config.get_settings', lambda: _rules_settings(''))
     assert (await SpaceService().create('fresh', 'Synthetic', bootstrap_admin=True))['status'] == 'created'
     assert not any(k.endswith('.md') for k in storage.objects if k.startswith('fresh/bank/'))
 
 
-async def _new_mesh_target(monkeypatch):
+async def _new_mesh_target(monkeypatch, explicit=False):
     from tests.test_hivemind_state import FakeStorage
     from live_mem.core import tokens, locks
     storage = FakeStorage()
@@ -250,17 +273,25 @@ async def _new_mesh_target(monkeypatch):
     monkeypatch.setattr(tokens, 'get_storage', lambda: storage)
     monkeypatch.setattr(tokens, '_token_service', tokens.TokenService())
     monkeypatch.setattr(locks, '_lock_manager', locks.LockManager())
-    monkeypatch.setattr('live_mem.config.get_settings', lambda: SimpleNamespace(default_rules_file=str(STANDARD)))
-    assert (await SpaceService().create('target-space', 'New Mesh target', bootstrap_admin=True))['status'] == 'created'
+    # explicit=True passes the standard rules as content while the default
+    # path is unusable, so the seed can only come from the content fingerprint.
+    default = STANDARD.parent / 'missing-default.md' if explicit else STANDARD
+    monkeypatch.setattr('live_mem.config.get_settings', lambda: _rules_settings(str(default)))
+    rules = STANDARD.read_text(encoding='utf-8') if explicit else ''
+    assert (await SpaceService().create('target-space', 'New Mesh target', rules, bootstrap_admin=True))['status'] == 'created'
     return storage
 
 
+@pytest.mark.parametrize('explicit', [False, True])
 @pytest.mark.parametrize('pending', [False, True])
-async def test_created_standard_target_imports_exact_source_without_surplus_templates(monkeypatch, pending):
+async def test_created_standard_target_imports_exact_source_without_surplus_templates(monkeypatch, pending, explicit):
     from live_mem.core.hivemind import BootstrapService, HiveNodeStatus
     from tests.test_hivemind_bootstrap import _seed_source, SOURCE, TARGET
     from tests.test_hivemind_pending_import import _seed_source_with_pending_peer
-    storage = await _new_mesh_target(monkeypatch)
+    storage = await _new_mesh_target(monkeypatch, explicit)
+    # Both creation routes must reach import as the pristine standard seed,
+    # not as an empty bank, so the surplus-template removal path is exercised.
+    assert await BootstrapService(storage)._assert_blank_target(TARGET) == tuple(sorted(f'bank/{n}' for n in FILENAMES))
     keys = (await _seed_source_with_pending_peer(storage))[1] if pending else await _seed_source(storage)
     service = BootstrapService(storage)
     snapshot = await service.export_snapshot(SOURCE)

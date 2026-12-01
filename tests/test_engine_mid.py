@@ -29,7 +29,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -184,6 +184,14 @@ async def test_mid_engine_consolidate_delegates_verbatim() -> None:
             "note_keys": None,
         }
     ]
+
+    async def reserve(operation, amount):
+        raise AssertionError('the adapter must forward, not execute, the callback')
+    with patch.object(fake, 'consolidate', new=AsyncMock(return_value=fake.consolidate_result)) as delegate:
+        assert await engine.consolidate('space-a', agent='agent-x', enforce_cooldown=False,
+                                       inference_budget_callback=reserve) is fake.consolidate_result
+    delegate.assert_awaited_once_with('space-a', agent='agent-x', enforce_cooldown=False,
+                                     progress_callback=None, inference_budget_callback=reserve)
 
 
 @pytest.mark.asyncio
@@ -490,6 +498,7 @@ def test_mid_engine_consolidate_signature_matches_consolidator() -> None:
     assert eng["agent"].default == ""
     assert eng["enforce_cooldown"].default is True
     assert eng["progress_callback"].default is None
+    assert eng["inference_budget_callback"].default is None
 
 
 def test_mid_engine_compact_bank_signature_matches_consolidator() -> None:
@@ -686,7 +695,7 @@ def test_mid_engine_documents_writesink_mutation_call_sites() -> None:
 def test_mid_engine_normal_writesink_line_hints_resolve_to_live_mutations() -> None:
     """Pin the normal-consolidation source anchors to their real storage calls.
 
-    These six inventory entries are used as precise handoff pointers for the
+    These seven inventory entries are used as precise handoff pointers for the
     normal batch's durable-write ordering.  A source delta must therefore
     update the corresponding ``line_hint`` rather than silently leaving the
     inventory stale.
@@ -708,6 +717,8 @@ def test_mid_engine_normal_writesink_line_hints_resolve_to_live_mutations() -> N
             'await storage.put_json(f"{space_id}/_meta.json", meta)',
         (delete_helper, "delete", "{space_id}/live/* (consumed notes)"):
             "await storage.delete(key)",
+        (delete_helper, "put", "{space_id}/trash/* (consumed-note retention)"):
+            "await short_trash.retain(",
         (consolidate, "put_json", "{space_id}/_meta.json"):
             'await storage.put_json(f"{space_id}/_meta.json", meta)',
     }
@@ -721,6 +732,12 @@ def test_mid_engine_normal_writesink_line_hints_resolve_to_live_mutations() -> N
     for identity, expected_call in expected_calls.items():
         line_hint = sites_by_identity[identity]["line_hint"]
         assert source_lines[line_hint - 1].strip() == expected_call
+        # PR #2232 R1-F2: the anchor is resolved inside the method the entry
+        # names. The metadata put_json text exists in two methods: matching
+        # the call text alone would accept the other method's line.
+        method = getattr(ConsolidatorService, identity[0].rsplit(".", 1)[-1])
+        method_lines, first_line = inspect.getsourcelines(method)
+        assert first_line <= line_hint < first_line + len(method_lines), identity
 
 
 def test_write_sink_inventory_names_only_live_consolidator_methods_and_no_automatic_compaction() -> None:

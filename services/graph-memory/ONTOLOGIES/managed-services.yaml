@@ -136,7 +136,7 @@ entity_types:
     examples:
       - "ServiceNow"
       - "JIRA Service Management"
-      - "Console Shiva"
+      - "Cloud Console"
       - "Nagios/Centreon"
 
   - name: Interface
@@ -175,7 +175,7 @@ entity_types:
   - name: Organization
     description: Organization involved
     examples:
-      - "Cloud Temple Operations"
+      - "ExampleCloud Operations"
       - "Customer IT Team"
       - "Software vendor"
 
@@ -202,7 +202,7 @@ relation_types:
   - name: PROVIDES
     description: Provides a service
     examples:
-      - "Cloud Temple → PROVIDES → 24/7 monitoring"
+      - "ExampleCloud → PROVIDES → 24/7 monitoring"
 
   - name: RESPONSIBLE_FOR
     description: Responsible for (RACI - R)
@@ -312,14 +312,14 @@ extraction_rules:
 # =============================================================================
 examples:
   - input: |
-      The Cloud Temple Operations Team provides 24/7 infrastructure monitoring.
+      The ExampleCloud Operations Team provides 24/7 infrastructure monitoring.
       P1 intervention time: 15 minutes; restoration time: 4 hours.
       Level 1 support is available during business hours (8:00-18:00), with
       Level 2/3 on-call coverage outside business hours.
       A monthly activity report is provided at the steering committee.
       Monthly patch management is performed on the first Sunday of each month.
     expected_entities:
-      - {name: "Cloud Temple Operations Team", type: "Team"}
+      - {name: "ExampleCloud Operations Team", type: "Team"}
       - {name: "24/7 monitoring", type: "ManagedService"}
       - {name: "P1 intervention time: 15 minutes", type: "SLA"}
       - {name: "P1 restoration time: 4 hours", type: "SLA"}

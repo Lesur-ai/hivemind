@@ -17,7 +17,20 @@ uv run python scripts/check_doc_links.py
 git diff --check
 ```
 
-Public CI maintains one complete Python 3.14.8 suite, running eight disjoint
+Tests that start Core provision its operational store under pytest's
+temporary directory, and the store refuses non-durable filesystems by design
+(see [the operational store](OPERATIONAL_STORE.md)). Where `/tmp` is tmpfs or
+overlay, as on several Linux distributions and in containers, point `TMPDIR`
+at a directory on ext4, XFS, btrfs or ZFS (APFS or HFS on macOS), for example
+`TMPDIR="$HOME/.cache/hivemind-tmp" uv run --no-sync pytest tests/`. The
+Claude Code plugin's checkpoint store also refuses a directory whose parents
+another user can write (except sticky ones such as `/tmp`), so keep that
+directory's parents private to you or root. CI shard runs prefer such a
+directory and fail with one explicit error when no durable one is available;
+when every durable candidate has a shared parent, they keep the first one and
+print a warning naming that parent, so only the plugin checkpoint cases fail.
+
+Public CI maintains one complete Python 3.14.8 suite, running ten disjoint
 shards on X64, followed by complete-evidence and documentation checks. Each
 PR/main job is limited to twenty minutes. It does not build container images, run
 paid provider certification, or publish packages. Release image validation is
@@ -75,12 +88,22 @@ gate. `Tests` requires both the plain verdict and the complete coverage floors.
 The staged public tree retains its separate complete uninstrumented suite.
 
 Maintainers can dispatch private CI with `plain_scope=complete` to retain a
-complete plain comparison on four workers. That run also executes the sentinels
+complete plain comparison on ten workers. That run also executes the sentinels
 against the same source SHA and records separate qualification evidence.
 Collection/source/policy digests keep the scopes distinct; sentinel coverage
 cannot satisfy the complete branch-coverage gate. Neither the critical floors
 nor the current twenty-eight-minute (1680 s) test-process budget changes as part of this
 simplification; the budget comes from the separate maintainer update.
+
+AUTH rotation sentinels (`RotationWaits` in
+[`tests/test_auth_native_rotation.py`](../tests/test_auth_native_rotation.py))
+bound each awaited stage to 10 s and the scenario body to 30 s (60 s and 90 s
+under coverage). These are test liveness bounds, not product response-time
+contracts. `HIVEMIND_TEST_HOST_FACTOR` multiplies them on slow hosts: a number
+from 1 to 10, read once per process, 1 when unset. Any other value, including
+an empty string, fails the test that reads it. Diagnostics print
+`host_factor=X` when X is not 1. Phase, state, fence and ticket assertions do
+not change. Private CI sets the factor for its test shard jobs.
 
 ## Dedicated and manual runners
 
@@ -165,3 +188,11 @@ Use `--durations=50` and repeat comparable runs in the same environment when
 investigating regressions. Timings from different machines or provider-backed
 runs are not interchangeable, and this snapshot makes no portable runtime or
 coverage-percentage promise.
+
+Public duration profiles are scheduling estimates, not runtime qualification.
+The exported retention test modules currently have no measured module weights
+in the public profile and may use the planner's 0.1-second plain default.
+Their runtime within the 1680-second process and 40-minute shard job limits remains a
+release-gate blocker until complete public qualification succeeds on the exact
+final public source. Private CI success does not clear this public release gate.
+Complete scope, evidence checks and coverage requirements remain mandatory.

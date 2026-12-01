@@ -57,6 +57,7 @@ Invariants protocole portés :
 
 from __future__ import annotations
 
+from ..core_catalog import catalog_mutation
 import json
 from datetime import datetime, timezone
 from enum import Enum
@@ -735,6 +736,7 @@ class CommitRuntime:
     # apply_commit — LA choreographie atomique ordonnée (HIVEMIND.md §5.3)
     # ─────────────────────────────────────────────────────────────────
 
+    @catalog_mutation(attribute='_space_id')
     async def apply_commit(
         self,
         commit: BankCommit,

@@ -43,15 +43,28 @@ If Hivemind is not yet running:
 
 ```bash
 cd /path/to/hivemind
-python scripts/configure_dev_env.py
+python scripts/configure_dev_env.py \
+  --s3-endpoint-url https://s3.example.com --s3-bucket my-hivemind-dev \
+  --s3-region eu-west-3 --s3-signature-mode sigv4 \
+  --s3-credentials-file ~/.config/hivemind/s3-dev.credentials
 uv sync --locked --dev
 # Before mid/long, configure the provider URL/key, chat model, embedding model,
 # and exact embedding dimensions described in docs/DEPLOYMENT.md.
-docker compose --profile dev up --build -d --wait
+docker compose build
+# Fresh installation or first upgrade from pre-OP1 only; retain this volume.
+docker compose run --rm --no-deps hivemind-operational-init
+docker compose up -d --wait
 ```
 
-The helper creates a mode-`0600` local file with random credentials, local
-MinIO, and Mesh disabled. It refuses to overwrite an existing `.env`. For a
+Operational storage: provision once on a fresh install or the first pre-OP1
+upgrade, with the same Compose configuration as Core. Ordinary restarts retain
+and validate it. Never use initialization to recover a lost/corrupt volume; see
+[the persistence contract](docs/OPERATIONAL_STORE.md).
+
+Hivemind bundles no S3 server: the helper binds the stack to an external S3
+bucket you provide, reading its key pair from a mode-`0600` credentials file
+(`S3_ACCESS_KEY_ID=` / `S3_SECRET_ACCESS_KEY=`). It creates a mode-`0600`
+local file with random credentials and Mesh disabled. It refuses to overwrite an existing `.env`. For a
 networked or production deployment, configure the production template and
 follow [the deployment guide](docs/DEPLOYMENT.md) instead.
 
@@ -66,6 +79,10 @@ curl -fsS http://localhost:8080/health \
 ---
 
 ## 🔑 Step 2 — Create a token for Claude Code
+
+> **Local mode without authentication?** If you run the opt-in loopback profile
+> of [Local mode](docs/LOCAL_MODE.md) (`HIVEMIND_AUTH=off`), skip this step and
+> Step 3.1–3.5: no token exists or is accepted. Go to [3.7](#37--local-mode-without-authentication).
 
 Claude Code needs a **new Bearer Token dedicated to this agent identity**, with
 `read,write` permissions. Never reuse a legacy Live Memory or Graph Memory
@@ -112,10 +129,10 @@ Token created successfully!
   Token  : lm_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V2
   Perms  : read, write
 
-⚠️  This token will NEVER be displayed again. Copy it now!
+Save this token now; it will not be shown again.
 ```
 
-> **⚠️ IMPORTANT**: Copy this token immediately! It will never be shown again (only the SHA-256 hash is stored).
+> Copy this token now: it is shown once, and only its SHA-256 hash is stored.
 > Keep the exact returned `token_hash` too. The new token has no space access
 > until a manager invites that full canonical hash in Step 4.
 
@@ -248,6 +265,86 @@ For a global configuration (all projects), use `~/.claude/settings.json` instead
 
 For a production deployment, the URL and JSON block are identical — only the scheme changes (`https://` instead of `http://`). No additional option is required on the Claude Code side.
 
+### 3.5.1 — Sign in with OAuth instead of a token
+
+When the operator enabled native OAuth (`AUTH_RUNTIME_OAUTH_POLICY_FILE`, see
+[docs/AUTH17_OAUTH_MCP.md](docs/AUTH17_OAUTH_MCP.md)), no token is needed:
+
+```bash
+claude mcp add --transport http hivemind https://hivemind.example.org/mcp
+claude mcp login hivemind    # sign in with your organization account, then Allow
+claude mcp logout hivemind   # signs out and revokes the connection at Hivemind
+```
+
+Claude Code identifies itself with its published client metadata; Hivemind
+never receives your Claude account. The connection ends at the operator's
+absolute lifetime and then asks you to sign in again. Claude.ai and Claude
+Desktop custom connectors are different: they go through Anthropic's cloud and
+need a publicly reachable HTTPS Hivemind (qualified for Claude Code only).
+
+### 3.6 — Join a project's memory with the `hivemind-memory` plugin
+
+For a project whose memory already exists, the private `hivemind-memory`
+0.3.0 candidate provides a guided, resumable alternative to steps 3.1 to 3.4.
+Its qualification target is native Claude Code 2.1.311 and Node 22.22.3 on
+macOS arm64. The public export excludes the plugin.
+
+In the private source checkout, follow `integrations/claude-code/INSTALL.md`
+to prepare and verify the source-bound marketplace. Set
+`HIVEMIND_PLUGIN_ARTIFACT` to the verified artifact directory. The project
+commits a secret-free `.hivemind.json` (`endpoint`, `space_id`, `alias`).
+Each user sets `HIVEMIND_MCP_ENDPOINT` to the endpoint they personally
+approve and chooses a profile.
+
+```bash
+(
+  test "$(claude --version)" = '2.1.311 (Claude Code)' || exit 1
+  claude plugin marketplace add "${HIVEMIND_PLUGIN_ARTIFACT:?Set the verified artifact directory}/marketplace" --scope user || exit 1
+  claude plugin install hivemind-memory@lesur-hivemind --scope user   # inert: profile off
+)
+```
+
+```bash
+hivemind-cc setup                                                   # plan only, changes nothing
+hivemind-cc setup --apply --endpoint "${HIVEMIND_MCP_ENDPOINT:?Set the endpoint you approve}" --profile integrated
+hivemind-cc doctor
+hivemind-cc remove --uninstall                                      # exact, reversible removal
+```
+
+(`hivemind-cc` is `node <installPath>/cli/hivemind-cc.mjs`.) The token stays
+in `HIVEMIND_TOKEN`, never on a command line; setup adds the MCP entry with
+`claude mcp add` and the `"Authorization": "Bearer ${HIVEMIND_TOKEN}"` header
+template, verifies identity with `system_whoami` and reads `space_rules`,
+`mid_read_all` and `short_read` completely. The `portable` profile is the
+native MCP entry, the `setup` skill and the local `status`, with no hooks; the
+memory skills need `integrated`, which adds the memory gate hooks. The profile
+lives in your own Claude Code settings: a committed project file cannot
+activate the hooks for a colleague. Creating a space, a hosted Cloud and
+OAuth are not part of this path.
+
+### 3.7 — Local mode without authentication
+
+Use this only for the opt-in local profile on your own computer
+([Local mode](docs/LOCAL_MODE.md), qualified combinations and limits included).
+Every program on that computer shares the same access; the header below is a
+label you choose, not an identity.
+
+```bash
+claude mcp add --transport http hivemind http://localhost:8080/mcp \
+  --header "X-Hivemind-Agent: claude-code"
+claude mcp list    # hivemind: http://localhost:8080/mcp (HTTP) - ✔ Connected
+```
+
+Use `localhost` or `127.0.0.1` and exactly the published port; any other host or
+port is refused (`421 local_host_rejected`). Add no `Authorization` header and no
+`HIVEMIND_TOKEN` variable: a local deployment refuses every credential
+(`400 local_mode_rejects_credentials`), so a leftover token entry fails visibly.
+Ask Claude Code to call `system_whoami`: it must report `authenticated: false`,
+`scope: local-common` and `declared_agent: claude-code`. Two clients with
+different headers are two actors; two clients with the same header share one;
+no header means the shared actor `local`. Create your space with `space_create`
+(no invitation needed).
+
 ---
 
 ## 📁 Step 4 — Create a memory space
@@ -275,6 +372,7 @@ Several rule templates are provided in the `RULES/` directory of the repo:
 | Template                                  | Use case                                              |
 | ----------------------------------------- | ----------------------------------------------------- |
 | `RULES/live-mem.standard.memory.bank.md`  | Standard six-file project Memory Bank                 |
+| `RULES/personal.memory.bank.md` | Seven-file personal memory across activities; source-dated, provenance-tagged imports. Default for new personal spaces (`PERSONAL_RULES_FILE`). |
 | `RULES/product.management.memory.bank.md` | Product team (vision, portfolio, personas, features)  |
 | `RULES/medical.memory.bank.md`            | Non-clinical health-note organization; human verification required |
 | `RULES/presales.memory.bank.md`           | Pre-sales, prospect qualification, RFP                |
@@ -360,7 +458,7 @@ My persistent memory is managed by the **Hivemind** MCP server (`hivemind`).
 4. Read the content carefully before starting
 5. Identify the current focus in `activeContext.md`
 
-> ⚠️ NEVER start working without having read the bank.
+> Read the bank before you start working.
 > If any startup call fails, times out, returns non-OK, or is unavailable, stop
 > before mutation. Do not substitute local memory or a legacy memory endpoint.
 >
@@ -404,9 +502,9 @@ The LLM will consolidate **my own notes** (agent auto-detected from token) by up
 >
 > 🔕 `mid_consolidate` is **fire-and-forget**: it returns an async job ack (`running` / `queued`) with `next_action="return_to_user_without_polling"`. **Call it once and return to the user.** Do not watch or poll. `bank_consolidation_status(job_id)` exists for **explicit manual checks only**.
 
-## ⚠️ Strict rules
+## Strict rules
 
-1. **NEVER write directly into the bank** — only the LLM consolidation does that
+1. **Do not write directly into the bank** — only the LLM consolidation does that
 2. **Always pass `space_id="{SPACE}"`** in every call
 3. **Write atomic notes after each significant step** — 1 note = 1 fact, 1 decision, or 1 task
 4. **Consolidate only meaningful work** — after user validation unless active instructions explicitly require it, call `mid_consolidate` at most once and return without polling or re-reading the bank
@@ -489,10 +587,10 @@ Each project then declares only its `{SPACE}` value in its own `CLAUDE.md`.
 While Claude Code works, open the web UI to watch live:
 
 ```
-http://localhost:8080/live
+http://localhost:8080/
 ```
 
-Notes will appear in real time in the **Live Timeline**, and the **Bank** updates after each consolidation.
+Choose the space and open **Supervisor mode** or **TV mode** from its header. The view follows SHORT notes and consolidation activity.
 
 ---
 

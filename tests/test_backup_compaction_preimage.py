@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from live_mem.core import backup as backup_module
@@ -134,8 +136,9 @@ async def test_compaction_identity_is_protected_before_first_backup_copy(
     assert storage.objects[f"_backups/{result['backup_id']}/bank/facts.md"] == "exact source bytes"
 
 
+@pytest.mark.parametrize("partial", [False, True], ids=["complete", "partial"])
 async def test_ordinary_backup_still_deletes_without_affecting_preimage(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, partial: bool,
 ) -> None:
     storage = WriteSinkFakeStorage()
     backup_id = "space-a/2026-08-19T00-00-00"
@@ -147,10 +150,27 @@ async def test_ordinary_backup_still_deletes_without_affecting_preimage(
     }
     monkeypatch.setattr(backup_module, "get_storage", lambda: storage)
 
+    if partial:
+        delete_many = storage.delete_many
+
+        async def delete_some(keys: list[str]) -> int:
+            return await delete_many([key for key in keys if key.endswith("_meta.json")])
+
+        monkeypatch.setattr(storage, "delete_many", delete_some)
+
     result = await BackupService().delete(backup_id)
 
-    assert result == {"status": "deleted", "backup_id": backup_id, "files_deleted": 2}
-    assert storage.objects == {protected_key: "retained evidence"}
+    if partial:
+        assert result["status"] == "error"
+        assert result["code"] == "backup_delete_incomplete"
+        assert result["files_deleted"] == 1
+        assert storage.objects == {
+            protected_key: "retained evidence",
+            f"_backups/{backup_id}/bank/facts.md": "ordinary copy",
+        }
+    else:
+        assert result == {"status": "deleted", "backup_id": backup_id, "files_deleted": 2}
+        assert storage.objects == {protected_key: "retained evidence"}
 
 
 async def test_compaction_preimage_remains_listable_and_restorable(
@@ -172,6 +192,13 @@ async def test_compaction_preimage_remains_listable_and_restorable(
     assert listing["status"] == "ok"
     assert listing["total"] == 1
     assert listing["backups"][0]["backup_id"] == backup_id
+    origin = restored.pop("catalog_restore_origin")
+    assert origin["source"] == "backup" and origin["backup_ref"] == backup_id
+    assert origin["authorized_by"] == dict(kind="unattributed", name=None, owner_email=None, user_id=None, reference=None)
+    assert origin["authorized_at"] and origin["captured_at"] is None
+    marker = json.loads(storage.objects["space-a/_meta.json"])
+    assert marker == dict(space_id="space-a", catalog_incarnation=marker["catalog_incarnation"], catalog_restore_origin=origin)
+    assert len(marker["catalog_incarnation"]) == 32
     assert restored == {
         "status": "ok", "backup_id": backup_id,
         "space_id": "space-a", "files_restored": 2,

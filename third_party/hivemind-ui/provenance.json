@@ -1,0 +1,10 @@
+{
+  "name": "@lesur-ai/hivemind-ui",
+  "version": "0.34.0",
+  "source": "916aa595d1ed3bc955f0c579b0830b3c1b62403a",
+  "sha256": "a8354ca8d69a3ab2aa4545939896ad5c7068d05b2ba074bb43e6dcac2fd7dcc7",
+  "integrity": "sha512-QI8pUQeq4+zbg+I6G42U/euK2A88HkMyKsLb3lNglsrYalizruxkUAzqgltuUsQufcd+FM6UDmOpncKP3mW20A==",
+  "rights_holder": "Lesur.ai",
+  "grant": "DS-DISTRIBUTION-GRANT.txt",
+  "authorization": "design-system main merge"
+}

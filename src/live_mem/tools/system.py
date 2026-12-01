@@ -12,17 +12,14 @@ Outil avec identité authentifiée explicite :
 Outil opérateur caché avec permission explicite :
     - inference_self_test : readiness profonde bornée (manage uniquement)
 """
+from live_mem.auth.context import read_authority
 
-import logging
 import time
 
-from ..config import redact_proxy_secrets as _redact_proxy_secrets
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
-
-_logger = logging.getLogger("live_mem.system")
 
 
 def register(mcp: MCPServer) -> int:
@@ -41,8 +38,7 @@ def register(mcp: MCPServer) -> int:
         """
         Check the health of the Hivemind service.
 
-        Tests S3 and LLM provider connectivity and reports the status of each
-        dependency. The MCP transport requires valid authentication; this
+        Reads the latest shared dependency heartbeat without starting probes. The MCP transport requires valid authentication; this
         handler adds no permission check beyond that transport boundary.
         ``GET /health`` remains the public HTTP health probe.
 
@@ -52,73 +48,17 @@ def register(mcp: MCPServer) -> int:
         from ..config import get_settings
 
         settings = get_settings()
-        results = {}
+        from ..core.service_health import overall_status, service_health_snapshot
 
-        # ── Test S3 ──────────────────────────────────────────
-        # LM2-24 fix : ne pas exposer str(e) (peut contenir endpoint S3 +
-        # access key dans la trace botocore). On loggue server-side et
-        # on renvoie un message générique. system_health expose des diagnostics
-        # plus riches que /health, mais seulement via /mcp authentifié ; on
-        # harmonise néanmoins les erreurs par défense en profondeur.
-        try:
-            from ..core.storage import get_storage
-
-            storage = get_storage()
-            results["s3"] = await storage.test_connection()
-        except Exception as e:
-            _logger.warning(
-                "system_health: S3 probe failed: %s",
-                _redact_proxy_secrets(str(e)),
-            )
-            results["s3"] = {"status": "error", "message": "S3 unreachable"}
-
-        # ── Test inférence (rôles chat + embedding) ─────────
-        # HM-12 fix (préservé) : sondes LÉGÈRES discovery-only — aucune
-        # complétion ni embedding réel, zéro token dépensé par appel santé.
-        # L'ancien chat.completions.create dépensait des tokens à CHAQUE appel
-        # sans check de permission → un token read-only pouvait boucler dessus
-        # et brûler le budget LLM (amplification de coût / DoS de facturation).
-        # P13-1C (ADR-0027) : les sondes passent par les adapters enregistrés du
-        # runtime partagé (PROXY_URL honoré, transport possédé). Champs
-        # historiques préservés (status / model / model_available / latency_ms)
-        # + enfants additifs `chat`/`embedding` avec l'identité provider sûre,
-        # réservée à cette surface AUTHENTIFIÉE.
-        try:
-            from ..core.inference_runtime import build_llmaas_health_block
-
-            results["llmaas"] = await build_llmaas_health_block(authenticated=True)
-        except Exception as e:
-            _logger.warning(
-                "system_health: LLMaaS probe failed: %s",
-                _redact_proxy_secrets(str(e)),
-            )
-            results["llmaas"] = {"status": "error", "message": "LLMaaS unreachable"}
-
-        # ── Compteur d'espaces ───────────────────────────────
-        spaces_count = -1
-        try:
-            from ..core.storage import get_storage
-
-            storage = get_storage()
-            prefixes = await storage.list_prefixes("")
-            # Exclure les préfixes système (_system/, _backups/)
-            spaces_count = len([p for p in prefixes if not p.startswith("_")])
-        except Exception:
-            pass
-
-        # ── Statut global ────────────────────────────────────
-        service_statuses = [
-            r.get("status", "error") for r in results.values() if isinstance(r, dict)
-        ]
-        all_ok = all(s == "ok" for s in service_statuses)
-
+        snapshot = service_health_snapshot(authenticated=True)
+        all_ok = overall_status(snapshot) == "healthy"
         return {
             "status": "healthy" if all_ok else "degraded",
             "service_name": settings.mcp_server_name,
             "version": _read_version(),
             "uptime_seconds": round(time.monotonic() - _start_time, 1),
-            "services": results,
-            "spaces_count": spaces_count,
+            **snapshot,
+            **_local_mode_fields(),
         }
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
@@ -144,16 +84,25 @@ def register(mcp: MCPServer) -> int:
         from .exposure import (
             HivemindMCPServer,
             discovery_names_for_token,
+            managed_discovery_names,
         )
 
         registered = {
             tool.name: tool for tool in mcp._tool_manager.list_tools()
         }
         if isinstance(mcp, HivemindMCPServer):
-            from ..auth.context import get_effective_token_info
+            from ..auth.context import get_effective_token_info, get_local_caller, is_managed
+            from .exposure import local_discovery_names
 
-            exposed_names = discovery_names_for_token(
-                get_effective_token_info()
+            token_info = get_effective_token_info()
+            # #1257: a managed caller sees exactly its tools/list projection;
+            # LOCAL-2: a local caller sees exactly profile L.
+            exposed_names = (
+                local_discovery_names()
+                if get_local_caller() is not None
+                else (await read_authority(managed_discovery_names, token_info))
+                if is_managed(token_info)
+                else discovery_names_for_token(token_info)
             )
             exposed_tools = [registered[name] for name in exposed_names]
         else:
@@ -166,6 +115,11 @@ def register(mcp: MCPServer) -> int:
                     "description": (tool.description or "")[:100],
                 }
             )
+
+        from .short_receipts import capability
+        from ..auth.context import get_effective_token_info
+        from ..core.auth_runtime import get_auth_runtime
+        runtime = get_auth_runtime()
 
         return {
             "status": "ok",
@@ -180,6 +134,9 @@ def register(mcp: MCPServer) -> int:
             # utile à un attaquant pour cartographier les CVE kernel/glibc.
             "tools_count": len(tools),
             "tools": tools,
+            "capabilities": {"short_write_receipts": (await read_authority(capability, get_effective_token_info()))},
+            "authority_source": "store" if getattr(runtime, 'authority', None) is not None else "none",
+            **_local_mode_fields(),
         }
 
     @mcp.tool()
@@ -231,7 +188,13 @@ def register(mcp: MCPServer) -> int:
         Returns:
             The current caller identity and authorization scope.
         """
-        from ..auth.context import get_effective_token_info
+        from ..auth.context import get_effective_token_info, get_local_caller
+
+        caller = get_local_caller()
+        if caller is not None:
+            # LOCAL-2 (§5): honest local descriptor, never a token hash,
+            # permission level, admin, bootstrap or "authenticated" state.
+            return caller.descriptor()
 
         token_info = get_effective_token_info()
         if token_info is None:
@@ -244,6 +207,18 @@ def register(mcp: MCPServer) -> int:
             "permissions": token_info.get("permissions", []),
             "allowed_spaces": token_info.get("allowed_resources", []),
         }
+        result.update(_local_mode_fields())
+        result['authenticated'] = True
+        from ..auth.context import is_browser, is_native, listable_space_ids
+
+        if is_native(token_info):
+            # #1257: the caller's own current readable spaces, nothing about
+            # other principals; rights are per space, not a v2 permission list.
+            result["allowed_spaces"] = (await read_authority(listable_space_ids, token_info))
+        if is_browser(token_info):
+            # #1592: the signed-in person, never a credential or session secret.
+            result["auth_mode"] = "browser"
+            result["user_id"] = token_info.get("user_id")
 
         # Le hash du token authentifié est une identité de session STABLE et
         # unique (les noms de client, eux, ne le sont pas). On l'expose donc dès
@@ -286,6 +261,12 @@ def register(mcp: MCPServer) -> int:
 
 # Temps de démarrage pour le calcul d'uptime
 _start_time = time.monotonic()
+
+
+def _local_mode_fields() -> dict:
+    """Mode/epoch in both directions, including the implicit on/zero state."""
+    from ..core.local_mode import mode_fields
+    return mode_fields()
 
 
 def _read_version() -> str:

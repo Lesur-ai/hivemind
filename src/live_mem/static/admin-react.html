@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en" data-hm-shell="react" data-hm-theme="light">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hivemind Portal</title>
+    <link rel="icon" href="/static/img/hivemind-favicon.svg">
+    <!-- Legacy islands keep their own stylesheet; the React shell styles load after it. -->
+    <link rel="stylesheet" href="/static/css/admin.css">
+    <link rel="stylesheet" href="/static/portal/shell.css">
+</head>
+<body class="hm-react-portal">
+
+<!-- React Portal entry. These static nodes exist before any script: legacy views read #loginOverlay
+     visibility as the session signal, and the host targets .app and #toastStack. -->
+<!-- Keep chrome below the auth surface and subsequently opened DS body portals. -->
+<div class="app hm-shell-app" id="portalShellRoot" inert></div>
+<div class="hm-shell-login" id="loginOverlay" tabindex="-1"></div>
+<div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+<script src="/static/js/admin-tool-capabilities.generated.js"></script>
+<script src="/static/vendor/marked.min.js"></script>
+<script src="/static/vendor/purify.min.js"></script>
+<script src="/static/vendor/js-yaml.min.js"></script>
+<script src="/static/js/admin-api.js"></script>
+<script src="/static/js/admin/legacy-host.js"></script>
+<script src="/static/js/admin/portal-refresh.js"></script>
+<script src="/static/js/admin/dashboard-model.js"></script>
+<script src="/static/js/admin/dashboard-charts.js"></script>
+<script src="/static/js/admin/dashboard-panels.js"></script>
+<script src="/static/js/admin/views-dashboard.js"></script>
+<script src="/static/js/admin/views-spaces.js"></script>
+<script src="/static/js/admin/ontology.js"></script>
+<script src="/static/js/admin/views-space-detail.js"></script>
+<script src="/static/js/admin/views-consolidation.js"></script>
+<script src="/static/js/admin/views-audit.js"></script>
+<script src="/static/js/admin/views-operator.js"></script>
+<script src="/static/js/admin/views-configuration.js"></script>
+<script src="/static/js/admin/views-identity.js"></script>
+<script src="/static/js/admin/views-mesh.js"></script>
+<script type="module" src="/static/portal/shell.js"></script>
+</body>
+</html>

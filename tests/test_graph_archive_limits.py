@@ -1,5 +1,6 @@
 """Small real tar.gz fixtures for Graph restore resource budgets (#543)."""
 import gzip
+import hashlib
 import io
 import tarfile
 
@@ -11,9 +12,17 @@ from tests.test_p13_qdrant_backup_identity import (
 
 
 def archive_bytes(extra=(), *, long_name=False, global_pax=False):
-    entries = list(_artifact_set().items()) + [("documents/document.txt", b"document")]
+    originals = [("documents/document.txt", b"document")]
+    keys = list(DOCUMENT_KEYS)
     if long_name:
-        entries.append(("documents/" + "é" * 110 + ".txt", b"long filename"))
+        filename = "é" * 110 + ".txt"
+        content = b"long filename"
+        key = f"{MEMORY_ID}/documents/{filename}"
+        keys.append({"doc_id": "doc-2", "filename": filename, "key": key,
+                     "uri": f"s3://test-bucket/{key}", "size_bytes": len(content),
+                     "hash": hashlib.sha256(content).hexdigest()})
+        originals.append((f"documents/{filename}", content))
+    entries = list(_artifact_set(document_keys=keys).items()) + originals
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w:gz", format=tarfile.PAX_FORMAT,
                       pax_headers={"comment": "global"} if global_pax else None) as archive:
@@ -166,11 +175,15 @@ async def test_native_download_round_trips(backup_module, monkeypatch, include_d
     # Documents with reserved basenames are data, not archive control files.
     monkeypatch.setattr(backup_module, "MAX_ARCHIVE_MANIFEST_SIZE_BYTES", 2048)
     monkeypatch.setattr(backup_module, "MAX_ARCHIVE_JSON_SIZE_BYTES", 1024)
-    keys = [{**DOCUMENT_KEYS[0], "filename": filename}]
+    original = b"x" * 4096
+    keys = [{
+        **DOCUMENT_KEYS[0], "filename": filename, "size_bytes": len(original),
+        "hash": hashlib.sha256(original).hexdigest(),
+    }]
     exporter, _, objects = _service(
         backup_module, artifacts=_artifact_set(document_keys=keys),
     )
-    objects[keys[0]["key"]] = b"x" * 4096
+    objects[keys[0]["key"]] = original
     content = await exporter.download_backup(BACKUP_ID, include_documents=include_documents)
     assert backup_module.BackupService._archive_memory_id(content) == MEMORY_ID
     restorer, operations, restored = _service(backup_module)
@@ -178,8 +191,9 @@ async def test_native_download_round_trips(backup_module, monkeypatch, include_d
     assert result["status"] == "ok"
     assert result["s3_documents_uploaded"] == int(include_documents)
     if include_documents:
-        assert restored[keys[0]["key"]] == b"x" * 4096
+        assert restored[keys[0]["key"]] == original
     assert operations[-2:] == ["graph.import", "vector.import"]
+    assert all(body.closed for body in exporter._storage._client.bodies)
 
 
 async def test_document_cannot_stand_in_for_control_manifest(backup_module):

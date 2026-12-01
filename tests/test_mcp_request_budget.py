@@ -100,6 +100,12 @@ async def test_oversized_transport_chunk_is_not_copied_into_buffer():
     # must reject it without adding another allocation proportional to it.
     incoming = _chunk(b"x" * (4 * 1024 * 1024))
     app = MCPRequestLimitMiddleware(_reader, max_bytes=1024)
+    # #1020: exercise the rejection path once before measuring, so the peak
+    # excludes first-execution costs that are not the guard's own allocation
+    # (coverage tracer state, lazy imports). The warm-up chunk is small, so a
+    # guard that copied it would still be caught by the 4 MiB measurement.
+    warm, _ = await _run(app, [_chunk(b"x" * 2048)])
+    assert warm[0]["status"] == 413
     tracemalloc.start()
     try:
         messages, _ = await _run(app, [incoming])

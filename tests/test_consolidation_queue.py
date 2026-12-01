@@ -140,6 +140,86 @@ def _assert_no_auto_polling_contract(payload: dict) -> None:
     assert payload["polling"]["status_tool"] == "bank_consolidation_status"
 
 
+def test_queue_selector_keeps_local_mode_and_refuses_runtime_replacement(monkeypatch):
+    from types import SimpleNamespace
+    from live_mem.core import auth_runtime, consolidation_queue
+    runtime = SimpleNamespace(authority=object())
+    monkeypatch.setattr(auth_runtime, 'get_auth_runtime', lambda: runtime)
+    settings = SimpleNamespace(hivemind_auth='off')
+    monkeypatch.setattr(consolidation_queue, 'get_settings', lambda: settings)
+    queue = consolidation_queue.get_consolidation_queue()
+    assert isinstance(queue, ConsolidationQueueService)
+    settings.hivemind_auth = 'on'
+    with pytest.raises(RuntimeError, match='^consolidation_queue_runtime_changed$'):
+        consolidation_queue.get_consolidation_queue()
+
+
+@pytest.mark.asyncio
+async def test_deferred_consumer_selects_store_after_runtime_start(monkeypatch):
+    from types import SimpleNamespace
+    from live_mem.core import auth_runtime, consolidation_queue
+    from live_mem.core.durable_queue import DurableConsolidationQueue
+    current = [None]
+    settings = SimpleNamespace(hivemind_auth='on')
+    monkeypatch.setattr(auth_runtime, 'get_auth_runtime', lambda: current[0])
+    monkeypatch.setattr(consolidation_queue, 'get_settings', lambda: settings)
+    view = consolidation_queue.DeferredConsolidationQueue()
+    assert consolidation_queue.peek_consolidation_queue() is None
+    current[0] = SimpleNamespace(authority=object())
+    lock = view.space_admission_lock('team')
+    queue = consolidation_queue.peek_consolidation_queue()
+    assert isinstance(queue, DurableConsolidationQueue)
+    assert lock is queue.space_admission_lock('team')
+    queue.get_space_readiness_summary = AsyncMock(return_value={'running_job_id': '', 'queued_count': 0})
+    assert await view.get_space_readiness_summary('team') == {'running_job_id': '', 'queued_count': 0}
+    queue.get_space_readiness_summary.assert_awaited_once_with('team')
+    original_runtime = current[0]
+    current[0] = None
+    with pytest.raises(RuntimeError, match='^consolidation_queue_runtime_changed$'):
+        view.space_admission_lock('team')
+    current[0], settings.hivemind_auth = original_runtime, 'off'
+    with pytest.raises(RuntimeError, match='^consolidation_queue_runtime_changed$'):
+        view.space_admission_lock('team')
+    settings.hivemind_auth = 'on'
+    current[0] = SimpleNamespace(authority=object())
+    with pytest.raises(RuntimeError, match='^consolidation_queue_runtime_changed$'):
+        view.space_admission_lock('team')
+    assert consolidation_queue.peek_consolidation_queue() is queue
+
+
+@pytest.mark.asyncio
+async def test_runtime_change_refuses_without_abandoning_local_jobs(monkeypatch):
+    from types import SimpleNamespace
+    from live_mem.core import auth_runtime, consolidation_queue
+    runtime = [None]
+    settings = SimpleNamespace(hivemind_auth='off', consolidation_batch_size=5)
+    monkeypatch.setattr(auth_runtime, 'get_auth_runtime', lambda: runtime[0])
+    monkeypatch.setattr(consolidation_queue, 'get_settings', lambda: settings)
+    fake = FakeConsolidator()
+    monkeypatch.setattr(consolidation_queue, 'get_consolidator', lambda: fake)
+    queue = consolidation_queue.get_consolidation_queue()
+    first = await queue.enqueue('project', 'agent-a', 'agent-a')
+    second = await queue.enqueue('project', 'agent-b', 'agent-b')
+    try:
+        await asyncio.wait_for(fake.started.wait(), timeout=1)
+        assert (await queue.get_job(first['job_id']))['status'] == 'running'
+        assert (await queue.get_job(second['job_id']))['status'] == 'queued'
+        runtime[0], settings.hivemind_auth = SimpleNamespace(authority=object()), 'on'
+        view = consolidation_queue.DeferredConsolidationQueue()
+        with pytest.raises(RuntimeError, match='^consolidation_queue_runtime_changed$'):
+            view.space_admission_lock('project')
+        assert consolidation_queue.peek_consolidation_queue() is queue
+        assert (await queue.get_job(first['job_id']))['status'] == 'running'
+        assert (await queue.get_job(second['job_id']))['status'] == 'queued'
+    finally:
+        runtime[0], settings.hivemind_auth = None, 'off'
+        fake.release.set()
+        await asyncio.wait_for(queue.close(), timeout=3)
+    assert (await queue.get_job(first['job_id']))['status'] == 'succeeded'
+    assert (await queue.get_job(second['job_id']))['status'] == 'succeeded'
+    assert len(fake.calls) == 2
+
+
 @pytest.fixture(autouse=True)
 def reset_queue(monkeypatch):
     # These tests isolate the consolidation FIFO; the real automatic follow-up
@@ -778,6 +858,8 @@ async def test_error_result_marks_job_failed_with_terminal_failed_phase():
     assert status["status"] == "failed"
     assert status["progress"]["phase"] == "failed"
     assert status["result"]["failed_batch"] == 1
+    # CONS-1: an engine result that names no stop cause gets none.
+    assert "diagnostic" not in status
 
 
 
@@ -804,6 +886,55 @@ async def test_ok_result_keeps_terminal_done_phase():
 
     assert status["status"] == "succeeded"
     assert status["progress"]["phase"] == "done"
+    assert "diagnostic" not in status
+
+
+# Search: the terminal-phase cases around this one relay an engine result or a
+# crash. None observes the closed stop cause the in-process queue now exposes at
+# the same place as the durable queue (CONS-1): only its closed form, or nothing.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome, expected", [
+    ({"result": {"status": "error", "message": "private provider text", "failure_reason": "batch_llm_failed",
+                 "diagnostic": {"cause": "model_truncated", "category": "permanent", "phase": "generation",
+                                "attempts": {"generation": 2, "correction": 1, "transient_retry": 0}}}},
+     {"cause": "model_truncated", "category": "unknown", "phase": "generation",
+      "attempts": {"generation": 2, "correction": 1, "transient_retry": 0}}),
+    ({"result": {"status": "error", "message": "stopped", "failure_reason": "batch_llm_failed",
+                 "diagnostic": {"cause": "private provider text", "phase": "generation"}}}, None),
+    ({"result": {"status": "error", "message": "stopped", "diagnostic": "private provider text"}}, None),
+    ({"error": "control_capacity"}, {"cause": "write_capacity_exceeded", "category": "unknown", "phase": "unknown"}),
+    ({"error": "control_capacity", "phase": "collection"},
+     {"cause": "capacity_exceeded", "category": "permanent", "phase": "collection"}),
+    ({"error": "control_authority", "phase": "admission"},
+     {"cause": "authority_refused", "category": "unknown", "phase": "admission"}),
+])
+async def test_job_status_relays_only_the_closed_stop_cause(outcome, expected):
+    from live_mem.core.control_errors import ControlError
+    from live_mem.core.stop_diagnostics import tag_phase
+
+    if "error" in outcome:
+        error = ControlError(outcome["error"])
+        consolidator = _OutcomeConsolidator(error=tag_phase(error, outcome["phase"]) if "phase" in outcome else error)
+    else:
+        consolidator = _OutcomeConsolidator(result=outcome["result"])
+    queue = ConsolidationQueueService()
+
+    with patch(
+        "live_mem.core.consolidation_queue.get_consolidator",
+        return_value=consolidator,
+    ):
+        accepted = await queue.enqueue("project", "agent-a", "agent-a")
+        status = await _terminal_status(queue, accepted["job_id"], "failed")
+
+    assert status["status"] == "failed" and status["progress"]["phase"] == "failed"
+    assert status.get("diagnostic") == expected
+    if "error" in outcome:
+        # The crash keeps its generic message and stable reason; no exception text.
+        assert status["result"]["failure_reason"] == "consolidation_crashed"
+        assert status["result"].get("diagnostic") == expected
+        assert outcome["error"] not in json.dumps(status)
+    elif expected is None:
+        assert "private provider text" not in json.dumps({k: v for k, v in status.items() if k != "result"})
 
 
 @pytest.mark.asyncio
@@ -834,6 +965,8 @@ async def test_worker_crash_marks_job_failed_with_terminal_failed_phase():
     assert "s3.internal" not in _json.dumps(status)
     assert status["result"]["failure_reason"] == "consolidation_crashed"
     assert "server logs" in status["error"]
+    # CONS-1: an arbitrary exception is not a fixed-code refusal: no cause.
+    assert "diagnostic" not in status and "diagnostic" not in status["result"]
 
 
 @pytest.mark.asyncio

@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import json
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -149,6 +152,26 @@ def _wire_search(
     monkeypatch.setattr(server, "get_vector_store", lambda: vector_store)
     monkeypatch.setattr(server, "get_extractor", lambda: extractor)
     return result, embedder, vector_store, extractor
+
+
+@pytest.mark.parametrize(('tool_name', 'query_field'), [('memory_query', 'query'), ('question_answer', 'question')])
+@pytest.mark.parametrize('graph_entity', [False, True])
+async def test_invalid_embedding_request_is_visible_not_a_false_negative(monkeypatch, tool_name, query_field, graph_entity):
+    from hivemind_inference import InferenceError
+    server = _server(monkeypatch)
+    _, embedder, vector, extractor = _wire_search(monkeypatch, server, graph_entity=graph_entity)
+    error = InferenceError(category='invalid_request', role='embedding', provider_id='cloud-temple',
+                           adapter_id='openai-compatible', retryable=False, correlation_id='capacity-unconfigured')
+    async def refuse(_query):
+        raise error
+    monkeypatch.setattr(embedder, 'embed_query_result', refuse)
+    response = await getattr(server, tool_name)(memory_id='memory-one', **{query_field: 'private-query-canary'})
+    assert response['status'] == 'error'
+    assert response['error'] == 'embedding_request_invalid'
+    assert response['inference_error'] == error.safe_payload()
+    assert vector.search_calls == []
+    assert extractor.prompts == []
+    assert 'private-query-canary' not in str(response)
 
 
 @pytest.mark.parametrize(
@@ -527,6 +550,164 @@ async def test_graph_documents_cannot_override_empty_active_set(monkeypatch, too
         assert "Expected passage" not in extractor.prompts[0]
 
 
+def _stored_capture(doc_id, bank_path, captured_at, status="succeeded"):
+    metadata = {"provenance": "mid_archive", "preimage_id": f"capture-{doc_id}",
+                "bank_path": bank_path, "captured_at": captured_at}
+    return {"id": doc_id, "ingestion_status": status, "metadata_json": json.dumps(metadata)}
+
+
+# Successive consolidations re-capture the same bank files as new documents (#3022).
+_ARCHIVE_ROWS = [
+    _stored_capture("active-old", "activeContext.md", "2026-11-01T08:00:00+00:00"),
+    _stored_capture("active-new", "activeContext.md", "2026-11-20T08:00:00+00:00"),
+    _stored_capture("active-mid", "activeContext.md", "2026-11-10T08:00:00+00:00"),
+    _stored_capture("active-failed", "activeContext.md", "2026-11-21T08:00:00+00:00", status="failed"),
+    _stored_capture("progress-old", "progress.md", "2026-11-02T08:00:00+00:00"),
+    _stored_capture("progress-new", "progress.md", "2026-11-19T08:00:00+00:00"),
+    {"id": "legacy-note", "ingestion_status": "succeeded", "metadata_json": "{}"},
+]
+_ARCHIVE_ACTIVE = ["active-old", "active-new", "active-mid", "progress-old", "progress-new", "legacy-note"]
+
+
+class _ArchiveGraph(_Graph):
+    """Runs the real latest-capture selection over stored rows; the rest is a double."""
+
+    def __init__(self, rows, *, entity=False):
+        super().__init__(with_entity=entity)
+        self.rows = rows
+        self.calls: list[str] = []
+
+    async def search_entities(self, *args, **kwargs):
+        self.calls.append("search_entities")
+        return await super().search_entities(*args, **kwargs)
+
+    async def get_entity_context(self, memory_id, entity_name, depth):
+        return SimpleNamespace(documents=[], relations=[{"type": "RELATED_TO", "description": "kept",
+                                                         "source": "Known entity", "target": "Atlas",
+                                                         "direction": "outgoing"}], related_entities=[])
+
+    async def get_documents_meta(self, memory_id, doc_ids):
+        return {doc_id: {"source_path": f"archives/{doc_id}.md"} for doc_id in doc_ids}
+
+    async def get_active_doc_ids(self, memory_id):
+        self.calls.append("get_active_doc_ids")
+        return [row["id"] for row in self.rows if row["ingestion_status"] == "succeeded"]
+
+    async def get_latest_capture_doc_ids(self, memory_id):
+        from mcp_memory.core.graph import GraphService
+
+        self.calls.append("get_latest_capture_doc_ids")
+        # Built without __init__: the selection needs no Neo4j driver, and another test in the
+        # same process may have replaced the driver class with a stand-in that cannot connect.
+        service, session = GraphService.__new__(GraphService), AsyncMock()
+
+        async def run(cypher, **params):
+            # Honour the status scope only when the query declares it.
+            kept = [r for r in self.rows if "ingestion_status: 'succeeded'" not in cypher
+                    or r["ingestion_status"] == "succeeded"]
+            return SimpleNamespace(data=AsyncMock(return_value=[
+                {"id": r["id"], "metadata_json": r["metadata_json"]} for r in kept]))
+
+        session.run = AsyncMock(side_effect=run)
+
+        @asynccontextmanager
+        async def fake_session():
+            yield session
+
+        service.session = fake_session
+        return await service.get_latest_capture_doc_ids(memory_id)
+
+
+class _CapturePassages(_VectorStore):
+    """One passage per document, filtered like the real store filters ``doc_ids``."""
+
+    def __init__(self, doc_ids):
+        super().__init__()
+        self.doc_ids = doc_ids
+
+    async def search(self, **kwargs):
+        self.search_calls.append(kwargs)
+        allowed = kwargs["doc_ids"]
+        return [
+            SimpleNamespace(score=0.9, chunk=SimpleNamespace(
+                doc_id=doc_id, filename=f"{doc_id}.md", text=f"Passage of {doc_id}",
+                section_title="", article_number="", index=0))
+            for doc_id in self.doc_ids if allowed is None or doc_id in allowed
+        ][:kwargs["limit"]]
+
+
+def _archive_query_server(monkeypatch, rows=_ARCHIVE_ROWS, *, entity=False):
+    server = _server(monkeypatch)
+    _result, embedder, _vector, _extractor = _wire_search(monkeypatch, server)
+    graph = _ArchiveGraph(rows, entity=entity)
+    vector = _CapturePassages([row["id"] for row in rows])
+    monkeypatch.setattr(server, "get_graph", lambda: graph)
+    monkeypatch.setattr(server, "get_vector_store", lambda: vector)
+    monkeypatch.setattr(server, "settings", SimpleNamespace(rag_score_threshold=None, rag_chunk_limit=8))
+    return server, graph, vector, embedder
+
+
+async def test_latest_capture_selection_retrieves_only_the_newest_capture_of_each_bank_file(monkeypatch):
+    server, graph, vector, _ = _archive_query_server(monkeypatch, entity=True)
+    response = await server.memory_query(memory_id="memory-one", query="What is the current focus?",
+                                         capture_selection="latest")
+    assert response["status"] == "ok"
+    # One document per bank file, none from a failed newer capture or a legacy capture.
+    assert vector.search_calls[0]["doc_ids"] == ["active-new", "progress-new"]
+    assert [chunk["doc_id"] for chunk in response["rag_chunks"]] == ["active-new", "progress-new"]
+    assert sorted(doc["id"] for doc in response["source_documents"]) == ["active-new", "progress-new"]
+    assert response["capture_selection"] == "latest"
+    assert response["capture_selection_documents"] == 2
+    # Selection is documentary only: the entity part still runs and the full active set is not read.
+    assert graph.calls == ["search_entities", "get_latest_capture_doc_ids"]
+    assert response["retrieval_mode"] == "graph+rag"
+    assert response["entities"][0]["relations"][0]["description"] == "kept"
+
+
+@pytest.mark.parametrize("arguments", [{}, {"capture_selection": "all"}])
+async def test_capture_selection_all_is_the_unchanged_default_with_one_added_key(monkeypatch, arguments):
+    server, graph, vector, _ = _archive_query_server(monkeypatch)
+    response = await server.memory_query(memory_id="memory-one", query="What is the current focus?", **arguments)
+    assert response["status"] == "ok"
+    assert vector.search_calls[0]["doc_ids"] == _ARCHIVE_ACTIVE
+    assert [chunk["doc_id"] for chunk in response["rag_chunks"]] == _ARCHIVE_ACTIVE
+    assert graph.calls == ["search_entities", "get_active_doc_ids"]
+    assert response["capture_selection"] == "all"
+    # Pinned pre-#3022 shape: the echo is the only addition, and no count is reported.
+    assert set(response) == {"status", "memory_id", "query", "retrieval_mode", "entities", "rag_chunks",
+                             "partial", "warnings", "legacy_context_cost", "source_documents", "stats",
+                             "capture_selection"}
+
+
+@pytest.mark.parametrize("rows", [
+    [{"id": "legacy-note", "ingestion_status": "succeeded", "metadata_json": "{}"}],
+    [_stored_capture("only-failed", "progress.md", "2026-11-19T08:00:00+00:00", status="failed")],
+    [],
+])
+async def test_empty_latest_capture_selection_yields_no_passages_instead_of_all_documents(monkeypatch, rows):
+    server, graph, vector, _ = _archive_query_server(monkeypatch, rows)
+    # A store holding documents the selection does not name must still return nothing for them.
+    vector.doc_ids = ["legacy-note", "stray-doc", "active-old"]
+    response = await server.memory_query(memory_id="memory-one", query="What is the current focus?",
+                                         capture_selection="latest")
+    assert response["status"] == "ok"
+    # [] (not None) is what keeps the vector filter closed; None would search every owned document.
+    assert vector.search_calls[0]["doc_ids"] == []
+    assert response["rag_chunks"] == []
+    assert response["capture_selection"] == "latest"
+    assert response["capture_selection_documents"] == 0
+    assert graph.calls == ["search_entities", "get_latest_capture_doc_ids"]
+
+
+@pytest.mark.parametrize("value", ["newest", "LATEST", "All", "", " latest", None, 1, ["latest"]])
+async def test_invalid_capture_selection_is_refused_before_any_retrieval(monkeypatch, value):
+    server, graph, vector, embedder = _archive_query_server(monkeypatch)
+    response = await server.memory_query(memory_id="memory-one", query="What is the current focus?",
+                                         capture_selection=value)
+    assert response == {"status": "error", "message": "capture_selection must be 'all' or 'latest'"}
+    assert graph.calls == [] and embedder.queries == [] and vector.search_calls == []
+
+
 @pytest.mark.parametrize(("tool_name", "query_field"), [("memory_query", "query"), ("question_answer", "question")])
 async def test_denied_retrieval_does_not_embed_or_search(monkeypatch, tool_name, query_field):
     server = _server(monkeypatch)
@@ -692,19 +873,85 @@ def test_legacy_alignment_only_replays_native_transforms(source, indexed, title,
         assert source[span.start:span.end] == span.quote
 
 
-async def test_legacy_context_closure_reports_truncation(legacy_case):
+@pytest.mark.parametrize('repetitions', [200, 600])
+async def test_legacy_context_closure_reports_truncation(legacy_case, repetitions):
     from hashlib import sha256
     c = legacy_case
-    text = '# Session\n' + 'Long introduction ' * 200 + '\n\nMira adopted Pip last week.\n'
+    text = '# Session\n' + 'Long introduction ' * repetitions + '\n\nMira adopted Pip last week.\n'
     c.store.objects[c.doc['uri']] = text.encode()
     c.doc['sha256'] = sha256(text.encode()).hexdigest()
     result = await c.server.memory_query('memory-one', query='When?')
-    assert result['partial'] is True
-    assert {w['reason'] for w in result['warnings']} == {'legacy_unannotated', 'context_budget_exceeded'}
+    truncated = repetitions == 600
+    assert result['partial'] is truncated
+    assert {w['reason'] for w in result['warnings']} == (
+        {'legacy_unannotated', 'context_budget_exceeded'} if truncated else {'legacy_unannotated'})
     for row in result['rag_chunks']:
-        assert row['context_status'] == 'partial'
+        assert row['context_status'] == ('partial' if truncated else 'complete')
         assert row['chunk_text'] == 'Mira adopted Pip last week.'
         assert sum(len(e['quote']) for ctx in row['source_context'] for e in ctx['evidence']) <= 8192
+
+
+@pytest.mark.parametrize('fault', [None, 'missing', 'changed_bytes', 'changed_record', 'forged_context',
+                                  'byte_budget', 'deadline', 'malformed'])
+async def test_historical_clipped_annotation_is_completed_from_retained_text_only(legacy_case, monkeypatch, fault):
+    """#2230: real query + bounded S3 reader, old fragment, no index mutation."""
+    import copy
+    from hashlib import sha256
+    from unittest.mock import AsyncMock
+    from mcp_memory.core import chunk_annotation as annotation, temporal
+    from mcp_memory.core.chunker import SemanticChunker
+    c = legacy_case
+    text = '# Session\n' + 'H' * 5000 + '\n\nMira adopted Pip last week.\n'
+    source = temporal.ExtractionSource(text, markdown=True)
+    c.doc['sha256'] = sha256(text.encode()).hexdigest()
+    ref = temporal.SourceRef(memory_id='memory-one', doc_id='answer-doc',
+                             sha256=c.doc['sha256'], text_sha256=source.text_sha256)
+    chunks = SemanticChunker().chunk_document(text, 'source.md')
+    annotation.annotate_chunks(chunks, source, [], ref, origin='context_only')
+    chunk = chunks[-1]
+    chunk.memory_id, chunk.doc_id, chunk.filename = 'memory-one', 'answer-doc', 'source.md'
+    contexts, partial = annotation._context(source, annotation._spans(chunk.annotation['source_spans']), [],
+                                            introduction_limit=2048)
+    assert partial and len(contexts[-1]['evidence'][0]['quote']) == 2048
+    chunk.annotation.update(source_context=contexts, context_status='partial',
+                            temporal_warnings=['context_budget_exceeded'])
+    record = temporal.extracted_text_record(dict(sha256=source.text_sha256, encoding='utf-8',
+        converter_id='utf-8', converter_version='v1', occurrences='disabled'), 'memory-one', 'answer-doc')
+    c.graph.get_extracted_text_record = AsyncMock(return_value=record)
+    c.store.objects[record['storage_ref']] = text.encode()
+    if fault == 'missing': del c.store.objects[record['storage_ref']]
+    if fault == 'changed_bytes': c.store.objects[record['storage_ref']] += b'changed'
+    if fault == 'changed_record':
+        c.graph.get_extracted_text_record.side_effect = [record, {**record, 'sha256': 'f' * 64}]
+    if fault == 'forged_context':
+        chunk.annotation['source_context'][-1]['evidence'][0]['quote'] = 'X' * 2048
+    if fault == 'byte_budget': monkeypatch.setattr(temporal, 'LEGACY_SOURCE_BYTES', 10)
+    if fault == 'deadline': monkeypatch.setattr(temporal, 'LEGACY_SECONDS', 0)
+    if fault == 'malformed': chunk.annotation['temporal_schema_version'] = 2
+    original = copy.deepcopy(chunk.annotation)
+    c.vector.search = AsyncMock(return_value=[SimpleNamespace(score=.8, chunk=chunk)] * 2)
+    result = await c.server.memory_query('memory-one', query='When?')
+    assert result['status'] == 'ok' and len(result['rag_chunks']) == 2
+    assert result['partial'] is bool(fault)
+    assert c.store.get_object.call_count <= 1
+    assert chunk.annotation == original
+    for row in result['rag_chunks']:
+        assert row['indexed_text'] == chunk.text
+        if fault in ('forged_context', 'malformed'):
+            assert row['context_status'] == 'unavailable' and row['source_context'] == []
+            continue
+        assert row['context_status'] == ('partial' if fault else 'complete')
+        intro = next(ctx for ctx in row['source_context'] if ctx['role'] == 'introduction')
+        assert len(intro['evidence'][0]['quote']) == (2048 if fault else 5000)
+        assert 'Mira adopted Pip last week.' in row['text']
+    assert ('context_budget_exceeded' in {w['reason'] for w in result['warnings']}) is (
+        bool(fault) and fault not in ('forged_context', 'malformed'))
+    if fault in ('forged_context', 'malformed'):
+        assert 'unsupported_temporal_schema' in {w['reason'] for w in result['warnings']}
+    if fault == 'malformed':
+        assert result['warnings'] == [{'memory_id': 'memory-one', 'doc_id': 'answer-doc',
+                                      'reason': 'unsupported_temporal_schema'}]
+        c.store.get_object.assert_not_called()
 
 
 async def test_legacy_source_read_checks_metadata_and_closes_bounded_body(legacy_case):
@@ -890,3 +1137,91 @@ async def test_legacy_cpu_deadline_discards_late_proof(legacy_case, monkeypatch,
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
+
+
+async def test_embedding_status_enforces_access_before_vector_read(monkeypatch):
+    server = _server(monkeypatch)
+    store = SimpleNamespace(get_collection_info=AsyncMock(return_value={
+        "state": "ready", "embedding_identity": {"configured": {"model": "m"}}
+    }))
+    monkeypatch.setattr(server, "get_vector_store", lambda: store)
+    monkeypatch.setattr(server, "check_memory_access", lambda _: {"status": "error", "message": "denied"})
+    assert await server.memory_embedding_status("memory-one") == {"status": "error", "message": "denied"}
+    store.get_collection_info.assert_not_awaited()
+    monkeypatch.setattr(server, "check_memory_access", lambda _: None)
+    assert await server.memory_embedding_status("memory-one") == {
+        "status": "ok", "memory_id": "memory-one",
+        "embedding_collection": {"state": "ready"},
+        "embedding_identity": {"configured": {"model": "m"}},
+    }
+    store.get_collection_info.assert_awaited_once_with("memory-one", include_identity=True)
+    monkeypatch.setattr(server, '_bridge_caller', lambda: {'operation': 'operator_archive_health'})
+    store.get_collection_info.return_value = {'state': 'ready', 'embedding_identity': {'model': 'private'}}
+    inventory = AsyncMock(return_value={'documents': 2, 'archive_bytes': 123})
+    monkeypatch.setattr(server, 'get_graph', lambda: SimpleNamespace(archive_health=inventory))
+    assert await server.memory_embedding_status("memory-one") == {
+        'status': 'ok', 'inventory': {'documents': 2, 'archive_bytes': 123},
+        'embedding_collection': {'state': 'ready'}, 'running_since': None}
+    inventory.assert_awaited_once_with('memory-one')
+
+
+async def test_system_about_includes_embedding_status_tool(monkeypatch):
+    server = _server(monkeypatch)
+    about = await server.system_about()
+    assert 'memory_embedding_status' in about['capabilities']['tools_list']['Memory management']
+
+
+async def test_system_about_batches_memory_statistics_in_order(monkeypatch):
+    import asyncio
+    server = _server(monkeypatch)
+    memories = [SimpleNamespace(id=f'memory-{i}', name=f'Name {i}', ontology='general') for i in range(18)]
+    active = peak = 0
+
+    async def stats(memory_id):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        i = int(memory_id.split('-')[-1])
+        return SimpleNamespace(document_count=i, entity_count=i + 1, relation_count=i + 2)
+
+    graph = SimpleNamespace(list_memories=AsyncMock(return_value=memories),
+                            get_memory_stats=AsyncMock(side_effect=stats),
+                            test_connection=AsyncMock(return_value={'status': 'ok'}))
+    monkeypatch.setattr(server, 'get_graph', lambda: graph)
+    health = SimpleNamespace(test_connection=AsyncMock(return_value={'status': 'ok'}))
+    for getter in ('get_storage', 'get_vector_store', 'get_extractor', 'get_embedder'):
+        monkeypatch.setattr(server, getter, lambda: health)
+    token = server.current_auth.set({'type': 'bootstrap', 'permissions': ['read']})
+    try:
+        about = await server.system_about()
+    finally:
+        server.current_auth.reset(token)
+    assert 1 < peak <= 8
+    assert [row['id'] for row in about['memories']] == [m.id for m in memories]
+    assert [row['documents'] for row in about['memories']] == list(range(18))
+    assert graph.get_memory_stats.await_count == 18
+
+
+async def test_system_about_preserves_prefix_on_statistics_error(monkeypatch):
+    server = _server(monkeypatch)
+    memories = [SimpleNamespace(id=f'memory-{i}', name='name', ontology='general') for i in range(4)]
+    async def stats(memory_id):
+        if memory_id == 'memory-2':
+            raise RuntimeError('private failure')
+        return SimpleNamespace(document_count=1, entity_count=2, relation_count=3)
+    graph = SimpleNamespace(list_memories=AsyncMock(return_value=memories),
+                            get_memory_stats=AsyncMock(side_effect=stats),
+                            test_connection=AsyncMock(return_value={'status': 'ok'}))
+    monkeypatch.setattr(server, 'get_graph', lambda: graph)
+    health = SimpleNamespace(test_connection=AsyncMock(return_value={'status': 'ok'}))
+    for getter in ('get_storage', 'get_vector_store', 'get_extractor', 'get_embedder'):
+        monkeypatch.setattr(server, getter, lambda: health)
+    token = server.current_auth.set({'type': 'bootstrap', 'permissions': ['read']})
+    try:
+        about = await server.system_about()
+    finally:
+        server.current_auth.reset(token)
+    assert [row['id'] for row in about['memories']] == ['memory-0', 'memory-1']
+    assert 'private failure' not in str(about)

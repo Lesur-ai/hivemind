@@ -29,9 +29,93 @@
         data: null, lastSuccess: null,
         sessionGeneration: null,
         renderSeq: 0, ctx: null, inspector: null,
+        page: null,             // React document only: the published presentation (#1198)
+        bulk: null,             // React document only: the all-stale dialog
     };
 
     const SPACE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+
+    // The React page consumes display-ready view models directly. Historical
+    // markup helpers remain usable without creating unrendered placeholders.
+    function reactOwned() {
+        return typeof HivemindLegacyHost !== 'undefined' && HivemindLegacyHost.consolidationView.external();
+    }
+
+    // #1198 recovery: in the React document the owner draws the whole screen.
+    // This view still owns every read, guard, derivation and action, and
+    // publishes a copied snapshot with bound callbacks instead of markup.
+    function owned() {
+        return !!state.page && reactOwned();
+    }
+
+    function deepFreeze(value) {
+        if (value && typeof value === 'object') { Object.values(value).forEach(deepFreeze); Object.freeze(value); }
+        return value;
+    }
+
+    function bulkCurrent() {
+        return !!(state.bulk && state.bulk.open && modalOpCurrent(state.bulk.op));
+    }
+
+    function publish() {
+        const page = state.page;
+        if (!owned() || !page.mount.isConnected || !sessionActive() || !sessionGenerationIsCurrent(state.sessionGeneration)) return false;
+        const inspector = inspectorCurrent(state.inspector) ? state.inspector : null;
+        const bulk = bulkCurrent() ? state.bulk : null;
+        // No mutable controller state crosses the presentation boundary.
+        const snapshot = JSON.parse(JSON.stringify({
+            scope: state.scope, embedded: page.embedded, invalid: page.invalid, unavailable: page.unavailable,
+            subtitle: state.data ? subtitleView(state.data) : null,
+            lanes: state.data ? (({ jobs, ...view }) => view)(lanesView(state.data)) : null,
+            lanesError: page.lanesError,
+            freshness: { lastSuccess: state.lastSuccess, stale: page.freshnessStale, message: page.freshnessMessage },
+            stale: page.embedded ? null : { open: state.staleMode, draft: page.draft, scan: staleView(page.staleScan) },
+            inspector: inspector && {
+                jobId: inspector.id, lastSuccess: inspector.lastSuccess, stale: inspector.stale, error: inspector.error,
+                refreshUnavailable: inspector.refreshUnavailable === true, job: inspector.data ? jobView(inspector.data) : null,
+            },
+            bulk: bulk && {
+                title: bulk.title, phase: bulk.phase, message: bulk.message, spaces: bulk.spaces, scopeCopy: bulk.scopeCopy,
+                detail: bulk.detail || '', results: bulk.results, aborted: bulk.aborted, planned: bulk.planned, submitting: bulk.submitting === true,
+            },
+        }));
+        const live = () => state.page === page && page.mount.isConnected && sessionActive()
+            && sessionGenerationIsCurrent(state.sessionGeneration);
+        HivemindLegacyHost.consolidationView.publish(Object.freeze({
+            mount: page.mount, snapshot: deepFreeze(snapshot),
+            change(name, value) {
+                if (!live() || !Object.hasOwn(page.draft, name)) return;
+                page.draft = { ...page.draft, [name]: Number.isFinite(value) ? value : null };
+                publish();
+            },
+            dismissInspector() {
+                if (!live() || !inspector || state.inspector !== inspector) return;
+                inspector.open = false;
+                publish();
+            },
+            dismissBulk() {
+                if (!live() || !bulk || state.bulk !== bulk) return;
+                bulk.open = false;
+                publish();
+            },
+            confirmBulk() {
+                if (!live() || !bulk || state.bulk !== bulk || !bulkCurrent() || bulk.phase !== 'confirm' || bulk.submitting) return;
+                bulk.submitting = true;
+                publish();
+                void bulk.confirm();
+            },
+        }));
+        return true;
+    }
+
+    // The all-stale dialog: the legacy modal, or the published one. A later
+    // phase reopens a dismissed dialog, as the shared legacy modal does.
+    function bulkModal(op, title, view) {
+        if (!owned()) return false;
+        state.bulk = { op, title, open: true, phase: 'message', message: '', spaces: [], scopeCopy: '', results: [], aborted: false, planned: 0, ...view };
+        publish();
+        return true;
+    }
 
     function laneActive(lane) {
         return !!(lane && (lane.running_job || (typeof lane.queued_count === 'number' && lane.queued_count > 0)
@@ -52,8 +136,10 @@
     }
 
     function inspectorCurrent(inspector) {
-        return !!(inspector && state.inspector === inspector && modalOpCurrent(inspector.op)
-            && inspector.node && inspector.node.isConnected && modalOpen());
+        if (!inspector || state.inspector !== inspector || !modalOpCurrent(inspector.op)) return false;
+        // The published inspector is current while its drawer is open on this page.
+        if (inspector.published) return inspector.open && owned() && state.page.mount.isConnected;
+        return !!(inspector.node && inspector.node.isConnected && modalOpen());
     }
 
     function detailActive() {
@@ -125,6 +211,44 @@
 
     // ───────────────────────── header / layout ─────────────────────────
 
+    function guaranteeView(value, subject = 'job') {
+        const code = typeof value === 'string' && value.trim() ? value : '';
+        const state = subject === 'queue' ? 'Queued work' : 'Job state';
+        if (code === 'durable') return { code, label: 'Durable', help: `${state} is persisted in the authority store.` };
+        if (code === 'in_memory_best_effort') return { code, label: 'In-memory, best effort',
+            help: `${state} is held in server memory and does not survive a restart.` };
+        return { code, unrecognizedCode: code, label: 'Unknown',
+            help: subject === 'queue' ? 'Queue persistence is unknown.' : 'Job persistence is unknown.' };
+    }
+
+    function queueGuarantees(lanes) {
+        const groups = new Map();
+        for (const lane of lanes) {
+            const { code, label, help } = guaranteeView(lane.guarantee, 'queue');
+            if (!groups.has(label)) groups.set(label, { label, help, codes: new Set() });
+            if (code) groups.get(label).codes.add(code);
+        }
+        return { entries: [...groups.values()], mixed: groups.size > 1 };
+    }
+
+    function historyNote(jobs) {
+        if (!jobs.length) return 'This view shows recent job history only.';
+        // A withheld job contributes no evidence about its persistence or the lane's.
+        const visible = jobs.filter(job => job.redacted !== true);
+        if (!visible.length) return 'Job guarantees are unavailable for these recent records.';
+        const labels = new Set(visible.map(job => guaranteeView(job.guarantee).label));
+        const withheld = visible.length < jobs.length ? ' Some job guarantees are unavailable.' : '';
+        if (labels.size > 1) return 'Recent job history has mixed guarantees. See each receipt for its reported guarantee.' + withheld;
+        if (labels.has('Durable')) return 'Showing recent jobs stored in the authority database.' + withheld;
+        if (labels.has('In-memory, best effort')) return 'Showing recent in-memory jobs. Their state does not survive a restart.' + withheld;
+        return 'Showing recent jobs with unknown persistence.' + withheld;
+    }
+
+    // Presentation-neutral derivations shared by both documents.
+    function subtitleView(data) {
+        return { live: anyLaneActive(data) ? 'Jobs are in progress. Use Auto-refresh to follow them.' : '' };
+    }
+
     function headerActions() {
         return `<button type="button" class="btn btn-secondary btn-sm" data-action="consol-refresh">${icon('refresh')}<span>Refresh</span></button>
             <button type="button" class="btn btn-primary btn-sm" data-action="consol-picker">${icon('plus')}<span>Start a consolidation</span></button>`;
@@ -135,18 +259,17 @@
     }
 
     function subtitle(data) {
-        const live = anyLaneActive(data) ? 'Jobs are in progress. Use Auto-refresh to follow them.' : '';
-        const rawModel = data && data.parallelism_model;
-        const model = rawModel === 'one_worker_per_space' ? '1 worker per space' : 'Worker configuration unavailable';
-        const guarantee = scopedItems(data && data.lanes).map(lane => lane.guarantee).find(Boolean);
-        const guaranteeBadge = guarantee ? `<span class="pill pill-neutral consol-guarantee" title="Job state lives in server memory: it does not survive a restart and history is trimmed.">${esc(String(guarantee))}</span>` : '';
-        const batchSize = data && data.service_config && data.service_config.batch_size;
-        const batch = Number.isFinite(batchSize) ? `<span class="consol-batch">batch size: <span class="mono-data">${esc(String(batchSize))}</span> notes</span>` : '';
-        return `<p class="consol-subtitle body-small">${live}</p><details class="diagnostic-details body-small"><summary>Technical details</summary>
-            <p>${model} ${guaranteeBadge} ${batch}</p><p>Worker configuration code: <code>${esc(String(rawModel ?? 'Not reported'))}</code></p></details>`;
+        const { live } = subtitleView(data);
+        return live ? `<p class="consol-subtitle body-small">${live}</p>` : '';
     }
 
     function paintFreshness(error) {
+        if (owned()) {
+            state.page.freshnessStale = !!error;
+            state.page.freshnessMessage = error ? String(error.message || '') : '';
+            publish();
+            return;
+        }
         const el = document.getElementById('consolFreshness');
         if (!el) return;
         const updated = state.lastSuccess ? `Last updated ${renderTimestamp(state.lastSuccess)}` : '';
@@ -192,6 +315,20 @@
         state.inspector = null;
         state.ctx = { ...ctx, sessionGeneration: generation };
         const epoch = ctx ? ctx.epoch : AdminRouter.epoch;
+        // Only the post-submission refresh carries the all-stale summary over.
+        if (!state.bulk || state.bulk.keepFor !== state.renderSeq || !owned()) state.bulk = null;
+        else state.bulk.keepFor = null;
+        state.page = null;
+        if (reactOwned()) {
+            contentEl.innerHTML = '<div class="consolidation-page-mount"></div>';
+            state.page = {
+                mount: contentEl.firstElementChild, embedded: params && params.embedded === true && !!scope,
+                invalid: !!scope && !SPACE_ID_RE.test(scope), unavailable: '', lanesError: null,
+                freshnessStale: false, freshnessMessage: '', staleScan: { phase: 'idle' },
+                draft: { minNotes: state.thresholds.minNotes, minAgeDays: state.thresholds.minAgeDays },
+            };
+            if (state.page.invalid) { publish(); return; }
+        }
         if (scope && !SPACE_ID_RE.test(scope)) {
             contentEl.innerHTML = `<div class="page consolidation-page">${pageHeader('Consolidation')}${panel(stateError({ title: 'Invalid space id' }))}<a href="#/consolidation">All spaces</a></div>`;
             return;
@@ -201,29 +338,38 @@
             ? { ...params.initialLane, space_id: scope } : null;
         if (initialLane) {
             state.data = { status: 'ok', lanes: [initialLane],
-                parallelism_model: initialLane.parallelism_model, service_config: initialLane.service_config };
+                parallelism_model: initialLane.parallelism_model, worker_process_model: initialLane.worker_process_model };
             state.lastSuccess = new Date().toISOString();
         }
-        contentEl.innerHTML = `<div class="${embedded ? 'consolidation-page' : 'page consolidation-page'}">
-            ${embedded ? `<div class="panel-header"><h2>Consolidation</h2><div class="page-header-actions">${headerActions()}</div></div>` : pageHeader('Consolidation', headerActions())}
-            ${scope && !embedded ? `<p class="consol-scope-filter body-small">Space: <strong>${esc(scope)}</strong> · <a href="#/consolidation">All spaces</a></p>` : ''}
-            <div id="consolSubtitle"></div><div id="consolFreshness" class="consol-freshness"></div>
-            <div id="consolLanes">${panel(stateLoading('Loading consolidation jobs…'))}</div>
-            ${embedded ? '' : '<div id="consolStale"></div>'}
-        </div>`;
-        if (!embedded) renderStalePanel(epoch);
-        if (state.data) {
-            document.getElementById('consolSubtitle').innerHTML = subtitle(state.data);
-            paintLanes(state.data);
-            paintFreshness();
+        if (owned()) {
+            if (!embedded) renderStalePanel(epoch);
+        } else {
+            contentEl.innerHTML = `<div class="${embedded ? 'consolidation-page' : 'page consolidation-page'}">
+                ${embedded ? `<div class="panel-header"><h2>Consolidation</h2><div class="page-header-actions">${headerActions()}</div></div>` : pageHeader('Consolidation', headerActions())}
+                ${scope && !embedded ? `<p class="consol-scope-filter body-small">Space: <strong>${esc(scope)}</strong> · <a href="#/consolidation">All spaces</a></p>` : ''}
+                <div id="consolSubtitle"></div><div id="consolFreshness" class="consol-freshness"></div>
+                <div id="consolLanes">${panel(stateLoading('Loading consolidation jobs…'))}</div>
+                ${embedded ? '' : '<div id="consolStale"></div>'}
+            </div>`;
+            if (!embedded) renderStalePanel(epoch);
+            if (state.data) {
+                document.getElementById('consolSubtitle').innerHTML = subtitle(state.data);
+                paintLanes(state.data);
+                paintFreshness();
+            }
         }
         PortalRefresh.register({ refresh: refreshView, canAuto: () => sessionActive()
             && (anyLaneActive(state.data) || detailActive()) }, state.ctx);
         if (!PortalRefresh.state().available) {
-            const unavailable = stateUnavailable('Refresh unavailable. Sign out and sign in again.');
-            document.getElementById(state.data ? 'consolFreshness' : 'consolLanes').innerHTML = unavailable;
+            if (owned()) state.page.unavailable = 'Refresh unavailable. Sign out and sign in again.';
+            else {
+                const unavailable = stateUnavailable('Refresh unavailable. Sign out and sign in again.');
+                document.getElementById(state.data ? 'consolFreshness' : 'consolLanes').innerHTML = unavailable;
+            }
+            publish();
             return;
         }
+        publish();
         if (!initialLane) void PortalRefresh.refresh().catch(() => {});
         // #651: a Space Active work row opens this existing inspector once.
         if (embedded && typeof params.inspectJobId === 'string' && params.inspectJobId) void inspectJob(params.inspectJobId);
@@ -257,18 +403,25 @@
         data = { ...data, lanes: scopedItems(data.lanes), denied_spaces: retainedDenials.concat(scopedItems(data.denied_spaces)) };
         state.data = data;
         state.lastSuccess = new Date().toISOString();
-        const sub = document.getElementById('consolSubtitle');
+        // The React document's subtitle is part of the published screen.
+        const sub = owned() ? null : document.getElementById('consolSubtitle');
         if (sub) sub.innerHTML = subtitle(data);
         paintLanes(data);
         paintFreshness();
     }
 
     function paintLanesError(data) {
-        const el = document.getElementById('consolLanes');
-        if (!el) return;
         // §5.0 sentinels (truncated / rate_limited / read_only) are not retryable
         // errors — render the dedicated NOT-AVAILABLE state with their message.
-        if (data && (data.status === 'truncated' || data.status === 'rate_limited' || data.status === 'read_only')) {
+        const sentinel = !!(data && (data.status === 'truncated' || data.status === 'rate_limited' || data.status === 'read_only'));
+        if (owned()) {
+            state.page.lanesError = { unavailable: sentinel, message: String(data && data.message || '') };
+            publish();
+            return;
+        }
+        const el = document.getElementById('consolLanes');
+        if (!el) return;
+        if (sentinel) {
             el.innerHTML = panel(stateUnavailable(data.message));
             return;
         }
@@ -279,8 +432,7 @@
         }));
     }
 
-    function progressBar(progress) {
-        if (!progress) return '';
+    function barView(progress) {
         const nd = progress.notes_done;
         const nt = progress.notes_total;
         const bd = progress.batches_done;
@@ -297,6 +449,12 @@
             pct = Math.min(100, Math.round((bd / bt) * 100));
             label = `${bd}/${bt} batches`;
         }
+        return { pct, label, phase };
+    }
+
+    function progressBar(progress) {
+        if (!progress) return '';
+        const { pct, label, phase } = barView(progress);
         const barInner = pct === null
             ? `<span class="consol-bar-fill consol-bar-indeterminate"></span>`
             : `<span class="consol-bar-fill" style="width:${pct}%"></span>`;
@@ -304,6 +462,162 @@
         return `<div class="consol-progress" role="img" aria-label="Progress as of last refresh: ${esc(label || phase || 'in progress')}">
             <div class="consol-bar">${barInner}</div>
             <div class="consol-progress-meta body-small">${meta}<span class="consol-asof"> · as of last refresh</span></div>
+        </div>`;
+    }
+
+    // #779 — one tile per note selected by the job, anchored to the job's own
+    // frozen selection: ordinal i belongs to lot ceil(i / batch_size), lots run
+    // in order and stop at the first failure. Tiles are anonymous ordinals; no
+    // note identity, short_read order or per-note percentage is ever used.
+    const MAX_TILES = 1000;
+    const TILE_LABELS = { done: 'Consolidated', active: 'Processing', pending: 'Waiting', error: 'Error', unconfirmed: 'Not confirmed' };
+    // Selection size per job, first seen wins: a later payload for the same
+    // job that reports another selection never reflows its tiles.
+    const selectionPins = new Map();
+
+    function int(value) { return Number.isSafeInteger(value) ? value : null; }
+
+    function tileModel(job) {
+        const unavailable = reason => ({ available: false, reason });
+        if (!job || typeof job !== 'object' || job.kind === 'manual_compaction') return unavailable('none');
+        const p = job.progress && typeof job.progress === 'object' ? job.progress : {};
+        const result = job.result && typeof job.result === 'object' ? job.result : {};
+        const total = int(p.notes_total), size = int(p.batch_size);
+        if (total === null) return unavailable(job.status === 'queued' || p.phase === 'queued' ? 'selection_pending' : 'missing');
+        if (total === 0) return unavailable('empty');
+        const lots = int(p.batches_total), lotsDone = int(p.batches_done), notesDone = int(p.notes_done);
+        if (total < 0 || size === null || size < 1 || lots !== Math.ceil(total / size)
+            || lotsDone === null || lotsDone < 0 || lotsDone > lots
+            || notesDone === null || notesDone < 0 || notesDone > total) return unavailable('inconsistent');
+        if (job.job_id) {
+            const key = `${job.space_id || ''}/${job.job_id}`;
+            const pin = selectionPins.get(key);
+            if (pin && (pin.total !== total || pin.size !== size)) return unavailable('selection_changed');
+            if (!pin) {
+                if (selectionPins.size >= 200) selectionPins.delete(selectionPins.keys().next().value);
+                selectionPins.set(key, { total, size });
+            }
+        }
+        const running = job.status === 'running';
+        let activeLot = null, errorLot = null, confirmed = notesDone, unconfirmedStop = false;
+        if (running) {
+            // While running, processed notes are exactly the completed lots.
+            if (notesDone !== Math.min(lotsDone * size, total)) return unavailable('inconsistent');
+            if (['batch_running', 'batch_retry_wait'].includes(p.phase)) {
+                if (int(p.current_batch) !== lotsDone + 1) return unavailable('inconsistent');
+                activeLot = lotsDone + 1;
+            }
+        } else if (job.status !== 'queued') {
+            // A terminal job confirms notes only through its terminal result.
+            // Cancellation and crash keep intermediate progress without these
+            // counters: completed lots then stay "not confirmed".
+            const resultNotes = int(result.notes_processed), resultLots = int(result.batches_completed);
+            if (resultNotes === null || resultLots === null) { confirmed = 0; unconfirmedStop = lotsDone > 0; }
+            else if (resultNotes !== notesDone || resultLots !== lotsDone) return unavailable('inconsistent');
+            if (job.status === 'failed' && result.failed_batch !== undefined && result.failed_batch !== null) {
+                errorLot = int(result.failed_batch);
+                if (errorLot === null || errorLot <= lotsDone || errorLot > lots) return unavailable('inconsistent');
+            }
+        }
+        const terminal = ['succeeded', 'failed'].includes(job.status);
+        // The text fallback reports only the confirmed count, like the tiles.
+        if (total > MAX_TILES) return { available: false, reason: 'too_many', total, notesDone: confirmed, terminal };
+        const states = [];
+        for (let i = 1; i <= total; i += 1) {
+            const lot = Math.ceil(i / size);
+            states.push(lot <= lotsDone ? (i <= confirmed ? 'done' : 'unconfirmed')
+                : lot === activeLot ? 'active' : lot === errorLot ? 'error' : 'pending');
+        }
+        const counts = { done: 0, active: 0, pending: 0, error: 0, unconfirmed: 0 };
+        states.forEach(s => { counts[s] += 1; });
+        return { available: true, states, counts, total, size, lots, lotsDone, notesDone: confirmed, activeLot, errorLot,
+            retrying: activeLot !== null && p.phase === 'batch_retry_wait', terminal, unconfirmedStop };
+    }
+
+    // Source cleanup is a separate run-level step: counts only, never per tile.
+    function sourcesText(job, model) {
+        const r = job.result && typeof job.result === 'object' ? job.result : null;
+        if (!r || !model.terminal) return '';
+        const deleted = int(r.notes_deleted), failed = int(r.notes_delete_failed);
+        if (deleted === null || deleted < 0 || deleted > model.total) return 'Source cleanup was not reported.';
+        const kept = model.total - deleted;
+        const parts = [`Source notes removed from SHORT after confirmation: ${deleted} of ${model.total}`];
+        if (kept > 0) parts.push(`${kept} kept in SHORT`);
+        if (failed !== null && failed > 0) parts.push(`${failed} could not be removed`);
+        return `${parts.join(' · ')}.`;
+    }
+
+    function sourcesLine(job, model) {
+        const text = sourcesText(job, model);
+        return text ? `<p class="consol-sources body-small">${esc(text)}</p>` : '';
+    }
+
+    const TILE_UNAVAILABLE = {
+        selection_pending: 'Notes are selected when the job starts.',
+        empty: 'No notes were selected.',
+        too_many: 'Too many notes to draw; see the counters.',
+        selection_changed: 'Per-note progress unavailable: the reported selection changed for this job.',
+        inconsistent: 'Per-note progress unavailable: the reported counters are inconsistent.',
+        missing: 'Per-note progress unavailable for this job.',
+    };
+
+    // Display-ready tiles of one job for the React owner: the same texts and
+    // states as progressTiles(), run-length encoded in drawing order.
+    function tilesView(job) {
+        if (job && job.kind === 'manual_compaction') {
+            return job.progress ? { type: 'bar', ...barView(job.progress) } : null;
+        }
+        const model = tileModel(job);
+        if (!model.available) {
+            if (model.reason === 'none') return null;
+            return { type: 'unavailable', text: TILE_UNAVAILABLE[model.reason],
+                counters: model.reason === 'too_many' ? `${model.notesDone}/${model.total} notes processed.` : '',
+                sources: model.reason === 'too_many' ? sourcesText(job, model) : '' };
+        }
+        const text = tileText(model);
+        const runs = [];
+        model.states.forEach(s => {
+            if (runs.length && runs[runs.length - 1][0] === s) runs[runs.length - 1][1] += 1;
+            else runs.push([s, 1]);
+        });
+        return { type: 'tiles', done: model.notesDone, total: model.total, lotLabel: text.lotLabel,
+            summary: text.summary, pendingLabel: text.pendingLabel, runs,
+            legend: text.legend.map(s => [s, s === 'pending' ? text.pendingLabel : TILE_LABELS[s]]),
+            sources: sourcesText(job, model) };
+    }
+
+    function tileText(model) {
+        const c = model.counts;
+        const lotLabel = model.activeLot !== null ? `Batch ${model.activeLot} of ${model.lots}${model.retrying ? ' · waiting to retry' : ''}`
+            : model.unconfirmedStop ? `${model.lotsDone} of ${model.lots} batches written before the stop, not confirmed`
+                : `${model.lotsDone} of ${model.lots} batches completed`;
+        const pendingLabel = model.terminal ? 'Not processed' : 'Waiting';
+        const summary = [`${model.total} notes in ${model.lots} batches of up to ${model.size}`,
+            `${c.done} consolidated`, c.unconfirmed ? `${c.unconfirmed} not confirmed` : '',
+            c.active ? `${c.active} processing in batch ${model.activeLot}` : '', c.error ? `${c.error} in failed batch ${model.errorLot}` : '',
+            c.pending ? `${c.pending} ${pendingLabel.toLowerCase()}` : ''].filter(Boolean).join(', ');
+        const legend = ['done', 'active', 'pending', 'error', 'unconfirmed']
+            .filter(s => c[s] || (s === 'done' || (s === 'pending' && !model.terminal) || (s === 'active' && !model.terminal)));
+        return { lotLabel, pendingLabel, summary, legend };
+    }
+
+    function progressTiles(job) {
+        if (job && job.kind === 'manual_compaction') return progressBar(job.progress);
+        const model = tileModel(job);
+        if (!model.available) {
+            if (model.reason === 'none') return '';
+            const counters = model.reason === 'too_many' ? ` ${model.notesDone}/${model.total} notes processed.` : '';
+            return `<div class="consol-tiles consol-tiles-unavailable body-small">${esc(TILE_UNAVAILABLE[model.reason] + counters)}${model.reason === 'too_many' ? sourcesLine(job, model) : ''}</div>`;
+        }
+        const { lotLabel, pendingLabel, summary, legend: legendStates } = tileText(model);
+        const tiles = model.states.map((s, index) => `<span class="consol-tile consol-tile-${s}" title="Note ${index + 1} · ${s === 'pending' ? pendingLabel : TILE_LABELS[s]}"></span>`).join('');
+        const legend = legendStates
+            .map(s => `<li><span class="consol-tile consol-tile-${s}" aria-hidden="true"></span>${esc(s === 'pending' ? pendingLabel : TILE_LABELS[s])}</li>`).join('');
+        return `<div class="consol-tiles">
+            <div class="consol-tiles-counters body-small"><span><span class="mono-data">${esc(String(model.notesDone))}/${esc(String(model.total))}</span> notes processed</span><span>${esc(lotLabel)}</span><span class="consol-asof">as of last refresh</span></div>
+            <div class="consol-tile-grid" role="img" aria-label="${esc('Per-note progress as of last refresh: ' + summary + '.')}">${tiles}</div>
+            <ul class="consol-tile-legend body-small" aria-label="Legend">${legend}</ul>
+            ${sourcesLine(job, model)}
         </div>`;
     }
 
@@ -334,29 +648,107 @@
         return { active, history: history.concat(undated), unreported };
     }
 
-    function jobRow(job) {
+    function notesSelection(job) {
+        const consolidation = !job.kind || job.kind === 'consolidation';
+        const title = consolidation ? 'Notes to consolidate' : 'Work covered';
+        const reported = typeof job.scope_label === 'string' && job.scope_label;
+        if (!consolidation || job.scope !== 'agent') {
+            const fallback = consolidation ? 'Notes selection unavailable' : 'Not reported';
+            const defaultSelection = consolidation && job.scope === 'all_agents' ? 'All agents' : fallback;
+            const label = consolidation && job.scope === 'all_agents' && job.guarantee === 'durable'
+                ? defaultSelection : reported || defaultSelection;
+            return { title, label };
+        }
+
+        if (job.guarantee !== 'durable') return { title, label: reported || 'Notes selection unavailable' };
+
+        const selected = job.selected_agent;
+        const name = typeof selected?.display_name === 'string' && selected.display_name.trim();
+        if (name && selected.kind === 'system') return { title, label: `System agent ${name}` };
+        if (!name || selected.kind !== 'owned') return { title, label: 'Agent name unavailable' };
+
+        const label = `Agent ${name}`;
+        if (selected.owned_by_viewer === true) return { title, label, summary: `${label} · Owned by you` };
+        const owner = typeof selected.owner_display_name === 'string' && selected.owner_display_name.trim();
+        return owner ? { title, label, summary: `${label} · Owned by ${owner}` } : { title, label };
+    }
+
+    const AUTHORS_TITLE = 'Consolidating notes from';
+
+    function noteAuthors(job) {
+        if (job.kind && job.kind !== 'consolidation' || !Array.isArray(job.note_authors)) return null;
+        return job.note_authors.map(author => {
+            const name = typeof author?.name === 'string' && author.name.trim();
+            if ((author?.kind === 'agent' || author?.kind === 'user') && name) return { kind: author.kind, name };
+            // #2863: another user's agent whose owner the reader may not see.
+            if (author?.kind === 'other_agent' && name) return { kind: 'other_agent', name: `Agent ${name}`, avatar: name };
+            if (author?.kind === 'system') return { kind: 'system', name: 'System agent' };
+            return { kind: 'unavailable', name: 'Author unavailable' };
+        });
+    }
+
+    function authorFallback(job, selection) {
+        if (job.status === 'queued') return 'Waiting for consolidation to start';
+        if (job.guarantee !== 'durable' && job.scope === 'agent') return selection.label;
+        if (job.status === 'succeeded' && job.result?.notes_total === 0) return 'No notes';
+        return 'Authors unavailable';
+    }
+
+    function receiptStamps(job) {
+        return [
+            ['Started at', job.started_at || ''],
+            ['Last activity', job.finished_at || job.last_activity_at || job.updated_at
+                || job.started_at || job.queued_at || job.requested_at || job.created_at || ''],
+        ];
+    }
+
+    function scopeLabel(job) {
+        const authors = noteAuthors(job);
+        if (authors) {
+            if (!authors.length) return 'No notes';
+            if (authors.length > 2) return 'Multiple authors';
+            return authors.map(author => author.name).join(' · ');
+        }
+        const selection = notesSelection(job);
+        return selection.summary || selection.label;
+    }
+
+    // One job row, display-ready for either document.
+    function rowView(job) {
         const jid = String(job.job_id || '');
         const sid = String(job.space_id || '');
-        const partial = job.result && (job.result.status === 'partial' || job.result.partial === true
+        const partial = !!(job.result && (job.result.status === 'partial' || job.result.partial === true
             || (Number.isFinite(job.result.batches_completed) && Number.isFinite(job.result.batches_total)
-                && job.result.batches_completed < job.result.batches_total));
+                && job.result.batches_completed < job.result.batches_total)));
         const labels = { running: 'Running', queued: 'Queued', succeeded: 'Completed', failed: 'Failed' };
         const status = Object.hasOwn(labels, job.status) ? labels[job.status] : 'Unknown';
         const severity = job.status === 'failed' ? 'error' : partial || ['running', 'queued'].includes(job.status) ? 'warn' : job.status === 'succeeded' ? 'ok' : 'neutral';
-        const phase = statusDot(severity, status);
         const when = ['succeeded', 'failed'].includes(job.status) ? job.finished_at : job.started_at || job.queued_at || job.requested_at;
-        const time = typeof when === 'string' && Number.isFinite(Date.parse(when)) ? renderTimestamp(when)
-            : ['succeeded', 'failed'].includes(job.status) ? 'Completion time unavailable' : 'Time unavailable';
-        const position = job.status === 'queued' && Number.isSafeInteger(job.queue_position) && job.queue_position >= 2
-            ? ` · Position ${esc(String(job.queue_position))}` : '';
-        const inspect = jid ? `<button type="button" class="btn btn-secondary btn-sm" data-action="consol-job" data-job-id="${esc(jid)}" aria-label="Inspect job ${esc(jid)}">Details</button>` : '';
+        const active = ['running', 'queued'].includes(job.status);
+        return {
+            job_id: jid, space_id: sid, status, severity, partial, active,
+            at: typeof when === 'string' && Number.isFinite(Date.parse(when)) ? when : '',
+            atFallback: ['succeeded', 'failed'].includes(job.status) ? 'Completion time unavailable' : 'Time unavailable',
+            position: job.status === 'queued' && Number.isSafeInteger(job.queue_position) && job.queue_position >= 2 ? job.queue_position : null,
+            scope_label: scopeLabel(job), requested_by: job.requested_by ? String(job.requested_by) : '',
+            error: job.error ? String(job.error) : '', code: status === 'Unknown' ? String(job.status || 'Not reported') : '',
+            tiles: owned() && active ? tilesView(job) : null,
+        };
+    }
+
+    function jobRow(job) {
+        const row = rowView(job);
+        const phase = statusDot(row.severity, row.status);
+        const time = row.at ? renderTimestamp(row.at) : row.atFallback;
+        const position = row.position !== null ? ` · Position ${esc(String(row.position))}` : '';
+        const inspect = row.job_id ? `<button type="button" class="btn btn-secondary btn-sm" data-action="consol-job" data-job-id="${esc(row.job_id)}" aria-label="Inspect job ${esc(row.job_id)}">Details</button>` : '';
         return `<article class="consol-job-row">
-            <div class="consol-job-heading"><a class="consol-space-name" href="${esc('#/spaces/' + encodeURIComponent(sid))}">${esc(sid)}</a>${phase}${inspect}</div>
-            <p class="consol-job-meta body-small">${esc(String(job.scope_label || 'Scope unavailable'))}${position} · ${time}${job.requested_by ? ` · Requested by ${esc(String(job.requested_by))}` : ''}</p>
-            ${['running', 'queued'].includes(job.status) ? progressBar(job.progress) : ''}
-            ${partial ? '<p class="consol-partial body-small">Partial completion</p>' : ''}
-            ${job.error ? serverMessage(job.error) : ''}
-            ${status === 'Unknown' ? `<p class="body-small">Status code: <code>${esc(String(job.status || 'Not reported'))}</code></p>` : ''}
+            <div class="consol-job-heading"><a class="consol-space-name" href="${esc('#/spaces/' + encodeURIComponent(row.space_id))}">${esc(row.space_id)}</a>${phase}${inspect}</div>
+            <p class="consol-job-meta body-small">${esc(row.scope_label)}${position} · ${time}${row.requested_by ? ` · Requested by ${esc(row.requested_by)}` : ''}</p>
+            ${row.active ? progressTiles(job) : ''}
+            ${row.partial ? '<p class="consol-partial body-small">Partial completion</p>' : ''}
+            ${row.error ? serverMessage(row.error) : ''}
+            ${row.code ? `<p class="body-small">Status code: <code>${esc(row.code)}</code></p>` : ''}
         </article>`;
     }
 
@@ -376,31 +768,49 @@
         </div>`;
     }
 
+    // The lanes of the last successful read, display-ready for either document.
+    function lanesView(d) {
+        const lanes = scopedItems(d.lanes);
+        const denied = scopedItems(d.denied_spaces).map(item => ({ space_id: String(item.space_id || ''), message: item.message ? String(item.message) : '' }));
+        if (!lanes.length) return { state: denied.length ? 'denied' : 'empty', denied };
+        const jobs = collectJobs(lanes);
+        const diagnostics = lanes.filter(lane => !['idle', 'running', 'queued', 'failed'].includes(lane.lane_state)
+            || (lane.queued_count > 0 && !(Array.isArray(lane.queued_jobs) && lane.queued_jobs.length)))
+            .map(lane => `${lane.space_id} · ${lane.queued_count > 0 ? `${lane.queued_count} queued; job details unavailable` : 'Consolidation state unavailable'}`);
+        return { state: 'ok', denied, diagnostics,
+            historyHint: 'No completed jobs were reported for these spaces.',
+            historyNote: historyNote(jobs.history),
+            active: jobs.active.map(rowView), history: jobs.history.map(rowView), unreported: jobs.unreported.map(rowView), jobs };
+    }
+
     function paintLanes(d) {
+        if (owned()) {
+            state.page.lanesError = null;
+            publish();
+            return;
+        }
         const el = document.getElementById('consolLanes');
         if (!el) return;
         const focusedJob = document.activeElement && el.contains && el.contains(document.activeElement)
             ? document.activeElement.dataset && document.activeElement.dataset.jobId : null;
-        const lanes = scopedItems(d.lanes);
+        const view = lanesView(d);
         const denied = scopedItems(d.denied_spaces);
-        if (!lanes.length && denied.length) {
+        if (view.state === 'denied') {
             el.innerHTML = panel(stateUnavailable('Consolidation data is not accessible.')) + deniedFooter(denied);
             return;
         }
-        if (!lanes.length) {
+        if (view.state === 'empty') {
             el.innerHTML = panel(stateEmpty({ title: 'No spaces visible', hint: 'This token cannot see any consolidation lanes.' }));
             return;
         }
-        const jobs = collectJobs(lanes);
+        const jobs = view.jobs;
         const section = (title, items, empty, hint) => panel(`<div class="panel-header"><h2>${title}</h2><span class="count-pill">${esc(String(items.length))}</span></div>
             <div class="consol-job-list">${items.length ? items.map(jobRow).join('') : stateEmpty({ title: empty, hint })}</div>`);
-        const diagnostics = lanes.filter(lane => !['idle', 'running', 'queued', 'failed'].includes(lane.lane_state)
-            || (lane.queued_count > 0 && !(Array.isArray(lane.queued_jobs) && lane.queued_jobs.length)))
-            .map(lane => `<p class="body-small">${esc(lane.space_id)} · ${lane.queued_count > 0 ? `${esc(String(lane.queued_count))} queued; job details unavailable` : 'Consolidation state unavailable'}</p>`).join('');
+        const diagnostics = view.diagnostics.map(line => `<p class="body-small">${esc(line)}</p>`).join('');
         el.innerHTML = section('In progress', jobs.active, 'No jobs in progress', 'Refresh to check for newly submitted jobs.')
             + (diagnostics ? panel(diagnostics) : '')
-            + section('Recent history', jobs.history, 'No completed jobs available', 'History may have been cleared by a server restart or trimmed.')
-            + `<p class="consol-history-note body-small text-muted">History is held in server memory and is bounded. It may be cleared by a restart.</p>`
+            + section('Recent history', jobs.history, 'No completed jobs available', view.historyHint)
+            + `<p class="consol-history-note body-small text-muted">${esc(view.historyNote)}</p>`
             + (jobs.unreported.length ? panel(`<div class="state-degraded body-small">Some jobs have an unknown state.</div>${jobs.unreported.map(jobRow).join('')}`) : '')
             + deniedFooter(denied);
         if (focusedJob && el.querySelectorAll) {
@@ -412,25 +822,29 @@
     // ───────────────────────── job inspector ─────────────────────────
 
     // Sizes precede consolidation; the automatic follow-up has its own result.
-    function renderBankSizeAdvisory(result) {
+    function advisoryItems(result) {
         const items = result && Array.isArray(result.bank_size_advisory) ? result.bank_size_advisory : [];
-        const rows = items.map(item => {
-            if (!item || typeof item !== 'object' || typeof item.filename !== 'string'
-                || !Number.isSafeInteger(item.utf8_bytes) || !Number.isSafeInteger(item.max_size)) return '';
-            return `<tr><td class="mono-data">${esc(item.filename)}</td><td class="num mono-data">${esc(String(item.utf8_bytes))}</td><td class="num mono-data">${esc(String(item.max_size))}</td></tr>`;
-        }).join('');
+        return items.filter(item => item && typeof item === 'object' && typeof item.filename === 'string'
+            && Number.isSafeInteger(item.utf8_bytes) && Number.isSafeInteger(item.max_size))
+            .map(item => ({ filename: item.filename, utf8_bytes: item.utf8_bytes, max_size: item.max_size }));
+    }
+
+    function renderBankSizeAdvisory(result) {
+        const rows = advisoryItems(result).map(item =>
+            `<tr><td class="mono-data">${esc(item.filename)}</td><td class="num mono-data">${esc(String(item.utf8_bytes))}</td><td class="num mono-data">${esc(String(item.max_size))}</td></tr>`).join('');
         return rows
             ? `<div class="consol-size-advisory">${statusDot('warn', 'Files above the threshold before consolidation')}<p class="body-small">Check the automatic compaction result for the subsequent maintenance outcome.</p>${dataTable(['File', 'UTF-8 bytes', 'Advisory threshold'], rows)}</div>`
             : '';
     }
 
-    function renderResultMetrics(result) {
-        if (!result || typeof result !== 'object') return '';
+    // Result of a finished job as display-ready rows; null without a result.
+    function resultView(result) {
+        if (!result || typeof result !== 'object') return null;
         // Zero-notes short form: only when the run had zero notes.
         // A stop at the first batch leaves notes_processed at 0 with notes_total > 0
         // and must render its counters, never "nothing to do".
         if (Number(result.notes_total) === 0 && result.message) {
-            return `<div class="consol-nothing"><span class="micro-label">Nothing to do</span>${serverMessage(result.message)}</div>`;
+            return { nothing: String(result.message), rows: [], partial: '' };
         }
         const rows = [
             ['Files total', result.files_total],
@@ -460,31 +874,98 @@
             ['Batches', (typeof result.batches_completed === 'number' && typeof result.batches_total === 'number')
                 ? `${result.batches_completed}/${result.batches_total}` : undefined],
             ['Duration (s)', result.duration_seconds],
-        ].filter(([, v]) => v !== undefined && v !== null);
-        const cells = rows.map(([k, v]) => `<tr><th scope="row">${esc(k)}</th><td class="num mono">${esc(String(v))}</td></tr>`).join('');
+        ].filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => [k, String(v)]);
         let partial = '';
         if (typeof result.batches_completed === 'number' && typeof result.batches_total === 'number'
             && result.batches_completed < result.batches_total) {
-            partial = `<p class="consol-partial body-small">Partial completion: ${esc(String(result.batches_completed))} of ${esc(String(result.batches_total))} batches.</p>`;
+            partial = `Partial completion: ${result.batches_completed} of ${result.batches_total} batches.`;
         }
+        return { nothing: '', rows, partial };
+    }
+
+    function renderResultMetrics(result) {
+        const view = resultView(result);
+        if (!view) return '';
+        if (view.nothing) return `<div class="consol-nothing"><span class="micro-label">Nothing to do</span>${serverMessage(view.nothing)}</div>`;
+        const cells = view.rows.map(([k, v]) => `<tr><th scope="row">${esc(k)}</th><td class="num mono">${esc(v)}</td></tr>`).join('');
+        const partial = view.partial ? `<p class="consol-partial body-small">${esc(view.partial)}</p>` : '';
         return `<div class="table-scroll"><table class="data-table"><tbody>${cells}</tbody></table></div>${partial}`;
+    }
+
+    // The inspector body of one job for the React owner: only what renderJob()
+    // shows, with the same derivations.
+    function automaticTrigger(job) {
+        const trigger = job.trigger;
+        if (trigger?.kind !== 'note_threshold' || !Number.isSafeInteger(trigger.threshold) || trigger.threshold < 1
+            || !Number.isSafeInteger(trigger.eligible_notes) || trigger.eligible_notes < 0) return null;
+        return `Automatic consolidation · ${trigger.eligible_notes} eligible notes · threshold ${trigger.threshold} (${trigger.source === 'space' ? 'space override' : 'instance default'}).`;
+    }
+
+    function jobView(job) {
+        if (!job || typeof job !== 'object') return { empty: true };
+        if (job.status === 'not_found') return { notFound: true, status: job.status,
+            message: typeof job.message === 'string' ? job.message : '' };
+        const text = value => (value === undefined || value === null || value === '' ? '' : String(value));
+        const active = ['running', 'queued'].includes(job.status);
+        const auto = job.result && typeof job.result === 'object' && job.result.auto_compaction
+            && typeof job.result.auto_compaction === 'object' ? job.result.auto_compaction : null;
+        const selection = notesSelection(job);
+        const consolidation = !job.kind || job.kind === 'consolidation';
+        return {
+            authors_title: AUTHORS_TITLE, authors: noteAuthors(job), authors_fallback: authorFallback(job, selection),
+            status: text(job.status), space_id: text(job.space_id), job_id: text(job.job_id),
+            consolidation,
+            scope_title: selection.title, scope_label: selection.label,
+            requested_by: text(job.requested_by), guarantee: guaranteeView(job.guarantee),
+            automaticTrigger: automaticTrigger(job),
+            stamps: consolidation ? receiptStamps(job) : [['Requested', job.requested_at || job.created_at], ['Queued', job.queued_at],
+                ['Started', job.started_at], ['Updated', job.updated_at], ['Finished', job.finished_at]]
+                .filter(pair => pair[1]).map(pair => [pair[0], String(pair[1])]),
+            queue_position: Number(job.queue_position), error: text(job.error), message: text(job.message),
+            tiles: job.kind === 'manual_compaction' && !active ? null : tilesView(job),
+            result: resultView(job.result), advisory: advisoryItems(job.result),
+            auto: auto ? {
+                status: text(auto.status), recovery_required: auto.recovery_required === true,
+                started_at: typeof auto.started_at === 'string' ? auto.started_at : '',
+                finished_at: typeof auto.finished_at === 'string' ? auto.finished_at : '',
+                reason: typeof (auto.failure_reason || auto.reason) === 'string' ? auto.failure_reason || auto.reason : '',
+                preimage_id: typeof auto.preimage_id === 'string' ? auto.preimage_id : '',
+                files: (Array.isArray(auto.files) ? auto.files : []).filter(f => f && typeof f.filename === 'string' && f.over_limit === true)
+                    .map(f => ({ filename: f.filename, error: typeof f.error === 'string' ? f.error : '' })),
+            } : null,
+        };
     }
 
     function renderJob(job) {
         if (!job || typeof job !== 'object') return monoBlock('No job payload.');
         if (job.status === 'not_found') {
-            // §5.5 / §5(d): never an error — restart/trim copy, neutral.
-            return `<div class="consol-job-notfound">${stateUnavailable('Job unknown — the server restarted or trimmed its history (100-job cap). Job history is in-memory and best-effort.')}</div>`;
+            const view = jobView(job);
+            return `<div class="consol-job-notfound">${stateUnavailable('The job status could not be confirmed.')}
+                <p>Status code: <code>${esc(view.status)}</code></p>${serverMessage(view.message)}</div>`;
         }
         const meta = [];
         meta.push(`<div class="consol-jobmeta-row"><span class="micro-label">Space</span>${copyable(String(job.space_id || ''))}</div>`);
-        meta.push(`<div class="consol-jobmeta-row"><span class="micro-label">Scope</span><span>${esc(String(job.scope_label || ''))}</span></div>`);
+        const selection = notesSelection(job);
+        if (!job.kind || job.kind === 'consolidation') {
+            const authors = noteAuthors(job);
+            const content = authors?.length
+                ? `<ul aria-label="${AUTHORS_TITLE}">${authors.map(author => `<li>${esc(author.name)}</li>`).join('')}</ul>`
+                : `<span class="consol-scope-label">${esc(authors ? 'No notes' : authorFallback(job, selection))}</span>`;
+            meta.push(`<div class="consol-jobmeta-row"><span class="micro-label">${AUTHORS_TITLE}</span>${content}</div>`);
+        } else {
+            meta.push(`<div class="consol-jobmeta-row"><span class="micro-label">${esc(selection.title)}</span><span class="consol-scope-label">${esc(selection.label)}</span></div>`);
+        }
         if (job.job_id) meta.push(`<div class="consol-jobmeta-row"><span class="micro-label">Job</span>${copyable(String(job.job_id))}</div>`);
-        // Full job payload per §5.5: provenance, guarantee, and lifecycle stamps.
         if (job.requested_by) meta.push(`<div class="consol-jobmeta-row"><span class="micro-label">Requested by</span><span class="mono-data">${esc(String(job.requested_by))}</span></div>`);
-        if (job.guarantee) meta.push(`<div class="consol-jobmeta-row"><span class="micro-label">Guarantee</span><span class="pill pill-neutral" title="Job state lives in server memory: it does not survive a restart and history is trimmed.">${esc(String(job.guarantee))}</span></div>`);
-        [['Requested', job.requested_at], ['Queued', job.queued_at], ['Started', job.started_at], ['Finished', job.finished_at]].forEach(pair => {
-            if (pair[1]) meta.push(`<div class="consol-jobmeta-row"><span class="micro-label">${esc(pair[0])}</span>${renderTimestamp(pair[1])}</div>`);
+        const guarantee = guaranteeView(job.guarantee);
+        const code = guarantee.unrecognizedCode ? ` <code>${esc(guarantee.unrecognizedCode)}</code>` : '';
+        meta.push(`<div class="consol-jobmeta-row"><span class="micro-label">Guarantee</span><span class="pill pill-neutral" title="${esc(guarantee.code)}">${esc(guarantee.label)}</span>${code} ${esc(guarantee.help)}</div>`);
+        const consolidation = !job.kind || job.kind === 'consolidation';
+        const stamps = consolidation ? receiptStamps(job)
+            : [['Requested', job.requested_at], ['Queued', job.queued_at], ['Started', job.started_at], ['Finished', job.finished_at]]
+                .filter(([, iso]) => iso);
+        stamps.forEach(([label, iso]) => {
+            meta.push(`<div class="consol-jobmeta-row"><span class="micro-label">${esc(label)}</span>${iso ? renderTimestamp(iso) : '—'}</div>`);
         });
         const qp = Number(job.queue_position);
         let posLine = '';
@@ -495,7 +976,8 @@
         else if (job.status === 'failed') statusBlock = `<div class="state state-error" role="alert">${icon('alert')}<div><div class="micro-label">Failed</div>${serverMessage(job.error)}</div></div>${renderResultMetrics(job.result)}${renderBankSizeAdvisory(job.result)}${renderAutoCompaction(job.result)}`;
         else if (job.message) statusBlock = serverMessage(job.message);
         return `<div class="consol-jobinspect">
-            ${job.kind === 'manual_compaction' && !['running', 'queued'].includes(job.status) ? '' : progressBar(job.progress)}
+            ${automaticTrigger(job) ? `<div class="state" role="status">${esc(automaticTrigger(job))}</div>` : ''}
+            ${job.kind === 'manual_compaction' && !['running', 'queued'].includes(job.status) ? '' : progressTiles(job)}
             <div class="consol-jobmeta">${meta.join('')}${posLine ? `<div class="consol-jobmeta-row">${posLine}</div>` : ''}</div>
             ${statusBlock}
         </div>`;
@@ -505,6 +987,11 @@
         if (!inspectorCurrent(inspector)) return;
         inspector.data = job;
         inspector.lastSuccess = new Date().toISOString();
+        if (inspector.published) {
+            inspector.stale = null; inspector.error = null;
+            publish();
+            return;
+        }
         const focused = document.activeElement;
         const restoreFocus = focused && inspector.node.contains(focused) && focused.dataset;
         inspector.node.innerHTML = `<div id="consolJobFreshness" class="body-small text-muted">Last updated ${renderTimestamp(inspector.lastSuccess)}</div>${renderJob(job)}<button type="button" class="btn btn-secondary" data-action="consol-job-refresh">Refresh job</button>`;
@@ -515,6 +1002,11 @@
     function paintJobStale(error) {
         const inspector = state.inspector;
         if (!inspectorCurrent(inspector)) return;
+        if (inspector.published) {
+            inspector.stale = { message: String(error && error.message || '') };
+            publish();
+            return;
+        }
         const el = document.getElementById('consolJobFreshness');
         if (el) el.innerHTML = `${statusDot('warn', 'Job data is stale')} Last updated ${renderTimestamp(inspector.lastSuccess)}${serverMessage(error && error.message || '')}`;
     }
@@ -527,7 +1019,11 @@
         if (!isCurrent() || !inspectorCurrent(inspector)) return;
         if (!['running', 'queued', 'succeeded', 'failed', 'not_found'].includes(data && data.status)) {
             if (inspector.data) paintJobStale(data);
-            else {
+            else if (inspector.published) {
+                inspector.error = { unavailable: !!(data && ['read_only', 'rate_limited', 'truncated'].includes(data.status)),
+                    message: String(data && data.message || '') };
+                publish();
+            } else {
                 const error = data && ['read_only', 'rate_limited', 'truncated'].includes(data.status)
                     ? stateUnavailable(data.message) : stateError({ title: 'Could not read job', message: data && data.message });
                 inspector.node.innerHTML = error + '<button type="button" class="btn btn-secondary" data-action="consol-job-refresh">Refresh job</button>';
@@ -549,6 +1045,14 @@
 
     async function inspectJob(jobId) {
         if (!jobId || !state.ctx || !sessionActive()) return;
+        if (owned()) {
+            const inspector = { id: jobId, op: beginModalOp(), published: true, open: true, data: null, lastSuccess: null, manual: true,
+                stale: null, error: null, refreshUnavailable: !PortalRefresh.state().available };
+            state.inspector = inspector;
+            publish();
+            if (!inspector.refreshUnavailable) await refreshInspector();
+            return;
+        }
         if (!PortalRefresh.state().available) {
             showModal('Consolidation job', stateUnavailable('Refresh unavailable. Sign out and sign in again.'));
             return;
@@ -566,7 +1070,35 @@
 
     // ───────────────────────── stale banks ─────────────────────────
 
+    // The scan results of the published panel: the phase the legacy markup
+    // would paint, then the last successful scan's rows.
+    function staleView(scan) {
+        if (!state.staleMode || !scan || scan.phase !== 'ok') return scan && state.staleMode ? scan : { phase: 'idle' };
+        const d = state.staleData;
+        return {
+            phase: 'ok',
+            scanned: String(typeof d.total_spaces === 'number' ? d.total_spaces : Array.isArray(d.scanned) ? d.scanned.length : '—'),
+            scoped: !!state.scope, minNotes: String(d.min_notes), minAgeDays: String(d.min_age_days),
+            rows: scopedItems(d.spaces).map(sp => ({
+                space_id: String(sp.space_id || ''), notes: String(sp.live_notes_count ?? '—'),
+                age: typeof sp.oldest_note_age_days === 'number' ? String(sp.oldest_note_age_days) : '—',
+                oldest: typeof sp.oldest_note_timestamp === 'string' ? sp.oldest_note_timestamp : '',
+            })),
+            denied: scopedItems(d.denied_spaces).map(item => ({ space_id: String(item.space_id || ''), message: item.message ? String(item.message) : '' })),
+        };
+    }
+
+    function setStaleScan(scan) {
+        state.page.staleScan = scan;
+        publish();
+    }
+
     function renderStalePanel(epoch) {
+        if (owned()) {
+            if (state.staleMode && state.staleData) paintStale(state.staleData);
+            else setStaleScan({ phase: 'idle' });
+            return;
+        }
         const el = document.getElementById('consolStale');
         if (!el) return;
         const t = state.thresholds;
@@ -605,6 +1137,11 @@
     }
 
     function paintStale(d) {
+        if (owned()) {
+            setStaleScan(d && d.status === 'ok' ? { phase: 'ok' }
+                : { phase: 'error', title: "Couldn't scan stale banks", message: String(d && d.message || '') });
+            return;
+        }
         const el = document.getElementById('consolStaleResults');
         if (!el) return;
         if (!d || d.status !== 'ok') {
@@ -627,14 +1164,16 @@
     }
 
     async function scanStale() {
-        const notesEl = document.getElementById('consolStaleMinNotes');
-        const ageEl = document.getElementById('consolStaleMinAge');
-        let minNotes = parseInt(notesEl && notesEl.value, 10);
-        let minAge = parseInt(ageEl && ageEl.value, 10);
+        const notesEl = owned() ? null : document.getElementById('consolStaleMinNotes');
+        const ageEl = owned() ? null : document.getElementById('consolStaleMinAge');
+        let minNotes = parseInt(owned() ? state.page.draft.minNotes : notesEl && notesEl.value, 10);
+        let minAge = parseInt(owned() ? state.page.draft.minAgeDays : ageEl && ageEl.value, 10);
         if (!Number.isFinite(minNotes) || minNotes < 1) minNotes = 1;
         if (!Number.isFinite(minAge) || minAge < 0) minAge = 0;
         state.thresholds = { minNotes, minAgeDays: minAge };
-        const resultsEl = document.getElementById('consolStaleResults');
+        const page = state.page;
+        const resultsEl = page ? null : document.getElementById('consolStaleResults');
+        if (page) { page.draft = { ...state.thresholds }; setStaleScan({ phase: 'loading' }); }
         if (resultsEl) resultsEl.innerHTML = stateLoading('Scanning stale banks…');
         const epoch = AdminRouter.epoch;
         const gen = ++_staleGen;
@@ -646,11 +1185,13 @@
             data = await callTool('bank_stale_spaces', { min_notes: minNotes, min_age_days: minAge });
         } catch (e) {
             if (stale()) return;
+            if (page) { if (state.page === page) setStaleScan({ phase: 'error', title: 'Scan failed', message: '' }); return; }
             if (resultsEl) resultsEl.innerHTML = stateError({ title: 'Scan failed', retryAction: 'consol-stale-scan' });
             return;
         }
         if (stale()) return;
         if (data && (data.status === 'truncated' || data.status === 'rate_limited' || data.status === 'read_only')) {
+            if (page) { if (state.page === page) setStaleScan({ phase: 'unavailable', message: String(data.message || '') }); return; }
             if (resultsEl) resultsEl.innerHTML = stateUnavailable(data.message);
             return;
         }
@@ -666,25 +1207,34 @@
         const op = beginModalOp();
         // Drop if navigated away OR a newer modal replaced this all-stale flow.
         const stale = () => AdminRouter.epoch !== epoch || !modalOpCurrent(op) || !sessionActive();
-        showModal('Consolidate all stale', stateLoading('Re-scanning stale banks…'));
+        const title = 'Consolidate all stale';
+        bulkModal(op, title, { phase: 'loading', message: 'Re-scanning stale banks…' }) || showModal(title, stateLoading('Re-scanning stale banks…'));
         let scan;
         try { scan = await callTool('bank_stale_spaces', { min_notes: state.thresholds.minNotes, min_age_days: state.thresholds.minAgeDays }); }
-        catch (e) { if (stale()) return; showModal('Consolidate all stale', panel(stateError({ title: 'Re-scan failed' }))); return; }
+        catch (e) {
+            if (stale()) return;
+            bulkModal(op, title, { phase: 'error', message: 'Re-scan failed' }) || showModal(title, panel(stateError({ title: 'Re-scan failed' })));
+            return;
+        }
         if (stale()) return;
         // §5.0: branch on the typed status BEFORE deriving the captured set — a
         // sentinel or error scan must not fall through to a false "No stale banks".
         if (scan && (scan.status === 'truncated' || scan.status === 'rate_limited' || scan.status === 'read_only')) {
-            showModal('Consolidate all stale', panel(stateUnavailable(scan.message)));
+            bulkModal(op, title, { phase: 'unavailable', message: String(scan.message || '') }) || showModal(title, panel(stateUnavailable(scan.message)));
             return;
         }
         if (!scan || scan.status !== 'ok') {
-            showModal('Consolidate all stale', panel(stateError({ title: "Couldn't re-scan stale banks", message: scan && scan.message })));
+            bulkModal(op, title, { phase: 'error', message: "Couldn't re-scan stale banks", detail: String(scan && scan.message || '') })
+                || showModal(title, panel(stateError({ title: "Couldn't re-scan stale banks", message: scan && scan.message })));
             return;
         }
         state.staleData = scan;
         paintStale(scan);
         const captured = scopedItems(scan.spaces).map(s => String(s.space_id || '')).filter(Boolean);
-        if (!captured.length) { showModal('Consolidate all stale', panel(stateEmpty({ title: 'No stale banks to consolidate' }))); return; }
+        if (!captured.length) {
+            bulkModal(op, title, { phase: 'empty', message: 'No stale banks to consolidate' }) || showModal(title, panel(stateEmpty({ title: 'No stale banks to consolidate' })));
+            return;
+        }
         const list = captured.map(s => `<li>${copyable(s)}</li>`).join('');
         const scopeCopy = hasManage()
             ? "All agents' live notes in every listed space will be consolidated."
@@ -692,8 +1242,12 @@
         // Opening the confirm modal advances the token; submitAllStale captures
         // the NEW token so its summary can't be closed by a stale continuation.
         const confirmOp = beginModalOp();
+        const message = `Submit one consolidation job for each of the ${captured.length} listed spaces.`;
+        if (bulkModal(confirmOp, 'Consolidate all stale banks', { phase: 'confirm', spaces: captured, scopeCopy,
+            message,
+            confirm: () => submitAllStale(captured, epoch, confirmOp) })) return;
         showModal('Consolidate all stale banks',
-            `<p class="body-small">${esc(String(captured.length))} stale space(s) will be consolidated, one at a time (sequential — one worker per space). ${scopeCopy}</p><ul class="consol-confirm-list">${list}</ul>`,
+            `<p class="body-small">${esc(message)} ${scopeCopy}</p><ul class="consol-confirm-list">${list}</ul>`,
             // submitAllStale replaces this modal with the summary, so return false.
             'Consolidate all', async () => { await submitAllStale(captured, epoch, confirmOp); return false; });
     }
@@ -720,11 +1274,18 @@
             results.push({ space_id: sid, status: data && data.status, message: data && data.message });
         }
         if (stale()) return;
-        showAllStaleSummary(results, aborted, spaces.length);
+        showAllStaleSummary(results, aborted, spaces.length, op);
+        if (state.bulk && state.bulk.op === op) state.bulk.keepFor = state.renderSeq + 1;
         AdminRouter.refresh();
     }
 
-    function showAllStaleSummary(results, aborted, totalPlanned) {
+    function showAllStaleSummary(results, aborted, totalPlanned, op) {
+        if (bulkModal(op, 'Consolidate all stale', { phase: 'summary', aborted, planned: totalPlanned,
+            results: results.map(r => {
+                const status = String(r.status || 'unknown');
+                return { space_id: String(r.space_id || ''), status, message: r.message ? String(r.message) : '',
+                    severity: (status === 'running' || status === 'queued') ? 'ok' : (status === 'rate_limited' || status === 'error') ? 'error' : 'warn' };
+            }) })) return;
         const rows = results.map(r => {
             const st = String(r.status || 'unknown');
             const sev = (st === 'running' || st === 'queued') ? 'ok' : (st === 'rate_limited' || st === 'error') ? 'error' : 'warn';
@@ -764,6 +1325,7 @@
     registerAction('consol-stale-all', () => startConsolidateAllStale());
 
     // Pure presentation only: Home owns its own bounded reads and snapshots.
-    globalThis.PortalJobView = Object.freeze({ collectJobs, progressBar, renderJob });
+    globalThis.PortalJobView = Object.freeze({ collectJobs, progressBar, progressTiles, renderJob, tilesView, jobView, scopeLabel,
+        guaranteeView, queueGuarantees });
     AdminViews.register('consolidation', render);
 })();

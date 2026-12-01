@@ -1,3 +1,10 @@
+> **Copie de compatibilité figée pour le serveur 1.6.** Ce guide reste valable
+> pour cette copie utilisée par les qualifications historiques. Le client Go
+> autonome 1.7.0 est maintenu séparément ; ses nouveaux binaires Linux/macOS
+> AMD64/ARM64 ne sont pas encore publiés. Cette copie ne constitue pas la source
+> de maintenance du nouveau client. Aucun code ni historique de la version 1.6
+> publiée n'est modifié par cette notice.
+
 # `hivemind-ingest` — CLI d'ingestion massive pour Hivemind Graph Memory
 
 Outil en ligne de commande autonome développé en **Go (Golang)** pour l'ingestion par lots de fichiers et documentations dans **Graph Memory** (`long`) de Hivemind.
@@ -65,7 +72,7 @@ possible ; elle annonce `dev`, sans métadonnées de livraison injectées.
 ./bin/hivemind-ingest run \
   --path ./docs \
   --space my-team-space \
-  --ontology software \
+  --ontology software-development \
   --watch
 
 # Mode simulation (dry-run) avec sortie JSON pour pipeline CI
@@ -180,7 +187,26 @@ restante sont toujours appliquées. Aucune troncature de document n’est effect
 Un pré-corpus borné favorise la diversité ; il ne prouve pas une couverture
 sémantique exhaustive d’un corpus arbitraire.
 
+### Cibles suivantes
+
+Le support de l'ontologie automatique documentaire reste prévu en **1.7.0**.
+La préparation amont Office/PDF, le connecteur Pocket AI, l'évolution du
+graphe/ontologie/faits et l'extension Mesh MID/LONG/ontologies restent en **V2**.
+Les décisions d'octobre rétablissent une cible **1.8.0** : SCIM, mises à niveau
+sans interruption en standalone et intégration de sauvegarde externe Plakar.
+La décision du 29 octobre remplace les politiques de sauvegarde internes par
+un outillage externe ; Hivemind conserve la capture cohérente et la restauration
+protégée. Ces fonctions sont prévues, pas déjà livrées.
+Le parsing déjà livré ne constitue pas le futur pipeline de préparation
+Office/PDF ; le catalogue gelé est réutilisé, sans évolution automatique.
+
 ### 3. Test d’adéquation d’ontologie (`test-ontology`)
+
+Ce test signale la proportion d'entités classées `Other` sur son échantillon.
+C'est un diagnostic de résidu : un taux faible ne prouve ni la justesse des
+classes, ni celle des relations. Examiner aussi les relations `RELATED_TO` et
+les labels spécifiques incorrects dans les faits sourcés. Cette commande ne
+fournit pas à elle seule une validation sémantique ni une preuve de retrieval.
 
 ```bash
 # Évaluer une ontologie sur un échantillon de 5 documents avec seuil max de 20% d'entités "Other"

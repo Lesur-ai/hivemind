@@ -12,6 +12,8 @@ import sys
 import json
 from typing import Optional, List
 
+from pydantic import ValidationError
+
 from hivemind_inference import InferenceError
 from hivemind_inference.certification_budget import (
     protected_certification_discovery_timeout_seconds,
@@ -73,6 +75,22 @@ Return ONLY valid JSON:
 
 class FrozenOntologyOutputError(ValueError):
     """Complete output failed the frozen catalogue contract, not transport."""
+
+    def __init__(self, message: str, *, category: str = "unknown"):
+        super().__init__(message)
+        self.category = category
+        self.finish_reason = None
+
+    def safe_payload(self) -> dict:
+        # Closed vocabulary only: never serialize completion or exception text.
+        categories = {"malformed_json", "extraction_schema", "catalogue_validation",
+                      "model_validation", "temporal_validation"}
+        return {
+            "phase": "llm_extract",
+            "category": self.category if type(self.category) is str and self.category in categories else "unknown",
+            "finish_reason": self.finish_reason if self.finish_reason in (
+                "stop", "length", "content_rejected", "other") else None,
+        }
 
 
 class ExtractorService:
@@ -170,7 +188,7 @@ class ExtractorService:
                         "content": prompt
                     }
                 ]
-                # Note: response_format non supporté par LLMaaS Cloud Temple
+                # Provider capabilities govern structured-output support.
             )
 
             # Diagnostic à métadonnées SÛRES uniquement (ADR-0027) : ni le
@@ -223,6 +241,7 @@ class ExtractorService:
         """
         if discard_temporal_output and source_slice is not None:
             raise AssertionError("occurrences cannot be both requested and discarded")
+        category = "malformed_json"
         try:
             content = content.strip()
             if strict:
@@ -237,6 +256,7 @@ class ExtractorService:
                     end = content.rfind("}") + 1
                     content = content[start:end]
                 data = json.loads(content)
+            category = "extraction_schema"
             discarded = 0
             if discard_temporal_output:
                 if type(data) is dict:
@@ -253,12 +273,16 @@ class ExtractorService:
                 entities_allowed = {t.lower() for t in (known_entity_types or set())} | {"other"}
                 relations_allowed = {t.upper().replace(" ", "_").replace("-", "_") for t in (known_relation_types or set())} | {"OTHER", "RELATED_TO"}
                 for item in data["entities"]:
-                    if (type(item) is not dict or type(item.get("type")) is not str
-                            or item["type"].strip().lower() not in entities_allowed):
+                    if type(item) is not dict or type(item.get("type")) is not str:
+                        raise ValueError("invalid entity shape")
+                    if item["type"].strip().lower() not in entities_allowed:
+                        category = "catalogue_validation"
                         raise ValueError("invalid entity label")
                 for item in data["relations"]:
-                    if (type(item) is not dict or type(item.get("type")) is not str
-                            or item["type"].strip().upper().replace(" ", "_").replace("-", "_") not in relations_allowed):
+                    if type(item) is not dict or type(item.get("type")) is not str:
+                        raise ValueError("invalid relation shape")
+                    if item["type"].strip().upper().replace(" ", "_").replace("-", "_") not in relations_allowed:
+                        category = "catalogue_validation"
                         raise ValueError("invalid relation label")
             
             # Parser les entités
@@ -309,7 +333,13 @@ class ExtractorService:
             if isinstance(e, TemporalOutputError) and not strict:
                 raise
             if strict:
-                raise FrozenOntologyOutputError("Invalid extraction for frozen ontology") from None
+                if isinstance(e, TemporalOutputError):
+                    category = "temporal_validation"
+                elif isinstance(e, ValidationError):
+                    category = "model_validation"
+                raise FrozenOntologyOutputError(
+                    "Invalid extraction for frozen ontology", category=category,
+                ) from None
             # ADR-0027 : AUCUN fragment de complétion dans les logs. Un JSON
             # syntaxiquement valide peut encore violer le contrat structurel
             # (racine non-objet, collections/scalaires inattendus, validation
@@ -387,11 +417,60 @@ class ExtractorService:
         
         return "RELATED_TO"
 
+    @staticmethod
+    def _retained_entity_names(entities):
+        """First spelling per name/type, with unambiguous declared and folded aliases."""
+        retained = {}
+        declarations = {}
+        for entity in entities:
+            name = retained.setdefault((entity.name.strip().lower(), entity.type), entity.name)
+            declarations.setdefault(entity.name, set()).add(name)
+        spellings = {}
+        for (folded, _), name in retained.items():
+            spellings.setdefault(folded, set()).add(name)
+        return (set(retained.values()),
+                {folded: next(iter(names)) for folded, names in spellings.items() if len(names) == 1},
+                {name: next(iter(names)) for name, names in declarations.items() if len(names) == 1})
+
+    # Endpoint closure may spend at most this many targeted corrections per
+    # call, that is per extraction chunk (#2743 owner decision). The output
+    # format correction stays single and leaves no endpoint correction after it.
+    ENDPOINT_CORRECTION_LIMIT = 2
+
+    @staticmethod
+    def _endpoint_withdrawals(text: str, requested: list[str], declared: set[str]) -> set[str]:
+        """Listed names the model explicitly withdrew instead of declaring them.
+
+        Only exact names the server listed count; a name the same complement
+        declares stays (contradictory evidence never drops a relation).
+        """
+        from .ontology_construction import _parse
+        withdrawn = _parse((text or "").strip()).get("withdrawn")
+        if withdrawn is None:
+            return set()  # Absent or null: no withdrawal.
+        if type(withdrawn) is not list or any(type(name) is not str for name in withdrawn):
+            raise FrozenOntologyOutputError(
+                "Invalid extraction for frozen ontology", category="extraction_schema",
+            )
+        return {name for name in withdrawn
+                if name in requested and name.strip().lower() not in declared}
+
+    @staticmethod
+    def _append_correction(messages: list, chat_result, correction: str) -> None:
+        # Keep correction context private and bounded; never log the
+        # rejected output or expand the caller's catalogue.
+        excerpt = redact_proxy_secrets(chat_result.text or "").encode("utf-8")[:16_384]
+        excerpt = excerpt.decode("utf-8", errors="ignore")
+        if excerpt.strip():
+            messages.append({"role": "assistant", "content": excerpt})
+        messages.append({"role": "user", "content": correction})
+
     async def _extract_frozen_catalogue(
         self, prompt: str, entity_types: set[str], relation_types: set[str],
-        *, source_slice=None, discard_temporal_output: bool = False,
+        *, source_slice=None, discard_temporal_output: bool = False, known_entities=(),
     ) -> ExtractionResult:
-        """Validate closed vocabularies; permit one explicit output correction."""
+        """Validate closed vocabularies; permit one explicit output correction,
+        or up to ``ENDPOINT_CORRECTION_LIMIT`` targeted endpoint corrections."""
         if source_slice is not None:
             prompt += temporal_prompt(source_slice)
         entity_types = entity_types | {"Other"}
@@ -405,24 +484,42 @@ class ExtractorService:
             {"role": "system", "content": "You specialize in structured information extraction. Reply with valid JSON only. " + vocabulary},
             {"role": "user", "content": prompt},
         ]
-        for attempt in range(2):
+        retained = None
+        requested: list[str] = []
+        withdrawn: set[str] = set()
+        endpoint_corrections = 0
+        format_corrected = False
+        # Bounded by construction: each further call needs an unspent correction.
+        while True:
             chat_result = await self._complete(messages)
             try:
-                return self._parse_extraction(
-                    chat_result.text or "", known_entity_types=entity_types,
-                    known_relation_types=relation_types, strict=True, source_slice=source_slice,
-                    discard_temporal_output=discard_temporal_output,
-                )
-            except ValueError:
-                if attempt:
+                if retained is not None:
+                    complement = self._parse_extraction(
+                        chat_result.text or "", known_entity_types=entity_types,
+                        known_relation_types=relation_types, strict=True, discard_temporal_output=True,
+                    )
+                    # Only requested declarations contribute; all original facts stay retained.
+                    repair_names = {name.strip().lower() for name in requested}
+                    additions = [entity for entity in complement.entities
+                                 if entity.name.strip() and entity.name.strip().lower() in repair_names]
+                    # The model may instead withdraw a listed endpoint; the server
+                    # only applies that explicit decision and counts it.
+                    withdrawn |= self._endpoint_withdrawals(
+                        chat_result.text, requested, {entity.name.strip().lower() for entity in additions})
+                    result = retained.model_copy(update={'entities': [*retained.entities, *additions]})
+                else:
+                    result = self._parse_extraction(
+                        chat_result.text or "", known_entity_types=entity_types,
+                        known_relation_types=relation_types, strict=True, source_slice=source_slice,
+                        discard_temporal_output=discard_temporal_output,
+                    )
+            except ValueError as error:
+                if isinstance(error, FrozenOntologyOutputError):
+                    error.finish_reason = getattr(chat_result, "finish_reason", None)
+                if format_corrected or endpoint_corrections:
                     raise
-                # Keep correction context private and bounded; never log the
-                # rejected output or expand the caller's catalogue.
-                excerpt = redact_proxy_secrets(chat_result.text or "").encode("utf-8")[:16_384]
-                excerpt = excerpt.decode("utf-8", errors="ignore")
-                if excerpt.strip():
-                    messages.append({"role": "assistant", "content": excerpt})
-                messages.append({"role": "user", "content": (
+                format_corrected = True
+                self._append_correction(messages, chat_result, (
                     "The output did not conform to the frozen catalogue or JSON structure. "
                     "Return a corrected complete JSON object with entities and relations arrays. "
                     + ("Also include integer temporal_schema_version:1 and occurrences for every relation. "
@@ -430,8 +527,59 @@ class ExtractorService:
                        "expressions, unknown/ambiguous statuses and supported validity evidence. "
                        "Do not normalize relatives or drop the temporal fields. " if source_slice is not None else "")
                     + vocabulary
-                )})
-        raise AssertionError("unreachable")
+                ))
+                continue
+            declared, aliases, exact_aliases = self._retained_entity_names([*known_entities, *result.entities])
+            def canonical(fact):
+                return fact.model_copy(update={
+                    field: exact_aliases.get(getattr(fact, field),
+                        aliases.get(getattr(fact, field).strip().lower(), getattr(fact, field)))
+                    for field in ('from_entity', 'to_entity')})
+            # A declaration outranks a withdrawal across rounds too: a withdrawn
+            # name that a later answer declares (possibly as the alias the
+            # facts now canonicalise to) is no longer withdrawn.
+            standing = withdrawn - declared
+            def kept(fact):
+                return fact.from_entity not in standing and fact.to_entity not in standing
+            asserted = [canonical(relation) for relation in result.relations]
+            relations = [relation for relation in asserted if kept(relation)]
+            missing_endpoints = sorted({name for relation in relations
+                for name in (relation.from_entity, relation.to_entity) if name not in declared})
+            if missing_endpoints:
+                print(f"🔗 [Extractor] Endpoint check after {endpoint_corrections}/"
+                      f"{self.ENDPOINT_CORRECTION_LIMIT} corrections: "
+                      f"{len(missing_endpoints)} undeclared names", file=sys.stderr)
+            if (missing_endpoints and not format_corrected
+                    and endpoint_corrections < self.ENDPOINT_CORRECTION_LIMIT):
+                endpoint_corrections += 1
+                retained, requested = result, missing_endpoints
+                self._append_correction(messages, chat_result, (
+                    "Every relation endpoint must resolve. The prior extraction is retained unchanged. "
+                    "Answer for every name in this list: "
+                    + redact_proxy_secrets(json.dumps(missing_endpoints))
+                    + '. Use {"entities":[...],"relations":[],"withdrawn":[...]}. Classify every listed name '
+                    "already asserted by the retained facts, including inferred descriptive labels, as an entity. "
+                    "Copy each given name exactly. Use Other when its type is uncertain. "
+                    "Use the passage and cumulative context to choose labels. Only when the passage does not "
+                    'support a listed name as an entity, copy that name into "withdrawn" instead of declaring it: '
+                    "every retained relation that uses it is then withdrawn and counted. Never both declare and "
+                    "withdraw a name. Do not regenerate relations, occurrences, summary or topics; "
+                    "the original facts and temporal evidence are preserved. " + vocabulary
+                ))
+                continue
+            if len(relations) != len(asserted):
+                print(f"🔗 [Extractor] Endpoint withdrawals: {len(asserted) - len(relations)} relations",
+                      file=sys.stderr)
+            # Remaining gaps go to Graph, which resolves cross-document endpoints
+            # already stored in this memory, or refuses the document as before.
+            occurrences = [occurrence.model_copy(update={'fact': canonical(occurrence.fact)})
+                           for occurrence in result.occurrences]
+            return result.model_copy(update={
+                'relations': relations,
+                'occurrences': [occurrence for occurrence in occurrences if kept(occurrence.fact)],
+                'endpoint_corrections': endpoint_corrections,
+                'relations_withdrawn': len(asserted) - len(relations),
+            })
     
     @redact_proxy_errors_async
     async def extract_with_ontology(
@@ -566,6 +714,8 @@ class ExtractorService:
                     "relations_new": len(result.relations),
                     "entities_cumul": len(result.entities),
                     "relations_cumul": len(result.relations),
+                    "endpoint_corrections": result.endpoint_corrections,
+                    "relations_withdrawn": result.relations_withdrawn,
                 })
             return result
         
@@ -608,6 +758,8 @@ class ExtractorService:
         all_occurrences = []
         context_warnings = []
         discarded = 0
+        endpoint_corrections = 0
+        relations_withdrawn = 0
         source_cursor = 0
         for i, chunk_text in enumerate(chunks):
             chunk_num = i + 1
@@ -636,6 +788,7 @@ class ExtractorService:
                 result = await self._extract_frozen_catalogue(
                     prompt, ontology_entity_types, ontology_relation_types,
                     source_slice=source_slice, discard_temporal_output=discard_temporal_output,
+                    known_entities=all_entities,
                 )
                 
                 print(f"✅ [Extractor] Chunk {chunk_num}: +{len(result.entities)} entities, "
@@ -645,6 +798,8 @@ class ExtractorService:
                 all_occurrences.extend(result.occurrences)
                 context_warnings.extend(result.context_warnings)
                 discarded += result.temporal_output_discarded
+                endpoint_corrections += result.endpoint_corrections
+                relations_withdrawn += result.relations_withdrawn
                 all_entities.extend(result.entities)
                 all_relations.extend(result.relations)
                 if result.summary:
@@ -660,6 +815,8 @@ class ExtractorService:
                         "relations_new": len(result.relations),
                         "entities_cumul": len(all_entities),
                         "relations_cumul": len(all_relations),
+                        "endpoint_corrections": result.endpoint_corrections,
+                        "relations_withdrawn": result.relations_withdrawn,
                     })
                 
             except InferenceError as e:
@@ -675,6 +832,8 @@ class ExtractorService:
         merged.context_warnings = sorted(set(context_warnings))
         merged.context_status = "partial" if context_warnings else "complete"
         merged.temporal_output_discarded = discarded
+        merged.endpoint_corrections = endpoint_corrections
+        merged.relations_withdrawn = relations_withdrawn
         
         print(f"🏁 [Extractor] Chunked extraction completed: "
               f"{len(merged.entities)} entities, {len(merged.relations)} relations "
@@ -832,10 +991,19 @@ class ExtractorService:
                         description=e.description
                     )
         
-        # Dédupliquer les relations par (from_lower, to_lower, type)
+        # Keep exact declarations before deduplication loses their spelling.
+        # Only unambiguous case aliases may resolve names that were not declared.
+        _, aliases, exact_aliases = ExtractorService._retained_entity_names(all_entities)
+
+        def retained_name(name):
+            return exact_aliases.get(name, aliases.get(name.strip().lower(), name))
+
+        # Canonical retained names are case-sensitive Graph identities.
         relation_map = {}  # (from, to, type) -> ExtractedRelation
         for r in all_relations:
-            key = (r.from_entity.strip().lower(), r.to_entity.strip().lower(), r.type)
+            r = r.model_copy(update={"from_entity": retained_name(r.from_entity),
+                                     "to_entity": retained_name(r.to_entity)})
+            key = (r.from_entity, r.to_entity, r.type)
             if key not in relation_map:
                 relation_map[key] = r
             else:
@@ -852,7 +1020,7 @@ class ExtractorService:
         canonical_occurrences = []
         for occurrence in all_occurrences or []:
             fact = occurrence.fact
-            relation = relation_map.get((fact.from_entity.strip().lower(), fact.to_entity.strip().lower(), fact.type))
+            relation = relation_map.get((retained_name(fact.from_entity), retained_name(fact.to_entity), fact.type))
             if relation is None:
                 raise TemporalOutputError("unknown_temporal_fact")
             canonical_occurrences.append(occurrence.model_copy(update={
@@ -1000,8 +1168,9 @@ def get_extractor_service() -> ExtractorService:
 async def close_extractor_service_if_initialized() -> None:
     """Ferme le singleton s'il a été instancié (shutdown du service).
 
-    P12-3 : libère le transport proxy possédé injecté dans AsyncOpenAI quand
-    ``PROXY_URL`` est défini. Sans instanciation préalable, no-op.
+    Depuis P13-1C, ``ExtractorService.close`` est un no-op : le transport
+    appartient au runtime d'inférence partagé, fermé par le lifespan ASGI.
+    Sans instanciation préalable, no-op.
     """
     global _extractor_service
     if _extractor_service is not None:

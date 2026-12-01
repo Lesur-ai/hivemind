@@ -340,6 +340,9 @@ async def test_bank_repair_apply_non_hivemind_routes_through_sink() -> None:
         await _seed_meta(storage, "space-a")
         # A duplicate-prefixed key that sanitizes to a canonical name.
         await storage.put("space-a/bank/MEMORY_BANK/activeContext.md", "body")
+        # The existing destination will be replaced; deleting it again as a
+        # duplicate would remove the newly verified canonical copy.
+        await storage.put("space-a/bank/activeContext.md", "old canonical")
         res = await _tool(register_bank_tools, "bank_repair")(
             space_id="space-a", dry_run=False
         )

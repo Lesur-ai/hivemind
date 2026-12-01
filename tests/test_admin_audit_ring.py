@@ -49,7 +49,7 @@ def _isolated_ring(monkeypatch):
 
 def _admin_tool():
     mcp = MCPServer(name="test-admin-audit")
-    assert admin_tools.register(mcp) == 9
+    assert admin_tools.register(mcp) == 10
     tool = mcp._tool_manager._tools["admin_audit_recent"]
     return tool, tool.fn
 
@@ -312,11 +312,26 @@ def test_policy_allowed_actions_match_canonical_surface_projection():
     registered_names = set(fixture["historical"]) | set(
         fixture["alias_map"].values()
     )
+    # The session-only provisioner and the PUB-1 (#714) publication tools (plus
+    # PUB-3's ``publication_apply``, #1531) are managed-only: they authorize via
+    # native ownership and current registry authority, never through the legacy
+    # mono-tenant provider, even for a legacy admin. The AUTH17 SHORT receipt
+    # tools (#1349) were managed-only too; #2500 removes them from the 1.7 line.
+    managed_only = {"space_personal"} | {
+        f"publication_{name}"
+        for name in ("draft", "revise", "submit", "cancel", "apply", "get",
+                     "list", "review", "policy_get", "policy_set")
+    }
     assert (
         set(MonoTenantSpaceAllowlistProvider.ALLOWED_ACTIONS)
-        == registered_names
+        == registered_names - managed_only
     )
     assert "admin_audit_recent" in registered_names
+    assert managed_only <= registered_names
+    from live_mem.auth.context import PermissionDenied
+    for action in sorted(managed_only):
+        with pytest.raises(PermissionDenied, match="unknown action"):
+            MonoTenantSpaceAllowlistProvider().authorize(_admin_identity(), action, "")
 
 
 @pytest.mark.asyncio

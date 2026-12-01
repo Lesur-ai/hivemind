@@ -45,6 +45,9 @@ def register_all_tools(mcp: MCPServer) -> int:
     from .backup import register as register_backup
     from .admin import register as register_admin
     from .access import register as register_access
+    from .publication_flow import register as register_publication
+    from .journal import register as register_journal
+    from .trash import register as register_trash
 
     count = 0
     count += register_system(mcp)
@@ -55,6 +58,11 @@ def register_all_tools(mcp: MCPServer) -> int:
     count += register_backup(mcp)
     count += register_admin(mcp)
     count += register_access(mcp)
+    count += register_publication(mcp)
+    count += register_journal(mcp)
+    count += register_trash(mcp)
+    # #2500: short_note_once and short_note_receipt are not registered on the
+    # 1.7 line; startup validation refuses to serve if either reappears.
 
     # Tier-canonical aliases (P1, #22): short_*/mid_*/long_* re-registrations of
     # the identical handlers. MUST run AFTER every tier register() so the
@@ -73,13 +81,16 @@ def register_all_tools(mcp: MCPServer) -> int:
         mcp,
         declared_registration_count=count,
     )
+    # #598: the read-only Portal allowlist may only name registered read/read
+    # tools; a relabelled or missing entry must not serve.
+    from ..auth.portal_access import validate_portal_read_only_allowlist
 
-    # #1420: selective maintenance gate over every handler. After validation
-    # so the registry is total; before the proxy reference is published so MCP
-    # dispatch and /api/tool share the same wrapped handlers.
-    from .maintenance_gate import install as install_maintenance_gate
+    validate_portal_read_only_allowlist()
+    # #1257: managed AUTH17 callers reach only explicitly classified handlers.
+    # Installed last, after every name and alias exists and is validated.
+    from .exposure import install_managed_gate
 
-    install_maintenance_gate(mcp)
+    install_managed_gate(mcp)
 
     # Store reference for the /api/tool proxy
     _mcp_ref = mcp
@@ -128,6 +139,10 @@ async def call_tool_direct(name: str, arguments: dict) -> dict:
         )
         return {"status": "error", "message": f"Tool {name}: internal error"}
 
+    # #2171: a call through this proxy is a Portal view, never an agent read.
+    from ..core.analytics.activity import portal_call
+
+    portal_token = portal_call.set(True)
     try:
         result = await fn(**arguments)
         return result if isinstance(result, dict) else {"status": "ok", "data": result}
@@ -142,3 +157,5 @@ async def call_tool_direct(name: str, arguments: dict) -> dict:
         from ..auth.context import safe_error
 
         return safe_error(e, name)
+    finally:
+        portal_call.reset(portal_token)

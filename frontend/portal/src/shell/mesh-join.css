@@ -1,0 +1,84 @@
+/* Join uses the accepted Dashboard's public DS components and semantic layout.
+   The controller owns form authority and observation; no legacy palette here. */
+.hm-mesh-island, .hm-mesh-join {
+  color:var(--hm-color-text-default); background:var(--hm-elevation-surface-default);
+  font-family:var(--hm-font-body-large-family); font-size:var(--hm-font-body-large-size);
+  line-height:var(--hm-font-body-large-line-height);
+}
+.hm-mesh-island > .content { background:var(--hm-elevation-surface-default); padding:var(--hm-space-300); }
+.hm-mesh-join { display:grid; gap:var(--hm-space-300); max-width:1600px; min-width:0; margin-inline:auto; padding-block:var(--hm-space-100) var(--hm-space-400); }
+.hm-mesh-join :is(section, article, header, aside, div) { min-width:0; }
+.hm-mesh-heading h1 { font:var(--hm-font-heading-xlarge-weight) var(--hm-font-heading-xlarge-size)/var(--hm-font-heading-xlarge-line-height) var(--hm-font-heading-xlarge-family); letter-spacing:var(--hm-font-heading-xlarge-letter-spacing); margin:var(--hm-space-050) 0; }
+.hm-mesh-join :is(p, ol, dl) { margin-block:0; overflow-wrap:anywhere; }
+.hm-mesh-join .mesh-join-layout { display:grid; grid-template-columns:minmax(0,1.6fr) minmax(260px,1fr); gap:var(--hm-space-200); align-items:start; }
+.hm-mesh-fields, .hm-mesh-join .mesh-join-summary { display:grid; gap:var(--hm-space-200); }
+.hm-mesh-summary { display:grid; gap:var(--hm-space-150); }
+.hm-mesh-summary dt { color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); }
+.hm-mesh-summary dd { margin:var(--hm-space-050) 0 0; font-family:var(--hm-font-code-family); font-size:var(--hm-font-code-size); line-height:var(--hm-font-code-line-height); overflow-wrap:anywhere; }
+.hm-mesh-steps { display:grid; gap:var(--hm-space-150); padding-inline-start:var(--hm-space-250); }
+.hm-mesh-fields h2 { font:var(--hm-font-heading-medium-weight) var(--hm-font-heading-medium-size)/var(--hm-font-heading-medium-line-height) var(--hm-font-heading-medium-family); letter-spacing:var(--hm-font-heading-medium-letter-spacing); margin:0; }
+.hm-mesh-loading, .hm-mesh-actions { display:flex; align-items:center; flex-wrap:wrap; gap:var(--hm-space-150); }
+.hm-mesh-actions { padding-block:var(--hm-space-075); }
+.hm-mesh-muted { color:var(--hm-color-text-subtle); }
+.hm-mesh-diagnostic:has([hidden]) { display:none; }
+/* Paint keeps the DS geometry. Transparent hit regions match the Dashboard.
+   Labels own the checkbox target without reaching into component internals. */
+.hm-mesh-join :where(button, a, [data-mesh-control] label) { position:relative; }
+.hm-mesh-join :where(button, a, [data-mesh-control] label)::after { content:""; position:absolute; inset:50% auto auto 50%; transform:translate(-50%,-50%); width:100%; height:100%; min-width:44px; min-height:44px; }
+.hm-mesh-join [data-mesh-control] label { isolation:isolate; }
+.hm-mesh-join [data-mesh-control] label::after { z-index:-1; }
+.hm-mesh-join [data-mesh-control] { padding-block:var(--hm-space-075); }
+.hm-mesh-island { container:mesh-join / inline-size; }
+@media(max-width:900px) { .hm-mesh-join .mesh-join-layout { grid-template-columns:minmax(0,1fr); } }
+@container mesh-join (max-width:700px) { .hm-mesh-join .mesh-join-layout { grid-template-columns:minmax(0,1fr); } }
+@media(max-width:700px) { .hm-mesh-island > .content { padding:var(--hm-space-150); } .hm-mesh-join { gap:var(--hm-space-200); } }
+
+/* Programmatic route/heading focus is a real navigation destination too.
+   Keep control rings in the DS; use its public focus tokens for these targets. */
+.hm-mesh-island :is(#content, #meshJoinPageHeading, #meshJoinStateHeading):focus-visible {
+  outline:var(--hm-focus-ring-width) solid var(--hm-color-border-focused);
+  outline-offset:calc(-1 * var(--hm-focus-ring-offset));
+}
+
+/* #1875: the Mesh workspace shares Join's DS island. The drawer and dialogs
+   are portalled to the body, so their classes are not scoped by the island. */
+.hm-mesh-workspace { max-width:1600px; }
+.hm-mesh-workspace-heading { display:flex; flex-wrap:wrap; align-items:flex-end; justify-content:space-between; gap:var(--hm-space-200); }
+.hm-mesh-workspace-heading p { margin:0; }
+.hm-mesh-stack { display:grid; gap:var(--hm-space-050); min-width:0; }
+.hm-mesh-code, .hm-mesh-secret { font-family:var(--hm-font-code-family); font-size:var(--hm-font-code-size); line-height:var(--hm-font-code-line-height); overflow-wrap:anywhere; }
+.hm-mesh-copy { display:flex; align-items:center; gap:var(--hm-space-075); min-width:0; }
+.hm-mesh-copy > span { min-width:0; overflow-wrap:anywhere; }
+.hm-mesh-link { position:relative; color:var(--hm-color-link-default); font-weight:var(--hm-font-weight-medium); text-decoration:none; overflow-wrap:anywhere; }
+.hm-mesh-link:hover { text-decoration:underline; }
+.hm-mesh-link:focus-visible { outline:var(--hm-focus-ring-width) solid var(--hm-color-border-focused); outline-offset:var(--hm-focus-ring-offset); border-radius:var(--hm-radius-small); }
+.hm-mesh-link::after { content:""; position:absolute; inset:50% auto auto 50%; transform:translate(-50%,-50%); width:100%; height:100%; min-width:44px; min-height:44px; }
+.hm-mesh-table { min-width:0; overflow-x:auto; }
+.hm-mesh-table td { vertical-align:top; }
+.hm-mesh-workspace [data-selected] { background:var(--hm-color-background-selected-default); }
+.hm-mesh-instance { grid-template-columns:repeat(auto-fit, minmax(min(100%, 220px), 1fr)); }
+.hm-mesh-detail, .hm-mesh-detail section { display:grid; gap:var(--hm-space-200); min-width:0; }
+.hm-mesh-detail { gap:var(--hm-space-300); }
+.hm-mesh-detail h3 { font:var(--hm-font-heading-medium-weight) var(--hm-font-heading-medium-size)/var(--hm-font-heading-medium-line-height) var(--hm-font-heading-medium-family); margin:0; }
+.hm-mesh-detail :is(p, dl) { margin-block:0; overflow-wrap:anywhere; }
+.hm-mesh-facts { grid-template-columns:repeat(auto-fit, minmax(min(100%, 160px), 1fr)); }
+.hm-mesh-facts dd { font-family:inherit; font-size:inherit; }
+.hm-mesh-pairings { list-style:none; margin:0; padding:0; display:grid; gap:var(--hm-space-150); }
+/* 12px between stacked controls keeps their 44px regions apart. */
+.hm-mesh-pairings > li { display:grid; gap:var(--hm-space-150); padding:var(--hm-space-150); border:1px solid var(--hm-color-border-default); border-radius:var(--hm-radius-medium); min-width:0; }
+.hm-mesh-pairing-head { display:flex; flex-wrap:wrap; align-items:center; gap:var(--hm-space-100); }
+.hm-mesh-label { margin:0; color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); }
+.hm-mesh-secret { padding:var(--hm-space-150); border:1px solid var(--hm-color-border-default); border-radius:var(--hm-radius-medium); background:var(--hm-elevation-surface-sunken); user-select:all; }
+.hm-mesh-secret:empty { display:none; }
+@media(max-width:700px) { .hm-mesh-workspace-heading { align-items:stretch; } }
+.hm-mesh-detail h3 { font:var(--hm-font-weight-semibold) var(--hm-font-body-large-size)/var(--hm-font-body-large-line-height) var(--hm-font-body-large-family); }
+.hm-mesh-table [data-slot="lozenge"], .hm-mesh-table [data-slot="badge"] { white-space:nowrap; }
+/* Narrow workspaces stack each row: label, then value, one fact per line. */
+@container mesh-join (max-width:700px) {
+  .hm-mesh-table thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+  .hm-mesh-table :is(table, tbody, tr, td) { display:block; width:100%; }
+  .hm-mesh-table tr { padding-block:var(--hm-space-150); border-bottom:1px solid var(--hm-color-border-default); }
+  .hm-mesh-table tr:last-child { border-bottom:0; }
+  .hm-mesh-table td { display:grid; grid-template-columns:minmax(6rem, 32%) minmax(0,1fr); justify-items:start; gap:var(--hm-space-100); padding:var(--hm-space-050) 0; border:0; }
+  .hm-mesh-table td::before { content:attr(data-label); color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); }
+}

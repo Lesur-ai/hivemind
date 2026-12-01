@@ -11,15 +11,94 @@ should apply. The relevant decision boundaries are summarized in the
 ## Prerequisites
 
 - Docker Engine 24+ with Docker Compose 2.17.0 or newer (`up --wait` is used)
-- An S3-compatible object store (AWS S3, Dell ECS, MinIO, etc.) — Hivemind
-  is the sole authoritative writer for live notes, banks, and Hivemind
-  protocol state under the configured bucket
+- An external S3-compatible object store (AWS S3, Dell ECS, a MinIO you
+  operate, etc.) with a bucket dedicated to this instance. Hivemind bundles no
+  S3 server, including for development. The service must apply Hivemind's
+  writes exactly: atomic `PutObject` and `DeleteObject` accepting the
+  `If-None-Match`/`If-Match` headers Hivemind sends (honored or ignored), exact
+  reads, complete paginated LIST and ordinary multipart upload, see the
+  [storage witness](S3_DESTINATION_ADMISSION.md#conditional-write-witness).
+  Hivemind serializes its own memory effects (#1826); on a provider that ignores
+  conditions the witness's accepted residual applies, so keep important data on a
+  provider that honors them. Hivemind is the sole authoritative writer for live notes, banks,
+  and Hivemind protocol state under the configured bucket
 - TLS termination capability — either via Caddy's built-in Let's Encrypt
   or via an upstream reverse proxy
 - No separate long backend to supply: the embedded Graph Memory runtime
   (plus Neo4j and Qdrant) ships in the default compose stack as a
   mandatory, derived-only, non-authoritative component (ADR-0019 / ADR-0010).
 
+
+## Authority store upgrade to schema 5
+
+Existing SQLite and PostgreSQL stores using an earlier schema require an offline
+upgrade before starting a Core image that requires schema 5. Stop Core and its
+workers, preserve a pre-upgrade backup and use the new image or checkout. For a
+schema 1 store, run the steps in order:
+
+```bash
+python -m live_mem.core.maintenance_cli migrate --to-version 2 \
+  --confirm-core-stopped --output-directory /path/to/private-snapshots \
+  --store-path /path/to/authority.sqlite
+python -m live_mem.core.maintenance_cli migrate --to-version 3 \
+  --confirm-core-stopped --output-directory /path/to/private-snapshots \
+  --store-path /path/to/authority.sqlite
+python -m live_mem.core.maintenance_cli migrate --to-version 4 \
+  --confirm-core-stopped --output-directory /path/to/private-snapshots \
+  --store-path /path/to/authority.sqlite
+python -m live_mem.core.maintenance_cli migrate --to-version 5 \
+  --confirm-core-stopped --output-directory /path/to/private-snapshots \
+  --store-path /path/to/authority.sqlite
+```
+
+Start at the command for the next schema version if the store is already on schema 2, 3 or 4.
+Schema 5 adds the per-tenant Claude Auto-connect domains; every tenant starts
+with an empty list, which admits no Claude assertion until an operator sets it
+(see [Claude Auto-connect domains](AUTH17_OAUTH_MCP.md#claude-auto-connect-domains)).
+
+For PostgreSQL, replace `--store-path` with `--postgres-dsn-file` and
+`--postgres-schema`, and use a `pg_dump` compatible with the server. The command
+verifies the authority, saves a snapshot at the previous version, and commits
+the migration and its audit event together. Preserve the original snapshot with
+the old tooling. A rollback to the old image requires restoring that snapshot
+and discards changes written after the upgrade.
+
+Claude Auto-connect admits at most 16 unrevoked, unexpired Claude access tokens
+per owned agent. Revoking a token frees a slot immediately. Qualify the real
+connector's exchange cadence and the issuer's JWKS cache headers before enabling
+trust in production.
+
+## Consolidation-journal upgrade (unreleased, #1363)
+
+1. Keep the normal pre-upgrade backup. No journal backfill, bank rewrite,
+   mandatory space/rules migration or LONG format change is needed.
+2. Verify the storage backend supports conditional `If-None-Match: *` creates
+   and conditional pending-marker deletion (native deployments retain their
+   existing qualified MID owner boundary). Pending-work capacity, unknown
+   interrupted-state drift or write failures preserve notes and refuse further
+   effects. Applied history is not scanned during new consolidation.
+3. On a test space, consolidate a new note and open **Memory → MID → History**.
+   An old space without new consolidations must show an explicit empty history.
+4. Review/adopt updated templates explicitly if desired; existing rules are
+   never replaced automatically. Include retained sources in storage/backup
+   sizing. Purge needs a separately authorized qualified maintenance operation;
+   backups and versions can retain/reintroduce history.
+
+See [the reader, retry and purge contract](CONSOLIDATION_JOURNAL.md).
+
+## Recoverable SHORT trash upgrade (unreleased, #1211)
+
+1. No migration: notes consumed before the upgrade are not in the trash (for
+   those, see the conditional S3-versioning workaround in
+   [SHORT_TRASH.md](SHORT_TRASH.md)).
+2. Set `SHORT_TRASH_RETENTION_DAYS` (whole days, 1–3650, default 30) once for
+   the instance; it applies to every space and to existing entries at their
+   next evaluation.
+3. The same conditional `If-None-Match: *` create as the journal is required;
+   without it, consolidation keeps every source and reports
+   `trash_retention_failed`.
+4. Size storage and backups for one extra copy of every consumed note during
+   the retention window. Expiry is not secure erasure.
 
 ## Upgrade to 1.6.3
 
@@ -111,7 +190,7 @@ the internal LONG bridge remains direct and ignores environment proxy routing.
 
 ## Quickstart (Dev)
 
-Creating a space without `rules` uses the shipped standard rules even when
+Creating an ordinary space without `rules` uses the shipped standard rules even when
 `DEFAULT_RULES_FILE` is absent or empty. In the Docker image they are available
 at `/app/RULES/live-mem.standard.memory.bank.md`; a source clone uses the same
 relative path from its repository root. A nonempty `DEFAULT_RULES_FILE` remains
@@ -120,9 +199,33 @@ storage changes rather than silently selecting another ruleset.
 
 With the shipped standard, space creation initializes the six standard MID
 files as empty H1/H2 documents and verifies them before committing the space.
-The first consolidation edits this bank instead of having to invent its
-structure. Explicit custom rules or a custom default rules file keep their
-dynamic bank structure. Existing spaces are never reseeded or overwritten.
+The shipped content fingerprint selects this seed, however the rules arrive:
+selected by default, or passed explicitly as in the walkthrough below
+(`--rules-file RULES/live-mem.standard.memory.bank.md`). The first
+consolidation edits this bank instead of having to invent its structure.
+Explicit custom rules or a custom default rules file, including custom content
+at the shipped path, keep their dynamic bank structure. Existing spaces are
+never reseeded or overwritten.
+
+Personal initialization uses `PERSONAL_RULES_FILE` instead; absent/empty selects
+`RULES/personal.memory.bank.md` (Docker: `/app/RULES/personal.memory.bank.md`).
+The shipped personal template seeds seven empty documents: `activeContext.md`,
+`profile.md`, `preferences.md`, `activities.md`, `environment.md`, `knowledge.md`
+and `journal.md`. A custom file preserves its exact UTF-8 bytes and starts with
+an empty bank unless its content matches the shipped template. A missing,
+unreadable, empty or invalid UTF-8 file refuses before any storage write,
+including the startup reconciler's preparation marker. `DEFAULT_RULES_FILE`
+affects only ordinary space creation.
+
+Upgrade compatibility: existing active personal spaces keep their rules and
+files; no migration runs. A personal reservation still `preparing` with bytes
+from the former project default is preserved and fails closed on mismatch with
+the new default. With a valid configured source, the reconciler can retire that
+reservation without deleting its prefix. Do not delete or overwrite it to force
+activation. Resolve through
+the existing operator recovery workflow; changing `PERSONAL_RULES_FILE` during
+preparation has the same mismatch risk. See [personal spaces](AUTH17_PERSONAL_SPACES.md)
+for owner-controlled replacement of existing rules.
 
 Normal consolidation may update the direct body below an existing H1, including
 a table or compacted summary. Its title and existing child sections remain
@@ -132,26 +235,108 @@ consolidations even if its summary has no H2. Configure a working chat inference
 role before either operation; the deterministic bank template does not replace
 the model or relax response validation.
 
-The dev profile brings up a self-contained storage stack with local MinIO and
-the WAF in front of the Hivemind MCP service. Python 3.14 is needed once to
-generate local secrets; `uv` supplies the locked CLI environment.
+Local development uses the same stack as production, in front of an external
+S3 bucket you provide: Hivemind ships no object-storage server. Create a
+dedicated bucket in your S3 service, then put its access key pair in a private
+file (`S3_ACCESS_KEY_ID=` and `S3_SECRET_ACCESS_KEY=` lines, mode `0600`).
+Python 3.14 is needed once to generate local secrets; `uv` supplies the locked
+CLI environment.
 
 ```bash
-python scripts/configure_dev_env.py
+python scripts/configure_dev_env.py \
+  --s3-endpoint-url https://s3.example.com --s3-bucket my-hivemind-dev \
+  --s3-region eu-west-3 --s3-signature-mode sigv4 \
+  --s3-credentials-file ~/.config/hivemind/s3-dev.credentials
 uv sync --locked --dev
 # Before mid/long, configure complete split INFERENCE_CHAT_* and
 # INFERENCE_EMBEDDING_* role families. Existing 1.x LLMAAS_* deployments may
 # remain legacy or migrate atomically; never mix the two families. See
 # docs/INFERENCE_PROVIDER_PROFILES.md and .env.example.
 
-docker compose --profile dev up --build -d --wait
+docker compose build
+# Fresh installation or first upgrade from pre-OP1 only; retain this volume.
+docker compose run --rm --no-deps hivemind-operational-init
+docker compose up -d --wait
 curl -fsS http://localhost:8080/health
 ```
 
-`configure_dev_env.py` creates `.env` with mode `0600`, random bootstrap,
-MinIO and Neo4j credentials, `S3_SIGNATURE_MODE=sigv4`, and
-`HIVEMIND_MESH_ENABLED=false` for this deliberate single-node evaluation. It
-refuses to overwrite an existing file and never prints the secrets. The
+`configure_dev_env.py` creates `.env` with mode `0600`, your S3 endpoint,
+bucket, region, signature mode and key pair, random bootstrap and Neo4j
+credentials, and `HIVEMIND_MESH_ENABLED=false` for this deliberate single-node
+evaluation. Every S3 input is required; there is no default endpoint. For an
+authority-store installation, whose installer allocates the bucket,
+`--s3-bucket-from-installer` replaces `--s3-bucket` and leaves
+`S3_BUCKET_NAME` empty until it is set from the installer result. It
+refuses a credentials file readable by others, refuses to overwrite an
+existing file and never prints the secrets. With S3 unset, the stack refuses to
+start: `docker compose up` reports the embedded Graph service as failed, and
+`docker compose logs graph-memory` (or `hivemind`) shows
+`S3 storage is not configured: set S3_ENDPOINT_URL, ...`.
+
+### First space, note and connected knowledge
+
+This walkthrough was the README quickstart until the README was rewritten
+around the local profile (#2656). It runs on the stack started above and
+exercises the three memory levels with the Python CLI. For interactive use with
+your Portal account, see [CLI user sessions](CLI_USER_SESSIONS.md); scripts
+continue to use MCP keys.
+
+```bash
+export MCP_URL=http://localhost:8080
+export MCP_TOKEN="$(sed -n 's/^ADMIN_BOOTSTRAP_KEY=//p' .env)"
+
+uv run python scripts/mcp_cli.py health --json
+uv run python scripts/mcp_cli.py space create hivemind-demo \
+  --description "Quickstart demo space" \
+  --rules-file RULES/live-mem.standard.memory.bank.md
+
+uv run python scripts/mcp_cli.py live note \
+  hivemind-demo observation "hello short"
+uv run python scripts/mcp_cli.py live read hivemind-demo
+
+uv run python scripts/mcp_cli.py bank consolidate hivemind-demo --json
+```
+
+Consolidation runs asynchronously. Save the returned `job_id`, then make one
+deliberate status check:
+
+```bash
+JOB_ID="paste-returned-job-id"
+uv run python scripts/mcp_cli.py bank consolidation-status "$JOB_ID" --json
+```
+
+Continue only when the top-level response is `"status": "succeeded"`.
+`running` or `queued` means wait and check later; `failed` or `not_found` means
+stop and diagnose the job. Do not build an automatic polling loop.
+
+```bash
+uv run python scripts/mcp_cli.py bank read-all hivemind-demo --json
+uv run python scripts/mcp_cli.py space status hivemind-demo
+# Explicit bootstrap of eligible MID files; separate from automatic MID archives.
+uv run python scripts/mcp_cli.py graph push hivemind-demo --json
+uv run python scripts/mcp_cli.py graph status hivemind-demo --json
+# Replace ing_EXAMPLE with a job ID returned by long_ingest_list(archive=True).
+uv run python scripts/mcp_cli.py graph job hivemind-demo ing_EXAMPLE --archive --json
+uv run python scripts/mcp_cli.py graph query hivemind-demo "hello" --json
+
+unset MCP_TOKEN
+```
+
+That final query searches by meaning, not only by exact wording. For persistent
+deployments, replace the bootstrap credential with one manager token and one
+dedicated `read,write` token per agent, as the
+[local install guide](product/install/local.md) shows.
+
+### Moving off the retired bundled MinIO
+
+Releases before #823 shipped a `dev` Compose profile with a local MinIO. It is
+gone; nothing deletes its data. The `<project>_minio_data` volume is no longer
+declared, so `docker compose down -v` leaves it alone. To keep that data, copy
+the bucket out once with a MinIO you start by hand from the retained volume
+(for example `mc mirror`), into the external bucket your new `.env` names,
+then point `S3_*` at that bucket. Remove the old volume only when you no longer
+need it (`docker volume rm <project>_minio_data`); that step is yours, never
+automatic. The
 application’s default-on Mesh behavior is unchanged; a deployment that does
 not explicitly opt out requires the complete identity described in
 [Project Mesh deployment](#project-mesh-deployment).
@@ -179,8 +364,7 @@ after ingestion it requires the explicit bounded Qdrant reindex below, never
 an automatic rebuild.
 
 After start-up (the WAF at `http://localhost:8080` is the only exposed
-entrypoint to Hivemind — the Hivemind container publishes no host port; the
-dev profile additionally publishes the MinIO web console on `:9001`):
+entrypoint to Hivemind — the Hivemind container publishes no host port):
 
 1. Mint the first admin token. `ADMIN_BOOTSTRAP_KEY` is accepted as a
    Bearer credential with full admin rights; use it once to call
@@ -206,11 +390,14 @@ dev profile additionally publishes the MinIO web console on `:9001`):
    the minted token as `MCP_TOKEN`
    for all subsequent work; the bootstrap key is a break-glass
    credential, not a day-to-day token.
-2. Optional: open the redesigned admin console at
-   `http://localhost:8080/admin` (log in with the minted token). It lands on
+2. Optional: open the Portal at `http://localhost:8080/` and sign in with a
+   person's account, as described in
+   [Portal identity and access](AUTH17_PORTAL_ACCESS.md). The minted token is
+   for MCP clients and the CLI; it does not open the Portal. The Portal lands on
    the **Dashboard**, with **Spaces**, **Space Detail**, **Consolidation**,
-   **Audit**, **Access**, and **Operator tools** (Backups, Maintenance) in the
-   sidebar. The read-only viewer stays at `http://localhost:8080/live`.
+   **Audit**, **Access**, and **Operator tools** (Configuration, Maintenance) in the
+   sidebar. Open a space and
+   choose Supervisor or TV from its header to monitor live activity.
 3. Create your first space with `space_create` using the admin token (or a
    dedicated `read,write,manage` token). `write` alone is deliberately denied.
 4. For routine agent work, create an unscoped non-admin token, save its one-time
@@ -253,10 +440,23 @@ dev profile additionally publishes the MinIO web console on `:9001`):
 For MCP client configuration and reusable project instructions, follow
 [Configure agents for unified Hivemind memory](AGENT_MEMORY_SETUP.md).
 
-> `manage` is a transitive, global space-provisioning role: a delegated manager
-> can create arbitrary new spaces and further managers. Its allowlist bounds
-> existing-space access and invitations, not `space_create`. Grant it only to
-> trusted provisioners.
+`manage` is a transitive, global space-provisioning role: a delegated manager
+can create arbitrary new spaces and further managers. Its allowlist bounds
+existing-space access and invitations, not `space_create`. Grant it only to
+trusted provisioners.
+
+The operational database requires one-time provisioning on a **fresh install or
+first upgrade from a pre-OP1 release**, for both S3 and SQLite object backends.
+Stop the old Core before that first upgrade, build the new image, then run
+`docker compose run --rm --no-deps hivemind-operational-init` with the same
+Compose files and environment as Core. Retain `hivemind_operational` thereafter.
+Ordinary upgrades/restarts validate retained state; never initialize a replacement
+volume to repair lost/corrupt state. Core binds the volume to its object store and
+publishes operational snapshots daily; restore and rebind are explicit offline
+commands. See [the operational-store contract](OPERATIONAL_STORE.md) and its
+[backup and recovery section](OPERATIONAL_STORE.md#instance-backup-binding-and-recovery-op7).
+This adds no canonical object conversion or IAM source. The secret initializer
+described below is a separate component with different recovery rules.
 
 ## Production
 
@@ -266,7 +466,10 @@ network only, no host ports) — backed by a remote S3-compatible object
 store. The WAF stays the only exposed entrypoint.
 
 ```
-docker compose up --build -d --wait
+docker compose build
+# Fresh installation or first upgrade from pre-OP1 only; retain this volume.
+docker compose run --rm --no-deps hivemind-operational-init
+docker compose up -d --wait
 ```
 
 ### Qdrant deployment boundary
@@ -534,9 +737,51 @@ handles cover every request, with a fourth default-on handle installed unless
    WAF + OWASP CRS pipeline with the default 30-second proxy timeouts.
 
 Rate-limit zones (`mesh` 120/min when enabled, `mcp` 600/min, `api` 120/min,
-`global` 1500/min) apply ahead of their routes. Security headers (CSP without
+`global` 1500/min) apply ahead of their routes. They are defined in
+`waf/Caddyfile` and loaded through `/etc/caddy/rate-limits.caddy`: the base
+Compose file binds `waf/rate-limits.caddy` there and the WAF image bakes the
+same file. Only the local no-authentication profile (`docker-compose.local.yml`)
+mounts `waf/rate-limits.local.caddy` instead, which loads no zone (#2883). A WAF
+without that file, or with a directory at that path, refuses to start; if you
+bind `waf/Caddyfile` yourself, bind `waf/rate-limits.caddy` beside it. Security headers (CSP without
 `'unsafe-inline'` on script-src, HSTS-ready, X-Frame-Options DENY, etc.) apply
 to every response.
+
+### Running behind your own OWASP CRS WAF
+
+The [bundled Caddyfile](../waf/Caddyfile) already includes the exclusions below.
+If an operator-managed WAF also inspects these requests, configure equivalent
+exclusions there before serving 1.7 traffic. Install the controls before the
+affected CRS rules evaluate the request. The IDs identify the bundled
+controls. Match their method, path and target, and keep inspection enabled for
+other fields and rules.
+
+| Bundled ID | Request | CRS exclusion |
+| --- | --- | --- |
+| `900510` | `/oauth/authorize` and `/oauth/token` | Remove rules `931100` and `934110` for `ARGS:redirect_uri` only. Native OAuth clients use loopback redirect URIs. |
+| `900520` | `POST /api/auth17/oidc/install` | Remove rule `930120` only for `ARGS_NAMES:/^json\.secrets(?:\.[0-9]+)?$/`. Keep inspecting the values. |
+| `900530` | `GET /auth/oidc/google/callback` | Remove rule `930120` only for `ARGS:scope`. Google can return a scope ending in `.profile`. |
+| `900541` | `POST /api/auth17/browser/access/actions` | Remove rule `930120` only for `ARGS:json.route`. Member credential issuance sends `self.credentials` in this field. |
+
+Carry over the body-inspection exceptions for the routes your WAF serves:
+
+- `900500` disables request-body inspection for the admin tool endpoint
+  `/api/tool`, which accepts legitimate Markdown.
+- `900490` disables request-body inspection for signed `/mesh/v1*` requests
+  when Mesh is enabled. Preserve the raw request-size limit and URI and header
+  inspection.
+- `900540` disables request- and response-body inspection and removes CRS
+  rule `920420` only on `/api/backups/archive`. The application validates
+  archive format and contents before restoring.
+- Preserve streaming on `/mcp*`. The bundled route bypasses Coraza to avoid
+  buffering SSE responses and inspecting legitimate base64 payloads.
+
+After applying the rules, verify credential issuance through the external WAF
+in a test environment with a tenant member issuing a token for their own
+agent. The operator action uses `credentials` and does not exercise
+`900541`. If the Portal reports a possible proxy or firewall refusal, check
+the edge logs for the request time and path. Rule `930120` can still block
+matches in other fields, such as a value containing `.profile`.
 
 ## Long runtime (embedded, mandatory)
 
@@ -558,8 +803,10 @@ no opt-in `long` profile and no disabled-state release path.
   derives a deterministic `memory_id` from the `space_id` and provisions
   the embedded memory. No manual bind is required for the default install;
   `long_status` then reports the embedded runtime and `long_query` /
-  `graph_status` work. Explicit `graph_connect` remains supported as an
-  advanced override / diagnostic only.
+  `graph_status` work. New spaces choose their immutable ontology at creation
+  (Automatic by default); explicit `graph_connect` / disconnect are refused
+  with `ontology_locked`. The advanced override remains available only for
+  legacy spaces created without this setup.
 - **Local-only secret, ready before traffic.** Set `LONG_EMBEDDED_TOKEN`, or
   leave it empty to let Hivemind create one scoped `read,write` (never admin)
   internal token. Before readiness, startup atomically persists the plaintext
@@ -634,11 +881,12 @@ context. The splitter prefers section and line boundaries and may exceed its
 target for long paragraphs or lines; inspect actual chunk sizes during the run.
 An 8,000-character target is a starting point for qualification, not a universal
 capacity or latency guarantee. Smaller targets increase the number of calls.
-A retained MID capture pauses when its latest failure is `inference_timeout`
+A retained MID capture pauses when its latest non-embedding failure is `inference_timeout`
 after at least three unresolved failed cycles. Its source remains available;
 correct the target/deadline, then schedule the existing `mid_archive_retry`
 operator action (CLI: `bank archive-retry SPACE PREIMAGE_ID`). Other transport
-failures retain capped backoff.
+failures retain capped backoff. Embedding timeouts also retain automatic capped
+backoff, with their timeout cause and correlation shown in the safe diagnostic.
 
 This setting applies to document extraction after the catalogue is frozen;
 initial automatic-ontology construction has its own context-budgeted batches.
@@ -688,10 +936,12 @@ deliberately retained:
 
 ```
 docker compose stop waf hivemind
-docker compose up --build -d --wait
+docker compose build
+docker compose run --rm --no-deps hivemind-operational-init
+docker compose up -d --no-build --wait
 ```
 
-Do not use a no-downtime `up`, `restart`, or `--no-deps` shortcut for this one
+Do not use a no-downtime `up`, `restart`, or `up --no-deps hivemind` shortcut for this one
 upgrade. Confirm that `hivemind-secrets-init` exited successfully and that the
 new Hivemind container is healthy before restoring traffic.
 
@@ -740,8 +990,8 @@ Hivemind backups follow ADR-0014:
   existing or just-restored space merely to satisfy this precondition; choose
   and verify the intended recovery path first. No `unsafe_recovery` flag is
   involved on this path.
-- Restoring OVER a space that carries shared Hivemind protocol state is
-  REFUSE-BY-DEFAULT: the call fails with a blocking error unless the
+- Restoring over a space that carries shared Hivemind protocol state is
+  refuse-by-default: the call fails with a blocking error unless the
   operator additionally passes `unsafe_recovery=True`. That explicit
   unsafe recovery triggers the ADR-0014 forward-forcing choreography
   (membership epoch, term, token, and bank version all advance strictly
@@ -750,7 +1000,7 @@ Hivemind backups follow ADR-0014:
   `RESYNC_REQUIRED` audit events, and leaves the node in
   `RESYNC_REQUIRED` until the operator resyncs the peers. Reserve the
   flag for that recovery scenario — never pass it routinely.
-- `unsafe_recovery=True` does NOT bypass corruption: if the target's
+- `unsafe_recovery=True` does not bypass corruption: if the target's
   coordination state (or the backup's) is corrupted or unclassifiable,
   the restore fails closed regardless of the flag.
 
@@ -806,7 +1056,7 @@ configuration:
 
 1. **Keep your existing bucket name.** The `.env.example` default flips
    from `live-mem` to `hivemind` for fresh installs. Existing operators
-   MUST set `S3_BUCKET_NAME=live-mem` (or whatever bucket they were
+   must set `S3_BUCKET_NAME=live-mem` (or whatever bucket they were
    using before) explicitly in their `.env` to preserve all stored
    state. Hivemind has no migration path that renames live S3 objects.
 2. **Service rename: `live-mem-service` -> `hivemind`.** Any operator
@@ -815,7 +1065,7 @@ configuration:
    upstream now resolves to `hivemind:8002` inside the compose network.
 3. **Network rename: `live-mem-network` -> `hivemind-network`.** Custom
    sidecars that joined the previous bridge network must be updated.
-4. **MinIO data volume.** The Docker Compose project name prefixes the
+4. **MinIO data volume (releases with the bundled dev MinIO only).** The Docker Compose project name prefixes the
    `minio_data` named volume. If the operator wants to preserve the dev
    MinIO data across the rename, set
    `COMPOSE_PROJECT_NAME=live-memory` in the environment (or in
@@ -831,7 +1081,7 @@ intentionally continues to invoke `python -m live_mem` inside the image.
 ## Project Mesh deployment
 
 When Mesh is enabled, the authenticated peer transport performs durable
-pairing. Two administrators use `/admin#/mesh` for three
+pairing. Two administrators use `/#/mesh` for three
 actions: create one opaque invitation, accept it on a blank target, then verify
 and approve it. An invitation is one-time and expires after exactly **3,600
 seconds**. The service, not the operator, completes full-mesh membership ACKs,
@@ -848,7 +1098,7 @@ this workflow to enroll into an existing two-node mesh, is not supported in V1.
 ### Prepare an existing local source
 
 An existing committed space created through the normal local flow must be
-prepared explicitly before it can create an invitation. In `/admin#/mesh`, a
+prepared explicitly before it can create an invitation. In `/#/mesh`, a
 source reported **Local only** exposes **Prepare for Project Mesh**; a source
 reported `ready` exposes **Create invitation**. The two operations remain
 distinct, and Create never initializes or repairs a source.
@@ -897,7 +1147,7 @@ The file contains one private-key value. Load that value through your deployment
 secret facility (or a protected, uncommitted `.env`); never paste it into a
 space, S3, logs, an issue, the console, or long memory. The bundled Compose
 configuration explicitly replaces `HIVEMIND_MESH_PRIVATE_KEY` with an empty
-value in the `graph-memory` service even though that service consumes the shared
+value in the `graph-memory` and `hivemind-worker` services even though they consume the shared
 environment file; preserve this isolation for every service other than
 `hivemind`. Hivemind and Graph Memory now both build from the repository-root
 context so they consume the exact same lifecycle guard. The root
@@ -940,6 +1190,121 @@ and every DNS answer must pass the checked-in special-purpose-address policy.
 See [`PROJECT_MESH.md`](PROJECT_MESH.md) for the public wire, resource and
 failure-order contract, and [`ARCHITECTURE_CONTRACTS.md`](ARCHITECTURE_CONTRACTS.md)
 for the fail-closed invariants referenced by identifier in code comments.
+
+## Local mode without authentication
+
+Authentication is on by default. `HIVEMIND_AUTH` accepts exactly `on` or `off`;
+any other value, including an empty one, refuses startup. `off` is the opt-in
+local mode designed for one person's computer. The Portal enters without a
+login form and permanently identifies the unauthenticated common scope. See
+[Local mode](LOCAL_MODE.md) for onboarding, offline transitions and recovery.
+Under `off`, every local program shares one fixed common profile:
+spaces are created without invitation, notes, consolidation, LONG ingestion and
+search, backups and the destructive tools keep their existing confirmations.
+Credential, token, invitation, administrator, provider and publication tools
+answer `not_applicable_in_local_mode`; routes outside the MCP endpoint, the
+`/api/tool` proxy, the read-only `/api/spaces|space|live|bank` routes and static
+assets answer `404`, and `/api/login`/`/api/logout` answer `403`.
+
+A client may name itself with the optional header
+`X-Hivemind-Agent: <name>` (1-64 ASCII letters, digits, `.`, `_` or `-`,
+starting with a letter or digit; case-insensitive). Without it the caller is
+`local`; an invalid value is refused with `400 invalid_local_agent_declaration`.
+The name is an attribution label, not an identity: any local program can use
+any name, two programs using the same name are the same actor, and it grants
+nothing. Notes record it with a derived stable `local_actor_id`;
+`mid_consolidate` without `agent` consolidates only that actor's notes, an
+explicit `agent=""` consolidates every note of the space. Automatic
+consolidation (`AUTO_CONSOLIDATION_THRESHOLD`) does not run under `off`: it has
+no declared caller, so consolidate explicitly with `mid_consolidate`.
+
+The first `off` start on fresh storage writes the durable mode record
+`_system/auth-mode.json` (`off`, epoch 1) with an immutable intent and receipt
+under `_system/auth-mode/`; later starts check it and never rewrite it. A start
+under `on` probes that key and its retained journal and refuses when it says
+`off`. A corrupt, unreceipted or configuration-mismatched record refuses serving.
+If the first start is interrupted while writing the record, the process refuses
+with `mode_transition_incomplete <operation_id>` until the offline mode command
+(`--mode-resume <operation_id>`) can settle the same retained operation under
+existing operator authority and qualified clean maintenance. An incomplete first
+installation without that authority or clean receipts stays quarantined and
+requires explicit operator reconciliation; no new bootstrap bypass is created.
+Do not delete mode records or their journal to force a restart. Storage must offer the
+same conditional exact I/O (`If-None-Match`/`If-Match`) as the AUTH17 registry.
+
+`off` starts only when every condition holds; otherwise the process exits before
+opening a listener:
+
+- `HIVEMIND_LOCAL_INGRESS` is `loopback-bind` (native process) or
+  `container-loopback-publish` (the Compose local profile only; it also refuses
+  outside a Docker container);
+- `HIVEMIND_LOCAL_PORT` is the client-facing port (not 80). For `loopback-bind`,
+  `MCP_SERVER_HOST` is exactly `127.0.0.1` and the port equals
+  `MCP_SERVER_PORT`;
+- Project Mesh is disabled explicitly (`HIVEMIND_MESH_ENABLED=false`);
+- either the durable mode record already says `off`, or storage is fresh: no
+  space, backup or other data prefix, and no credential other than the
+  product's internal one. Switching an existing deployment to `off` needs the
+  explicit offline transition described in [Local mode](LOCAL_MODE.md#change-mode-offline).
+
+With Docker Compose, use both files and never set `off` in `.env` with the base
+file alone, which publishes the WAF on every host address. On a first
+installation run the one-time store provisioning before `up`; without it Core
+exits with `StoreError; operational_identity`:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.local.yml build
+docker compose -f docker-compose.yml -f docker-compose.local.yml \
+  run --rm --no-deps hivemind-operational-init
+docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --wait
+```
+
+These three commands are no longer the whole first installation. Core also
+needs an installed authority store and `HIVEMIND_IMAGE_DIGEST`; without the
+digest it exits with `auth_runtime_authority`. The complete sequence run for
+the SQLite profile is in [Local mode](LOCAL_MODE.md#fresh-sqlite-profile).
+
+The profile publishes only the WAF, on `127.0.0.1:${HIVEMIND_LOCAL_PORT:-8080}`.
+Use Docker Engine 28 or later and Docker Compose 2.30.1 or later as described in
+[Local mode](LOCAL_MODE.md#install-a-clean-local-deployment). The read-only
+Graph binding subpath itself requires Engine 26 or later.
+Check the resolved configuration:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.local.yml config --format json | python3 scripts/check_local_compose.py -
+```
+
+Under `off`, every request must carry `Host: localhost:<port>` or
+`127.0.0.1:<port>` (`/health` and `/metrics` excepted for container probes);
+a present `Origin` must be the same local origin; cross-site or same-site
+`Sec-Fetch-Site`, `Authorization`, `?token=`, non-JSON bodies and methods
+other than GET/HEAD/POST/DELETE are refused. Forwarded headers
+(`X-Forwarded-For`, `X-Real-IP`, `Forwarded`) are never trusted, and the native
+entrypoint disables uvicorn proxy-header rewriting. A launcher that starts the
+ASGI factory itself must keep the literal `127.0.0.1` bind; a request reaching
+another local address is refused.
+
+Qualified platforms (LOCAL-1, 2026-10-13), each with the shipped profile, a real
+loopback client and a distinct network client
+(`scripts/local_ingress_probe.py`):
+
+| Platform | Tested versions | Result |
+| --- | --- | --- |
+| macOS Docker Desktop | Desktop 4.79.0, Engine 29.5.3, Compose 5.1.4, macOS 26.6.2 | Loopback matrix passed; LAN address and `[::1]` refused; container addresses not routable from the host. |
+| Linux Docker Engine | Engine 29.9.0 (nf_tables), Compose 5.6.0, in a `docker:29-dind` host on the LinuxKit 6.12 kernel | Loopback matrix passed; a distinct host on the same L2 network is refused on the host address, cannot route to container addresses and gets no answer to frames sent to `127.0.0.1`. |
+
+The installed-client qualification of the assembled 1.7.0 candidate (LOCAL-4,
+2026-10-30) repeated the shipped profile on the same Docker Desktop and on a
+real Linux host (Docker Engine 29.9.1, Compose 5.6.0, Ubuntu 24.04.5, kernel
+6.8.0-147) with Claude Code 2.1.308 and Codex CLI 0.166.0. The exact matrix, its
+client scope (the Linux leg reaches the engine through an SSH tunnel) and the
+limits are in [Local mode](LOCAL_MODE.md#qualified-platforms-and-clients).
+
+Limits that no configuration removes: every program
+and OS user on the machine can use the port, including containers that reach
+host loopback through Docker Desktop's `host.docker.internal` and containers
+that can reach the WAF container address; a tunnel, port forwarder or reverse
+proxy exports the access and is unsupported.
 
 ## What Hivemind does NOT claim
 

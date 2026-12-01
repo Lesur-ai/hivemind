@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """#277 integration locks for the real Graph Memory Qdrant consumer.
 
-The tests use qdrant-client 1.19's local persistence engine rather than a
+The tests use qdrant-client 1.20's local persistence engine rather than a
 hand-written fake, so collection metadata, exact counts, filters, payloads and
 restart round-trips exercise the same public client API as Qdrant 1.16.
 """
@@ -1134,3 +1134,222 @@ async def test_reference_prefix_is_not_promoted_as_an_exact_match(store):
     found = await store.search("memory-one", embedding_result=_result(), doc_ids=["prefix-doc", "answer-doc"], limit=2, query_text="#17")
     assert [row.chunk.doc_id for row in found] == ["answer-doc", "prefix-doc"]
     assert [row.score for row in found] == pytest.approx([0.8, 1.0])
+
+
+@pytest.mark.parametrize('failure_kind', ['http', 'timeout', 'unknown', 'acknowledged', 'none', 'partial'])
+async def test_upsert_failure_is_safe_and_never_replayed(store, client, monkeypatch, failure_kind):
+    import httpx
+    from qdrant_client.http.exceptions import UnexpectedResponse, ResponseHandlingException
+    secret = 'SECRET-SOURCE-AND-CREDENTIAL'
+    calls = []
+    real_upsert = client.upsert
+
+    def fail(**kwargs):
+        calls.append(kwargs)
+        if failure_kind == 'partial':
+            real_upsert(**{**kwargs, 'points': kwargs['points'][:1]})
+            raise TimeoutError(secret)
+        if failure_kind == 'http':
+            raise UnexpectedResponse(413, secret, secret.encode(), httpx.Headers({'x-secret': secret}))
+        if failure_kind == 'timeout':
+            raise ResponseHandlingException(httpx.ReadTimeout(secret))
+        if failure_kind == 'unknown':
+            raise RuntimeError(secret)
+        if failure_kind == 'none':
+            return None
+        return qmodels.UpdateResult(operation_id=1, status=qmodels.UpdateStatus.ACKNOWLEDGED)
+
+    monkeypatch.setattr(client, 'upsert', fail)
+    with pytest.raises(EmbeddingCollectionUnavailable) as caught:
+        await store.store_chunks('upsert-diagnostic', 'doc', 'source', [_chunk(secret), _chunk(secret)],
+                                 embedding_result=_result((1., 0., 0.), (1., 0., 0.)))
+    assert len(calls) == 1
+    error = caught.value
+    assert error.reason == 'upsert_failed'
+    assert error.diagnostic['category'] in {'http_rejected', 'transport_ambiguous', 'unknown', 'ack_ambiguous'}
+    assert len(error.diagnostic['correlation_id']) == 32
+    assert secret not in str(error)
+    assert secret not in repr(error.diagnostic)
+    assert error.diagnostic.get('status_code') == (413 if failure_kind == 'http' else None)
+    if failure_kind == 'partial':
+        assert client.count(calls[0]['collection_name'], exact=True).count == 1
+
+
+@pytest.mark.parametrize('text', ['x' * 90, '界🙂' * 25], ids=['ascii', 'unicode'])
+async def test_upsert_batches_bound_actual_sdk_json_and_preserve_every_point(store, client, monkeypatch, text):
+    from qdrant_client.http.api.points_api import jsonable_encoder
+    import mcp_memory.core.vector_store as module
+
+    monkeypatch.setattr(module, 'MAX_QDRANT_UPSERT_BYTES', 1400, raising=False)
+    chunks = [_chunk(text + str(i)) for i in range(9)]
+    for i, chunk in enumerate(chunks):
+        chunk.index, chunk.total_chunks = i, len(chunks)
+    calls = []
+    real = client.upsert
+
+    def record(**kwargs):
+        wire = jsonable_encoder(qmodels.PointsList(points=kwargs['points'])).encode('utf-8')
+        assert len(wire) <= 1400
+        assert kwargs['wait'] is True
+        calls.append(kwargs['points'])
+        return real(**kwargs)
+
+    monkeypatch.setattr(client, 'upsert', record)
+    assert await store.store_chunks('bounded-write', 'doc', 'source', chunks,
+                                   embedding_result=_result(*((1., 0., 0.) for _ in chunks))) == len(chunks)
+    assert len(calls) > 1
+    points = [point for batch in calls for point in batch]
+    assert len({point.id for point in points}) == len(chunks)
+    assert [point.payload['text'] for point in points] == [c.text for c in chunks]
+    assert [point.payload['chunk_index'] for point in points] == list(range(len(chunks)))
+    assert client.count(store._canonical_name('bounded-write'), exact=True).count == len(chunks)
+
+
+async def test_upsert_prevalidates_oversized_later_point_before_first_write(store, client, monkeypatch):
+    import mcp_memory.core.vector_store as module
+    monkeypatch.setattr(module, 'MAX_QDRANT_UPSERT_BYTES', 1000, raising=False)
+    calls = []
+    monkeypatch.setattr(client, 'upsert', lambda **kwargs: calls.append(kwargs))
+    with pytest.raises(EmbeddingCollectionUnavailable) as caught:
+        await store.store_chunks('oversized-point', 'doc', 'source', [_chunk('small'), _chunk('界' * 1000)],
+                                 embedding_result=_result((1., 0., 0.), (1., 0., 0.)))
+    assert calls == []
+    assert caught.value.reason == 'upsert_failed'
+    assert caught.value.diagnostic['category'] == 'request_too_large'
+
+
+@pytest.mark.parametrize('failure_kind', ['timeout', 'acknowledged'])
+async def test_later_upsert_batch_failure_never_replays_or_reports_success(store, client, monkeypatch, failure_kind):
+    from qdrant_client.http.api.points_api import jsonable_encoder
+    import mcp_memory.core.vector_store as module
+
+    one = qmodels.PointStruct(id=str(uuid.uuid4()), vector=[1., 0., 0.],
+                             payload=store._chunk_payload('partial-batches', 'doc', 'source', _chunk('x')))
+    ceiling = len(jsonable_encoder(qmodels.PointsList(points=[one])).encode())
+    monkeypatch.setattr(module, 'MAX_QDRANT_UPSERT_BYTES', ceiling, raising=False)
+    calls = []
+    real = client.upsert
+
+    def fail_second(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 2:
+            if failure_kind == 'acknowledged':
+                return qmodels.UpdateResult(operation_id=1, status=qmodels.UpdateStatus.ACKNOWLEDGED)
+            raise TimeoutError('private source must never escape')
+        return real(**kwargs)
+
+    monkeypatch.setattr(client, 'upsert', fail_second)
+    with pytest.raises(EmbeddingCollectionUnavailable) as caught:
+        await store.store_chunks('partial-batches', 'doc', 'source', [_chunk('x'), _chunk('x'), _chunk('x')],
+                                 embedding_result=_result((1., 0., 0.), (1., 0., 0.), (1., 0., 0.)))
+    assert len(calls) == 2
+    assert len(calls[0]['points']) == 1
+    assert len(calls[1]['points']) == 1
+    assert calls[0]['points'][0].id != calls[1]['points'][0].id
+    assert client.count(store._canonical_name('partial-batches'), exact=True).count == 1
+    assert caught.value.diagnostic['category'] == ('ack_ambiguous' if failure_kind == 'acknowledged' else 'transport_ambiguous')
+    assert 'private source' not in str(caught.value)
+
+
+async def test_upsert_budget_counts_native_dimensions_in_actual_sdk_json(store, client, monkeypatch):
+    from qdrant_client.http.api.points_api import jsonable_encoder
+    import mcp_memory.core.vector_store as module
+    monkeypatch.setattr(module, 'MAX_QDRANT_UPSERT_BYTES', 100000)
+    points = [qmodels.PointStruct(id=str(uuid.uuid4()), vector=[0.012345678901234567] * 3072,
+                                 payload={'text': 'inert'}) for _ in range(3)]
+    calls = []
+
+    def record(**kwargs):
+        wire = jsonable_encoder(qmodels.PointsList(points=kwargs['points'])).encode('utf-8')
+        assert len(wire) <= 100000
+        calls.append(kwargs['points'])
+        return qmodels.UpdateResult(operation_id=1, status=qmodels.UpdateStatus.COMPLETED)
+
+    monkeypatch.setattr(client, 'upsert', record)
+    store._upsert_confirmed(collection_name='inert', points=points, reason='upsert_failed')
+    assert len(calls) == 3
+    assert [point.id for batch in calls for point in batch] == [point.id for point in points]
+
+
+async def test_upsert_prevalidates_invalid_later_payload_without_leaking_source(store, client, monkeypatch):
+    import mcp_memory.core.vector_store as module
+    monkeypatch.setattr(module, 'MAX_QDRANT_UPSERT_BYTES', 1000)
+    secret = 'private-unserializable-source'
+
+    class Invalid:
+        def __repr__(self):
+            return secret
+
+    points = [qmodels.PointStruct(id=str(uuid.uuid4()), vector=[1., 0., 0.], payload=payload)
+              for payload in ({'text': 'valid'}, {'text': Invalid()})]
+    calls = []
+    monkeypatch.setattr(client, 'upsert', lambda **kwargs: calls.append(kwargs))
+    with pytest.raises(EmbeddingCollectionUnavailable) as caught:
+        store._upsert_confirmed(collection_name='inert', points=points, reason='upsert_failed')
+    assert calls == []
+    assert caught.value.diagnostic['category'] == 'invalid_payload'
+    assert secret not in str(caught.value)
+
+
+async def test_complete_backup_vector_export_is_bounded_before_materialization(store):
+    for document in ('doc-1', 'doc-2'):
+        await store.store_chunks('memory-one', document, 'source.txt', [_chunk()], embedding_result=_result())
+    with pytest.raises(EmbeddingCollectionUnavailable) as refusal:
+        await store.export_collection('memory-one', max_points=1, max_bytes=4096)
+    assert refusal.value.reason == 'backup_export_capacity'
+    with pytest.raises(EmbeddingCollectionUnavailable) as refusal:
+        await store.export_collection('memory-one', max_points=10, max_bytes=8)
+    assert refusal.value.reason == 'backup_export_capacity'
+    assert len((await store.export_collection('memory-one'))['points']) == 2
+
+
+@pytest.mark.asyncio
+async def test_backup_export_keeps_event_loop_available_until_physical_scroll_finishes(store, client, monkeypatch):
+    import asyncio
+    import threading
+    await store.store_chunks('backup-availability', 'doc-1', 'source.md', [_chunk()], embedding_result=_result())
+    entered, release = threading.Event(), threading.Event()
+    scroll = client.scroll
+    def blocked_scroll(*args, **kwargs):
+        entered.set()
+        release.wait(1)
+        return scroll(*args, **kwargs)
+    monkeypatch.setattr(client, 'scroll', blocked_scroll)
+    task = asyncio.create_task(store.export_collection('backup-availability', max_points=100, max_bytes=1024*1024))
+    try:
+        for _ in range(100):
+            if entered.is_set(): break
+            await asyncio.sleep(.001)
+        assert entered.is_set() and not task.done(), 'export blocked the event loop until scroll finished'
+    finally:
+        release.set()
+        result = await task
+    assert len(result['points']) == 1
+
+
+async def test_snapshot_pages_roundtrip_uses_bounded_scroll_and_one_final_owner_scan(tmp_path, profile):
+    # The old whole-bundle identity test above cannot observe multi-page scroll
+    # or quadratic rescans. Use the same concrete local Qdrant client here.
+    source_client = QdrantClient(path=str(tmp_path/'paged-source'))
+    target_client = QdrantClient(path=str(tmp_path/'paged-target'))
+    try:
+        _seed_collection(source_client, profile, 'memory-one', 201)
+        counted_source, counted_target = _CountingClient(source_client), _CountingClient(target_client)
+        source = VectorStoreService(client=counted_source, profile=profile, legacy_prefix='memory_')
+        target = VectorStoreService(client=counted_target, profile=profile, legacy_prefix='memory_')
+        pages, offset = [], None
+        while True:
+            page = await source.export_snapshot_page('memory-one',offset)
+            pages.append(page['points']); offset = page['next']
+            assert len(page['points']) <= 100 and page['count'] == 201
+            if offset is None: break
+        assert [len(p) for p in pages] == [100,100,1]
+        assert all(c['limit'] == 100 and c['with_vectors'] for c in counted_source.scroll_calls)
+        for batch in pages: await target.preflight_import('memory-one',page['identity'],batch)
+        assert await target.restore_snapshot_pages('memory-one',page['identity'],iter(pages)) == 201
+        assert len(counted_target.scroll_calls) == 1, 'whole target was rescanned on each import page'
+        assert (await target.export_collection('memory-one'))['points'] == [point for page in pages for point in page]
+        with pytest.raises(EmbeddingCollectionUnavailable,match='backup_restore_target'):
+            await target.restore_snapshot_pages('memory-one',page['identity'],iter(pages))
+    finally:
+        source_client.close(); target_client.close()

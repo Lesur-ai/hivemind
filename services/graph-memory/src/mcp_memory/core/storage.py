@@ -2,7 +2,7 @@
 """
 StorageService - Client S3 pour le stockage des documents.
 
-Gère le stockage et la récupération des documents originaux sur S3 Cloud Temple.
+Stores and retrieves original documents through the configured S3 backend.
 """
 
 import asyncio
@@ -12,6 +12,7 @@ import sys
 from typing import Optional, BinaryIO
 from datetime import datetime, timedelta
 from urllib.parse import quote as url_quote
+from uuid import UUID
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError, NoCredentialsError
@@ -27,7 +28,14 @@ from .maintenance import (
     MAX_REINDEX_SOURCE_TOTAL_BYTES,
     ReindexSourceLimitExceeded,
 )
-from .validators import MAX_INGEST_SIZE_BYTES, VALID_MEMORY_ID, validate_document_key
+from .validators import (
+    LOGICAL_DOCUMENT_PREFIX,
+    MAX_INGEST_SIZE_BYTES,
+    VALID_MEMORY_ID,
+    DocumentReferenceResolver,
+    document_resolver_from_settings,
+    validate_document_key,
+)
 
 
 # P12-3 (Hivemind #268) : frontière de redaction partagée (voir egress.py) —
@@ -35,33 +43,12 @@ from .validators import MAX_INGEST_SIZE_BYTES, VALID_MEMORY_ID, validate_documen
 _redact_proxy_errors = redact_proxy_errors_async
 
 
-def _s3_outcome_unknown(error: BaseException) -> bool:
-    """A first-attempt 4xx rejection settles; retries/timeouts/5xx do not."""
-    from botocore.exceptions import ParamValidationError, NoCredentialsError
-
-    if isinstance(error, (ParamValidationError, NoCredentialsError)):
-        return False  # static-client serialization/signing refused before dispatch
-    if not isinstance(error, ClientError):
-        return True
-    response = error.response
-    metadata = response.get("ResponseMetadata", {})
-    if metadata.get("RetryAttempts", 0) != 0:
-        return True  # an earlier attempt may still have an unknown effect
-    status = metadata.get("HTTPStatusCode")
-    code = response.get("Error", {}).get("Code")
-    return not (type(status) is int and 400 <= status < 500 and status != 408
-                and code not in {"RequestTimeout", "RequestTimeoutException", "InternalError",
-                                 "InternalFailure", "ServiceUnavailable"})
+class StorageBackendUnsupportedError(RuntimeError):
+    """An operation that only exists on the S3 backend was requested locally."""
 
 
-def _record_s3_retry_uncertainty(response) -> None:
-    # A later response cannot certify settlement of an earlier timed-out SDK
-    # attempt. Fail closed without replacing the existing client/retry policy.
-    if isinstance(response, dict) and response.get("ResponseMetadata", {}).get("RetryAttempts", 0) != 0:
-        from .selective_maintenance import get_controller
-
-        controller = get_controller()
-        controller.mark_unknown(controller.current())
+class OriginalChecksumMismatch(ValueError):
+    """Retained bytes do not match the checksum recorded for the original."""
 
 
 class StorageService:
@@ -83,7 +70,7 @@ class StorageService:
         # Désactiver le calcul du checksum par le SDK
         os.environ["AWS_REQUEST_CHECKSUM_CALCULATION"] = "when_required"
 
-        # Région Dell ECS Cloud Temple
+        # Region for the configured S3-compatible service
         region = settings.s3_region_name if settings.s3_region_name else "fr1"
 
         # Hivemind patch (P7-9, #135): mirror Hivemind's ``S3_SIGNATURE_MODE``
@@ -125,7 +112,7 @@ class StorageService:
 
         if self.signature_mode == "dual":
             # Client SigV2 pour PUT/GET/DELETE (opérations sur objets)
-            # Tests validés: PUT ✅, GET ✅, DELETE ✅ (Dell ECS Cloud Temple)
+            # Validated PUT, GET and DELETE support on Dell ECS
             config_v2 = Config(
                 region_name=region,
                 signature_version='s3',  # SigV2 legacy
@@ -166,6 +153,27 @@ class StorageService:
         self._bucket = settings.s3_bucket_name
         self._endpoint_url = settings.s3_endpoint_url
 
+    def _read_object(self, client, key):
+        response = client.get_object(Bucket=self._bucket, Key=key)
+        try:
+            return response['Body'].read()
+        finally:
+            response['Body'].close()
+
+    async def _dispatch(self, method, *args, **kwargs):
+        from hivemind_inference.owned_calls import OwnedCalls
+        if not hasattr(self, '_owned_calls'):
+            self._owned_calls = OwnedCalls(role='graph')
+        return await self._owned_calls.call(method, *args, **kwargs)
+
+    async def close(self):
+        from hivemind_inference.owned_calls import OwnedCalls
+        if not hasattr(self, '_owned_calls'):
+            self._owned_calls = OwnedCalls(role='graph')
+        # The query-compatibility client is owned and closed like the others.
+        await self._owned_calls.close((self._client_v2, self._client_v4,
+                                       getattr(self, '_legacy_client', None)))
+
     @staticmethod
     def _guard_legacy_attempts(client):
         # S3 region redirects can bypass total_max_attempts and issue another
@@ -205,41 +213,40 @@ class StorageService:
         return f"{memory_id}/documents/{filename}"
     
     @staticmethod
-    def _write_scope(key: str) -> str:
-        # Backups can use a configured prefix, including multiple segments.
-        prefix = get_settings().s3_backup_prefix.strip("/")
-        if prefix and key.startswith(prefix + "/"):
-            scope = key[len(prefix) + 1:].split("/", 1)[0]
-        else:
-            scope = key.split("/", 1)[0]
-        return "*" if not scope or scope.startswith("_") else scope
-
-    @staticmethod
-    def _admit_write(key: str) -> None:
-        """Preflight only; raw dispatch must use _write_call as well."""
-        if key == "_health_check/test.txt":
-            return
-        from .selective_maintenance import get_controller
-
-        get_controller().check_physical(StorageService._write_scope(key))
-
-    def _write_call(self, func, /, **kwargs):
-        """Own the synchronous SDK call even when its caller handles errors."""
-        key = kwargs["Key"]
-        if key == "_health_check/test.txt":
-            return func(**kwargs)
-        from .selective_maintenance import get_controller
-
-        with get_controller().physical(self._write_scope(key), outcome_unknown=_s3_outcome_unknown):
-            response = func(**kwargs)
-            _record_s3_retry_uncertainty(response)
-            return response
-
-    @staticmethod
     def compute_hash(content: bytes) -> str:
         """Calcule le hash SHA256 d'un contenu."""
         return hashlib.sha256(content).hexdigest()
     
+    def generation_key(self, memory_id: str, document_id: str) -> str:
+        if str(UUID(document_id)) != document_id:
+            raise ValueError("Invalid document generation ID")
+        return self.document_key(memory_id, f"{memory_id}/documents/by-id/{document_id}")
+
+    def _verify_archive_original(self, key, content, content_type, metadata):
+        """Read one object version. Only confirmed absence permits a create."""
+        try:
+            response = self._client.get_object(Bucket=self._bucket, Key=key)
+        except ClientError as error:
+            if error.response["Error"]["Code"] in {"404", "NotFound", "NoSuchKey"}:
+                return False
+            raise
+        body = response["Body"]
+        try:
+            headers = response["Metadata"]
+            actual = {k.lower(): v for k, v in headers.items()}
+            if len(actual) != len(headers):
+                raise ValueError("Ambiguous archive original metadata")
+            expected = dict(metadata)
+            expected.pop("uploaded-at")
+            if (not actual.pop("uploaded-at", None) or actual != expected
+                    or response["ContentType"] != content_type
+                    or response["ContentLength"] != len(content)
+                    or body.read(len(content) + 1) != content):
+                raise ValueError("Archive original does not match the capture")
+            return True
+        finally:
+            body.close()
+
     @_redact_proxy_errors
     async def upload_document(
         self,
@@ -247,7 +254,10 @@ class StorageService:
         filename: str,
         content: bytes,
         content_type: Optional[str] = None,
-        metadata: Optional[dict] = None
+        metadata: Optional[dict] = None,
+        *,
+        document_id: str | None = None,
+        archive_token: str | None = None,
     ) -> dict:
         """
         Upload un document vers S3.
@@ -258,12 +268,16 @@ class StorageService:
             content: Contenu binaire du document
             content_type: Type MIME (optionnel, détecté sinon)
             metadata: Métadonnées additionnelles
+            document_id: UUID de génération pour les originaux ingérés
             
         Returns:
             dict avec uri, hash, size_bytes
         """
         doc_hash = self.compute_hash(content)
-        key = self._get_key(memory_id, filename, doc_hash)
+        if document_id is None:
+            key = self._get_key(memory_id, filename, doc_hash)
+        else:
+            key = self.generation_key(memory_id, document_id)
         
         # Détection du content-type si non fourni
         if not content_type:
@@ -277,6 +291,11 @@ class StorageService:
                 # S3 sends these names as HTTP headers. Some compatible
                 # endpoints/proxies reject underscores and capitalize reads.
                 key_name = k.lower().replace("_", "-")
+                # MID provenance stays in the exact source frontmatter and the
+                # graph's full metadata_json. Repeating this unbounded list in
+                # an HTTP header exceeds compatible S3 metadata limits.
+                if key_name == "authorship-sources":
+                    continue
                 value = self._sanitize_metadata_value(str(v))
                 if key_name in s3_metadata and s3_metadata[key_name] != value:
                     raise ValueError("conflicting document metadata")
@@ -290,17 +309,19 @@ class StorageService:
             'uploaded-at': datetime.utcnow().isoformat()
         })
         
-        self._admit_write(key)
         try:
-            self._write_call(self._client.put_object,
-                Bucket=self._bucket,
-                Key=key,
-                Body=content,
-                ContentType=content_type,
-                Metadata=s3_metadata
-            )
+            if archive_token is not None:
+                s3_metadata["archive-generation"] = archive_token
+            put = dict(Bucket=self._bucket, Key=key, Body=content,
+                       ContentType=content_type, Metadata=s3_metadata)
+            if archive_token is None:
+                await self._dispatch(self._client.put_object, **put)
+            else:
+                verify = (self._verify_archive_original, key, content, content_type, s3_metadata)
+                if not await self._dispatch(*verify):
+                    await self._dispatch(self._client.put_object, **put, IfNoneMatch="*")
             
-            uri = f"s3://{self._bucket}/{key}"
+            uri = self.reference_for(key)
             
             print(f"📤 [S3] Document uploaded: {uri}", file=sys.stderr)
             
@@ -317,13 +338,16 @@ class StorageService:
             raise
     
     @_redact_proxy_errors
-    async def download_document(self, memory_id: str, key_or_uri: str) -> bytes:
+    async def download_document(
+        self, memory_id: str, key_or_uri: str, *, expected_sha256: str | None = None,
+    ) -> bytes:
         """
         Télécharge un document depuis S3.
         
         Args:
             memory_id: ID de la mémoire (pour vérification)
             key_or_uri: Clé S3 ou URI complète (s3://bucket/key)
+            expected_sha256: Empreinte enregistrée dans le graphe, si disponible
             
         Returns:
             Contenu binaire du document
@@ -331,8 +355,9 @@ class StorageService:
         key = self.document_key(memory_id, key_or_uri)
         
         try:
-            response = self._client.get_object(Bucket=self._bucket, Key=key)
-            content = response['Body'].read()
+            content = await self._dispatch(self._read_object, self._client, key)
+            if expected_sha256 and self.compute_hash(content) != expected_sha256:
+                raise OriginalChecksumMismatch("Document content does not match its recorded hash")
             
             print(f"📥 [S3] Document downloaded: {key} ({len(content)} bytes)", file=sys.stderr)
             return content
@@ -343,15 +368,28 @@ class StorageService:
             raise
     
     async def read_legacy_document(self, memory_id, reference, expected_hash, max_bytes, deadline):
+        key = self.document_key(memory_id, reference)
+        return await self._read_context_object(memory_id, key, expected_hash, max_bytes, deadline)
+
+    async def read_context_text(self, memory_id, doc_id, record, max_bytes, deadline):
+        """Bounded retained-text read for historical annotation completion."""
+        from .temporal import check_text_record
+        check_text_record(record, memory_id, doc_id)
+        return await self._read_context_object(
+            memory_id, record['storage_ref'], record['sha256'], max_bytes, deadline,
+            hash_metadata='text-sha256')
+
+    async def _read_context_object(self, memory_id, key, expected_hash, max_bytes, deadline,
+                                   *, hash_metadata='doc-hash'):
         """One bounded original GET for query compatibility; no writes/retries.
 
-        Boto I/O runs outside the event loop. A cancelled/timed-out caller never
-        consumes a late result; the worker checks its deadline before reading
-        the body and always closes it. Ordinary document downloads are unchanged.
+        Boto I/O runs in an owned worker outside the event loop, so close()
+        drains it. A cancelled/timed-out caller never consumes a late result;
+        the worker checks its deadline before reading the body and always
+        closes it. Ordinary document downloads are unchanged.
         """
         from .temporal import LegacySourceError
         import time
-        key = self.document_key(memory_id, reference)
 
         def read():
             if time.monotonic() >= deadline:
@@ -362,7 +400,7 @@ class StorageService:
                 if time.monotonic() >= deadline or response.get('ContentLength', 0) > max_bytes:
                     raise LegacySourceError('context_budget_exceeded')
                 metadata = response.get('Metadata', {})
-                for name, expected in (('memory-id', memory_id), ('doc-hash', expected_hash)):
+                for name, expected in (('memory-id', memory_id), (hash_metadata, expected_hash)):
                     values = [metadata[k] for k in (name, name.replace('-', '_')) if k in metadata]
                     if any(v != expected for v in values):
                         raise LegacySourceError('source_version_mismatch')
@@ -375,7 +413,7 @@ class StorageService:
             finally:
                 body.close()
 
-        return await asyncio.to_thread(read)
+        return await self._dispatch(read)
 
     @_redact_proxy_errors
     async def delete_document(self, memory_id: str, key_or_uri: str) -> bool:
@@ -391,9 +429,8 @@ class StorageService:
         """
         key = self.document_key(memory_id, key_or_uri)
         
-        self._admit_write(key)
         try:
-            self._write_call(self._client.delete_object, Bucket=self._bucket, Key=key)
+            await self._dispatch(self._client.delete_object,Bucket=self._bucket, Key=key)
             print(f"🗑️ [S3] Document deleted: {key}", file=sys.stderr)
             return True
             
@@ -415,8 +452,8 @@ class StorageService:
         if type(text) is not str:
             raise ValueError("extracted text must be a string")
         content = text.encode("utf-8")
-        self._admit_write(key)
-        self._write_call(self._client.put_object,
+        await self._dispatch(
+            self._client.put_object,
             Bucket=self._bucket,
             Key=key,
             Body=content,
@@ -436,12 +473,12 @@ class StorageService:
 
         check_text_record(record, memory_id, doc_id)
         try:
-            response = self._client.get_object(Bucket=self._bucket, Key=record["storage_ref"])
+            # GET, body read and body close stay together in the owned worker.
+            content = await self._dispatch(self._read_object, self._client, record["storage_ref"])
         except ClientError as e:
             if e.response.get("Error", {}).get("Code") == "NoSuchKey":
                 raise FileNotFoundError("retained extracted text not found") from None
             raise
-        content = response["Body"].read()
         if hashlib.sha256(content).hexdigest() != record["sha256"]:
             raise ValueError("retained extracted text does not match its record")
         return content.decode("utf-8")
@@ -452,9 +489,8 @@ class StorageService:
         from .temporal import extracted_text_key
 
         key = extracted_text_key(memory_id, doc_id)
-        self._admit_write(key)
         try:
-            self._write_call(self._client.delete_object, Bucket=self._bucket, Key=key)
+            await self._dispatch(self._client.delete_object, Bucket=self._bucket, Key=key)
             return True
         except ClientError as e:
             print(f"❌ [S3] Deletion error: {redact_proxy_secrets(str(e))}", file=sys.stderr)
@@ -482,12 +518,10 @@ class StorageService:
             except ValueError:
                 raise ValueError("Unexpected object in the retained text namespace") from None
             keys.append(key)
-        for key in keys:
-            self._admit_write(key)
         deleted_count = error_count = 0
         for key in keys:
             try:
-                self._write_call(self._client.delete_object, Bucket=self._bucket, Key=key)
+                await self._dispatch(self._client.delete_object, Bucket=self._bucket, Key=key)
                 deleted_count += 1
             except ClientError as e:
                 error_count += 1
@@ -500,7 +534,7 @@ class StorageService:
         key = self.document_key(memory_id, key_or_uri)
         
         try:
-            self._client.head_object(Bucket=self._bucket, Key=key)
+            await self._dispatch(self._client.head_object,Bucket=self._bucket, Key=key)
             return True
         except ClientError:
             return False
@@ -551,7 +585,7 @@ class StorageService:
         
         try:
             # SigV4 pour LIST (Dell ECS)
-            response = self._client_v4.list_objects_v2(
+            response = await self._dispatch(self._client_v4.list_objects_v2,
                 Bucket=self._bucket,
                 Prefix=full_prefix
             )
@@ -605,7 +639,7 @@ class StorageService:
         for uri, key in documents:
             try:
                 # HEAD avec SigV4 (plus fiable pour les métadonnées sur Dell ECS)
-                response = self._client_v4.head_object(Bucket=self._bucket, Key=key)
+                response = await self._dispatch(self._client_v4.head_object,Bucket=self._bucket, Key=key)
                 size = response.get('ContentLength', 0)
                 details.append({
                     "uri": uri,
@@ -691,12 +725,12 @@ class StorageService:
                     params['ContinuationToken'] = continuation_token
                 
                 # SigV4 pour LIST (Dell ECS)
-                response = self._client_v4.list_objects_v2(**params)
+                response = await self._dispatch(self._client_v4.list_objects_v2,**params)
                 
                 for obj in response.get('Contents', []):
                     objects.append({
                         'key': obj['Key'],
-                        'uri': f"s3://{self._bucket}/{obj['Key']}",
+                        'uri': self.reference_for(obj['Key']),
                         'size': obj['Size'],
                         'last_modified': obj['LastModified'].isoformat() if hasattr(obj['LastModified'], 'isoformat') else str(obj['LastModified'])
                     })
@@ -744,7 +778,7 @@ class StorageService:
             }
             if continuation_token is not None:
                 params["ContinuationToken"] = continuation_token
-            response = await asyncio.to_thread(
+            response = await self._dispatch(
                 self._client_v4.list_objects_v2,
                 **params,
             )
@@ -752,11 +786,12 @@ class StorageService:
             if type(contents) is not list or len(contents) > params["MaxKeys"]:
                 raise RuntimeError("invalid source inventory")
             is_truncated = response.get("IsTruncated")
+            # QNAP emits an empty continuation token on the terminal page.
             if (
                 type(is_truncated) is not bool
                 or (
                     is_truncated is False
-                    and "NextContinuationToken" in response
+                    and response.get("NextContinuationToken", "") != ""
                 )
             ):
                 raise RuntimeError("invalid source inventory")
@@ -807,7 +842,7 @@ class StorageService:
             listed_size += page_size
             seen_keys.update(page_keys)
             for key, size in page_objects:
-                head = await asyncio.to_thread(
+                head = await self._dispatch(
                     self._client_v4.head_object,
                     Bucket=self._bucket,
                     Key=key,
@@ -840,7 +875,7 @@ class StorageService:
                 objects.append(
                     {
                         "key": key,
-                        "uri": f"s3://{self._bucket}/{key}",
+                        "uri": self.reference_for(key),
                         "size_bytes": size,
                         "metadata": normalized_metadata,
                     }
@@ -870,30 +905,18 @@ class StorageService:
             or expected_size > MAX_INGEST_SIZE_BYTES
         ):
             raise ValueError("source object size is invalid")
-        response = await asyncio.to_thread(
-            self._client.get_object,
-            Bucket=self._bucket,
-            Key=key,
-        )
-        body = response.get("Body")
-        if body is None or not hasattr(body, "read"):
-            raise RuntimeError("invalid source object response")
-
         def read_and_close() -> bytes:
+            response = self._client.get_object(Bucket=self._bucket, Key=key)
+            body = response.get('Body')
             try:
-                content_length = response.get("ContentLength")
-                if (
-                    type(content_length) is not int
-                    or content_length != expected_size
-                ):
-                    raise RuntimeError("invalid source object response")
+                content_length = response.get('ContentLength')
+                if body is None or type(content_length) is not int or content_length != expected_size:
+                    raise RuntimeError('invalid source object response')
                 return body.read(expected_size + 1)
             finally:
-                close = getattr(body, "close", None)
-                if callable(close):
-                    close()
-
-        content = await asyncio.to_thread(read_and_close)
+                if body is not None:
+                    body.close()
+        content = await self._dispatch(read_and_close)
         if type(content) is not bytes or len(content) != expected_size:
             raise RuntimeError("invalid source object response")
         return content
@@ -934,10 +957,8 @@ class StorageService:
             for reference in keys
         ]
         for key in document_keys:
-            self._admit_write(key)
-        for key in document_keys:
             try:
-                self._write_call(self._client.delete_object, Bucket=self._bucket, Key=key)
+                await self._dispatch(self._client.delete_object,Bucket=self._bucket, Key=key)
                 deleted_count += 1
                 print(f"🗑️ [S3] Deleted: {key}", file=sys.stderr)
             except ClientError as e:
@@ -962,18 +983,19 @@ class StorageService:
         
         try:
             # Test avec PUT/GET qui fonctionnent avec SigV2
-            self._client_v2.put_object(
+            await self._dispatch(self._client_v2.put_object,
                 Bucket=self._bucket,
                 Key=test_key,
-                Body=test_content
+                Body=test_content,
+                _memory_effect=False,
             )
             
             # Vérifier qu'on peut lire
-            response = self._client_v2.get_object(Bucket=self._bucket, Key=test_key)
-            content = response['Body'].read()
+            content = await self._dispatch(self._read_object, self._client_v2, test_key)
             
             # Nettoyer
-            self._client_v2.delete_object(Bucket=self._bucket, Key=test_key)
+            await self._dispatch(self._client_v2.delete_object, Bucket=self._bucket, Key=test_key,
+                                 _memory_effect=False)
             
             if content == test_content:
                 return {
@@ -1012,12 +1034,23 @@ class StorageService:
                 )
             }
     
+    @property
+    def references(self) -> DocumentReferenceResolver:
+        """The resolver that turns a persisted document reference into a key."""
+        return DocumentReferenceResolver(native_bucket=self._bucket)
+
+    def reference_for(self, key: str) -> str:
+        """The reference persisted for a stored object (``s3://`` on this backend)."""
+        return f"s3://{self._bucket}/{key}"
+
     def document_key(self, memory_id: str, key_or_uri: str) -> str:
         """Return the exact authorized key before a document GET/HEAD/sign."""
         return validate_document_key(memory_id, key_or_uri, self._bucket)
 
     def _parse_key(self, key_or_uri: str) -> str:
         """Extrait la clé S3 d'une URI ou retourne la clé directement."""
+        if key_or_uri.startswith(LOGICAL_DOCUMENT_PREFIX):
+            return key_or_uri[len(LOGICAL_DOCUMENT_PREFIX):]
         if key_or_uri.startswith("s3://"):
             # Format: s3://bucket/key
             parts = key_or_uri[5:].split("/", 1)
@@ -1065,13 +1098,150 @@ class StorageService:
         return content_types.get(ext, 'application/octet-stream')
 
 
+class SQLiteStorageService(StorageService):
+    """The same StorageService contract over Graph's own local SQLite file.
+
+    Every public method is inherited: the S3 client vocabulary is served by
+    ``LocalObjects``, so upload, listing, reindex inventory, retained text,
+    cleanup and backup run the exact code S3 deployments run. This class only
+    replaces what has no local meaning: client construction (none), reference
+    format (opaque logical), presigned URLs (refused) and the health probe.
+    """
+
+    def __init__(self, settings=None, *, readonly=False):
+        from hivemind_storage.sqlite import SQLiteObjectStore
+        from .local_objects import LocalObjects
+
+        settings = settings if settings is not None else get_settings()
+        if settings.graph_storage_backend != "sqlite":
+            raise StorageBackendUnsupportedError("storage_backend_unsupported")
+        self._references = document_resolver_from_settings(settings)
+        self._store = SQLiteObjectStore(
+            settings.graph_sqlite_path,
+            deployment_id=settings.graph_sqlite_deployment_id,
+            create=settings.graph_sqlite_create,
+            busy_timeout_ms=settings.graph_sqlite_busy_timeout_ms,
+            readonly=readonly,
+        )
+        try:
+            self._refuse_core_database()
+        except BaseException:
+            self._store.close()
+            raise
+        self.signature_mode = "sqlite"
+        # Placeholders for the shared call vocabulary only: nothing dials them.
+        self._bucket = "local-graph"
+        self._endpoint_url = "sqlite"
+        self._client = self._client_v2 = self._client_v4 = self._legacy_client = \
+            LocalObjects(self._store)
+
+    def _refuse_core_database(self) -> None:
+        """Graph never opens Core's authority database.
+
+        Core and Graph read the same ``.env``; pointing both at one file would let
+        Graph's cleanup and listing paths touch Core state. Refuse only on positive
+        evidence of Core's namespaces (``_system/`` or a space ``_meta.json``).
+        """
+        from hivemind_storage.sqlite import StoreError
+
+        if self._store.list_page("_system/", limit=1)[0]:
+            raise StoreError("store_foreign_namespace")
+        cursor = None
+        while True:
+            groups, cursor = self._store.list_page("", limit=1000, delimiter="/", cursor=cursor)
+            for group in groups:
+                if group.is_prefix and self._store.head(group.key + "_meta.json") is not None:
+                    raise StoreError("store_foreign_namespace")
+            if cursor is None:
+                return
+
+    @property
+    def references(self) -> DocumentReferenceResolver:
+        return self._references
+
+    def reference_for(self, key: str) -> str:
+        return self._references.reference(key)
+
+    def document_key(self, memory_id: str, key_or_uri: str) -> str:
+        return self._references.key(memory_id, key_or_uri)
+
+    async def get_signed_url(self, key_or_uri, expires_in_seconds=3600, *, memory_id):
+        # A local object has no endpoint to sign for. Downloads go through the
+        # authorized application path (document_get); never fabricate a URL.
+        raise StorageBackendUnsupportedError("presigned_url_unsupported")
+
+    async def _read_context_object(self, memory_id, key, expected_hash, max_bytes, deadline,
+                                   *, hash_metadata='doc-hash'):
+        """One bounded original read for query compatibility; no writes/retries.
+
+        HEAD first, so an over-budget object is never loaded into memory.
+        """
+        from .temporal import LegacySourceError
+        import time
+
+        def read():
+            if time.monotonic() >= deadline:
+                raise LegacySourceError('context_budget_exceeded')
+            head = self._legacy_client.head_object(Bucket=self._bucket, Key=key)
+            if head['ContentLength'] > max_bytes:
+                raise LegacySourceError('context_budget_exceeded')
+            metadata = head.get('Metadata', {})
+            for name, expected in (('memory-id', memory_id), (hash_metadata, expected_hash)):
+                values = [metadata[k] for k in (name, name.replace('-', '_')) if k in metadata]
+                if any(v != expected for v in values):
+                    raise LegacySourceError('source_version_mismatch')
+            content = self._legacy_client.get_object(Bucket=self._bucket, Key=key)['Body'].read()
+            if len(content) > max_bytes or time.monotonic() >= deadline:
+                raise LegacySourceError('context_budget_exceeded', len(content))
+            if hashlib.sha256(content).hexdigest() != expected_hash:
+                raise LegacySourceError('source_version_mismatch', len(content))
+            return content
+
+        return await self._dispatch(read)
+
+    async def close(self):
+        # Drain every owned call (cancelled callers included) before the store
+        # refuses new connections, then close it off the event loop.
+        from hivemind_inference.owned_calls import OwnedCalls
+        if not hasattr(self, '_owned_calls'):
+            self._owned_calls = OwnedCalls(role='graph')
+        try:
+            await self._owned_calls.close((self._client,))
+        finally:
+            # Even when an owned call ended unknown (close re-raises), release
+            # the store: no connection may outlive its service.
+            await asyncio.to_thread(self._store.close)
+
+    async def test_connection(self) -> dict:
+        """Round-trip a probe object; reports no path, key or deployment identity."""
+        test_key = "_health_check/test.txt"
+        test_content = b"health check"
+        try:
+            await self._dispatch(self._client.put_object, Bucket=self._bucket,
+                                 Key=test_key, Body=test_content, _memory_effect=False)
+            content = await self._dispatch(self._read_object, self._client, test_key)
+            await self._dispatch(self._client.delete_object, Bucket=self._bucket,
+                                 Key=test_key, _memory_effect=False)
+        except ClientError as e:
+            error_code = e.response.get('Error', {}).get('Code', 'Unknown')
+            return {"status": "error", "bucket": self._bucket, "endpoint": self._endpoint_url,
+                    "message": f"Local object store error [{error_code}]"}
+        if content != test_content:
+            return {"status": "warning", "bucket": self._bucket, "endpoint": self._endpoint_url,
+                    "message": "Local object store readable but content validation failed"}
+        return {"status": "ok", "bucket": self._bucket, "endpoint": self._endpoint_url,
+                "message": "Local object store validated (PUT/GET/DELETE)"}
+
+
 # Singleton pour usage global
 _storage_service: Optional[StorageService] = None
 
 
 def get_storage_service() -> StorageService:
-    """Retourne l'instance singleton du StorageService."""
+    """Retourne l'instance singleton du StorageService (backend capturé une fois)."""
     global _storage_service
     if _storage_service is None:
-        _storage_service = StorageService()
+        settings = get_settings()
+        _storage_service = (SQLiteStorageService(settings)
+                            if settings.graph_storage_backend == "sqlite" else StorageService())
     return _storage_service

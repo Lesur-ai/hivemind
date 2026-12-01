@@ -116,6 +116,7 @@ class LongEngine:
         token: str,
         memory_id: str,
         ontology: str = "general",
+        secret_ref: str | None = None,
     ) -> dict:
         """Connect ``space_id`` to a Graph Memory instance (downstream config).
 
@@ -129,6 +130,7 @@ class LongEngine:
             token=token,
             memory_id=memory_id,
             ontology=ontology,
+            **({"secret_ref": secret_ref} if secret_ref is not None else {}),
         )
 
     async def push(self, space_id: str, *, include_volatile: bool = False) -> dict:
@@ -145,13 +147,15 @@ class LongEngine:
         """
         return await self._bridge.push(space_id, include_volatile=include_volatile)
 
-    async def status(self, space_id: str, *, include_graph: bool = False) -> dict:
+    async def status(self, space_id: str, *, include_graph: bool = False, archive: bool = False) -> dict:
         """Read graph / projection status (read-only; never a commit source).
 
         Pass-through to :meth:`GraphBridgeService.status`. A status read can only
         fail or return graph / projection data — never authorize or invalidate a
         commit.
         """
+        if archive:
+            return await self._bridge.status(space_id, include_graph=include_graph, archive=True)
         if include_graph:
             return await self._bridge.status(space_id, include_graph=True)
         return await self._bridge.status(space_id)
@@ -232,6 +236,14 @@ class LongEngine:
         """
         return await self._bridge.get_ontology(space_id, name)
 
+    async def get_effective_ontology(self, space_id: str, scope: str) -> dict:
+        """Get the default catalogue applied to a server-resolved namespace.
+
+        Pass-through to :meth:`GraphBridgeService.get_effective_ontology`
+        (read-only; never a commit source).
+        """
+        return await self._bridge.get_effective_ontology(space_id, scope)
+
     async def validate_ontology(self, space_id: str, content_yaml: str) -> dict:
         """Validate an ontology YAML definition without mutating state.
 
@@ -240,14 +252,24 @@ class LongEngine:
         """
         return await self._bridge.validate_ontology(space_id, content_yaml)
 
+    async def set_ontology(self, space_id: str, scope: str, ontology: str,
+                           expected_selection: str) -> dict:
+        return await self._bridge.set_ontology(space_id, scope, ontology, expected_selection)
 
-    async def query(self, space_id: str, query: str, limit: int = 10) -> dict:
+
+    async def answer_graph(self, space_id, scope, expected_memory, documents, text):
+        return await self._bridge.answer_graph(space_id, scope, expected_memory, documents, text)
+
+    async def query(self, space_id: str, query: str, limit: int = 10, *, scope: str = "all",
+                    capture_selection: str = "all") -> dict:
         """Structured (no-LLM) query over the graph.
 
         Pass-through to :meth:`GraphBridgeService.query` (read-only; never a
         commit source).
         """
-        return await self._bridge.query(space_id, query, limit=limit)
+        return await self._bridge.query(
+            space_id, query, limit=limit, **({"scope": scope} if scope != "all" else {}),
+            **({"capture_selection": capture_selection} if capture_selection != "all" else {}))
 
     async def search(self, space_id: str, query: str, limit: int = 10) -> dict:
         """Graph-first search over the knowledge graph.
@@ -266,6 +288,9 @@ class LongEngine:
         Hivemind commit, rollback, audit, and recovery decision.
         """
         return await self._bridge.reindex(space_id)
+
+    async def reindex_archive(self, space_id: str) -> dict:
+        return await self._bridge.reindex_archive(space_id)
 
     async def plan_ingest(
         self,
@@ -298,9 +323,15 @@ class LongEngine:
         """Prepare the automatic destination for retained MID captures."""
         return await self._bridge.prepare_archive_ingest(space_id, preimage_id=preimage_id)
 
-    async def ingest_archive(self, space_id: str, *, documents: list[dict], automatic: bool) -> dict:
+    async def archive_index_status(self, space_id: str) -> dict:
+        return await self._bridge.archive_index_status(space_id)
+
+    async def ingest_archive(self, space_id: str, *, documents: list[dict], automatic: bool,
+                             _submission: Optional[dict] = None) -> dict:
         """Submit retained content using the initial or frozen archive catalogue."""
-        return await self._bridge.ingest_archive(space_id, documents=documents, automatic=automatic)
+        return await self._bridge.ingest_archive(
+            space_id, documents=documents, automatic=automatic,
+            **({"_submission": _submission} if _submission is not None else {}))
 
     async def archive_ingest_status(self, space_id: str, job_id: str) -> dict:
         """Read an archive-scoped asynchronous job."""
@@ -316,12 +347,17 @@ class LongEngine:
         *,
         documents: list[dict],
         options: Optional[dict] = None,
+        _submission: Optional[dict] = None,
     ) -> dict:
-        """Queue a batch of documents for asynchronous ingestion."""
+        """Queue a batch of documents for asynchronous ingestion.
+
+        ``_submission`` carries a retained ``off`` capture's provenance (LOCAL-2).
+        """
         return await self._bridge.ingest_async(
             space_id=space_id,
             documents=documents,
             options=options,
+            **({"_submission": _submission} if _submission is not None else {}),
         )
 
     async def ingest_status(self, space_id: str, job_id: str) -> dict:
@@ -357,15 +393,19 @@ class LongEngine:
         offset: int = 0,
         status: str | None = None,
         query: str | None = None,
+        origin: str | None = None,
     ) -> dict:
         """List indexed documents in long memory for space."""
-        return await self._bridge.list_documents(
-            space_id=space_id,
-            limit=limit,
-            offset=offset,
-            status=status,
-            query=query,
-        )
+        arguments: dict = {
+            "space_id": space_id,
+            "limit": limit,
+            "offset": offset,
+            "status": status,
+            "query": query,
+        }
+        if origin is not None:
+            arguments["origin"] = origin
+        return await self._bridge.list_documents(**arguments)
 
     async def get_document(
         self,
@@ -375,6 +415,7 @@ class LongEngine:
         source_path: str | None = None,
         include_content: bool = False,
         content_format: str = "text",
+        origin: str | None = None,
     ) -> dict:
         """Get indexed document metadata and optional content."""
         return await self._bridge.get_document(
@@ -383,4 +424,5 @@ class LongEngine:
             source_path=source_path,
             include_content=include_content,
             content_format=content_format,
+            **({"origin": origin} if origin is not None else {}),
         )

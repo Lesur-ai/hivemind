@@ -22,10 +22,68 @@ in-process MCPServer built by the real ``register_all_tools`` (no S3 / no networ
   non-authoritative / protocol-derived posture is preserved by identity
   (the commit-path boundary itself is ADR-0010 territory).
 
+#2500 removes short_note_once and short_note_receipt from the 1.7 line
+(97 names = 84 direct + 13 aliases): receipted SHORT writes are not offered
+in 1.7.0 and move to 1.8.0 for re-qualification (EPIC #2499). They had no
+alias. The internal receipt service stays; startup refuses to serve if either
+name is registered again.
+
+#2071 adds hidden manage-only long_ontology_set (99 names = 86 direct +
+13 aliases) for the selected empty corpus. It has no alias.
+
+#2028 adds hidden manage-only long_archive_reindex (98 names = 85 direct +
+13 aliases) for the pinned embedded MID archive index. It has no alias.
+
+#1531 adds managed-only publication_apply (97 names = 84 direct + 13 aliases):
+the explicit resume of an approved publication's application, handler-gated
+like the other publication tools (current party or target manager). No alias.
+
+#1457 adds two hidden read-only direct operator tools, space_hourly_summaries
+and space_hourly_sources (96 names = 83 direct + 13 aliases): the authorized
+newest-ten hourly summaries and their sources, every source re-authorized,
+callable by exact name and through the read-only Portal allowlist, not
+advertised in agent-core discovery. No alias.
+
+#1211 adds three discoverable SHORT trash tools (94 names = 81 direct + 13
+aliases): read-only short_trash_list/short_trash_read under the space read gate
+and short_trash_restore at write (manage for another agent's note). No alias.
+
+#1390 adds hidden admin-only read/preview admin_configuration (91 names =
+78 direct + 13 aliases), retaining managed operator refusal and all aliases.
+
+#626 adds hidden manage-only space_auto_consolidation (90 names = 77 direct +
+13 aliases). The native operator refusal is retained; no new alias or discovery.
+
 #680 adds one hidden manage-only direct operator tool, mid_archive_retry.
 It resumes a retained capture without recapturing MID or changing its target.
 
+#1371 adds hidden read-only long_pending_list, a metadata-only retained-file
+inventory under the space read gate. Combined with #1363 journal_query the
+surface has 89 names = 76 direct + 13 aliases; both read guards are retained.
+
+#712 deliberately adds space_personal (76 = 63 direct + 13 aliases). It is
+authenticated and advertised only to managed user-linked callers; its server
+provisioning capability never derives from a global write/manage role. Existing
+legacy discovery names, aliases and permission profiles remain exact.
+
+#714 (PUB-1) adds nine hidden managed-only direct operator tools,
+publication_draft/revise/submit/cancel/get/list/review/policy_get/policy_set
+(85 = 72 direct + 13 aliases). They are advertised only by managed discovery,
+refuse legacy identities and prove current authority in the workflow service;
+there is deliberately no confirm or apply tool (source confirmation is the
+human owner's browser session, application is PUB-2).
+
+#697 (ADR-0032) adds two hidden read-only direct operator tools,
+space_activity_summary and space_activity_operations: permission-scoped reads
+of the derived analytics history, callable by exact name and through the
+read-only Portal allowlist, not advertised in agent-core discovery (75 = 62 +
+13).
+
 Frozen fixture (``tests/fixtures/tool_surface.json``):
+    #1349 adds two independent native-only tools (87 names = 74 direct +
+    13 aliases), with explicit event identity and distinct annotations. The
+    legacy SHORT signature/alias/non-idempotency contract stays unchanged.
+
     The fixture is the CHECKED-IN public-surface contract. Editing it is a
     DELIBERATE surface change. Any add/remove/rename of a public tool, any
     permission relevelling, or any change to the ``short_note`` Token=Agent
@@ -269,6 +327,11 @@ def _effective_permission_profile(fn) -> dict:
         params.add(funcdef.args.vararg.arg)
     if funcdef.args.kwarg:
         params.add(funcdef.args.kwarg.arg)
+    # A nested authorization callback (#1211 short_trash_restore) gates on its
+    # own argument, e.g. a stored note's agent compared with the caller.
+    for nested in ast.walk(funcdef):
+        if nested is not funcdef and isinstance(nested, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            params |= {a.arg for a in nested.args.args}
 
     # Build parent links so we can find each Call's enclosing If chain, and
     # remember which branch (body / orelse) the child came from — we need
@@ -311,14 +374,8 @@ def _effective_permission_profile(fn) -> dict:
     unconditional_levels: set[str] = set()
     conditional: dict[str, set[str]] = {}
 
-    def _classify(call_node: ast.AST, level: str) -> None:
-        """Add ``level`` to either the unconditional or the right conditional
-        bucket, depending on whether ``call_node``'s enclosing statement
-        sits inside a parameter-conditional ``If``. Shared between the
-        ``check_*`` walker and the token-context gate walker so both honour
-        the exact same conditional/unconditional classification."""
-        guarding_if: ast.If | None = None
-        branch_truthy: bool = True
+    def _guarding_condition(call_node: ast.AST) -> tuple[ast.If | None, bool]:
+        """Locate the nearest enclosing parameter-dependent branch."""
         cur: ast.AST = call_node
         while id(cur) in parents:
             stmt = _ascend_to_stmt(cur)
@@ -326,10 +383,13 @@ def _effective_permission_profile(fn) -> dict:
             if parent is None or parent is funcdef:
                 break
             if isinstance(parent, ast.If) and _test_references_a_param(parent.test, params):
-                guarding_if = parent
-                branch_truthy = branch_of.get(id(stmt), True)
-                break
+                return parent, branch_of.get(id(stmt), True)
             cur = parent
+        return None, True
+
+    def _classify(call_node: ast.AST, level: str) -> None:
+        """Classify a gate by its enclosing parameter-dependent branch."""
+        guarding_if, branch_truthy = _guarding_condition(call_node)
         if guarding_if is None:
             unconditional_levels.add(level)
         else:
@@ -343,6 +403,52 @@ def _effective_permission_profile(fn) -> dict:
             continue
         func = node.func
         helper_name = func.id if isinstance(func, ast.Name) else None
+        # The same policy may run off-loop; classify the wrapper's placement,
+        # not an arbitrary callback or a fabricated inner Call node.
+        if (helper_name == "read_authority" and node.args
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in _HELPER_LEVEL):
+            _classify(node, _HELPER_LEVEL[node.args[0].id])
+            continue
+        # The LONG adapter delegates the actual token/browser decision to
+        # permitted(space, level). Only literal, recognized levels qualify.
+        if (helper_name == "permitted" and len(node.args) == 2
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id == "space_id"
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value in {"write", "manage"}):
+            _classify(node, node.args[1].value)
+            continue
+        # Ontology handlers share one scoped guard. Analyze its live source,
+        # rather than assuming a profile from the helper's name.
+        if (helper_name == "_ontology_access" and len(node.args) == 1
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id == "space_id"):
+            assert _guarding_condition(node)[0] is None, 'ontology helper must be unconditional'
+            helper = inspect.unwrap(fn).__globals__.get(helper_name)
+            assert callable(helper), 'ontology helper is unavailable'
+            if callable(helper):
+                profile = _effective_permission_profile(helper)
+                # The scoped read branch returns early. The helper's remaining
+                # checks therefore apply to the empty-space branch only.
+                helper_ast = ast.parse(textwrap.dedent(inspect.getsource(helper)))
+                early_read = any(
+                    isinstance(n, ast.If) and isinstance(n.test, ast.Name)
+                    and n.test.id == "space_id" and len(n.body) == 1
+                    and isinstance(n.body[0], ast.Return)
+                    and isinstance(n.body[0].value, ast.Call)
+                    and isinstance(n.body[0].value.func, ast.Name)
+                    and n.body[0].value.func.id == "check_access"
+                    and len(n.body[0].value.args) == 1
+                    and isinstance(n.body[0].value.args[0], ast.Name)
+                    and n.body[0].value.args[0].id == "space_id"
+                    for n in ast.walk(helper_ast)
+                )
+                assert early_read and "space_id=True" in profile["conditional"], 'ontology helper shape changed'
+                conditional.setdefault("space_id=False", set()).add(profile["default"])
+                for key, level in profile["conditional"].items():
+                    conditional.setdefault(key, set()).add(level)
+            continue
         if helper_name not in _HELPER_LEVEL:
             continue
         _classify(node, _HELPER_LEVEL[helper_name])
@@ -854,7 +960,7 @@ def test_registered_surface_mapping_and_metadata_match_canonical_fixture():
         )
 
 
-def test_all_historical_tools_match_fixture_permission_profiles():
+def test_all_historical_tools_match_fixture_permission_profiles(monkeypatch):
     """Every historical/direct tool, including alias sources, must match the
     fixture permission profile. Catches a silent gate softening on any path
     (default or parameter-conditional) independently of alias parity."""
@@ -871,6 +977,66 @@ def test_all_historical_tools_match_fixture_permission_profiles():
         "permission profile drift vs fixture (name, actual, fixture):\n"
         + "\n".join(f"  {n}: {a!r} != {e!r}" for n, a, e in drift)
     )
+
+    # The positive control above must pass before each counterfactual can
+    # qualify the wrapper reader: a blanket "read_authority means read"
+    # would miss an allow-all callback, and misplaced gates must still drift.
+    handler = tools['bank_read'].fn
+    getsource = inspect.getsource
+    source = getsource(handler)
+    expected = _normalise_fixture_entry(perms['bank_read'])
+    pattern = r'(?m)^([ \t]*)access_err = \(await read_authority\(check_access, space_id\)\)$'
+    for damage in ('removed', 'allow-all', 'conditional'):
+        def replace(match):
+            indent = match[1]
+            if damage == 'conditional':
+                return (indent + 'access_err = None\n' + indent + 'if space_id:\n'
+                        + indent + '    access_err = (await read_authority(check_access, space_id))')
+            return indent + ('access_err = None' if damage == 'removed'
+                             else 'access_err = (await read_authority(lambda: None))')
+        mutant, count = re.subn(pattern, replace, source)
+        assert count == 1
+        with monkeypatch.context() as scoped:
+            scoped.setattr(inspect, 'getsource', lambda obj: mutant if obj is handler else getsource(obj))
+            assert _effective_permission_profile(handler) != expected, damage
+
+
+@pytest.mark.parametrize('name', ['ontology_list', 'ontology_get', 'ontology_validate'])
+def test_ontology_profile_rejects_parameter_conditional_helper(name, monkeypatch):
+    """A scoped caller must not bypass the shared ontology access helper."""
+    mcp, _ = _build()
+    handler = mcp._tool_manager._tools[name].fn
+    getsource = inspect.getsource
+    source = getsource(handler)
+    mutant, count = re.subn(
+        r'(?m)^([ \t]*)access_err = _ontology_access\(space_id\)$',
+        r'\1access_err = None\n\1if not space_id:\n\1    access_err = _ontology_access(space_id)',
+        source,
+    )
+    assert count == 1
+    monkeypatch.setattr(inspect, 'getsource', lambda obj: mutant if obj is handler else getsource(obj))
+    with pytest.raises(AssertionError, match='ontology helper must be unconditional'):
+        _effective_permission_profile(handler)
+
+
+@pytest.mark.parametrize('damage', ['missing', 'shape'])
+def test_ontology_profile_rejects_unavailable_or_unrecognized_helper(damage, monkeypatch):
+    mcp, _ = _build()
+    handler = mcp._tool_manager._tools['ontology_list'].fn
+    namespace = inspect.unwrap(handler).__globals__
+    helper = namespace['_ontology_access']
+    if damage == 'missing':
+        monkeypatch.setitem(namespace, '_ontology_access', None)
+        message = 'ontology helper is unavailable'
+    else:
+        getsource = inspect.getsource
+        source = getsource(helper)
+        mutant = source.replace('return check_access(space_id)', 'return None', 1)
+        assert mutant != source
+        monkeypatch.setattr(inspect, 'getsource', lambda obj: mutant if obj is helper else getsource(obj))
+        message = 'ontology helper shape changed'
+    with pytest.raises(AssertionError, match=message):
+        _effective_permission_profile(handler)
 
 
 def test_short_note_alias_preserves_live_note_contract():
@@ -926,7 +1092,42 @@ def test_short_note_alias_preserves_live_note_contract():
         )
 
 
+def test_receipted_short_tools_are_not_registered_on_the_1_7_line():
+    """#2500: the receipted SHORT tools are retired; legacy retry semantics stay intact.
+
+    Rewrites the former receipted-tool schema contract, whose tools no longer
+    exist on this line. The registration startup guard refuses to serve them.
+    """
+    from live_mem.tools.exposure import validate_tool_exposure_registry
+    mcp, _ = _build()
+    tools = mcp._tool_manager._tools
+    assert not {"short_note_once", "short_note_receipt"} & set(tools)
+    assert tools["short_note"].annotations.read_only_hint is False
+    assert tools["short_note"].annotations.idempotent_hint is False
+    assert tools["live_note"].fn is tools["short_note"].fn
+    assert not ({"live_note_once", "live_note_receipt"} & set(tools))
+    # Fail closed if a later merge registers one of them again.
+    tools["short_note_once"] = tools["short_note"]
+    with pytest.raises(RuntimeError, match="retired on this release line"):
+        validate_tool_exposure_registry(mcp)
+
+
 # --- P6-3 fix-up: behavioral mutation-proof on graph_push's conditional gate --
+
+@pytest.mark.asyncio
+async def test_graph_push_default_rejects_read_only_token(monkeypatch):
+    from live_mem.core import engines
+    touched = []
+    monkeypatch.setattr(engines, 'get_engine_registry', lambda: touched.append(True))
+    _build()
+    tok = current_token_info.set(_token('scoped-reader', ['read'], ['proj']))
+    try:
+        result = await call_tool_direct('graph_push', {'space_id': 'proj'})
+    finally:
+        current_token_info.reset(tok)
+    assert result.get('status') == 'error'
+    assert 'write' in (result.get('message') or '').lower()
+    assert touched == []
 
 @pytest.mark.asyncio
 async def test_graph_push_conditional_manage_gate_is_actually_enforced():

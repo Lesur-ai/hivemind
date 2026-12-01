@@ -44,11 +44,16 @@ class GraphLongFakeStorage:
                 )
         return objects
 
-    async def list_and_get(self, prefix: str, exclude_keep: bool = True) -> list[dict]:
+    async def list_and_get(
+        self, prefix: str, exclude_keep: bool = True, *, nested: list | None = None
+    ) -> list[dict]:
         results: list[dict] = []
         for obj in await self.list_objects(prefix):
             key = obj["Key"]
             if exclude_keep and key.endswith(".keep"):
+                continue
+            if nested is not None and "/" in key[len(prefix):]:
+                nested.append(key)
                 continue
             content = self.objects.get(key)
             if content is not None:
