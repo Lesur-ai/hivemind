@@ -17,7 +17,7 @@ Permissions :
     - bank_repair      🔧 (manage)  — Répare les noms de fichiers corrompus par le LLM
     - bank_write       🔧 (manage)  — Écrit/remplace un fichier bank directement
     - bank_delete      🔧 (manage)  — Supprime un fichier bank
-    - mid_archive_retry 🔧 (manage) — Reprend une capture MID exacte en pause
+    - mid_archive_retry 🔧 (manage) — Programme une nouvelle tentative d'une capture MID en échec
 
 La consolidation est l'opération qui transforme les notes live en
 fichiers bank structurés. `bank_consolidate` place un job dans une file
@@ -26,6 +26,7 @@ FIFO en mémoire par espace. Un seul job à la fois mute la bank d'un espace
 
 Voir CONSOLIDATION_LLM.md pour le pipeline détaillé.
 """
+from live_mem.auth.context import read_authority
 
 import logging
 import re
@@ -144,6 +145,66 @@ def _validate_bank_filename(filename: str) -> dict | None:
     return None
 
 
+def _own_lane(lane: dict, agent_id: str | None) -> dict:
+    """Lane of a managed caller without manage on its space (#1257).
+
+    Only jobs it requested keep their payload and ID; other agents' work
+    contributes to the counts and lane state without identifiers, agents or
+    results. Manual compaction is a manage operation and is withheld.
+    """
+
+    def own(job):
+        return isinstance(job, dict) and agent_id is not None and job.get("requested_by") == agent_id
+
+    running = lane.get("running_job")
+    queued = [job for job in lane.get("queued_jobs", []) if own(job)]
+    return dict(
+        lane,
+        running_job=running if running is None or own(running) else {"status": running.get("status"), "redacted": True},
+        queued_job_ids=[job["job_id"] for job in queued],
+        queued_jobs=queued,
+        latest_jobs=[job if own(job) else {"status": job.get("status"), "redacted": True}
+                     for job in lane.get("latest_jobs", [])],
+        manual_compaction=None,
+    )
+
+
+
+async def _local_consolidate(space_id: str, agent, caller) -> dict:
+    """LOCAL-2 (§6): consolidation selection of a ``local_declared`` caller.
+
+    Omitted/``None`` selects only the caller's own ``local_actor_id`` on this
+    deployment; ``""`` is the explicit common selection (every provenance
+    kind); a declaration selects the actor derived from it. Selection never
+    compares a display label, a filename or an AUTH17/legacy principal.
+    """
+    from hivemind_identity.local_mode_values import LocalModeValueError, local_actor_id
+    from ..auth.context import check_access
+    from ..core.consolidation_queue import get_consolidation_queue
+    from ..core.engines import get_engine_registry
+    from ..core.write_sink import DirectLocalWriteSink, StagedWriteNotImplemented
+
+    access_err = (await read_authority(check_access, space_id))
+    if access_err:
+        return access_err
+    if agent is None:
+        selected = caller.local_actor_id
+    elif agent == "":
+        selected = ""
+    else:
+        try:
+            selected = local_actor_id(agent)
+        except LocalModeValueError:
+            return {"status": "error", "code": "invalid_local_agent_declaration",
+                    "message": "agent must be omitted, empty, or a valid local declaration"}
+    # Same route-first gate as every consolidation: nothing is queued on a
+    # staged or unsafe route.
+    sink = await get_engine_registry().resolve_sink(space_id)
+    if not isinstance(sink, DirectLocalWriteSink):
+        raise StagedWriteNotImplemented(op="consolidate", key=f"{space_id}/bank/")
+    return await get_consolidation_queue().enqueue(
+        space_id, selected, caller.declared_agent, local_submission=caller.submission())
+
 def register(mcp: MCPServer) -> int:
     """
     Enregistre les 12 outils bank sur l'instance MCP.
@@ -186,56 +247,49 @@ def register(mcp: MCPServer) -> int:
         from ..core.consolidator import _sanitize_filename
 
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
             storage = get_storage()
             key = f"{space_id}/bank/{filename}"
-            content = await storage.get(key)
+            observed = await storage.get_with_last_modified(key)
+            matched_key = None
 
-            if content is None:
-                # Fallback : la clé S3 réelle peut contenir des caractères
-                # Unicode invisibles (bug LLM drift). On scanne les vraies
-                # clés et on cherche par correspondance sanitisée.
+            if observed is None:
+                # Recover existing bank files with invisible characters in the key.
                 objects = await storage.list_objects(f"{space_id}/bank/")
                 sanitized_target = _sanitize_filename(filename)
-                matched_key = None
-
                 for obj in objects:
                     raw_filename = obj["Key"].split("/")[-1]
                     if _sanitize_filename(raw_filename) == sanitized_target:
                         matched_key = obj["Key"]
+                        observed = await storage.get_with_last_modified(matched_key)
                         break
 
-                if matched_key:
-                    content = await storage.get(matched_key)
-                    if content is not None:
-                        return {
-                            "status": "ok",
-                            "space_id": space_id,
-                            "filename": filename,
-                            "content": content,
-                            "size": len(content.encode("utf-8")),
-                            "note": (
-                                "File found through the Unicode fallback "
-                                f"(actual S3 key: {matched_key.split('/')[-1]!r}). "
-                                "Use bank_repair to correct it."
-                            ),
-                        }
-
+            if observed is None:
                 return {
                     "status": "not_found",
                     "message": f"File '{filename}' not found in '{space_id}'",
                 }
 
-            return {
+            content, last_modified = observed
+            result = {
                 "status": "ok",
                 "space_id": space_id,
                 "filename": filename,
                 "content": content,
                 "size": len(content.encode("utf-8")),
             }
+            if last_modified is not None:
+                result["last_modified"] = last_modified.isoformat()
+            if matched_key is not None:
+                result["note"] = (
+                    "File found through the Unicode fallback "
+                    f"(actual S3 key: {matched_key.split('/')[-1]!r}). "
+                    "Use bank_repair to correct it."
+                )
+            return result
         except Exception as e:
             from ..auth.context import safe_error
 
@@ -261,7 +315,7 @@ def register(mcp: MCPServer) -> int:
         from ..core.storage import get_storage
 
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
@@ -320,7 +374,7 @@ def register(mcp: MCPServer) -> int:
         from ..core.storage import get_storage, inventory_object_size
 
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
@@ -410,8 +464,36 @@ def register(mcp: MCPServer) -> int:
         )
 
         try:
-            # Vérifier accès à l'espace
-            access_err = check_access(space_id)
+            from ..auth.context import get_local_caller
+
+            local_caller = get_local_caller()
+            if local_caller is not None:
+                return await _local_consolidate(space_id, agent, local_caller)
+            token_info = get_effective_token_info()
+            native_identity = None
+            native = token_info is not None and token_info.get('type') == 'auth17'
+            if native:
+                from ..core.auth_runtime import get_auth_runtime
+                runtime = get_auth_runtime()
+                if runtime is None or not runtime.mid.ready:
+                    reason = getattr(runtime, 'storage_delete_reason', None) or 'storage_qualification_pending'
+                    return {'status': 'error', 'code': 'auth17_commit_unqualified',
+                            'message': 'Native consolidation unavailable: ' + reason}
+                from ..auth.context import is_browser
+                from ..core.auth_maintenance import MaintenanceIdentity
+                if is_browser(token_info) and agent is None:
+                    return {'status': 'error', 'code': 'control_input',
+                            'message': 'Choose an explicit agent or all agents for consolidation.'}
+                native_identity = (MaintenanceIdentity.of(token_info, 'consolidate') if is_browser(token_info)
+                                   else runtime.short.identity(token_info))
+                selected = native_identity.agent_id if agent is None else agent
+                from ..core.control_errors import ControlError
+                try:
+                    await runtime.mid.authorize(native_identity, space_id, selected)
+                except ControlError as exc:
+                    return {'status':'error', 'message':'Native consolidation refused', 'code':str(exc)}
+            # Legacy permission projection never supplies native authority.
+            access_err = None if native else (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
@@ -428,7 +510,7 @@ def register(mcp: MCPServer) -> int:
             # la sentinelle globale historique lorsqu'elle est envoyée
             # explicitement sur le wire.
 
-            write_err = check_write_permission()
+            write_err = None if native else check_write_permission()
             if write_err:
                 return write_err
 
@@ -453,11 +535,11 @@ def register(mcp: MCPServer) -> int:
                 agent = caller
             elif agent == "":
                 # Scope global uniquement sur demande explicite.
-                manage_err = check_manage_permission()
+                manage_err = None if native else check_manage_permission()
                 if manage_err:
                     return manage_err
             elif agent != caller:
-                manage_err = check_manage_permission()
+                manage_err = None if native else check_manage_permission()
                 if manage_err:
                     return {
                         "status": "error",
@@ -501,7 +583,14 @@ def register(mcp: MCPServer) -> int:
             # agent="" → consolide TOUTES les notes (demande explicite,
             # manage/admin uniquement)
             # agent="mon-agent" → consolide uniquement les notes de cet agent
-            return await get_consolidation_queue().enqueue(
+            queue = get_consolidation_queue()
+            if native:
+                from ..core.consolidation_identity import project_job_identity
+
+                requested_by = token_info.get("user_id") if token_info.get("mode") == "browser" else caller
+                job = await queue.enqueue(space_id, agent, requested_by, native_identity=native_identity)
+                return await project_job_identity(token_info, job)
+            return await queue.enqueue(
                 space_id=space_id,
                 agent=agent,
                 requested_by=caller,
@@ -519,7 +608,7 @@ def register(mcp: MCPServer) -> int:
         ],
     ) -> dict:
         """
-        Read a process-local consolidation or observed manual compaction job.
+        Read a consolidation or manual compaction job.
 
         Args:
             job_id: Identifier from ``mid_consolidate`` or a queue summary.
@@ -527,7 +616,7 @@ def register(mcp: MCPServer) -> int:
         Returns:
             Job status and, when complete, its result or error.
         """
-        from ..auth.context import check_access
+        from ..auth.context import check_access, get_effective_token_info
         from ..core.consolidation_queue import get_consolidation_queue
 
         try:
@@ -535,7 +624,20 @@ def register(mcp: MCPServer) -> int:
             if result.get("status") == "not_found":
                 return result
 
-            access_err = check_access(result["space_id"])
+            info = get_effective_token_info()
+            from ..auth.context import is_native, managed_actions
+            if is_native(info):
+                # #1257: resource read on the job's space; another agent's job
+                # also needs manage. An unauthorized job is indistinguishable
+                # from an unknown one, so its space and existence stay private.
+                actions = (await read_authority(managed_actions, info, result["space_id"], ("read", "manage")))
+                own = result.get("requested_by") == (info.get("user_id") if info.get("mode") == "browser" else info.get("agent_id"))
+                if "read" in actions and (own or "manage" in actions):
+                    from ..core.consolidation_identity import project_job_identity
+
+                    return await project_job_identity(info, result)
+                return {"status": "not_found", "message": f"Consolidation job '{job_id}' not found"}
+            access_err = (await read_authority(check_access, result["space_id"]))
             if access_err:
                 return access_err
 
@@ -561,9 +663,10 @@ def register(mcp: MCPServer) -> int:
         """
         Summarize consolidation activity by space.
 
-        Each space has an independent FIFO queue and at most one running job.
-        Different spaces may consolidate in parallel. Manage and admin callers
-        can inspect all-agent work; other callers remain agent-scoped.
+        Each space has a FIFO queue and at most one running job. Different
+        spaces run in parallel. In authority store mode one worker process
+        serves all lanes. Manage and admin callers can
+        inspect all-agent work; other callers remain agent-scoped.
 
         Args:
             space_ids: Optional comma-separated target list. Empty selects all
@@ -590,7 +693,7 @@ def register(mcp: MCPServer) -> int:
             if requested_ids:
                 visible_ids = []
                 for sid in requested_ids:
-                    access_err = check_access(sid)
+                    access_err = (await read_authority(check_access, sid))
                     if access_err:
                         denied_spaces.append(
                             {"space_id": sid, "message": access_err.get("message")}
@@ -598,14 +701,9 @@ def register(mcp: MCPServer) -> int:
                         continue
                     visible_ids.append(sid)
             else:
-                permissions = token_info.get("permissions", [])
-                allowed = token_info.get("allowed_resources", [])
-                if "admin" in permissions:
-                    allowed_ids = None
-                elif not allowed:
-                    allowed_ids = []
-                else:
-                    allowed_ids = allowed
+                from ..auth.context import listable_space_ids
+
+                allowed_ids = (await read_authority(listable_space_ids, token_info))
                 spaces_result = await get_space_service().list_spaces(
                     allowed_space_ids=allowed_ids
                 )
@@ -615,6 +713,13 @@ def register(mcp: MCPServer) -> int:
 
             queue = get_consolidation_queue()
             lanes = [await queue.get_space_summary(sid) for sid in visible_ids]
+            from ..auth.context import is_native, managed_actions
+            if is_native(token_info):
+                lanes = [lane if "manage" in (await read_authority(managed_actions, token_info, lane["space_id"]))
+                         else _own_lane(lane, token_info.get("agent_id")) for lane in lanes]
+                from ..core.consolidation_identity import project_lane_identities
+
+                lanes = await project_lane_identities(token_info, lanes)
             running = sum(1 for lane in lanes if lane.get("running_job"))
             queued = sum(lane.get("queued_count", 0) for lane in lanes)
             failed_recent = sum(
@@ -628,6 +733,7 @@ def register(mcp: MCPServer) -> int:
                 for lane in lanes
                 if lane.get("running_job") or lane.get("queued_count", 0) > 0
             )
+            worker_process_model = getattr(queue, "worker_process_model", None)
 
             return {
                 "status": "ok",
@@ -637,7 +743,8 @@ def register(mcp: MCPServer) -> int:
                 "running_spaces": running,
                 "queued_jobs": queued,
                 "failed_recent": failed_recent,
-                "parallelism_model": "one_worker_per_space",
+                "parallelism_model": queue.parallelism_model,
+                **({"worker_process_model": worker_process_model} if worker_process_model else {}),
                 "service_config": {
                     "batch_size": get_settings().consolidation_batch_size,
                 },
@@ -719,7 +826,7 @@ def register(mcp: MCPServer) -> int:
             if requested_ids:
                 visible_ids = []
                 for sid in requested_ids:
-                    access_err = check_access(sid)
+                    access_err = (await read_authority(check_access, sid))
                     if access_err:
                         denied_spaces.append(
                             {"space_id": sid, "message": access_err.get("message")}
@@ -727,14 +834,9 @@ def register(mcp: MCPServer) -> int:
                         continue
                     visible_ids.append(sid)
             else:
-                permissions = token_info.get("permissions", [])
-                allowed = token_info.get("allowed_resources", [])
-                if "admin" in permissions:
-                    allowed_ids = None
-                elif not allowed:
-                    allowed_ids = []
-                else:
-                    allowed_ids = allowed
+                from ..auth.context import listable_space_ids
+
+                allowed_ids = (await read_authority(listable_space_ids, token_info))
                 spaces_result = await get_space_service().list_spaces(
                     allowed_space_ids=allowed_ids
                 )
@@ -872,7 +974,7 @@ def register(mcp: MCPServer) -> int:
         from ..core.engines import get_engine_registry
 
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
@@ -950,6 +1052,10 @@ def register(mcp: MCPServer) -> int:
 
                 # Les autres entrées sont des doublons à supprimer
                 for dup in entries[1:] if len(entries) > 1 else []:
+                    if dup['key'] == canonical_key:
+                        # A move replaces this destination. Never delete the
+                        # newly verified canonical value in duplicate cleanup.
+                        continue
                     duplicates.append(
                         {
                             "relpath": dup["relpath"],
@@ -972,6 +1078,14 @@ def register(mcp: MCPServer) -> int:
                 # surface via the except below. The reads (storage.get) STAY on
                 # storage. The dry_run scan above is read-only and ungated.
                 sink = await get_engine_registry().resolve_sink(space_id)
+                from ..core.auth_maintenance_storage import MaintenanceStorage
+                if isinstance(getattr(sink, 'storage', None), MaintenanceStorage):
+                    # One native view freezes the bytes the repair acts on. The
+                    # copy and subsequent delete must share that preimage: a
+                    # concurrent update after copying must not be deleted.
+                    storage = sink.storage
+                    for key in dict.fromkeys([r['original_key'] for r in repairs] + [d['key'] for d in duplicates]):
+                        await storage.get(key)
                 for r in repairs:
                     content = await storage.get(r["original_key"])
                     if content is not None:
@@ -1068,9 +1182,13 @@ def register(mcp: MCPServer) -> int:
         from ..core.storage import get_storage
         from ..core.consolidator import _sanitize_filename
         from ..core.engines import get_engine_registry
+        from ..core.analytics.activity import observe_usage
 
+        # #2170: from the write until it is counted, a failure or a
+        # cancellation leaves its outcome unknown (it may have persisted).
+        writing = False
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
@@ -1122,6 +1240,7 @@ def register(mcp: MCPServer) -> int:
             # Écrire le fichier avec le nom canonique
             canonical_key = f"{space_id}/bank/{sanitized}"
             existed = await storage.exists(canonical_key)
+            writing = True
             await sink.put(canonical_key, content)
 
             # Nettoyer les doublons Unicode (clés S3 qui sanitisent vers
@@ -1143,6 +1262,9 @@ def register(mcp: MCPServer) -> int:
             # drives the single CommitRuntime.apply_commit (assert_commit_allowed
             # is the only auth). The tool stays route-blind.
             await sink.commit(reason="bank_write")
+            # One MID file written by an agent or an operator (#2170).
+            writing = False
+            observe_usage(space=space_id, files=1)
 
             action = "replaced" if existed else "created"
             result = {
@@ -1160,6 +1282,9 @@ def register(mcp: MCPServer) -> int:
             from ..auth.context import safe_error
 
             return safe_error(e, "bank")
+        finally:
+            if writing:
+                observe_usage(space=space_id, uncertain=1)
 
     @mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
     async def bank_delete(
@@ -1196,7 +1321,7 @@ def register(mcp: MCPServer) -> int:
         from ..core.engines import get_engine_registry
 
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
@@ -1329,13 +1454,27 @@ def register(mcp: MCPServer) -> int:
 
         mutation_path_entered = False
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
             manage_err = check_manage_permission()
             if manage_err:
                 return manage_err
+
+            if not dry_run:
+                from ..auth.context import get_effective_token_info, is_native, is_browser
+                from ..core.auth_runtime import get_auth_runtime
+                from ..core.consolidation_queue import get_consolidation_queue
+                from ..config import get_settings
+                info, runtime = get_effective_token_info(), get_auth_runtime()
+                if (is_native(info) and runtime is not None and getattr(runtime, 'authority', None) is not None
+                        and get_settings().hivemind_auth != 'off'):
+                    from ..core.auth_maintenance import current_maintenance
+                    identity = current_maintenance.get() if is_browser(info) else runtime.short.identity(info)
+                    requester = info.get('user_id') if is_browser(info) else info.get('agent_id')
+                    return await get_consolidation_queue().enqueue_compaction(
+                        space_id, requester, native_identity=identity)
 
             # Protéger par le lock de consolidation (la compaction
             # modifie les fichiers bank — incompatible avec une
@@ -1400,7 +1539,7 @@ def register(mcp: MCPServer) -> int:
                         from ..core.consolidation_queue import get_consolidation_queue
                         token_info = get_effective_token_info() or {}
                         return await get_consolidation_queue().observe_manual_compaction(
-                            space_id, token_info.get("client_name", ""),
+                            space_id, token_info.get("user_id") if token_info.get("mode") == "browser" else token_info.get("client_name", ""),
                             lambda: engine.compact_bank(space_id, dry_run=False),
                         )
             else:
@@ -1459,7 +1598,7 @@ def register(mcp: MCPServer) -> int:
             )
 
     @mcp.tool(
-        description="Resume a retained MID capture paused after repeated invalid output or inference timeouts.",
+        description="Request retry of an exact failed MID capture, paused or waiting for automatic retry. Schedules the existing worker; admission is not ingestion success.",
         annotations=ToolAnnotations(readOnlyHint=False, idempotentHint=True),
     )
     async def mid_archive_retry(
@@ -1471,16 +1610,22 @@ def register(mcp: MCPServer) -> int:
         from ..core.mid_archive import ERRORS
         from ..core.mid_archive_projection import MidArchiveProjector
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
-                return access_err
+                return {**access_err, 'outcome': 'refused', 'resumed': False}
             manage_err = check_manage_permission()
             if manage_err:
-                return manage_err
+                return {**manage_err, 'outcome': 'refused', 'resumed': False}
+            from ..core.auth_maintenance import current_maintenance
+            identity = current_maintenance.get()
+            if identity is not None:
+                from ..core.auth_runtime import get_auth_runtime
+                view = await get_auth_runtime().mid.facade(identity, space_id, '')
+                return await MidArchiveProjector(storage=view).retry_capture(space_id, preimage_id)
             return await MidArchiveProjector().retry_capture(space_id, preimage_id)
         except Exception as exc:
             code = str(exc) if isinstance(exc, ValueError) and str(exc) in ERRORS else 'projection_unavailable'
-            return {'status': 'error', 'failure_reason': code,
+            return {'status': 'error', 'outcome': 'refused', 'resumed': False, 'failure_reason': code,
                     'message': 'Archive retry refused; retained capture was not discarded or redirected.'}
 
     return 12  # Nombre d'outils enregistrés

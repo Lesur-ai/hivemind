@@ -4,6 +4,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { analyticsFor } from './dashboard-698.mjs';
+import { PORTAL_ENTRY, REACT_ENTRY } from './portal-entry.mjs';
 import { test as baseTest, expect, chromium } from '@playwright/test';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -55,6 +57,7 @@ export const test = baseTest.extend({
     },
 });
 export const ORIGIN = 'http://portal-634.e2e';
+export { PORTAL_ENTRY, REACT_ENTRY } from './portal-entry.mjs';
 export const HOSTILE = '<img src=x onerror="window.__portal634Xss=1">';
 export const VIEWPORTS = [
     { name: 'desktop', width: 1440, height: 900 },
@@ -66,6 +69,18 @@ const stamp = '2026-09-30T12:00:00Z';
 const hash = i => crypto.createHash('sha256').update(`synthetic-source-${i}`).digest('hex');
 const types = ['Product', 'Protocol', 'Person', 'Team', 'Decision', 'Evidence', 'Service', 'Process', 'Policy', 'Region', 'Metric', 'Event', 'Asset', 'Constraint', 'Long entity type with operator-readable words'];
 
+// #2810: every "Created by" provenance, read-only in the list; a hostile legacy label stays text.
+export const CREATED_BY = [
+    { source: 'recorded', kind: 'user', id: '00000000-0000-0000-0000-000000000002', name: 'Ada Lovelace' },
+    { source: 'legacy_owner', kind: null, id: null, name: 'team-billing' },
+    { source: 'restored', kind: null, id: null, name: null },
+    { source: 'default', kind: 'system', id: null, name: 'System' },
+    { source: 'recorded', kind: 'agent', id: '00000000-0000-0000-0000-000000000010', name: 'builder' },
+    { source: 'recorded', kind: 'user', id: '00000000-0000-0000-0000-000000000005', name: null },
+    { source: 'restored', kind: 'user', id: '00000000-0000-0000-0000-000000000002', name: 'Ada Lovelace' },
+    { source: 'legacy_owner', kind: null, id: null, name: HOSTILE },
+];
+
 export function homeInventory(count) {
     if (![0, 1, 20, 25].includes(count)) throw new Error('Unsupported acceptance inventory size');
     // Coprime permutations keep recency, ASCII IDs and reversed catalog distinct.
@@ -76,7 +91,7 @@ export function homeInventory(count) {
         return { space_id, description: `Synthetic retained project ${i + 1}. ${HOSTILE}`,
             last_consolidation: new Date(Date.UTC(2026, 8, 1, 12, rank)).toISOString(),
             consolidation_count: rank + 1, total_notes_processed: (rank + 1) * 23,
-            live_notes_count: 1000 + i, bank_files_count: 100 + i };
+            live_notes_count: 1000 + i, bank_files_count: 100 + i, created_by: CREATED_BY[i % CREATED_BY.length] };
     });
     const spaces = byId.map((_, i) => byId[(i * 3 + 1) % count]);
     return { spaces, expectedRecent: Array.from({ length: count }, (_, i) => byRank.get(count - 1 - i)),
@@ -271,13 +286,72 @@ export function realisticData() {
     return { documents, jobs, graph, lanes };
 }
 
-export async function routePortal(page, options = {}) {
-    const state = { ...realisticData(), calls: [], unexpected: [], assets: {}, errors: [],
-        content: `# Synthetic retained source\n\n${HOSTILE}\n\n${'Readable evidence paragraph.\n'.repeat(40)}`,
-        spaces: [{ space_id: 'demo', description: 'Synthetic Portal acceptance space', total_notes_processed: 150, live_notes_count: 50, bank_files_count: 6, last_consolidation: '2026-09-30T12:01:00Z', consolidation_count: 3 }], notes: [],
-        permissions: ['read', 'write', 'manage', 'admin'], ...options };
+// #1429: space_list keeps its legacy whole-inventory answer without paging
+// options; with any of them it follows the paged contract of #1427/#1428
+// (server search, sort with missing values last, opaque cursor bound to the
+// request, display-only LONG counts for the page). #2810: like the server, there
+// is no owner filter, sort or owner_options; sort=owner is a validation error and
+// the label is neither searched nor returned.
+// #1449: count sorts (unknown LONG last in both directions) and the #1448
+// statuses filter; a status-aware answer adds consolidation_status per row and
+// status_options counted before the status filter. Fixture spaces carry their
+// status as consolidation_status (default no_recent_history).
+export const SPACE_STATUSES = ['running', 'queued', 'failed', 'partial', 'completed', 'no_recent_history', 'unavailable'];
+export function spaceListResponse(spaces, a = {}, lanes = []) {
+    // A fixture may keep a legacy stored label; the server never returns it (#2810).
+    spaces = spaces.map(({ owner: _label, ...space }) => ({ ...space, consolidation: space.consolidation || lanes.find(lane => lane.space_id === space.space_id)
+        || { space_id: space.space_id, lane_state: 'idle', running_job: null, queued_count: 0, latest_jobs: [], queued_jobs: [] } }));
+    const counts = space => {
+        if (a.include_counts !== false) return space;
+        const { live_notes_count, bank_files_count, ...metadata } = space;
+        return metadata;
+    };
+    const paged = ['limit', 'cursor', 'query', 'sort', 'order', 'statuses'].some(key => a[key] !== undefined && a[key] !== null);
+    const withoutLong = space => { const { long, consolidation_status, ...rest } = space; return rest; };
+    if (!paged && !a.match_none) return { status: 'ok', total: spaces.length, spaces: spaces.map(space => counts(withoutLong(space))) };
+    const text = value => value == null ? '' : String(value);
+    const query = text(a.query).toLowerCase();
+    if (a.sort === 'owner') return { status: 'error', code: 'invalid_argument', message: 'Invalid space list pagination arguments' };
+    const sort = a.sort || 'name', order = a.order || 'asc', limit = a.limit ?? 50;
+    const statuses = Array.isArray(a.statuses) ? a.statuses : null;
+    if (statuses && statuses.some(status => !SPACE_STATUSES.includes(status))) return { status: 'error', code: 'invalid_argument', message: 'Invalid space list pagination arguments' };
+    const statusOf = space => space.consolidation_status || 'no_recent_history';
+    const binding = JSON.stringify([query, sort, order, statuses && [...statuses].sort(), a.match_none === true]);
+    const visible = spaces.filter(space => !query || ['space_id', 'display_name', 'description'].some(key => text(space[key]).toLowerCase().includes(query)));
+    const numeric = { short: 'live_notes_count', mid: 'bank_files_count' };
+    const key = space => {
+        if (numeric[sort]) return typeof space[numeric[sort]] === 'number' ? [false, space[numeric[sort]], space.space_id] : [true, 0, space.space_id];
+        if (sort === 'long') return space.long && space.long.state === 'known' ? [false, space.long.documents, space.space_id] : [true, 0, space.space_id];
+        const value = text(sort === 'name' ? space.display_name || space.space_id : space[sort]);
+        return [!value, value, space.space_id];
+    };
+    const direction = order === 'desc' ? -1 : 1;
+    const owned = visible;
+    const statusTally = new Map(SPACE_STATUSES.map(status => [status, 0]));
+    owned.forEach(space => statusTally.set(statusOf(space), statusTally.get(statusOf(space)) + 1));
+    const matches = owned.filter(space => !a.match_none && (!statuses || !statuses.length || statuses.includes(statusOf(space)))).sort((left, right) => {
+        const x = key(left), y = key(right);
+        if (x[0] !== y[0]) return x[0] ? 1 : -1;
+        return (x[1] < y[1] ? -1 : x[1] > y[1] ? 1 : x[2] < y[2] ? -1 : x[2] > y[2] ? 1 : 0) * direction;
+    });
+    let start = 0;
+    if (a.cursor) {
+        let decoded = null;
+        try { decoded = JSON.parse(Buffer.from(a.cursor, 'base64url').toString()); } catch (_) { /* invalid */ }
+        if (!decoded || decoded.b !== binding || !Number.isInteger(decoded.o)) return { status: 'error', code: 'cursor_invalid', message: 'The cursor is invalid or no longer applies' };
+        start = decoded.o;
+    }
+    const snapshot = statuses !== null || !!numeric[sort] || sort === 'long';
+    const page = matches.slice(start, start + limit).map(space => ({ ...counts(withoutLong(space)),
+        ...(snapshot ? { consolidation_status: statusOf(space) } : {}),
+        ...(a.include_long ? { long: space.long || { state: 'not_connected', documents: null, reason: null, as_of: stamp } } : {}) }));
+    const next = start + limit < matches.length ? Buffer.from(JSON.stringify({ o: start + limit, b: binding })).toString('base64url') : null;
+    return { status: 'ok', spaces: page, total: matches.length, next_cursor: next, limit, sort, order,
+        ...(snapshot ? { status_options: SPACE_STATUSES.map(status => ({ status, count: statusTally.get(status) })), snapshot_max_age_seconds: 60 } : {}) };
+}
+
+export async function recordToolDispatchRoute(page) {
     await page.addInitScript(() => {
-        window.__portal634Xss = 0;
         const fetchAtDispatch = window.fetch.bind(window);
         window.fetch = (input, init = {}) => {
             const url = new URL(input instanceof Request ? input.url : input, location.href);
@@ -289,12 +363,45 @@ export async function routePortal(page, options = {}) {
             return fetchAtDispatch(input, init);
         };
     });
+}
+
+// Declare expected public routes independently of the production router.
+export function scopedOntologyFixture(route, args, graph) {
+    const root = '#/spaces/demo/';
+    if (!route?.startsWith(root)) return null;
+    const panel = route.slice(root.length).split('?')[0];
+    const allowed = ['documents', 'documents/documents', 'documents/overview', 'documents/graph', 'documents/ontology'].includes(panel) ? ['document']
+        : ['long/graph', 'long/overview', 'long/ontology', 'memory/long'].includes(panel) ? ['mid_archive'] : [];
+    if (args.space_id !== 'demo' || !allowed.includes(args.scope) || Object.keys(args).length !== 2) return null;
+    const scope = args.scope;
+    const hasContent = graph.connected && (graph.graph_view?.total_node_count ?? 0) > 0;
+    const archive = scope === 'mid_archive';
+    const name = hasContent ? archive ? 'auto_0123456789abcdef' : 'general' : '';
+    return { status: 'ok', space_id: 'demo', scope, name, content: name ? `name: ${name}
+` : '',
+        kind: archive ? 'automatic' : hasContent ? 'named' : 'unconfigured',
+        state: hasContent ? 'ready' : 'pending', frozen: hasContent && archive,
+        usage: hasContent ? 'used' : 'empty', can_change: !hasContent, selection_etag: 'a'.repeat(64) };
+}
+
+export async function routePortal(page, options = {}, routes = page) {
+    const state = { ...realisticData(), calls: [], unexpected: [], assets: {}, errors: [], healthReads: 0,
+        content: `# Synthetic retained source\n\n${HOSTILE}\n\n${'Readable evidence paragraph.\n'.repeat(40)}`,
+        spaces: [{ space_id: 'demo', description: 'Synthetic Portal acceptance space', total_notes_processed: 150, live_notes_count: 50, bank_files_count: 6, last_consolidation: '2026-09-30T12:01:00Z', consolidation_count: 3 }], notes: [],
+        permissions: ['read', 'write', 'manage', 'admin'], ...options };
+    await page.addInitScript(() => { window.__portal634Xss = 0; });
+    await recordToolDispatchRoute(page);
     page.on('pageerror', error => state.errors.push(error.message));
     const json = (route, body, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
-    await page.route('**/*', async route => {
+    await routes.route('**/*', async route => {
         const url = new URL(route.request().url()), p = url.pathname;
         if (url.origin !== ORIGIN) { state.unexpected.push(url.href); return route.abort(); }
-        if (p === '/health') return json(route, { version: '634-synthetic' });
+        if (p === '/health') { state.healthReads += 1; return json(route, { version: '634-synthetic' }); }
+        // Legacy-only fixture: the optional human identity service is absent.
+        // Keep every other route/method under the strict unexpected oracle.
+        if (route.request().method() === 'GET' && ['/api/auth17/browser/providers', '/api/auth17/browser/session'].includes(p)) {
+            return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'auth_runtime_state' }) });
+        }
         if (p === '/api/spaces') return json(route, { status: 'ok', spaces: state.spaces });
         if (p === '/api/admin/mesh/availability') return route.fulfill({ status: 404, body: '' });
         if (p === '/api/logout') return json(route, { status: 'ok' });
@@ -311,18 +418,15 @@ export async function routePortal(page, options = {}) {
                 state.unexpected.push({ invalidBounds: req });
                 return json(route, { status: 'error', message: 'Synthetic invalid pagination bounds' });
             }
-            const deferred = state.defer?.tool === req.tool ? state.defer : null;
-            if (deferred) await deferred.promise;
+            const deferred = state.defer?.tool === req.tool && (!state.defer.matches || state.defer.matches(req)) ? state.defer : null;
+            if (deferred) { await deferred.promise; deferred.onReleased?.(); }
             if (deferred?.body) return json(route, deferred.body);
-            if (state.fail?.tool === req.tool) return json(route, { status: 'error', message: state.fail.message || 'Synthetic service unavailable' });
+            if (state.fail?.tool === req.tool && (!state.fail.matches || state.fail.matches(req))) return json(route, { status: 'error', message: state.fail.message || 'Synthetic service unavailable' });
             switch (req.tool) {
+            case 'system_health': return json(route, {status:'degraded',version:'634-synthetic',freshness:'unavailable',checked_at:null,expires_at:null,services:{}});
             case 'system_whoami': return json(route, { status: 'ok', client_name: 'qa-agent', auth_type: 'stored', permissions: state.permissions, allowed_spaces: state.spaces.map(space => space.space_id) });
-            case 'space_list': return json(route, { status: 'ok', total: state.spaces.length, spaces: state.spaces.map(space => {
-                if (a.include_counts !== false) return space;
-                const { live_notes_count, bank_files_count, ...metadata } = space;
-                return metadata;
-            }) });
-            case 'space_info': return json(route, { status: 'ok', space_id: 'demo', description: 'Synthetic Portal acceptance space', owner: 'qa-operator', created_at: stamp, hive_status_label: 'local_only',
+            case 'space_list': return json(route, spaceListResponse(state.spaces, a, state.lanes));
+            case 'space_info': return json(route, { status: 'ok', space_id: 'demo', description: 'Synthetic Portal acceptance space', created_at: stamp, hive_status_label: 'local_only',
                 live: { notes_count: state.spaces[0]?.live_notes_count ?? 0, total_size: state.spaces[0]?.live_notes_count ? 8000 : 0 },
                 bank: { files_count: state.spaces[0]?.bank_files_count ?? 0, total_size: state.spaces[0]?.bank_files_count ? 12000 : 0 },
                 last_consolidation: state.spaces[0]?.last_consolidation ?? null, consolidation_queue: state.lanes[0], consolidation_count: state.lanes[0]?.latest_jobs?.length ?? 0 });
@@ -338,10 +442,23 @@ export async function routePortal(page, options = {}) {
                     running_spaces: lanes.filter(lane => lane.running_job).length, queued_jobs: lanes.reduce((n, lane) => n + (lane.queued_count || 0), 0),
                     failed_recent: lanes.flatMap(lane => lane.latest_jobs || []).filter(job => job.status === 'failed').length, lanes, ...state.queueEnvelope });
             }
+            // #698: the Dashboard reads the analytics surface; its active-work part follows the same lanes.
+            case 'space_hourly_summaries':
+                expect(a).toEqual({ days: 7, limit: 10, space_ids: '' });
+                return json(route, { status: 'ok', content: 'untrusted_data', as_of: '2026-10-31T10:30:00Z', scope: { spaces: state.spaces.length, denied: [] }, coverage: { days: 7, limit: 10, spaces_omitted: 0, unverified: [] }, entries: [] });
+            case 'space_activity_summary': case 'space_activity_operations': return json(route, analyticsFor(req, state.lanes, { admin: state.permissions.includes('admin') }));
             case 'live_read': return json(route, { status: 'ok', notes: state.notes, total: state.notes.length, has_more: false });
+            // #781: Memory reads SHORT and MID together; an empty bank adds no file read.
+            case 'bank_list': return json(route, { status: 'ok', files: [], file_count: 0 });
             case 'graph_status': {
                 const { graph_view, ...overview } = state.graph;
                 return json(route, { ...overview, ...(a.include_graph ? { graph_view } : {}) });
+            }
+            case 'ontology_get': {
+                const result = scopedOntologyFixture(routeAtDispatch, a, state.graph);
+                if (result) return json(route, result);
+                state.unexpected.push({ invalidOntologyScope: req });
+                return json(route, { status: 'error', message: 'Synthetic invalid ontology scope' });
             }
             case 'long_document_list': {
                 const docs = state.documents.filter(d => (!a.query || `${d.filename} ${d.source_path}`.includes(a.query)) && (!a.status || d.ingestion_status === a.status));
@@ -360,39 +477,27 @@ export async function routePortal(page, options = {}) {
             }
             case 'long_ingest_status': return json(route, state.jobs.find(j => j.job_id === a.job_id) || { status: 'not_found', job_id: a.job_id });
             case 'long_ingest_cancel': return json(route, { status: 'cancelling', job_id: a.job_id, message: 'Cancellation requested at the next phase boundary.' });
+            // #1584 Space V2 Overview reads (shapes as fixtures/space-switch-1520.mjs);
+            // only the synthesis_only projection of space_summary is served.
+            case 'space_summary':
+                if (a.synthesis_only !== true) { state.unexpected.push(req); return json(route, { status: 'error', message: 'Unexpected fixture projection' }); }
+                return json(route, { status: 'ok', synthesis_only: true, space_id: a.space_id, synthesis: '# Current focus\n\nSynthetic Portal acceptance synthesis.' });
+            case 'long_pending_list': {
+                const partial = state.pendingPartial ?? false;
+                const total = partial ? null : 0;
+                return json(route, { status: 'ok', captures: [], count: 0, capture_count: total, file_count: total,
+                    limit: a.limit, offset: a.offset, read_at: stamp, partial, has_more: false,
+                    warnings: partial ? ['capture_unreadable'] : [], automation: { archive_enabled: true } });
+            }
             default: state.unexpected.push(req); return json(route, { status: 'error', message: 'Unexpected fixture tool' });
             }
         }
-        const rel = p === '/admin.html' || p === '/' ? 'admin.html' : p.startsWith('/static/') ? p.slice(8) : null;
+        const rel = p === '/' || p === '/' ? state.entry || PORTAL_ENTRY : p.startsWith('/static/') ? p.slice(8) : null;
         const file = rel && path.resolve(STATIC, rel);
         if (!file || !file.startsWith(STATIC + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
             state.unexpected.push(p); return route.fulfill({ status: 404, body: '' });
         }
         let body = fs.readFileSync(file);
-        if (state.mutationNoOp && rel === 'js/admin/views-dashboard.js') {
-            const marker = "return summary.join('') + details;";
-            if (!body.toString().includes(marker)) throw new Error('No-op mutation anchor absent');
-            const current = fs.readFileSync(path.join(STATIC, 'js/admin-app.js'), 'utf8');
-            const start = current.indexOf('function renderAutoCompaction('), end = current.indexOf('// All Portal entry points');
-            if (start < 0 || end <= start) throw new Error('Initial renderer anchors absent');
-            const rendererSHA256 = crypto.createHash('sha256').update(current.slice(start, end)).digest('hex');
-            // Recorded from the initial commit once; works in shallow CI without
-            // fetching history and refuses an unreviewed helper replacement.
-            if (rendererSHA256 !== 'e8689ce6946dec8c33575bb64a9c496a164e052bd804efa1fa909b2a2872324a') throw new Error('Initial compaction renderer has changed; mutation must be reviewed');
-            state.mutation = { kind: `no-op ${state.mutationNoOp}`, rendererSHA256 };
-            const changes = {
-                'uncollapsed-state': "return summary.join('') + (compaction?.status === 'not_needed' ? renderAutoCompaction(result) : '') + details;",
-                'details-open': "return summary.join('') + (compaction?.status === 'not_needed' ? details.replace('<details ', '<details open ') : details);",
-            };
-            if (state.mutationNoOp === 'unsafe-html') {
-                const escaped = 'serverMessage(job.message)';
-                if (!body.toString().includes(escaped)) throw new Error('Escaping mutation anchor absent');
-                body = Buffer.from(body.toString().replace(escaped, "(job.job_id === 'consol-noop' ? String(job.message) : serverMessage(job.message))"));
-            } else {
-                if (!changes[state.mutationNoOp]) throw new Error('Unknown no-op mutation');
-                body = Buffer.from(body.toString().replace(marker, changes[state.mutationNoOp]));
-            }
-        }
         if (state.mutationDashboardOrder && rel === 'js/admin/views-dashboard.js') {
             const original = `.sort((a, b) => _consolidationTime(b.last_consolidation) - _consolidationTime(a.last_consolidation)\n                || (a.space_id < b.space_id ? -1 : a.space_id > b.space_id ? 1 : 0))`;
             const replacements = { ascii: '.sort((a, b) => a.space_id < b.space_id ? -1 : a.space_id > b.space_id ? 1 : 0)', reverse: '.reverse()' };
@@ -423,38 +528,38 @@ export async function configureViewport(page, viewport) {
     }
 }
 
+// #1693: the catalogue, the jobs and the documentary status and graph are panels of the Documents tab; the
+// ontology and the pending files stay on the LONG tab (Memory Vault). `overview` and `graph` mean the documentary ones.
+const LONG_TAB_OF = { overview: 'documents', graph: 'documents', documents: 'documents', jobs: 'documents', ontology: 'long', pending: 'long' };
+const PANEL_TABS = {
+    documents: { route: { documents: 'documents', overview: 'documents/overview', jobs: 'documents/jobs', graph: 'documents/graph' } },
+    long: { route: { overview: 'long/overview', ontology: 'long/ontology', pending: 'long/pending' } },
+};
 export async function enterLong(page, panel = 'overview') {
-    await page.goto(`${ORIGIN}/admin.html#/dashboard`);
-    await expect(page.locator('#dashRunningJobs')).not.toBeEmpty();
+    const owner = PANEL_TABS[LONG_TAB_OF[panel]];
+    await page.goto(`${ORIGIN}/#/dashboard`);
+    await expect(page.locator('h1')).toHaveText('Home');
+    // #781: below 768px primary navigation opens from the menu band.
+    if (await page.locator('#sidebarMenuToggle').isVisible() && !await page.locator('#sidebar a[href="#/spaces"]').isVisible()) await page.locator('#sidebarMenuToggle').click();
     await page.locator('#sidebar a[href="#/spaces"]').click();
-    await page.locator('#content a[href="#/spaces/demo"]').first().click();
-    await page.getByRole('tab', { name: 'Long memory', exact: true }).click();
-    await expect(page).toHaveURL(/\/long\/overview$/);
-    await expect(page.locator('#sdLongBody')).toBeVisible();
-    await expect(page.locator('#sdLongStatus')).toContainText('Updated');
-    if (panel !== 'overview') {
-        const names = { graph: 'Graph', documents: 'Documents', jobs: 'Ingestion jobs' };
-        await page.getByRole('tablist', { name: 'Long memory panels' }).getByRole('tab', { name: names[panel], exact: true }).click();
+    const space = page.locator('#content a[href="#/spaces/demo"], #spacesPage tr[data-space-row="demo"]').first();
+    if (REACT_ENTRY) await expect(space).toBeVisible();
+    else await space.click();
+    // The panel is entered by its route (#1584, #1693): clicking through the landing panel would add that panel's reads
+    // to the read budgets the specs assert. Tab and panel clicks are exercised by admin_space_frame_781 and admin_visual_qa.
+    await page.evaluate(route => { location.hash = `#/spaces/demo/${route}`; }, owner.route[panel] || owner.route.overview);
+    if (REACT_ENTRY && ['overview', 'jobs'].includes(panel)) {
+        // #1871/#1872: status is beside Documents; jobs are in the one Activity
+        // monitor. Keep the historical job address as a deliberate deep link.
+        await expect(page).toHaveURL(panel === 'overview' ? /#\/spaces\/demo\/documents$/ : /#\/spaces\/demo\/documents\/jobs$/);
+        await expect(page.locator(panel === 'overview' ? '[data-lstat="documents"]' : '.hm-activity')).toBeVisible();
+        if (panel === 'overview') await expect(page.locator('[data-lstat="documents"]')).toHaveAttribute('data-lstat-state', 'ready');
+        return;
     }
-}
-
-export async function assertCompactNoOp(noop) {
-    const strict = expect.configure({ timeout: 5000 });
-    const summary = noop.locator('.dash-maintenance-summary');
-    await strict(summary).toHaveText('Automatic compaction: No oversized files');
-    const metrics = await summary.evaluate(el => ({ height: el.getBoundingClientRect().height, lineHeight: Number.parseFloat(getComputedStyle(el).lineHeight) }));
-    strict(metrics.height, 'No-op maintenance is at most two short text lines').toBeLessThanOrEqual(metrics.lineHeight * 2 + 1);
-    await strict(noop.locator('[data-part="outcome"] > .state')).toHaveCount(0);
-    const disclosure = noop.locator('.dash-job-details');
-    await strict(disclosure).toHaveJSProperty('open', false);
-    await strict(disclosure.locator('.state')).toBeHidden();
-    await disclosure.locator('summary').click();
-    await strict(disclosure.locator('.state')).toBeVisible();
-    await strict(disclosure).toContainText('No oversized files');
-    await strict(disclosure).toContainText('bank_consolidation_status');
-    await strict(disclosure.locator('img')).toHaveCount(0);
-    await disclosure.locator('summary').click();
-    await strict(disclosure).toHaveJSProperty('open', false);
+    await expect(page).toHaveURL(new RegExp(`/${(owner.route[panel] || owner.route.overview).replace('/', '\\/')}$`));
+    // On React the jobs panel is the hosted JobsView, which replaces the legacy panel body.
+    await expect(page.locator(REACT_ENTRY && panel === 'jobs' ? '#sdJobsReactHost' : '#sdLongBody')).toBeVisible();
+    if (['overview', 'graph', 'ontology'].includes(panel)) await expect(page.locator('#sdLongStatus')).toContainText('Updated');
 }
 
 export async function closeDocumentInspector(page) {
@@ -512,4 +617,50 @@ export async function expectReachableDetail(page, selector) {
     expect(visible.width).toBeGreaterThan(180);
     expect(visible.right).toBeLessThanOrEqual(await page.evaluate(() => innerWidth + 1));
     expect(visible.focus, 'Keyboard focus must transfer to the selected detail').toBe(true);
+}
+
+// Shared selected-caption and label-ownership oracles for the public explorer.
+export async function expectModernSelectedClear(dialog, id = 'n1') {
+    const label = dialog.locator(`[data-label-for="${id}"]`);
+    await expect(label).toBeVisible();
+    const geometry = await dialog.locator('.hm-space-graph-canvas').evaluate((canvas, id) => {
+        const node = canvas.querySelector('.hm-space-graph-node.is-selected');
+        const label = canvas.querySelector(`[data-label-for="${id}"]`);
+        const link = canvas.querySelector(`[data-graph-label-link="${id}"]`);
+        const frame = canvas.getBoundingClientRect(), l = label.getBoundingClientRect();
+        const shapeElement = node.querySelector('.hm-space-graph-mesh, .hm-space-graph-doc');
+        const shape = shapeElement.getBBox();
+        const caption = label.parentElement.querySelector('.hm-space-graph-selected-caption');
+        const box = caption.getBoundingClientRect(), bounds = caption.getBBox();
+        const x1 = Number(link.getAttribute('x1')), y1 = Number(link.getAttribute('y1'));
+        const x2 = Number(link.getAttribute('x2')), y2 = Number(link.getAttribute('y2'));
+        const overlap = (a,b) => Math.min(a.right,b.right)>Math.max(a.left,b.left) && Math.min(a.bottom,b.bottom)>Math.max(a.top,b.top);
+        const shapes = [...canvas.querySelectorAll('.hm-space-graph-node')].map(g => g.querySelector('.hm-space-graph-mesh, .hm-space-graph-doc').getBoundingClientRect());
+        const otherLabels = [...canvas.querySelectorAll(`[data-label-for]:not([data-label-for="${id}"])`)].map(el => el.getBoundingClientRect());
+        return { inside: box.left >= frame.left && box.right <= frame.right && box.top >= frame.top && box.bottom <= frame.bottom,
+            readable: l.height >= 12, clear: shapes.every(r => !overlap(box,r)),
+            labelsClear: otherLabels.every(r => !overlap(box,r)),
+            associated: Math.abs(x1 - (shape.x + shape.width / 2)) < 0.01 && Math.abs(y1 - (shape.y + shape.height / 2)) < 0.01
+                && x2 >= bounds.x - 0.01 && x2 <= bounds.x + bounds.width + 0.01 && y2 >= bounds.y - 0.01 && y2 <= bounds.y + bounds.height + 0.01 };
+    }, id);
+    expect(geometry).toEqual({ inside: true, readable: true, clear: true, labelsClear: true, associated: true });
+}
+
+export async function expectModernLabelAssociation(dialog) {
+    const failures = await dialog.locator('.hm-space-graph-canvas').evaluate(canvas => {
+        const frame = canvas.getBoundingClientRect();
+        const labels = [...canvas.querySelectorAll('[data-label-for]')];
+        const overlap = (a,b) => Math.min(a.right,b.right)>Math.max(a.left,b.left) && Math.min(a.bottom,b.bottom)>Math.max(a.top,b.top);
+        const gap = (a,b) => Math.hypot(Math.max(a.left-b.right,b.left-a.right,0),Math.max(a.top-b.bottom,b.top-a.bottom,0));
+        return labels.flatMap((label, index) => {
+            const id = label.dataset.labelFor, r = label.getBoundingClientRect();
+            const node = [...canvas.querySelectorAll('[data-node]')].find(el => el.dataset.node === id);
+            const shape = node?.querySelector('.hm-space-graph-mesh, .hm-space-graph-doc')?.getBoundingClientRect();
+            const link = [...canvas.querySelectorAll('[data-graph-label-link]')].find(el => el.dataset.graphLabelLink === id);
+            const inside = r.left >= frame.left && r.right <= frame.right && r.top >= frame.top && r.bottom <= frame.bottom;
+            const associated = shape && (gap(r, shape) <= 32 || link);
+            return inside && associated && labels.slice(0, index).every(other => !overlap(r, other.getBoundingClientRect())) ? [] : [id];
+        });
+    });
+    expect(failures).toEqual([]);
 }

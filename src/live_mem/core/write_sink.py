@@ -58,7 +58,9 @@ here.
 
 from __future__ import annotations
 
+from .core_catalog import catalog_mutation
 import abc
+import asyncio
 import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Optional
@@ -248,7 +250,7 @@ class DirectLocalWriteSink(WriteSink):
         if space_id is None:
             return
         prefix = f"{space_id}/"
-        if any(type(key) is not str or not key.startswith(prefix) for key in keys):
+        if any(not self._belongs_to_space(key, space_id, prefix) for key in keys):
             raise DirectLocalWriteFenced(space_id)
 
         # Lazy imports avoid a write_sink <-> engine-registry import cycle.
@@ -264,31 +266,101 @@ class DirectLocalWriteSink(WriteSink):
             raise DirectLocalWriteFenced(space_id)
         await assert_direct_local_allowed(space_id)
 
+    async def _effect(self, keys: list[str], effect):
+        """Mutation check, then the effect.
+
+        #2962: under ``off`` both run as one local effect behind the
+        maintenance pause, like the authenticated adapters' own effects (the
+        conditional writes below are only theirs and are already admitted).
+        """
+        async def run():
+            await self._assert_mutation_allowed(keys)
+            return await effect()
+        from .local_mode import local_effect, local_mode_active
+        if self._space_id is None or not local_mode_active():
+            return await run()
+        return await local_effect(self._space_id, 'mid', run)
+
+    @staticmethod
+    def _belongs_to_space(key: str, space_id: str, prefix: str | None = None) -> bool:
+        if type(key) is not str:
+            return False
+        if key.startswith(prefix if prefix is not None else f"{space_id}/"):
+            return True
+        if not key.startswith('_backups/'):
+            return False
+        parts = key.split('/')
+        if len(parts) < 4:
+            return False
+        from .backup_ids import parse_backup_id
+        backup_space, _, error = parse_backup_id('/'.join(parts[1:3]))
+        return error is None and backup_space == space_id
+
+    @catalog_mutation(attribute='_space_id')
     async def put(
         self, key: str, content: str, content_type: str = DEFAULT_CONTENT_TYPE
     ) -> None:
-        await self._assert_mutation_allowed([key])
         # Pass content_type straight through so the StorageService default and
         # any explicit value are forwarded byte-identically (no re-defaulting).
-        await self._storage.put(key, content, content_type)
+        await self._effect([key], lambda: self._storage.put(key, content, content_type))
 
+    @catalog_mutation(attribute='_space_id')
     async def put_json(self, key: str, data: dict) -> None:
-        await self._assert_mutation_allowed([key])
         # Delegate; do NOT re-serialize. StorageService does
         # json.dumps(data, indent=2, ensure_ascii=False) + application/json.
         # Re-implementing it here would risk a different byte layout and break
         # P3-8 golden tests.
-        await self._storage.put_json(key, data)
+        await self._effect([key], lambda: self._storage.put_json(key, data))
 
-    async def delete(self, key: str) -> None:
+    @catalog_mutation(attribute='_space_id')
+    async def put_conditional(self, key: str, content: bytes, *, max_bytes: int,
+                              content_type: str, if_match: str | None = None,
+                              if_none_match: str | None = None, pre_submit=None) -> None:
         await self._assert_mutation_allowed([key])
-        await self._storage.delete(key)
+        if pre_submit is not None:
+            pre_submit()
+        handle = self._storage.begin_conditional_put(
+            key, content, max_bytes=max_bytes, content_type=content_type,
+            if_match=if_match, if_none_match=if_none_match)
+        await self._finish_conditional(handle)
 
+    @catalog_mutation(attribute='_space_id')
+    async def delete_conditional(self, key: str, *, if_match: str, pre_submit=None) -> None:
+        await self._assert_mutation_allowed([key])
+        if pre_submit is not None:
+            pre_submit()
+        handle = self._storage.begin_conditional_delete(key, if_match=if_match)
+        await self._finish_conditional(handle)
+
+    @staticmethod
+    async def _finish_conditional(handle) -> None:
+        # A cancelled waiter must not release its caller's lock while the
+        # submitted operation can still mutate the object.
+        cancelled = False
+        while True:
+            try:
+                await handle.wait_local()
+                break
+            except asyncio.CancelledError:
+                cancelled = True
+                if handle.local_done:
+                    raise
+            except Exception:
+                if cancelled:
+                    raise asyncio.CancelledError from None
+                raise
+        if cancelled:
+            raise asyncio.CancelledError
+
+    @catalog_mutation(attribute='_space_id')
+    async def delete(self, key: str) -> None:
+        await self._effect([key], lambda: self._storage.delete(key))
+
+    @catalog_mutation(attribute='_space_id')
     async def delete_many(self, keys: list[str]) -> int:
-        await self._assert_mutation_allowed(keys)
         # Return the int count verbatim (per-key warning-logging behavior is
         # preserved by StorageService).
-        return await self._storage.delete_many(keys)
+        return await self._effect(keys, lambda: self._storage.delete_many(keys))
 
     async def commit(
         self, *, reason: str = "", notes_consumed: Optional[list[str]] = None
@@ -322,6 +394,19 @@ class _StagedBankOp:
         self.content = content
         self.content_type = content_type
         self.data = data
+
+
+def _proposed_commit_digest(space_id, commit_id, bank_version, parent, term, fencing_token,
+                            membership_epoch, proposed_bank):
+    """#1282: digest of exactly the commit a managed caller's ticket admits."""
+    import hashlib
+    import json as _json
+    from .hivemind.commit_runtime import build_manifest
+    value = dict(space_id=space_id, commit_id=commit_id, bank_version=bank_version,
+                 parent_bank_version=parent, term=term, fencing_token=fencing_token,
+                 membership_epoch=membership_epoch,
+                 manifest=[e.model_dump() for e in build_manifest(proposed_bank)])
+    return hashlib.sha256(_json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 class StagedHivemindWriteSink(WriteSink):
@@ -361,8 +446,12 @@ class StagedHivemindWriteSink(WriteSink):
         membership_epoch: int,
         commit_id_factory: Callable[[], str] = _new_commit_id,
         clock: "Callable[[], datetime]" = _now_utc,
+        commit_ticket=None,
     ) -> None:
         self.space_id = space_id
+        # #1282: a managed caller's Core commit ticket (``MeshCommitTicket``);
+        # ``None`` for every other caller, whose commit path is unchanged.
+        self._commit_ticket = commit_ticket
         self._storage = storage
         self._store = store
         self._crt = commit_runtime
@@ -380,6 +469,40 @@ class StagedHivemindWriteSink(WriteSink):
         self._new_commit_id = commit_id_factory
         self._clock = clock
         self._buffer: list[_StagedBankOp] = []
+
+    async def _linearized(self, commit_id: str, bank_version: int) -> bool:
+        """#1282: whether the pointer already names exactly this commit (read-only, fail-false)."""
+        try:
+            pointer = await self._store.get_bank_version_pointer()
+            journal = await self._store.get_commit(bank_version)
+        except Exception:
+            return False
+        return (pointer is not None and pointer.bank_version == bank_version
+                and journal is not None and journal.commit_id == commit_id)
+
+    def _observe_pointer_flip(self, commit_id, ticket, flipped_at):
+        """#1282: record Core's clock right after this commit's pointer write returns.
+
+        The pointer model's own stamp is taken when apply starts, before
+        promotion; the ticket needs the actual linearization boundary. Scoped
+        to this sink's store for one apply; returns the restore callable.
+        """
+        if ticket is None:
+            return lambda: None
+        store = self._store
+        original = store.set_bank_version_pointer
+
+        async def observed(pointer, *args, **kwargs):
+            result = await original(pointer, *args, **kwargs)
+            if getattr(pointer, "commit_id", None) == commit_id and not flipped_at:
+                flipped_at.append(ticket.now())
+            return result
+
+        store.set_bank_version_pointer = observed
+
+        def restore():
+            store.__dict__.pop("set_bank_version_pointer", None)
+        return restore
 
     # ──────────────────────────────────────────────────────────────────
     # Per-op methods — BUFFER ONLY for put/put_json; deletes fail closed.
@@ -645,28 +768,68 @@ class StagedHivemindWriteSink(WriteSink):
             #     path needs, load-bearing because the whole section is serialized.
             await self._assert_local_membership_current()
 
+            # 6c. #1282: a managed caller's ticket is bound to this exact proposed
+            #     commit before staging (lock order: Mesh coordination -> auth).
+            ticket = self._commit_ticket
+            if ticket is not None:
+                await ticket.register(self._local_node_id, _proposed_commit_digest(
+                    self.space_id, commit_id, bank_version, parent, term,
+                    self._fencing_token, self._membership_epoch, proposed_bank))
+
             # 7. Stage + apply, still under the lock. apply_commit re-runs the SAME
             #    G0 gate live (no term/fencing TOCTOU: a lease expiring after the
             #    pre-check is caught FENCED at apply), then promotes atomically.
             #    CommitApplyError / CorruptedStateError propagate.
-            commit = await self._crt.stage_commit(
-                commit_id=commit_id,
-                proposed_bank=proposed_bank,
-                bank_version=bank_version,
-                parent_bank_version=parent,
-                term=term,
-                membership_epoch=self._membership_epoch,
-                committed_by_node_id=self._local_node_id,
-                event_id=commit_id,
-                notes_consumed=list(notes_consumed or []),
-            )
-            new_pointer = await self._crt.apply_commit(
-                commit,
-                intent,
-                local_node_id=self._local_node_id,
-                fencing_token=self._fencing_token,
-                reason=reason,
-            )
+            try:
+                commit = await self._crt.stage_commit(
+                    commit_id=commit_id,
+                    proposed_bank=proposed_bank,
+                    bank_version=bank_version,
+                    parent_bank_version=parent,
+                    term=term,
+                    membership_epoch=self._membership_epoch,
+                    committed_by_node_id=self._local_node_id,
+                    event_id=commit_id,
+                    notes_consumed=list(notes_consumed or []),
+                )
+                if ticket is not None:
+                    # Checked immediately before apply: a refusal is fenced and the
+                    # staged tree is never applied (no pointer, no journal record).
+                    await ticket.check()
+            except BaseException:
+                # Any failure or cancellation before apply_commit: nothing can be
+                # committed from here, so the registered ticket is fenced.
+                if ticket is not None and not ticket.reported:
+                    await ticket.fenced()
+                raise
+            from .hivemind.lease_runtime import CommitNotAuthorized
+            flipped_at: list = []
+            restore = self._observe_pointer_flip(commit_id, ticket, flipped_at)
+            try:
+                new_pointer = await self._crt.apply_commit(
+                    commit,
+                    intent,
+                    local_node_id=self._local_node_id,
+                    fencing_token=self._fencing_token,
+                    reason=reason,
+                )
+            except CommitNotAuthorized:
+                if ticket is not None:
+                    await ticket.fenced()  # G0 refused this intent before any journal append
+                raise
+            except BaseException:
+                # Past the pointer flip the commit is linearized even if a
+                # post-pointer step failed: settled. Anything less certain (for
+                # example journaled but not yet visible) stays unreported.
+                if ticket is not None and await self._linearized(commit_id, bank_version):
+                    await ticket.settled({"space_id": self.space_id, "commit_id": commit_id,
+                                          "bank_version": bank_version}, flipped_at[0] if flipped_at else None)
+                raise
+            finally:
+                restore()
+            if ticket is not None:
+                await ticket.settled({"space_id": self.space_id, "commit_id": commit_id,
+                                      "bank_version": bank_version}, flipped_at[0] if flipped_at else None)
 
         # 8. Buffer consumed.
         self._buffer = []

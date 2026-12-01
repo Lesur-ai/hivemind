@@ -11,6 +11,7 @@ import json
 import uuid
 import base64
 import asyncio
+import hashlib
 import argparse
 from functools import wraps
 from contextlib import AsyncExitStack
@@ -26,6 +27,7 @@ from hivemind_inference.asgi_lifespan import (
     run_finalizers,
 )
 from hivemind_inference.process_window import ProcessWindowGate
+from hivemind_inference import InferenceError
 
 # Charger .env avant les imports qui en dépendent
 load_dotenv()
@@ -34,8 +36,17 @@ from mcp.server.mcpserver import MCPServer, Context
 from .auth.context import bind_mcp_auth
 
 from .config import get_settings
-from .auth.middleware import AuthMiddleware, LoggingMiddleware, StaticFilesMiddleware
+from .auth.middleware import AuthMiddleware, LoggingMiddleware, HealthMiddleware
 from .auth.context import check_memory_access, check_write_permission, check_admin_permission, get_allowed_memory_ids, current_auth, DENY_ALL
+
+
+def _bridge_caller():
+    """The bound managed caller of Core's bridge (#1281), or ``None`` for any other request."""
+    auth = current_auth.get()
+    if isinstance(auth, dict) and (auth.get('type') == 'auth17-bridge'
+            or auth.get('type') == 'auth17-session-bridge' and 'operation' in auth['caller']):
+        return auth['caller']
+    return None
 from .core.validators import validate_memory_id, validate_filename, validate_document_size, validate_entity_name, validate_backup_id as validate_backup_id_format, check_bootstrap_key_safety
 from .core.egress import redact_proxy_secrets
 
@@ -154,6 +165,17 @@ def _embedding_collection_failure(error) -> dict:
     }
 
 
+def _embedding_request_failure(error: InferenceError) -> dict:
+    """Never turn invalid embedding admission into a false-negative answer."""
+    return {
+        'status': 'error',
+        'error': 'embedding_request_invalid',
+        'message': ('Vector retrieval requires a valid embedding request and configured input capacity. '
+                    'Check INFERENCE_EMBEDDING_MAX_INPUT_BYTES or LLMAAS_EMBEDDING_MAX_INPUT_BYTES.'),
+        'inference_error': error.safe_payload(),
+    }
+
+
 _backup_service = None
 
 def get_backup():
@@ -224,18 +246,23 @@ def _guard_authorized_namespace_mutation(*, create: bool = False):
 @mcp.tool(description="Create an isolated graph-memory namespace.")
 @_guard_authorized_namespace_mutation(create=True)
 async def memory_create(
-    memory_id: Annotated[str, Field(description="Unique memory identifier (for example, 'quoteflow-legal')")],
+    memory_id: Annotated[str, Field(description="Unique memory identifier (for example, 'example-legal')")],
     name: Annotated[str, Field(description="Human-readable memory name")],
     ontology: Annotated[str, Field(description="Ontology name (for example, legal, cloud, managed-services, technical, or presales)")],
-    description: Annotated[Optional[str], Field(default=None, description="Optional memory description")] = None
+    description: Annotated[Optional[str], Field(default=None, description="Optional memory description")] = None,
+    ontology_setup_mode: Annotated[Optional[str], Field(description="Immutable creation choice: named or automatic")] = None,
+    ontology_setup_id: Annotated[Optional[str], Field(description="Opaque creation identity for safe provisioning replay")] = None,
+    ontology_setup_yaml: Annotated[Optional[str], Field(description="Validated private definition frozen at creation")] = None,
 ) -> dict:
     """
     Crée une nouvelle mémoire (namespace isolé).
     
-    L'ontologie est OBLIGATOIRE et copiée sur S3 pour persistance et versioning.
+    Le mode historique exige un modèle enregistré. Un setup nommé conserve sa
+    définition validée ; un setup automatique attend le corpus initial, sans
+    créer un faux fichier d'ontologie nommée.
     
     Args:
-        memory_id: Identifiant unique (ex: "quoteflow-legal")
+        memory_id: Unique memory identifier (for example, "example-legal").
         name: Nom lisible de la mémoire
         ontology: Nom de l'ontologie à utiliser (OBLIGATOIRE: legal, cloud, managed-services, technical)
         description: Description optionnelle
@@ -251,6 +278,34 @@ async def memory_create(
         write_err = check_write_permission()
         if write_err:
             return write_err
+
+        caller = _bridge_caller()
+        session_shell = caller is not None and 'session_id' in caller
+        capture_shell = caller is not None and caller.get('kind') == 'mid_capture'
+        ingest_shell = caller is not None and 'agent_id' in caller and caller.get('ingest') is True
+        if capture_shell:
+            pass  # The Core-verified exact shell arguments were checked at RPC admission.
+        elif session_shell:
+            space = caller['space_id']
+            archive_setup = caller['operation'] == 'long_archive_ontology_set'
+            shell_name = f'MID archives — {space}' if archive_setup else f'Hivemind long — {space}'
+            shell_description = 'Retained working-memory captures' if archive_setup else f"Embedded long memory for Hivemind space '{space}'"
+            if (caller['operation'] not in ('long_push', 'long_ingest_async', 'long_ontology_set', 'long_archive_ontology_set')
+                    or memory_id != caller['memory_id'] or name != shell_name or description != shell_description
+                    or archive_setup and (ontology != 'general' or ontology_setup_mode != 'automatic')):
+                return {"status": "error", "message": "auth17_bridge_refused"}
+        elif ingest_shell:
+            space = caller['space_id']
+            if (memory_id != caller['memory_id'] or name != f'Hivemind long — {space}'
+                    or description != f"Embedded long memory for Hivemind space '{space}'"):
+                return {"status": "error", "message": "auth17_bridge_refused"}
+        elif caller is not None:
+            # The qualified personal path only creates its fixed legacy shell.
+            # Never accept a setup choice that this path cannot preserve.
+            if any(value is not None for value in (ontology_setup_mode, ontology_setup_id, ontology_setup_yaml)):
+                return {"status": "error", "message": "auth17_bridge_refused"}
+            from .core.personal import create_personal
+            return await create_personal(caller, memory_id, name, ontology, description, get_graph(), get_storage())
         
         # Pour memory_create, on vérifie l'accès SAUF si le token a des memory_ids
         # restreints et que la nouvelle mémoire n'y est pas encore (elle sera auto-ajoutée)
@@ -275,42 +330,44 @@ async def memory_create(
             if access_err:
                 return access_err
         
-        # Vérifier que l'ontologie existe et la récupérer (noms enregistrés uniquement)
+        from .core.ontology_setup import chosen_definition
         from .core.ontology import get_ontology_manager
-        ontology_manager = get_ontology_manager()
-        ontology_data = ontology_manager.get_registered_ontology(ontology)
-        
-        if not ontology_data:
-            available = [o["name"] for o in ontology_manager.list_ontologies()]
-            onto_label = ontology_manager.get_ontology_label(ontology)
-            return {
-                "status": "error",
-                "message": f"Ontology '{onto_label}' not found. Available: {available}"
-            }
-        
-        # Stocker l'ontologie sur S3 pour la mémoire
-        import yaml
-        ontology_yaml = yaml.dump(ontology_data, allow_unicode=True, default_flow_style=False)
-        ontology_bytes = ontology_yaml.encode('utf-8')
-        
-        ontology_s3_result = await get_storage().upload_document(
-            memory_id=memory_id,
-            filename=f"_ontology_{ontology}.yaml",
-            content=ontology_bytes,
-            metadata={"type": "ontology", "ontology_name": ontology}
-        )
-        
-        print(f"📝 [Memory] Ontology '{ontology}' stored: {ontology_s3_result['uri']}", file=sys.stderr)
-        
-        # Créer la mémoire dans le graphe avec l'URI S3 de l'ontologie
-        memory = await get_graph().create_memory(
-            memory_id=memory_id,
-            name=name,
-            description=description,
-            ontology=ontology,
-            ontology_uri=ontology_s3_result["uri"]
-        )
-        
+        setup = {"ontology_setup_mode": ontology_setup_mode, "ontology_setup_id": ontology_setup_id,
+                 "ontology_setup_yaml": ontology_setup_yaml, "ontology": ontology}
+        frozen = chosen_definition(setup)
+        ontology_s3_result = {"uri": None}
+        if ontology_setup_mode != "automatic":
+            manager = get_ontology_manager()
+            ontology_data = manager.get_registered_ontology(ontology) if frozen is None else None
+            if frozen is None and not ontology_data:
+                return {"status": "error", "message": f"Ontology '{manager.get_ontology_label(ontology)}' not found"}
+            import yaml
+            content = frozen if frozen is not None else yaml.dump(ontology_data, allow_unicode=True)
+            async def upload_ontology():
+                return await get_storage().upload_document(
+                    memory_id=memory_id, filename=f"_ontology_{ontology}.yaml",
+                    content=content.encode(), metadata={"type": "ontology", "ontology_name": ontology})
+            if session_shell or capture_shell or ingest_shell:
+                from .auth.session_writer import commit_effect
+                from .auth.native_reader import caller_commit
+                ontology_s3_result = await commit_effect(lambda: caller_commit(caller), upload_ontology,
+                    {'phase': 'ontology', 'memory_id': memory_id})
+            else:
+                ontology_s3_result = await upload_ontology()
+        async def create_shell():
+            return await get_graph().create_memory(
+                memory_id=memory_id, name=name, description=description, ontology=ontology,
+                ontology_uri=ontology_s3_result["uri"],
+                **({"ontology_setup_mode": ontology_setup_mode, "ontology_setup_id": ontology_setup_id,
+                    "ontology_setup_yaml": ontology_setup_yaml} if ontology_setup_mode else {}))
+        if session_shell or capture_shell or ingest_shell:
+            from .auth.session_writer import commit_effect
+            from .auth.native_reader import caller_commit
+            memory = await commit_effect(lambda: caller_commit(caller), create_shell,
+                {'phase': 'shell', 'memory_id': memory_id})
+        else:
+            memory = await create_shell()
+
         # Auto-ajouter la mémoire au token si nécessaire (isolation multi-tenant)
         if _auto_add_to_token and auth and auth.get("token_hash"):
             try:
@@ -385,6 +442,34 @@ async def memory_update(
         }
     except Exception as e:
         return {"status": "error", "message": f"Update error: {str(e)}"}
+
+
+@mcp.tool(description="Choose an ontology while this memory's corpus is empty.")
+async def memory_ontology_set(
+    memory_id: str, expected_selection: str, mode: str,
+    content: Optional[str] = None,
+) -> dict:
+    from .core.ontology_selection import set_empty_ontology
+    from .core.ingest_queue import get_ingest_queue
+    from .auth.native_reader import bridge_commit
+    from .auth.local_mode_gate import window_fence
+    from .auth.session_writer import completion
+    try:
+        validate_memory_id(memory_id)
+        error = check_memory_access(memory_id) or check_write_permission()
+        if error:
+            return error
+        caller = _bridge_caller()
+        if caller is not None and caller['level'] != 'manage':
+            return {'status': 'error', 'code': 'access_denied'}
+        ticket = bridge_commit()
+        result = await set_empty_ontology(get_graph(), get_vector_store(), get_ingest_queue(),
+            memory_id, expected_selection=expected_selection, mode=mode, content=content,
+            commit_ticket=window_fence(ticket))
+        return completion(caller, ticket, result) if result.get('status') == 'ok' else result
+    except Exception:
+        return {'status': 'error', 'code': 'ontology_selection_unavailable',
+                'message': 'The ontology change could not be confirmed. Refresh before repeating.'}
 
 
 @mcp.tool(description="Delete a memory and its associated data.")
@@ -479,7 +564,10 @@ async def memory_list() -> dict:
         # P7-4 (ADR-0019): fail-closed — no auth context => deny the listing.
         if allowed is DENY_ALL:
             return {"status": "error", "message": "Authentication required"}
-        if allowed is not None and len(allowed) > 0:
+        if (current_auth.get() or {}).get('type') == 'auth17-long-observer':
+            observed = [{'id': m.id} for m in memories if m.id in allowed]
+            return {'status': 'ok', 'count': len(observed), 'memories': observed}
+        if allowed is not None and (len(allowed) > 0 or (current_auth.get() or {}).get('type') == 'auth17'):
             # Token restreint : ne montrer que les mémoires autorisées
             memories = [m for m in memories if m.id in allowed]
         # allowed is None → admin/bootstrap/localhost → pas de filtrage
@@ -494,6 +582,7 @@ async def memory_list() -> dict:
                     "name": m.name,
                     "description": m.description,
                     "ontology": m.ontology,
+                    "ontology_setup_mode": m.ontology_setup_mode,
                     "created_at": m.created_at.isoformat() if m.created_at else None
                 }
                 for m in memories
@@ -501,6 +590,29 @@ async def memory_list() -> dict:
         }
     except Exception as e:
         return {"status": "error", "message": str(e)}
+
+
+@mcp.tool(description="Return embedding collection status for a memory.")
+async def memory_embedding_status(
+    memory_id: Annotated[str, Field(description="Memory identifier")]
+) -> dict:
+    """Read only the vector collection provenance, with the normal memory guard."""
+    access_err = check_memory_access(memory_id)
+    if access_err:
+        return access_err
+    try:
+        collection = await get_vector_store().get_collection_info(memory_id, include_identity=True)
+    except Exception:
+        collection = {"state": "unavailable", "reason": "qdrant_unreadable"}
+    caller = _bridge_caller()
+    if caller and caller.get('operation') == 'operator_archive_health':
+        from .core.reindex import running_rebuild_since
+        inventory = await get_graph().archive_health(memory_id)
+        return {'status': 'ok', 'inventory': inventory, 'running_since': running_rebuild_since(memory_id),
+                'embedding_collection': {k: v for k, v in collection.items() if k != 'embedding_identity'}}
+    identity = collection.pop("embedding_identity", None)
+    return {"status": "ok", "memory_id": memory_id,
+            "embedding_collection": collection, "embedding_identity": identity}
 
 
 @mcp.tool(description="Return statistics for a memory.")
@@ -523,6 +635,8 @@ async def memory_stats(
             return access_err
         
         stats = await get_graph().get_memory_stats(memory_id)
+        if (current_auth.get() or {}).get('type') == 'auth17-long-observer':
+            return {'status': 'ok', 'memory_id': memory_id, 'document_count': stats.document_count}
         try:
             embedding_collection = await get_vector_store().get_collection_info(
                 memory_id, include_identity=True
@@ -588,10 +702,20 @@ async def memory_reindex(
         write_err = check_write_permission()
         if write_err:
             return _memory_reindex_admission_error()
+        caller = _bridge_caller()
+        if caller is not None and caller['level'] != 'manage':
+            return _memory_reindex_admission_error()
 
         from .core.reindex import get_reindex_service
+        from .auth.native_reader import bridge_commit
+        from .auth.local_mode_gate import window_fence
 
-        return await get_reindex_service().reindex(memory_id)
+        remote_ticket = bridge_commit()
+        ticket = window_fence(remote_ticket)
+        # Only a bridged managed call carries a ticket; every other caller keeps the existing call.
+        result = await get_reindex_service().reindex(memory_id, **({} if ticket is None else {'commit_ticket': ticket}))
+        from .auth.session_writer import completion
+        return completion(caller, remote_ticket, result) if result.get('status') == 'ok' else result
     except Exception:
         return _memory_reindex_admission_error()
 
@@ -688,7 +812,12 @@ async def memory_ingest(
                     pass
 
         from .core.ingest_pipeline import run_ingest_pipeline
-        return await run_ingest_pipeline(
+        from .auth.native_reader import bridge_commit
+        from .auth.local_mode_gate import request_fence
+        # #1433: locally the synchronous promotion re-proves its epoch too.
+        remote_ticket = bridge_commit()
+        ticket = request_fence(metadata, remote_ticket)
+        result = await run_ingest_pipeline(
             memory_id=memory_id,
             content=content,
             filename=filename,
@@ -699,7 +828,10 @@ async def memory_ingest(
             last_ingest_job_id=None,
             replace_doc_id=replace_doc_id,
             progress_cb=_progress_cb,
+            commit_ticket=ticket,
         )
+        from .auth.session_writer import completion
+        return completion(_bridge_caller(), remote_ticket, result) if result.get('status') == 'ok' else result
 
     except Exception as e:
         print(f"❌ [Ingest] Error: {e}", file=sys.stderr)
@@ -900,6 +1032,25 @@ async def memory_ingest_batch_async(
         if write_err:
             return write_err
 
+        caller = _bridge_caller()
+        session_upload = caller is not None and (caller.get('operation') in ('long_ingest_async', 'long_push')
+                                               or caller.get('kind') == 'mid_capture')
+        if caller is not None and not session_upload and not caller['ingest']:
+            # Core binds managed ingestion to this operation. Construction,
+            # catalogue freeze and document promotion each use its native ticket.
+            return {"status": "error", "message": "auth17_bridge_refused"}
+
+        memory = await get_graph().get_memory(memory_id)
+        from .core.ontology_setup import chosen_definition
+        from .core.ontology import is_automatic_ontology_name
+        if memory is not None and getattr(memory, "ontology_setup_mode", None) is not None:
+            chosen_definition(memory)
+            if ontology is not None:
+                return {"status": "error", "code": "ontology_locked", "message": "Ontology is fixed at creation"}
+            if memory.ontology_setup_mode == "automatic" and not is_automatic_ontology_name(memory.ontology):
+                ontology = "auto"
+
+
         if not documents:
             return {"status": "error", "message": "No document provided."}
 
@@ -923,6 +1074,9 @@ async def memory_ingest_batch_async(
         except Exception:
             pass
 
+        if caller is not None:
+            from .auth.session_writer import owner
+            requested_by = owner(caller)
         import uuid as _uuid
         batch_id = f"batch_{_uuid.uuid4().hex}"
 
@@ -972,7 +1126,7 @@ async def memory_ingest_batch_async(
             try:
                 results = await queue.submit_automatic_batch(
                     memory_id=memory_id, documents=decoded, batch_id=batch_id,
-                    replace_existing=replace_existing, requested_by=requested_by,
+                    replace_existing=replace_existing, requested_by=requested_by, commit_caller=caller,
                 )
             except AutomaticBatchAdmittedError as exc:
                 # Jobs already exist: return their IDs even if release failed.
@@ -1029,6 +1183,7 @@ async def memory_ingest_batch_async(
                     requested_by=requested_by,
                     batch_id=batch_id,
                     ontology=ontology,
+                    commit_caller=caller,
                 )
             except Exception as item_err:
                 res = {"status": "error", "message": str(item_err), "source_path": doc.get("source_path")}
@@ -1070,7 +1225,15 @@ async def ingest_job_status(
         result = await get_ingest_queue().get_job(job_id)
         if result.get("status") == "not_found":
             return result
+        from .auth.session_writer import session_job_owner
+        owner = session_job_owner(current_auth.get())
+        if owner is not None and await get_ingest_queue().job_owner(job_id) != owner:
+            return {'status': 'not_found', 'message': 'Job not found'}
         mem = result.get("memory_id")
+        caller = _bridge_caller()
+        # Core's read proof includes the primary and its verified MID archive.
+        if caller is not None and caller['level'] == 'read' and check_memory_access(mem):
+            return {'status': 'not_found', 'message': 'Job not found'}
         if expected_memory_id:
             validate_memory_id(expected_memory_id)
             if mem and mem != expected_memory_id:
@@ -1113,6 +1276,8 @@ async def ingest_job_list(
         if type(offset) is not int or offset < 0:
             return {"status": "error", "message": "offset must be a non-negative integer"}
         from .core.ingest_queue import get_ingest_queue
+        from .auth.session_writer import session_job_owner
+        owner = session_job_owner(current_auth.get())
         return await get_ingest_queue().list_jobs(
             memory_id,
             status=status,
@@ -1120,6 +1285,7 @@ async def ingest_job_list(
             batch_id=batch_id,
             limit=limit,
             offset=offset,
+            **({} if owner is None else {'requested_by': owner}),
         )
     except Exception as e:
         return {"status": "error", "message": str(e)}
@@ -1158,6 +1324,11 @@ async def ingest_job_cancel(
             write_err = check_write_permission()
             if write_err:
                 return write_err
+        caller = _bridge_caller()
+        from .auth.session_writer import owner
+        if caller is not None and caller['level'] != 'manage' and await queue.job_owner(job_id) != owner(caller):
+            # #1281: a managed writer cancels only its own jobs; manage cancels any.
+            return {"status": "not_found", "job_id": job_id}
         return await queue.cancel(job_id)
     except Exception as e:
         return {"status": "error", "message": str(e)}
@@ -1346,7 +1517,6 @@ async def question_answer(
             if missing:
                 meta.update(await get_graph().get_documents_meta(memory_id, list(missing)))
             from .core.temporal import LegacyContextReader, OccurrenceBudget
-            from .core.chunk_annotation import read_chunk
             from .core.chunk_render import render_text
             legacy_reader = LegacyContextReader(memory_id, get_graph(), get_storage)
             occurrence_budget = OccurrenceBudget()
@@ -1356,7 +1526,8 @@ async def question_answer(
                 if getattr(cr.chunk, "annotation", None):
                     # An annotated passage is never a legacy one: it carries its
                     # own placement, context and records (T05).
-                    fields, _reasons, _incomplete = read_chunk(cr.chunk, memory_id, occurrence_budget)
+                    fields, _reasons, _incomplete = await legacy_reader.read_annotation(
+                        cr.chunk, occurrence_budget, source)
                     passage_text = render_text({**fields, "captured_at": source.get("captured_at"),
                                                 "ingested_at": source.get("ingested_at")})
                 else:
@@ -1402,6 +1573,10 @@ async def question_answer(
             EmbeddingCollectionUnavailable,
         ) as error:
             return _embedding_collection_failure(error)
+        except InferenceError as error:
+            if error.category == 'invalid_request':
+                return _embedding_request_failure(error)
+            print(f"⚠️ [Q&A] Vector RAG error: {error}", file=sys.stderr)
         except Exception as e:
             print(f"⚠️ [Q&A] Vector RAG error: {e}", file=sys.stderr)
             # On continue avec le contexte graphe seul
@@ -1494,7 +1669,12 @@ def _merged_passage_status(summary: dict, annotated_incomplete: bool, annotated_
 async def memory_query(
     memory_id: Annotated[str, Field(description="Memory identifier")],
     query: Annotated[str, Field(description="Natural-language query")],
-    limit: Annotated[int, Field(default=10, description="Maximum number of entities to search; defaults to 10")] = 10
+    limit: Annotated[int, Field(default=10, description="Maximum number of entities to search; defaults to 10")] = 10,
+    capture_selection: Annotated[str, Field(
+        default="all",
+        description="Documents the vector retrieval may return passages from: 'all' (every active document) "
+                    "or 'latest' (only the newest succeeded MID capture of each bank file); defaults to 'all'",
+    )] = "all",
 ) -> dict:
     """
     Interroge une mémoire et retourne les données structurées SANS génération LLM.
@@ -1507,12 +1687,15 @@ async def memory_query(
     1. Recherche d'entités dans le graphe (fulltext + CONTAINS)
     2. Récupération du contexte de chaque entité (voisins, relations, documents)
     3. Recherche RAG vectorielle sur tous les documents actifs de la mémoire
+       (ou, avec capture_selection="latest", sur la dernière capture MID réussie
+       de chaque fichier de la bank)
     4. Retour des données structurées (pas d'appel LLM)
     
     Args:
         memory_id: ID de la mémoire
         query: Requête en langage naturel
         limit: Nombre max d'entités à rechercher (défaut: 10)
+        capture_selection: "all" (défaut) ou "latest"
         
     Returns:
         Données structurées : entités, relations, chunks RAG, documents sources, stats
@@ -1522,6 +1705,10 @@ async def memory_query(
         access_err = check_memory_access(memory_id)
         if access_err:
             return access_err
+
+        # Refused before any embedding or search: a typo must not silently widen retrieval.
+        if capture_selection not in ("all", "latest"):
+            return {"status": "error", "message": "capture_selection must be 'all' or 'latest'"}
         
         # 1. Rechercher les entités pertinentes dans le graphe
         print(f"🔎 [Query] Graph search: memory={memory_id}, query='{query}', limit={limit}", file=sys.stderr)
@@ -1590,13 +1777,13 @@ async def memory_query(
         rag_mode = "graph+rag" if entities else "rag-only"
         rag_chunks_filtered = 0
         retained = []  # défini hors du try : utilisé plus bas même si le RAG échoue
-        from .core.chunk_annotation import read_chunk
         from .core.chunk_render import render_text
         from .core.temporal import OccurrenceBudget
         occurrence_budget = OccurrenceBudget()
         passage_warnings: list = []
         passages_incomplete = False
         annotated_rows: list = []  # parallel to rag_chunks: stored temporal annotation present
+        selected_documents = 0  # reported only for capture_selection="latest"
 
         from .core.vector_store import (
             EmbeddingCollectionReindexRequired,
@@ -1610,11 +1797,19 @@ async def memory_query(
             score_threshold = settings.rag_score_threshold
             chunk_limit = settings.rag_chunk_limit
 
-            get_active_fn = getattr(get_graph(), "get_active_doc_ids", None)
-            active_doc_ids = await get_active_fn(memory_id) if callable(get_active_fn) else None
-            # Graph matches add context; they must not exclude other active evidence.
-            # None preserves the vector store's memory ownership filter for legacy graphs.
-            target_doc_ids: Optional[list[str]] = active_doc_ids
+            target_doc_ids: Optional[list[str]]
+            if capture_selection == "latest":
+                # An empty selection stays [] so the vector store returns nothing;
+                # None would fall back to every owned document, the stale evidence
+                # this mode exists to avoid. Callers decide on any wider fallback.
+                target_doc_ids = await get_graph().get_latest_capture_doc_ids(memory_id)
+                selected_documents = len(target_doc_ids)
+            else:
+                get_active_fn = getattr(get_graph(), "get_active_doc_ids", None)
+                active_doc_ids = await get_active_fn(memory_id) if callable(get_active_fn) else None
+                # Graph matches add context; they must not exclude other active evidence.
+                # None preserves the vector store's memory ownership filter for legacy graphs.
+                target_doc_ids = active_doc_ids
 
             chunk_results = await get_vector_store().search(
                 memory_id=memory_id,
@@ -1631,19 +1826,13 @@ async def memory_query(
             for cr in retained:
                 # Temporal fields of an annotated passage (T05): placement, context
                 # and the occurrence records that overlap it, from the stored
-                # annotation only. No model call, no re-extraction. A passage
+                # annotation, optionally completed from retained text below.
+                # No model call, no re-extraction. A passage
                 # without the extension is legacy: the bounded compatibility
                 # reader below handles it.
                 annotated = bool(getattr(cr.chunk, "annotation", None))
                 annotated_rows.append(annotated)
                 fields = {}
-                if annotated:
-                    fields, reasons, incomplete = read_chunk(cr.chunk, memory_id, occurrence_budget)
-                    passages_incomplete = passages_incomplete or incomplete
-                    for reason in sorted(reasons):
-                        warning = {"memory_id": memory_id, "doc_id": cr.chunk.doc_id, "reason": reason}
-                        if warning not in passage_warnings:
-                            passage_warnings.append(warning)
                 rag_chunks.append({
                     "text": cr.chunk.text,
                     "score": round(cr.score, 4),
@@ -1673,6 +1862,10 @@ async def memory_query(
             EmbeddingCollectionUnavailable,
         ) as error:
             return _embedding_collection_failure(error)
+        except InferenceError as error:
+            if error.category == 'invalid_request':
+                return _embedding_request_failure(error)
+            print(f"⚠️ [Query] Vector RAG error: {error}", file=sys.stderr)
         except Exception as e:
             print(f"⚠️ [Query] Vector RAG error: {e}", file=sys.stderr)
 
@@ -1696,7 +1889,16 @@ async def memory_query(
         from .core.temporal import LegacyContextReader
         legacy_reader = LegacyContextReader(memory_id, get_graph(), get_storage)
         for ch, cr, annotated in zip(rag_chunks, retained, annotated_rows):
-            if not annotated:
+            if annotated:
+                fields, reasons, incomplete = await legacy_reader.read_annotation(
+                    cr.chunk, occurrence_budget, meta.get(cr.chunk.doc_id, {}))
+                ch.update(fields)
+                passages_incomplete = passages_incomplete or incomplete
+                for reason in sorted(reasons):
+                    warning = {"memory_id": memory_id, "doc_id": cr.chunk.doc_id, "reason": reason}
+                    if warning not in passage_warnings:
+                        passage_warnings.append(warning)
+            else:
                 ch.update(await legacy_reader.enrich(cr.chunk, meta.get(cr.chunk.doc_id, {})))
 
         # Enrichir rag_chunks (source_path + repo_path suffisent pour ouvrir le fichier Git)
@@ -1717,6 +1919,8 @@ async def memory_query(
             "memory_id": memory_id,
             "query": query,
             "retrieval_mode": rag_mode,
+            "capture_selection": capture_selection,
+            **({"capture_selection_documents": selected_documents} if capture_selection == "latest" else {}),
             "entities": enriched_entities,
             "rag_chunks": rag_chunks,
             **_merged_passage_status(legacy_reader.summary(), passages_incomplete, passage_warnings),
@@ -1789,7 +1993,7 @@ async def memory_get_context(
 
 @mcp.tool(description="Create an access token.")
 async def admin_create_token(
-    client_name: Annotated[str, Field(description="Client name (for example, 'quoteflow' or 'vela')")],
+    client_name: Annotated[str, Field(description="Client name (for example, 'example-client')")],
     permissions: Annotated[Optional[List[str]], Field(default=None, description="Permissions: 'read', 'write', and 'admin'; defaults to ['read', 'write']")] = None,
     memory_ids: Annotated[Optional[List[str]], Field(default=None, description="Allowed memory IDs; empty means all memories")] = None,
     expires_in_days: Annotated[Optional[int], Field(default=None, description="Optional lifetime in days; omit for no expiration")] = None,
@@ -1801,7 +2005,7 @@ async def admin_create_token(
     ⚠️ Le token retourné ne sera affiché qu'une seule fois !
     
     Args:
-        client_name: Nom du client (ex: "quoteflow")
+        client_name: Client name (for example, "example-client").
         permissions: Permissions ["read", "write", "admin"]
         memory_ids: IDs des mémoires autorisées (vide = toutes)
         expires_in_days: Expiration en jours (optionnel)
@@ -2069,10 +2273,12 @@ async def admin_update_token(
 # OUTILS MCP - Diagnostic
 # =============================================================================
 
-@mcp.tool(description="Return a memory's complete graph.")
+@mcp.tool(description="Return a memory graph export or its bounded display preview.")
 async def memory_graph(
     memory_id: Annotated[str, Field(description="Memory identifier")],
-    format: Annotated[str, Field(default="full", description="Format: 'full', 'nodes', 'edges', or 'documents'")] = "full"
+    format: Annotated[str, Field(default="full", description="Format: 'full', 'nodes', 'edges', 'documents', or bounded 'preview'")] = "full",
+    answer_text: Optional[str] = None,
+    document_ids: Optional[list[str]] = None,
 ) -> dict:
     """
     Récupère le graphe complet d'une mémoire (entités, relations et documents).
@@ -2082,7 +2288,7 @@ async def memory_graph(
     
     Args:
         memory_id: ID de la mémoire
-        format: "full" (tout), "nodes" (entités+docs), "edges" (relations), "documents" (liste docs avec URI S3)
+        format: "full", "nodes", "edges", "documents" (exports), or "preview" (160 nodes / 320 edges)
         
     Returns:
         nodes: Liste des entités et documents avec leurs propriétés
@@ -2095,6 +2301,16 @@ async def memory_graph(
         if access_err:
             return access_err
         
+        if answer_text is not None or document_ids is not None:
+            if (format != "preview" or not answer_text or len(answer_text) > 4000 or not document_ids
+                    or len(document_ids) > 20 or any(not i or len(i) > 512 for i in document_ids)):
+                return {"status": "error", "message": "Invalid answer graph selection"}
+            return {"status": "ok", "memory_id": memory_id, "format": "answer",
+                    **await get_graph().get_answer_graph(memory_id, document_ids, answer_text)}
+        if format == "preview":
+            return {"status": "ok", "memory_id": memory_id, "format": "preview",
+                    **await get_graph().get_graph_preview(memory_id)}
+
         graph_data = await get_graph().get_full_graph(memory_id)
         
         if format == "nodes":
@@ -2237,20 +2453,22 @@ async def document_get(
                 uri = doc_info.get("uri")
                 if not uri:
                     raise ValueError("Document storage reference missing")
-                content_bytes = await get_storage().download_document(memory_id, uri)
+                content_bytes = await get_storage().download_document(
+                    memory_id, uri, expected_sha256=doc_info.get("sha256"),
+                )
 
                 # Distinguer fichiers texte vs binaires
                 content_type = doc_info.get("content_type", "")
                 text_extensions = {"txt", "md", "csv", "html", "htm", "json", "xml", "yaml", "yml"}
 
-                if content_type in text_extensions:
-                    # Fichiers texte : décodage UTF-8 direct (content_format ignoré)
-                    result["content"] = content_bytes.decode('utf-8', errors='replace')
-                elif content_format == "raw":
-                    # Mode raw : bytes bruts en base64 (pour forwarding vers MCP Office etc.)
+                if content_format == "raw":
+                    # The caller explicitly requests the exact original bytes, including text files.
                     result["content_base64"] = base64.b64encode(content_bytes).decode('ascii')
                     result["content_format"] = "raw"
-                    result["content_note"] = f"Original binary file ({content_type}) encoded as base64"
+                    kind = "text" if content_type in text_extensions else "binary"
+                    result["content_note"] = f"Original {kind} file ({content_type}) encoded as base64"
+                elif content_type in text_extensions:
+                    result["content"] = content_bytes.decode('utf-8', errors='replace')
                 else:
                     # Mode text (défaut) : extraction texte lisible
                     filename = doc_info.get("filename", "document")
@@ -2317,9 +2535,32 @@ async def document_delete(
 
         # Suppression multi-backend ordonnée (Qdrant → Neo4j → S3), compensable
         from .core.ingest_pipeline import delete_document_everywhere
+        from .auth.native_reader import bridge_commit, TicketDenied
+        caller = _bridge_caller()
+        ticket = bridge_commit()
+        if ticket is not None:
+            # #1281: the whole multi-backend delete is one ticketed effect.
+            try:
+                await ticket.open()
+            except TicketDenied as denied:
+                return {"status": "error", "code": str(denied), "message": "Core refused the commit ticket"}
         result = await delete_document_everywhere(memory_id, document_id)
         errors = result.get("errors", [])
+        if ticket is not None:
+            if result.get("neo4j_deleted") and not errors:
+                # Settled only when every backend confirmed: a timed-out S3 or
+                # Qdrant call may still land after Core completes a revocation.
+                await ticket.settled({"memory_id": memory_id, "deleted_document_id": document_id})
+            elif not errors and not result.get("qdrant_chunks_deleted") and not result.get("s3_deleted"):
+                # Positive evidence only: every backend answered and nothing existed.
+                await ticket.fenced()
+            # Any error (a timeout may still land) or partial effect stays unreported.
 
+        if caller is not None and 'session_id' in caller and result.get('neo4j_deleted'):
+            from .auth.session_writer import completion
+            uncertain = completion(caller, ticket, dict(result, document_id=document_id))
+            if uncertain.get('completion_uncertain'):
+                return uncertain
         if result.get("neo4j_deleted"):
             # Si un backend a échoué (Qdrant/S3), le signaler explicitement à l'appelant
             return {
@@ -2461,20 +2702,132 @@ async def ontology_validate(
 
 
 
+async def _memory_default_ontology(memory_id: str, *, include_preparation: bool = False) -> dict:
+    """Read the applied catalogue; only ontology_get opts into preparation."""
+    access_err = check_memory_access(memory_id)
+    if access_err:
+        return access_err
+    return await _memory_snapshot_ontology(memory_id, include_preparation=include_preparation)
+
+
+async def _memory_snapshot_ontology(memory_id: str, *, include_preparation: bool = False) -> dict:
+    """Read applied ontology after the caller's own authority boundary.
+
+    The private archive endpoint proves its installed Core transport and cut;
+    it must not fabricate a legacy agent identity to call the public wrapper.
+    Only the public reader includes active preparation, never archive exports.
+    """
+    from .core.ontology import is_automatic_ontology_name
+    graph = get_graph()
+    memory = await graph.get_memory(memory_id)
+    if memory is None:
+        return {"status": "not_found", "message": "Memory not found"}
+    from .core.ontology_setup import chosen_definition
+    frozen = chosen_definition(memory)
+    mode = getattr(memory, "ontology_setup_mode", None)
+    preparing = False
+    if include_preparation and mode is None and not is_automatic_ontology_name(memory.ontology):
+        from .core.ingest_queue import get_ingest_queue
+        preparing = await get_ingest_queue().has_automatic_preparation(memory_id, memory.created_at.isoformat())
+    if (mode == "automatic" or preparing) and not is_automatic_ontology_name(memory.ontology):
+        return {"status": "ok", "kind": "automatic", "state": "pending", "frozen": False, "content": "", "name": "", "setup_id": getattr(memory, "ontology_setup_id", None)}
+    if is_automatic_ontology_name(memory.ontology):
+        # The validated state binds the label to the frozen YAML. Its
+        # checkpoint (diagnostics or unfinished source quotes) stays internal.
+        state = await graph.load_automatic_ontology(memory_id)
+        content = (state or {}).get("ontology_yaml")
+        if not isinstance(content, str):
+            raise ValueError("automatic ontology state is invalid")
+        kind, label = "automatic", "auto_" + hashlib.sha256(content.encode()).hexdigest()[:16]
+        filename = None
+    elif frozen is not None:
+        content, kind, label, filename = frozen, "named", memory.ontology, None
+    else:
+        found = _library_definition(memory.ontology)
+        if found is None:
+            return {"status": "error", "message": f"Ontology '{memory.ontology}' not found"}
+        content, filename = found
+        kind, label = "named", None
+    return _ontology_view(content, kind, label, filename, memory_id=memory_id,
+                          setup_id=getattr(memory, "ontology_setup_id", None),
+                          frozen=bool(getattr(memory, "ontology_setup_mode", None)) or kind == "automatic")
+
+
+def _library_definition(name) -> Optional[tuple]:
+    """The current library file of one named catalogue: (content, filename)."""
+    filepath = _ontology_file_for_name(name)
+    if not filepath:
+        return None
+    with open(filepath, "r", encoding="utf-8") as f:
+        return f.read(), os.path.basename(filepath)
+
+
+async def _library_snapshot_ontology(name: str) -> dict:
+    """Resolve a 1.6 archive's named catalogue in this target library (#1532).
+
+    Called only by the private archive endpoint after its own transport proof.
+    The caller freezes and discloses the returned content; nothing is applied.
+    """
+    from .core.ontology import is_automatic_ontology_name
+    try:
+        if type(name) is not str or not name or is_automatic_ontology_name(name):
+            raise ValueError
+        found = _library_definition(name)
+    except ValueError:
+        found = None
+    if found is None:
+        return {"status": "not_found", "message": "Ontology not found in the target library"}
+    content, filename = found
+    return _ontology_view(content, "named", None, filename, memory_id=None, setup_id=None, frozen=False)
+
+
+def _ontology_view(content, kind, label, filename, *, memory_id, setup_id, frozen) -> dict:
+    data = _load_ontology_yaml(content)
+    return {
+        "status": "ok",
+        "memory_id": memory_id,
+        "kind": kind,
+        "setup_id": setup_id,
+        "frozen": frozen,
+        "state": "ready",
+        "name": label or data.get("name"),
+        "version": str(data.get("version", "")),
+        "description": data.get("description", ""),
+        **({"filename": filename} if filename else {}),
+        "entity_types_count": len(data.get("entity_types", [])),
+        "relation_types_count": len(data.get("relation_types", [])),
+        "content": content,
+    }
+
+
 @mcp.tool(description="Return an ontology's parsed definition.")
 async def ontology_get(
-    name: Annotated[str, Field(description="Ontology name")]
+    name: Annotated[Optional[str], Field(description="Ontology name")] = None,
+    memory_id: Annotated[
+        Optional[str],
+        Field(description="Memory whose applied default ontology to return, instead of a name"),
+    ] = None,
 ) -> dict:
     """
     Lit une ontologie avec son contenu YAML brut.
 
     Args:
         name: Nom de l'ontologie
+        memory_id: Mémoire dont lire l'ontologie par défaut appliquée
 
     Returns:
         Métadonnées + contenu YAML
     """
     try:
+        if (name is None) == (memory_id is None):
+            return {"status": "error", "message": "Provide exactly one of 'name' or 'memory_id'"}
+        if memory_id is not None:
+            result = await _memory_default_ontology(memory_id, include_preparation=True)
+            if result.get('status') == 'ok':
+                from .core.ontology_selection import selection_status
+                from .core.ingest_queue import get_ingest_queue
+                result.update(await selection_status(get_graph(), get_vector_store(), get_ingest_queue(), memory_id))
+            return result
         _safe_ontology_name(name)
         filepath = _ontology_file_for_name(name)
         if not filepath:
@@ -2549,11 +2902,8 @@ async def ontology_import(
             }
 
         filepath = existing or os.path.join(directory, f"{name}.yaml")
-        from .core.selective_maintenance import get_controller
-
-        with get_controller().physical("*"):
-            with open(filepath, "w", encoding="utf-8") as f:
-                f.write(content_yaml.rstrip() + "\n")
+        with open(filepath, "w", encoding="utf-8") as f:
+            f.write(content_yaml.rstrip() + "\n")
 
         from .core.ontology import get_ontology_manager
         get_ontology_manager().reload()
@@ -2594,11 +2944,8 @@ async def ontology_update(
                 "message": "The YAML 'name' field must remain unchanged. Use import to create a new ontology."
             }
 
-        from .core.selective_maintenance import get_controller
-
-        with get_controller().physical("*"):
-            with open(filepath, "w", encoding="utf-8") as f:
-                f.write(content_yaml.rstrip() + "\n")
+        with open(filepath, "w", encoding="utf-8") as f:
+            f.write(content_yaml.rstrip() + "\n")
 
         from .core.ontology import get_ontology_manager
         get_ontology_manager().reload()
@@ -2642,10 +2989,7 @@ async def ontology_delete(
                 "used_by": users,
             }
 
-        from .core.selective_maintenance import get_controller
-
-        with get_controller().physical("*"):
-            os.remove(filepath)
+        os.remove(filepath)
         from .core.ontology import get_ontology_manager
         get_ontology_manager().reload()
         return {
@@ -2961,29 +3305,48 @@ async def storage_cleanup(
                 "files": orphans
             }
         
-        # 2. Supprimer les orphelins
-        keys_to_delete = [o["key"] for o in orphans]
-        target_memories = sorted(
-            {
-                key.split("/", 1)[0]
-                for key in keys_to_delete
-                if type(key) is str and "/" in key and not key.startswith("_")
-            }
-        )
+        # The report is only a list of candidates. Before deleting anything,
+        # validate all keys and confirm ownership under exclusive admission.
+        storage = get_storage()
+        candidates = {}
+        for entry in orphans:
+            key = entry["key"]
+            memory_id = key.split("/", 1)[0]
+            if storage.document_key(memory_id, key) != key:
+                raise ValueError("Invalid orphan storage key")
+            candidates.setdefault(memory_id, []).append(entry)
+
         from .core.maintenance import (
             MaintenanceAdmissionError,
+            MaintenanceRejectionReason,
             get_maintenance_coordinator,
         )
 
+        confirmed = []
         try:
             async with AsyncExitStack() as stack:
                 coordinator = get_maintenance_coordinator()
-                for target_memory in target_memories:
+                for target_memory in sorted(candidates):
                     await stack.enter_async_context(
-                        coordinator.ordinary(target_memory)
+                        coordinator.maintenance(target_memory)
                     )
-                delete_result = await get_storage().delete_objects(keys_to_delete)
-        except MaintenanceAdmissionError:
+                resolver = storage.references
+                for target_memory, entries in candidates.items():
+                    references = await get_graph().list_original_references(target_memory)
+                    for entry in entries:
+                        aliases = resolver.aliases(target_memory, entry["key"])
+                        if references.isdisjoint(aliases):
+                            confirmed.append(entry)
+
+                delete_result = {"deleted_count": 0, "error_count": 0}
+                if confirmed:
+                    delete_result = await storage.delete_objects([entry["key"] for entry in confirmed])
+        except MaintenanceAdmissionError as error:
+            if error.reason == MaintenanceRejectionReason.ORDINARY_MUTATION_ACTIVE:
+                return {
+                    "status": "error",
+                    "message": "Namespace has active mutations. Retry cleanup when it is idle.",
+                }
             return {
                 "status": "error",
                 "message": "Namespace maintenance is active",
@@ -2991,13 +3354,12 @@ async def storage_cleanup(
         
         return {
             "status": "ok",
-            "message": f"Deleted {delete_result['deleted_count']} orphaned files "
-                       f"({check['s3_orphans']['total_size']} freed).",
-            "orphans_found": len(orphans),
+            "message": f"Deleted {delete_result['deleted_count']} orphaned files.",
+            "orphans_found": len(confirmed),
             "deleted": delete_result["deleted_count"],
             "errors": delete_result["error_count"],
             "dry_run": False,
-            "files": orphans
+            "files": confirmed
         }
         
     except Exception as e:
@@ -3093,17 +3455,27 @@ async def system_about() -> dict:
         memories_info = []
         if is_authenticated:
             try:
-                memories = await get_graph().list_memories()
-                for m in memories:
-                    stats = await get_graph().get_memory_stats(m.id)
-                    memories_info.append({
-                        "id": m.id,
-                        "name": m.name,
-                        "ontology": m.ontology,
-                        "documents": stats.document_count,
-                        "entities": stats.entity_count,
-                        "relations": stats.relation_count,
-                    })
+                graph = get_graph()
+                memories = await graph.list_memories()
+                # Bound pressure on Neo4j while keeping the original order and
+                # prefix-on-error behavior of this diagnostic response.
+                for offset in range(0, len(memories), 8):
+                    batch = memories[offset:offset + 8]
+                    results = await asyncio.gather(
+                        *(graph.get_memory_stats(m.id) for m in batch),
+                        return_exceptions=True,
+                    )
+                    for m, stats in zip(batch, results):
+                        if isinstance(stats, BaseException):
+                            raise stats
+                        memories_info.append({
+                            "id": m.id,
+                            "name": m.name,
+                            "ontology": m.ontology,
+                            "documents": stats.document_count,
+                            "entities": stats.entity_count,
+                            "relations": stats.relation_count,
+                        })
             except Exception:
                 pass
         
@@ -3125,7 +3497,7 @@ async def system_about() -> dict:
         
         # Outils MCP disponibles (comptage par catégorie)
         tools_categories = {
-            "Memory management": ["memory_create", "memory_update", "memory_delete", "memory_list", "memory_stats"],
+            "Memory management": ["memory_create", "memory_update", "memory_delete", "memory_list", "memory_stats", "memory_embedding_status", "memory_ontology_set"],
             "Ingestion": ["memory_ingest"],
             "Asynchronous ingestion": ["memory_ingest_async", "memory_ingest_batch_async", "ingest_job_status", "ingest_job_list", "ingest_job_cancel"],
             "Search & Q&A": ["memory_search", "memory_query", "memory_get_context", "question_answer"],
@@ -3305,6 +3677,10 @@ async def system_whoami() -> dict:
         "memory_ids": auth.get("memory_ids", []),
     }
 
+    if auth.get('type') == 'auth17':
+        result['identity'] = auth['identity']
+        result['token_hash'] = auth['token_hash']
+
     # Pour les tokens, enrichir avec les infos stockées en base (email, dates)
     if auth.get("type") == "token" and auth.get("token_hash"):
         result["token_hash"] = auth["token_hash"]
@@ -3436,7 +3812,7 @@ async def backup_list(
         # P7-4 (ADR-0019): fail-closed — no auth context => deny the listing.
         if allowed is DENY_ALL:
             return {"status": "error", "message": "Authentication required"}
-        if allowed is not None and len(allowed) > 0 and not memory_id:
+        if allowed is not None and not memory_id and (len(allowed) > 0 or (current_auth.get() or {}).get('type') == 'auth17'):
             backups = [b for b in backups if b.get("memory_id") in allowed]
         
         return {
@@ -3699,19 +4075,6 @@ async def _close_llm_singletons() -> None:
         raise outcome
 
 
-def _start_selective_maintenance() -> None:
-    """Load the durable barrier before serving; corrupt state refuses startup."""
-    from .core.selective_maintenance import get_controller
-
-    get_controller()
-
-
-def _release_selective_maintenance() -> None:
-    from .core.selective_maintenance import release_if_initialized
-
-    release_if_initialized()
-
-
 def _validate_inference_startup() -> None:
     """Resolve the shared inference configuration fail-closed, once per window.
 
@@ -3725,6 +4088,24 @@ def _validate_inference_startup() -> None:
     from .core.inference_runtime import validate_inference_startup
 
     validate_inference_startup()
+
+
+def _validate_auth_mode() -> None:
+    """#2776: refuse to serve when the declared authentication mode has no binding.
+
+    Pure validation (``on_validate``): it reads settings only and runs before
+    the process window, the inference runtime, the document schema and the
+    Core reader, so an unbound Graph acquires nothing and reads no authority.
+    Its text reaches the supervisor in ``lifespan.startup.failed``.
+    """
+
+    from .auth.native_reader import auth_mode
+    from .config import get_settings as current_settings
+
+    # The accessor the Core reader starts from, so both always judge one object.
+    if auth_mode(current_settings()) == 'legacy':
+        print("🔴 [Security] GRAPH_AUTH_MODE=legacy: serving 1.6 authentication (shared token file, "
+              "no per-space scoping, no Core rights). Unsupported for a 1.7 deployment.", file=sys.stderr)
 
 
 async def _initialize_graph_document_schema() -> None:
@@ -3766,44 +4147,100 @@ def _report_egress_lifespan(line: str) -> None:
 _process_window = ProcessWindowGate(service="Graph Memory")
 
 
+def maintenance_build_paths():
+    """Actual producer closure bound by the installed maintenance profile."""
+    from .core import storage, ingest_queue, backup, graph, maintenance, vector_store, selective_admission
+    from .auth import context, native_reader, token_manager, s3_token_validator, middleware
+    from . import space_backup
+    from .core import space_snapshot, space_snapshot_records
+    from hivemind_inference import space_archive_files
+    # Bind the local producer path without importing SQLite on S3 deployments.
+    local_objects = os.path.join(os.path.dirname(storage.__file__), "local_objects.py")
+    return (__file__, storage.__file__, local_objects, ingest_queue.__file__, backup.__file__,
+        graph.__file__, maintenance.__file__, vector_store.__file__, selective_admission.__file__,
+        context.__file__, native_reader.__file__, token_manager.__file__, s3_token_validator.__file__,
+        middleware.__file__, space_backup.__file__, space_snapshot.__file__,
+        space_snapshot_records.__file__, space_archive_files.__file__)
+
+
 def _create_app(*, debug: bool = False):
     """Build the final Graph Memory ASGI stack with one process owner."""
-
-    # #1420: selective maintenance gate over every handler, installed once
-    # before the ASGI stack is built so MCP dispatch and /api/tool share it.
-    from .core.maintenance_gate import install as _install_maintenance_gate
-
-    _install_maintenance_gate(mcp)
 
     base_app = mcp.streamable_http_app(
         host=settings.mcp_server_host,
         max_request_body_size=settings.mcp_request_max_bytes,
+        # Graph tools return complete replies. Draining JSON to HTTP EOF lets
+        # the Core pool reuse HTTP/1.1 sockets; the SDK closes terminal SSE
+        # replies before EOF. Keep the standard MCP session/auth contract.
+        json_response=True,
     )
-    app = StaticFilesMiddleware(base_app)
+    app = HealthMiddleware(base_app)
     app = LoggingMiddleware(app, debug=debug)
     app = AuthMiddleware(app, debug=debug)
     # Reserve in the guard's dedicated synchronous ownership phase. Release is
     # a positive lifecycle checkpoint, never a shutdown finalizer: ambiguous
     # or failed cleanup retains the process window and requires recycle.
+    from .auth.native_reader import start_native_reader, close_native_reader
+    from .core.selective_admission import install as install_selective_admission
+    install_selective_admission(mcp)
     window = _process_window.new_window()
+    from hivemind_inference.maintenance import factory_owner
+    from .core import storage as storage_module, ingest_queue, graph as graph_module, backup as backup_module
+    owner = factory_owner(window, 'graph', settings, *maintenance_build_paths())
+    async def close_jobs():
+        if ingest_queue._queue_service is not None:
+            await ingest_queue._queue_service.close()
+            ingest_queue._queue_service = None
+    async def close_storage():
+        global _storage_service
+        from hivemind_inference.asgi_lifespan import run_finalizers
+        candidates = (_storage_service, storage_module._storage_service)
+        unique = {id(value):value for value in candidates if value is not None}
+        failure = await run_finalizers(*(value.close for value in unique.values()))
+        if failure is not None:
+            raise failure
+        _storage_service = storage_module._storage_service = None
+    async def close_graph():
+        global _graph_service
+        from hivemind_inference.asgi_lifespan import run_finalizers
+        candidates = (_graph_service, graph_module._graph_service)
+        unique = {id(value):value for value in candidates if value is not None}
+        failure = await run_finalizers(*(value.close for value in unique.values()))
+        if failure is not None:
+            raise failure
+        _graph_service = graph_module._graph_service = None
+    async def close_consumers():
+        global _backup_service
+        # Captured resources must all be positively drained/closed before reset.
+        if any(value is not None for value in (_storage_service, storage_module._storage_service,
+                _graph_service, graph_module._graph_service, ingest_queue._queue_service)):
+            raise RuntimeError('maintenance_consumers_unclean')
+        from .core import reindex
+        _backup_service = None
+        backup_module._backup_service = None
+        reindex._reindex_service = None
+    if owner is not None:
+        app = owner.ingress(app)
     return LifespanGuard(
         app,
         name="graph-memory",
         hooks=LifespanHooks(
             ownership=LifespanOwnership(
-                reserve=window.claim,
-                release_reusable=window.release,
+                reserve=owner.claim if owner else window.claim,
+                release_reusable=owner.release if owner else window.release,
             ),
+            # Not window-guarded: validation precedes the ownership reservation.
+            on_validate=(_validate_auth_mode,),
             on_startup=(
-                window.guard(_start_selective_maintenance),
                 window.guard(_validate_inference_startup),
                 window.guard(_initialize_graph_document_schema),
-            ),
-            on_shutdown=(
+                window.guard(start_native_reader),
+            ) + ((window.guard(owner.ready),) if owner else ()),
+            on_shutdown=((window.guard(owner.drain), window.guard(close_jobs)) if owner else ()) + (
+                window.guard(close_native_reader),
                 window.guard(_close_llm_singletons),
-                window.guard(_release_selective_maintenance),
                 window.guard(_close_inference_runtime),
-            ),
+            ) + ((window.guard(close_storage), window.guard(close_graph), window.guard(close_consumers)) if owner else ()),
         ),
         redact=redact_proxy_secrets,
         report=_report_egress_lifespan,

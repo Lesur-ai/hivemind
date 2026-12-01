@@ -132,15 +132,32 @@ async def test_invalid_existing_file_is_not_relabelled_as_generated(monkeypatch,
     assert result["notes_remaining"] == 2
 
 
+def _failing_bank_listing(storage, error):
+    real_list_objects = storage.list_objects
+
+    async def list_objects(prefix, *args, **kwargs):
+        if prefix == f"{SPACE}/bank/":
+            raise error
+        return await real_list_objects(prefix, *args, **kwargs)
+    return AsyncMock(side_effect=list_objects)
+
+
+def _bank_listing_calls(storage):
+    return sum(call.args[0] == f"{SPACE}/bank/"
+               for call in storage.list_objects.await_args_list)
+
+
 async def test_bank_count_failure_after_verified_writes_does_not_abort(monkeypatch, caplog):
     storage, notes, service = _setup(monkeypatch)
     service._complete_chat = AsyncMock(return_value=_completion(_create(
         "# New\n\n## Facts\n\nNew facts from both notes.\n")))
-    # This read is only the final count: normal source collection uses
+    # The bank listing is only the final count: normal source collection uses
     # list_and_get, and the actual writes/readbacks are exercised unchanged.
-    storage.list_objects = AsyncMock(side_effect=RuntimeError("PRIVATE_LIST_ERROR"))
+    # Other listings (the consolidation journal, #1363) reach the real storage.
+    storage.list_objects = _failing_bank_listing(
+        storage, RuntimeError("PRIVATE_LIST_ERROR"))
     result = await service.consolidate(SPACE, enforce_cooldown=False)
-    assert storage.list_objects.await_count == 1
+    assert _bank_listing_calls(storage) == 1
     assert result["status"] == "ok"
     assert result["bank_files_created"] == 1
     assert result["bank_files_unchanged"] == 1
@@ -180,7 +197,7 @@ async def test_cancellation_of_file_count_still_propagates(monkeypatch):
     storage, notes, service = _setup(monkeypatch)
     service._complete_chat = AsyncMock(return_value=_completion(_create(
         "# New\n\n## Facts\n\nNew facts from both notes.\n")))
-    storage.list_objects = AsyncMock(side_effect=asyncio.CancelledError())
+    storage.list_objects = _failing_bank_listing(storage, asyncio.CancelledError())
     with pytest.raises(asyncio.CancelledError):
         await service.consolidate(SPACE, enforce_cooldown=False)
     assert all(note in storage.objects for note in notes)
@@ -307,6 +324,49 @@ async def test_transient_retry_zero_disables_wait_and_retry(monkeypatch):
     assert service._complete_chat.await_count == 1 and sleep.await_count == 0
 
 
+async def test_spent_common_budget_stops_correction_before_provider_or_writes(monkeypatch):
+    # #2200: existing transient tests exercise one execution, not a reservation
+    # already spent by previous job attempts. Keep their exact retry oracles.
+    from hivemind_authority.inference_budget import advance, empty_budget, limits
+    storage, notes, service = _setup(monkeypatch)
+    before, held = dict(storage.objects), empty_budget()
+    async def reserve(operation, amount):
+        nonlocal held
+        held = advance(held, operation, amount)
+        if operation == 'start':
+            held['calls'] = limits(held)[0] - 1
+        return dict(held)
+    service._complete_chat = AsyncMock(side_effect=_error())
+    result = await service.consolidate(SPACE, enforce_cooldown=False, inference_budget_callback=reserve)
+    assert result['status'] == 'error' and result['failure_reason'] == 'batch_budget_exhausted'
+    assert result['diagnostic']['cause'] == 'batch_budget_exhausted'
+    assert result['diagnostic']['category'] == 'permanent'
+    assert result['diagnostic']['phase'] == 'generation'
+    assert result['notes_processed'] == 0 and result['notes_remaining'] == len(notes)
+    assert service._complete_chat.await_count == 1
+    assert storage.objects == before and all(note in storage.objects for note in notes)
+    assert held['calls'] == limits(held)[0]
+
+
+async def test_common_budget_preserves_six_healthy_batches_without_extra_calls(monkeypatch):
+    # Existing multibatch/index tests cover two batches; this oracle proves the
+    # operation allowance is sized from work rather than fixed at five calls.
+    storage, notes, service = _setup(monkeypatch, count=12)
+    calls = 0
+    async def complete(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return _completion(_plan([_edit([1, 2], content=f'- verified batch {calls}')]))
+    service._complete_chat = complete
+    result = await service.consolidate(SPACE, enforce_cooldown=False)
+    assert result['status'] == 'ok' and result['batches_completed'] == 6
+    assert calls == 6 and result['llm_tokens_used'] == 60
+    assert result['notes_processed'] == 12 and result['notes_remaining'] == 0
+    assert all(note not in storage.objects for note in notes)
+    assert all(storage.objects[f'{SPACE}/bank/facts.md'].count(f'- verified batch {n}') == 1
+               for n in range(1, 7))
+
+
 @pytest.mark.parametrize("category,role", [
     ("auth", "chat"), ("quota_exhausted", "chat"), ("content_rejected", "chat"),
     ("invalid_request", "chat"), ("unsupported", "chat"), ("timeout", "embedding"),
@@ -369,9 +429,14 @@ async def test_transient_retry_policy_reaches_actual_provider_request(monkeypatc
             return _completion(_plan([_edit([1, 2])]))
     monkeypatch.setattr(inference_runtime, "get_inference_runtime", lambda: SimpleNamespace(chat_provider=lambda: Provider()))
     monkeypatch.setattr(module.asyncio, "sleep", AsyncMock())
+    from live_mem.core import analytics
+    seen = []  # #2170: the failed call is unmeasured, the answer's tokens and the file written count
+    monkeypatch.setattr(analytics, "get_writer", lambda: SimpleNamespace(usage=SimpleNamespace(
+        add=lambda space, counts: seen.append((space, counts)))))
     result = await service.consolidate(SPACE, enforce_cooldown=False)
     assert result["status"] == "ok"
     assert len(requests) == 2 and all(r.retry_policy == "none" for r in requests)
+    assert seen == [(SPACE, (0, 0, 1, 0, 0)), (SPACE, (9, 1, 0, 0, 0)), (SPACE, (0, 0, 0, 1, 0))]
     from dataclasses import replace
     assert requests[0].correlation_id != requests[1].correlation_id
     # Wire freshness changes only the terminal nonce; logical retry semantics stay fixed.

@@ -90,6 +90,27 @@ class TestS3Validation:
         )
         assert s.s3_endpoint_url == ""
 
+    @pytest.mark.parametrize("missing", [
+        "s3_endpoint_url", "s3_access_key_id", "s3_secret_access_key", "s3_bucket_name"])
+    def test_storage_refuses_unconfigured_s3_with_actionable_error(self, missing):
+        """#823: no bundled S3 server exists, so an absent setting must name the
+        external-S3 requirement before any client or request is created."""
+        from live_mem.core.storage import S3ConfigurationError, StorageService
+
+        values = dict(s3_endpoint_url="https://s3.example.test", s3_access_key_id="key",
+                      s3_secret_access_key="secret", s3_bucket_name="hivemind-test")
+        values[missing] = ""
+        # Settings validation is bypassed on purpose: the storage guard must hold
+        # even for a settings object that skipped the all-or-none check.
+        settings = Settings.model_construct(**{**_make_settings().model_dump(), **values})
+        with pytest.raises(S3ConfigurationError) as caught:
+            StorageService(settings)
+        message = str(caught.value)
+        assert missing.upper() in message
+        assert "external S3" in message and "docs/DEPLOYMENT.md" in message
+        assert isinstance(caught.value, ValueError)
+        assert "secret" not in message.replace("S3_SECRET_ACCESS_KEY", "")
+
 
 class TestS3SignatureMode:
     def test_dual_is_default(self):
@@ -151,6 +172,27 @@ class TestConsolidationValidation:
         assert values == ["2"]
         monkeypatch.delenv("CONSOLIDATION_BATCH_SIZE", raising=False)
         assert _make_settings(_env_file=template).consolidation_batch_size == 2
+
+    @pytest.mark.parametrize("auth", ["on", "off"])
+    def test_batch_size_is_not_inferred_from_the_auth_mode(self, monkeypatch, tmp_path, auth):
+        """#2917: the local default of 5 is written into the local .env by
+        ``configure_dev_env.py --local``; the runtime never derives it from
+        HIVEMIND_AUTH. So the unset code default stays 3 in both modes, and an
+        explicit value, whether 2, 5 or 7, is honoured in both modes."""
+        # The off settings are those docker-compose.local.yml supplies.
+        mode = {} if auth == "on" else dict(
+            hivemind_auth="off", hivemind_local_ingress="container-loopback-publish",
+            hivemind_local_port="8080", hivemind_mesh_enabled="false")
+        monkeypatch.delenv("CONSOLIDATION_BATCH_SIZE", raising=False)
+        assert _make_settings(**mode).hivemind_auth == auth
+        assert _make_settings(**mode).consolidation_batch_size == 3
+        env_file = tmp_path / ".env"
+        for chosen in ("2", "5", "7"):
+            env_file.write_text(f"CONSOLIDATION_BATCH_SIZE={chosen}\n", encoding="utf-8")
+            assert _make_settings(_env_file=env_file, **mode).consolidation_batch_size == int(chosen)
+        # A process environment value still wins over the .env file.
+        monkeypatch.setenv("CONSOLIDATION_BATCH_SIZE", "4")
+        assert _make_settings(_env_file=env_file, **mode).consolidation_batch_size == 4
 
     def test_legacy_french_prompt_setting_is_gone_and_ignored(self):
         """The French compatibility bridge is removed. A stale variable in
@@ -312,3 +354,13 @@ class TestLlmBudgetCoherence:
         assert "MCP_SERVER_PORT" in message
         assert "LLMAAS_MAX_TOKENS=131072" in message
         assert "LLMAAS_CONTEXT_WINDOW=131072" in message
+
+
+def test_browser_inactivity_cannot_exceed_immutable_absolute_cap():
+    # No equivalent cross-setting oracle in this file; the capacity validator
+    # covers counts only. Short windows still support deterministic proof.
+    from pydantic import ValidationError
+    configured = _make_settings(auth_browser_session_seconds=300, auth_browser_session_absolute_seconds=600)
+    assert configured.auth_browser_session_seconds == 300
+    with pytest.raises(ValidationError, match='must not exceed'):
+        _make_settings(auth_browser_session_seconds=601, auth_browser_session_absolute_seconds=600)

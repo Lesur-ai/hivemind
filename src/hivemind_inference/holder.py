@@ -42,6 +42,7 @@ from __future__ import annotations
 
 from typing import Callable
 
+from .config import InferenceConfig
 from .runtime import InferenceRuntime, InferenceRuntimeClosed
 
 
@@ -95,12 +96,17 @@ class InferenceRuntimeHolder:
         if self._shutdown:
             raise InferenceRuntimeClosed(self._shutdown_message)
         if self._runtime is None:
-            self._runtime = InferenceRuntime.from_environment(
-                env_file=self._env_file, proxy_url=self._proxy_url()
-            )
+            self._runtime = self._resolve()
         return self._runtime
 
-    def validate_startup(self) -> None:
+    def _resolve(self) -> InferenceRuntime:
+        return InferenceRuntime.from_environment(
+            env_file=self._env_file, proxy_url=self._proxy_url()
+        )
+
+    def validate_startup(
+        self, *, check_requirements: Callable[[InferenceConfig], None] | None = None,
+    ) -> None:
         """Resolve the configuration fail-closed at service startup.
 
         A partial role, a mixed ``LLMAAS_*``/``INFERENCE_*`` family, an unknown
@@ -108,7 +114,8 @@ class InferenceRuntimeHolder:
         blocks serving — before any provider network access. A wholly ABSENT
         profile stays a valid startup: the roles are simply unavailable, health
         reports them as not configured, and operations fail closed at call
-        time.
+        time. A service can check requirements of its active features before
+        the resolved runtime is published.
 
         This is also the ONLY thing that reopens the seam after a shutdown. The
         terminal flag is scoped to one SERVING WINDOW, not to the interpreter:
@@ -140,13 +147,11 @@ class InferenceRuntimeHolder:
                 "releasing its provider transports; refusing to start a new "
                 "one over them"
             )
-        previous = self._shutdown
+        runtime = self._resolve() if stale is None else stale
+        if check_requirements is not None:
+            check_requirements(runtime.config)
+        self._runtime = runtime
         self._shutdown = False
-        try:
-            self.get()
-        except BaseException:
-            self._shutdown = previous
-            raise
 
     async def close_if_initialized(self) -> None:
         """Shutdown hook: close the owned adapter transports (idempotent).

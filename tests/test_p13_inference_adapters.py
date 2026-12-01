@@ -146,6 +146,7 @@ def embedding_profile(endpoint: str, *, dimensions=4, provider="openai-compatibl
         endpoint=_DOCUMENTED_ENDPOINTS.get(provider, endpoint),
         api_key="emulated-key",
         configured_model="emulated-embedding-model",
+        max_input_bytes=4096,
         expected_dimensions=dimensions,
     )
     if provider in _DOCUMENTED_ENDPOINTS:
@@ -377,6 +378,13 @@ class TestOpenAICompatibleChat:
                 "invalid_content",
                 id="invalid-content",
             ),
+            pytest.param(
+                [{"body": {"choices": [{"finish_reason": "stop", "message": {
+                    "content": None, "reasoning_content": PLANTED_SECRET,
+                }}], "usage": {"completion_tokens": 0}}}],
+                "reasoning_only",
+                id="reasoning-only",
+            ),
         ],
     )
     async def test_invalid_success_logs_only_closed_structural_diagnostic(
@@ -389,6 +397,8 @@ class TestOpenAICompatibleChat:
                         openai_chat_profile(emulator.v1_url), chat_request()
                     )
         assert excinfo.value.category == "invalid_response"
+        assert excinfo.value.safe_payload()["diagnostic"] == expected_diagnostic
+        assert PLANTED_SECRET not in repr(excinfo.value.safe_payload())
         logs = "\n".join(record.getMessage() for record in caplog.records)
         assert f"diagnostic={expected_diagnostic}" in logs
         assert "status=200" in logs
@@ -2941,3 +2951,42 @@ class TestGeminiUnindexedEmbeddings:
                 assert len(emulator.requests) == 2
             finally:
                 await provider.aclose()
+
+
+@pytest.mark.parametrize("provider", ["openai-compatible", "gemini"])
+@pytest.mark.parametrize("ceiling", [None, 4])
+async def test_embedding_input_capacity_refuses_entire_batch_before_egress(provider, ceiling):
+    from dataclasses import replace
+    async with InferenceEmulator([{"status": 400}]) as emulator:
+        profile = replace(
+            embedding_profile(_DOCUMENTED_ENDPOINTS.get(provider, emulator.v1_url), provider=provider),
+            max_input_bytes=ceiling,
+        )
+        # Validate the named host first, then use the loopback transport just
+        # like the other named-provider conformance fixtures in this module.
+        object.__setattr__(profile, "endpoint", emulator.v1_url)
+        request = EmbeddingRequest(inputs=("ok", "界界"), timeout_seconds=1)
+        with pytest.raises(InferenceError) as caught:
+            await embed_with(profile, request)
+        assert caught.value.category == "invalid_request"
+        assert caught.value.retryable is False
+        assert caught.value.correlation_id == request.correlation_id
+        assert emulator.requests == []
+        assert emulator.connections == 0
+
+
+async def test_embedding_input_capacity_includes_exact_utf8_boundary():
+    from dataclasses import replace
+    async with InferenceEmulator([{"body": openai_embeddings_payload(count=1, dimensions=4)}]) as emulator:
+        profile = replace(embedding_profile(emulator.v1_url), max_input_bytes=6)
+        result = await embed_with(profile, EmbeddingRequest(inputs=("界界",), timeout_seconds=5))
+        assert len(result.vectors) == 1
+        assert len(emulator.requests) == 1
+
+
+async def test_embedding_invalid_unicode_is_refused_without_source_text():
+    request = EmbeddingRequest(inputs=("private-prefix-\ud800",), timeout_seconds=1)
+    with pytest.raises(InferenceError) as caught:
+        await embed_with(embedding_profile(refused_port_url()), request)
+    assert caught.value.category == "invalid_request"
+    assert "private-prefix" not in str(caught.value)

@@ -42,6 +42,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -126,6 +128,7 @@ def _set_gm_env(monkeypatch, proxy_url, api_url=_LLM_ORIGIN + "/v1"):
     monkeypatch.setenv("S3_BUCKET_NAME", "test-bucket")
     monkeypatch.setenv("S3_REGION_NAME", "fr1")
     monkeypatch.setenv("LLMAAS_API_KEY", "test-llm-key")
+    monkeypatch.setenv("LLMAAS_EMBEDDING_MAX_INPUT_BYTES", "4096")
     monkeypatch.setenv("LLMAAS_API_URL", api_url)
     monkeypatch.setenv("NEO4J_PASSWORD", "test-neo4j-password")
     monkeypatch.setenv("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
@@ -201,12 +204,12 @@ def _embedder():
     return EmbeddingService()
 
 
-async def _closed_port() -> int:
-    server = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    server.close()
-    await server.wait_closed()
-    return port
+@contextmanager
+def _closed_proxy_port():
+    # Keep ownership until the request ends: an origin cannot reuse this port.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserved:
+        reserved.bind(('127.0.0.1', 0))
+        yield reserved.getsockname()[1]
 
 
 def _runtime():
@@ -557,18 +560,18 @@ class TestDirectFallbackTrap:
     ):
         """Dead proxy port + LIVE direct origin: the call must raise and the
         origin listener must see ZERO connections."""
-        dead_port = await _closed_port()
-        async with _extraction_emulator() as origin:
-            svc = _fresh(
-                monkeypatch,
-                _extractor,
-                f"http://127.0.0.1:{dead_port}",
-                api_url=origin.url + "/v1",
-            )
-            with pytest.raises(Exception):
-                await svc.extract_from_text("must fail closed")
-            assert origin.connections == 0
-            assert origin.requests == []
+        with _closed_proxy_port() as dead_port:
+            async with _extraction_emulator() as origin:
+                svc = _fresh(
+                    monkeypatch,
+                    _extractor,
+                    f"http://127.0.0.1:{dead_port}",
+                    api_url=origin.url + "/v1",
+                )
+                with pytest.raises(Exception):
+                    await svc.extract_from_text("must fail closed")
+                assert origin.connections == 0
+                assert origin.requests == []
 
     async def test_proxy_auth_failure_never_reaches_direct_origin(
         self, monkeypatch
@@ -614,7 +617,7 @@ class TestHealthRedaction:
     async def test_ready_reflects_terminal_admission_but_health_stays_liveness(
         self, monkeypatch
     ):
-        from mcp_memory.auth.middleware import StaticFilesMiddleware
+        from mcp_memory.auth.middleware import HealthMiddleware
         from mcp_memory.core import maintenance
 
         class _Graph:
@@ -625,7 +628,7 @@ class TestHealthRedaction:
             def health_status(self):
                 return {"status": "error", "admissions_available": False}
 
-        middleware = StaticFilesMiddleware(None)
+        middleware = HealthMiddleware(None)
         middleware._graph_service = _Graph()
         monkeypatch.setattr(
             maintenance,
@@ -720,13 +723,14 @@ class TestHealthRedaction:
             "?access_token=qs3cr3t#fr4g"
         )
 
-        def _boom(**_kw):
+        # #1419: owned calls admit the health probe by the SDK method name.
+        def put_object(**_kw):
             raise ClientError(
                 {"Error": {"Code": "AccessDenied", "Message": secret_msg}},
                 "PutObject",
             )
 
-        monkeypatch.setattr(storage._client_v2, "put_object", _boom)
+        monkeypatch.setattr(storage._client_v2, "put_object", put_object)
 
         class _Ok:
             async def test_connection(self):
@@ -908,6 +912,52 @@ class TestOwnedTransportLifecycle:
         monkeypatch.setattr(extractor_mod, "_extractor_service", extractor)
         monkeypatch.setattr(embedder_mod, "_embedding_service", embedder)
 
+        # Keep the new startup reader and its ownership hooks real. This
+        # lifecycle scenario supplies exact legacy bytes at the SDK boundary,
+        # rather than attempting S3 through the intentionally invalid proxy.
+        # #2776: that 1.6 store is a declared mode, never a missing binding.
+        # ``_fresh`` cleared the settings cache: the accessor's object and
+        # the server module's import-time one are distinct here.
+        from mcp_memory.config import get_settings as graph_settings
+        for current in {id(v): v for v in (srv.settings, graph_settings())}.values():
+            monkeypatch.setattr(current, "graph_auth_mode", "legacy")
+        import boto3
+        from io import BytesIO
+        from botocore.response import StreamingBody
+        from botocore.exceptions import ClientError
+        from hivemind_identity.local_mode_values import MODE_RECORD_KEY
+
+        payload = b'{"version":2,"tokens":[]}'
+        stream = BytesIO(payload)
+        body = StreamingBody(stream, len(payload))
+        s3_events = []
+        mode_events = []
+
+        class _S3Client:
+            mode_read = False
+
+            def get_object(self, *, Bucket, Key):
+                assert Bucket == "test-bucket"
+                if Key == MODE_RECORD_KEY:
+                    self.mode_read = True
+                    mode_events.append("get")
+                    raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+                assert Key == "_system/tokens.json"
+                s3_events.append("get")
+                return {"Body": body}
+
+            def close(self):
+                if self.mode_read:
+                    mode_events.append("close")
+                    return
+                assert stream.closed
+                s3_events.append("close")
+
+        def _s3_client(service, **_config):
+            assert service == "s3"
+            return _S3Client()
+
+        monkeypatch.setattr(boto3, "client", _s3_client)
         received = []
 
         async def _inner_app(scope, receive, send):
@@ -940,6 +990,9 @@ class TestOwnedTransportLifecycle:
         )
         await asyncio.wait_for(state.startup(), timeout=2.0)
         assert not state.startup_failed
+        assert mode_events == ["get", "close"]
+        assert s3_events == ["get", "close"]
+        assert stream.closed
 
         # Serving window is open: request work now builds the owned transports.
         runtime = _runtime()
@@ -977,8 +1030,9 @@ class TestOwnedTransportLifecycle:
         while current is not None:
             names.append(type(current).__name__)
             current = getattr(current, "app", None)
+        # Browser REST routes are gone; MCP handlers retain tool admission.
         assert names[:3] == [
             "AuthMiddleware",
             "LoggingMiddleware",
-            "StaticFilesMiddleware",
+            "HealthMiddleware",
         ]

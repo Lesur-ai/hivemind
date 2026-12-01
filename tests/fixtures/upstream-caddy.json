@@ -1,0 +1,337 @@
+{
+  "caddy_version": "2.11.7",
+  "caddyfile_sha256": "8dc3133d815f472817548b924daaf8af5c2c8082b628a1b82b7dd586c9e14d0e",
+  "adapted": {
+    "admin": {
+      "disabled": true
+    },
+    "logging": {
+      "logs": {
+        "default": {
+          "exclude": [
+            "http.log.access.log0"
+          ]
+        },
+        "log0": {
+          "writer": {
+            "output": "stdout"
+          },
+          "encoder": {
+            "format": "json"
+          },
+          "level": "INFO",
+          "include": [
+            "http.log.access.log0"
+          ]
+        }
+      }
+    },
+    "apps": {
+      "http": {
+        "servers": {
+          "srv0": {
+            "listen": [
+              ":8080"
+            ],
+            "routes": [
+              {
+                "handle": [
+                  {
+                    "handler": "rate_limit",
+                    "rate_limits": {
+                      "api": {
+                        "key": "{http.request.remote.host}",
+                        "match": [
+                          {
+                            "path": [
+                              "/api/*"
+                            ]
+                          }
+                        ],
+                        "max_events": 120,
+                        "window": 60000000000
+                      },
+                      "global": {
+                        "key": "{http.request.remote.host}",
+                        "max_events": 1500,
+                        "window": 60000000000
+                      },
+                      "mcp": {
+                        "key": "{http.request.remote.host}",
+                        "match": [
+                          {
+                            "path": [
+                              "/mcp*"
+                            ]
+                          }
+                        ],
+                        "max_events": 600,
+                        "window": 60000000000
+                      },
+                      "mesh": {
+                        "key": "{http.request.remote.host}",
+                        "match": [
+                          {
+                            "expression": "{env.HIVEMIND_MESH_ENABLED} == \"true\"",
+                            "path": [
+                              "/mesh/v1*"
+                            ]
+                          }
+                        ],
+                        "max_events": 120,
+                        "window": 60000000000
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "match": [
+                  {
+                    "not": [
+                      {
+                        "path": [
+                          "/oauth/authorize"
+                        ]
+                      }
+                    ]
+                  }
+                ],
+                "handle": [
+                  {
+                    "handler": "headers",
+                    "response": {
+                      "set": {
+                        "Content-Security-Policy": [
+                          "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; base-uri 'self'"
+                        ]
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "handle": [
+                  {
+                    "handler": "headers",
+                    "response": {
+                      "deferred": true,
+                      "delete": [
+                        "Server",
+                        "X-Powered-By"
+                      ],
+                      "set": {
+                        "Permissions-Policy": [
+                          "camera=(), microphone=(), geolocation=(), payment=()"
+                        ],
+                        "Referrer-Policy": [
+                          "strict-origin-when-cross-origin"
+                        ],
+                        "X-Content-Type-Options": [
+                          "nosniff"
+                        ],
+                        "X-Frame-Options": [
+                          "DENY"
+                        ]
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "group": "group4",
+                "match": [
+                  {
+                    "path": [
+                      "/api/backups/archive"
+                    ]
+                  }
+                ],
+                "handle": [
+                  {
+                    "handler": "subroute",
+                    "routes": [
+                      {
+                        "handle": [
+                          {
+                            "directives": "\n\t\t\tInclude @coraza.conf-recommended\n\t\t\tInclude @crs-setup.conf.example\n            # Closed binary route: the application validates MIME, gzip/tar,\n            # manifest and all hashes before any restore effect. CRS still\n            # inspects URI/headers and rate limiting remains unchanged.\n            SecRule REQUEST_URI \"@rx ^/api/backups/archive(?:\\?|$)\" \\\n                \"id:900540,phase:1,pass,nolog,ctl:requestBodyAccess=Off,ctl:responseBodyAccess=Off,ctl:ruleRemoveById=920420\"\n\t\t\tInclude @owasp_crs/*.conf\n\n\t\t\tSecRuleEngine On\n\n\t\t\tSecAction \"id:900110,phase:1,pass,nolog,\\\n\t\t\t\tsetvar:tx.inbound_anomaly_score_threshold=5,\\\n\t\t\t\tsetvar:tx.outbound_anomaly_score_threshold=4\"\n\n\t\t\tSecRequestBodyLimit 75000000\n\t\t\tSecRequestBodyNoFilesLimit 75000000\n\t\t\tSecRequestBodyLimitAction ProcessPartial\n\n\t\t\tSecAction \"id:900220,phase:1,pass,nolog,\\\n\t\t\t\tsetvar:'tx.allowed_request_content_type=|application/json|text/plain|multipart/form-data|application/x-www-form-urlencoded|application/octet-stream|'\"\n\n\t\t\t# Binary archive controls are scoped below by exact request URI.\n\n\n\n\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Exclusion cibl\u00e9e : console admin authentifi\u00e9e (/api/tool)\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Le corps de POST /api/tool transporte du markdown l\u00e9gitime\n\t\t\t# (rules de Memory Bank : caract\u00e8res '<', mot 'delete', '**',\n\t\t\t# backticks\u2026) que l'OWASP CRS prend pour des attaques XSS/SQLi.\n\t\t\t# Le score d'anomalie d\u00e9passe le seuil \u2192 403 \u00e0 corps vide, que\n\t\t\t# l'UI affiche comme \"Empty response\" (\u00e9chec de space_create).\n\t\t\t#\n\t\t\t# Cet endpoint est d\u00e9j\u00e0 prot\u00e9g\u00e9 : cookie HttpOnly + permission\n\t\t\t# write obligatoire, et il ne proxifie que des appels d'outils\n\t\t\t# structur\u00e9s {tool, arguments}. On d\u00e9sactive donc l'inspection\n\t\t\t# du CORPS pour ce seul chemin (m\u00eame logique assum\u00e9e que /mcp*).\n\t\t\t# Restent actifs : rate-limiting, limites de taille, inspection\n\t\t\t# de l'URI et des headers (path traversal, scanners, etc.).\n\t\t\tSecRule REQUEST_URI \"@beginsWith /api/tool\" \\\n\t\t\t\t\"id:900500,phase:1,pass,nolog,ctl:requestBodyAccess=Off\"\n\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Exclusion cibl\u00e9e : redirect_uri OAuth loopback (#1264)\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Les clients MCP natifs (Claude Code, Codex) re\u00e7oivent le code\n\t\t\t# sur http://localhost:<port>/callback ou http://127.0.0.1:<port>/\u2026\n\t\t\t# (RFC 8252 \u00a77.3). CRS 931100 (URL \u00e0 adresse IP) et 934110 (SSRF\n\t\t\t# \u00ab metadata URL \u00bb) prennent ce param\u00e8tre pour une attaque et\n\t\t\t# bloquaient /oauth/authorize et /oauth/token (403 v\u00e9rifi\u00e9).\n\t\t\t# Hivemind n'\u00e9met jamais de requ\u00eate vers redirect_uri : il le compare\n\t\t\t# exactement aux r\u00e8gles enregistr\u00e9es du client (port seul variable en\n\t\t\t# loopback natif). On retire donc ces deux r\u00e8gles pour ce seul\n\t\t\t# argument de ces deux seules routes ; tout le reste reste inspect\u00e9.\n\t\t\tSecRule REQUEST_FILENAME \"@rx ^/oauth/(?:authorize|token)$\" \\\n\t\t\t\t\"id:900510,phase:1,pass,nolog,ctl:ruleRemoveTargetById=931100;ARGS:redirect_uri,ctl:ruleRemoveTargetById=934110;ARGS:redirect_uri\"\n\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Exclusion cibl\u00e9e : installation OIDC, champ JSON \u00ab secrets \u00bb (#1570)\n\t\t\t# ---------------------------------------------------------\n\t\t\t# POST /api/auth17/oidc/install transporte {parent_request_id, domain,\n\t\t\t# connection, secrets}. Le processeur JSON de Coraza nomme le tableau\n\t\t\t# \u00ab json.secrets \u00bb et ses \u00e9l\u00e9ments \u00ab json.secrets.N \u00bb ; CRS 930120 (acc\u00e8s\n\t\t\t# fichier OS) y lit le fragment \u00ab .secrets \u00bb de sa liste de fichiers\n\t\t\t# sensibles et r\u00e9pondait 403. Le serveur ne fait jamais de lecture de fichier \u00e0 partir de ces\n\t\t\t# noms : le champ est un tableau ferm\u00e9 de secrets base64. On retire donc\n\t\t\t# la seule r\u00e8gle 930120, pour les seules cibles ARGS_NAMES \u00ab json.secrets[.N] \u00bb,\n\t\t\t# de cette seule m\u00e9thode et de ce seul chemin. Le reste du corps (dont\n\t\t\t# les valeurs de \u00ab secrets \u00bb) et toutes les autres r\u00e8gles restent\n\t\t\t# inspect\u00e9s. Identifiants 900520/900530 : 900510 est l'exclusion OAuth\n\t\t\t# loopback ci-dessus et ne doit pas \u00eatre r\u00e9utilis\u00e9.\n\t\t\tSecRule REQUEST_METHOD \"@streq POST\" \\\n\t\t\t\t\"id:900520,phase:1,pass,nolog,chain\"\n\t\t\t\tSecRule REQUEST_FILENAME \"@streq /api/auth17/oidc/install\" \\\n\t\t\t\t\t\"ctl:ruleRemoveTargetById=930120;ARGS_NAMES:/^json\\.secrets(?:\\.[0-9]+)?$/\"\n\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Exclusion cibl\u00e9e : callback Google, param\u00e8tre \u00ab scope \u00bb (#1570)\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Google renvoie sur le callback les scopes accord\u00e9s, par exemple\n\t\t\t# \u00ab https://www.googleapis.com/auth/userinfo.profile \u00bb. CRS 930120 y lit\n\t\t\t# \u00ab .profile \u00bb (fichier de configuration shell) et r\u00e9pondait 403 \u00e0 un\n\t\t\t# callback valide. Seule la r\u00e8gle 930120, pour le seul argument \u00ab scope \u00bb,\n\t\t\t# de la seule requ\u00eate GET sur le callback Google document\u00e9\n\t\t\t# (docs/AUTH17_OIDC_INSTALL.md), est retir\u00e9e ; \u00ab code \u00bb, \u00ab state \u00bb et tous\n\t\t\t# les autres arguments restent inspect\u00e9s. Hivemind ignore ce param\u00e8tre :\n\t\t\t# il n'est jamais une identit\u00e9, un droit ni un chemin de fichier.\n\t\t\tSecRule REQUEST_METHOD \"@streq GET\" \\\n\t\t\t\t\"id:900530,phase:1,pass,nolog,chain\"\n\t\t\t\tSecRule REQUEST_FILENAME \"@streq /auth/oidc/google/callback\" \\\n\t\t\t\t\t\"ctl:ruleRemoveTargetById=930120;ARGS:scope\"\n\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Exclusion cibl\u00e9e : actions d'acc\u00e8s du Portal, champ \u00ab route \u00bb (#1827)\n\t\t\t# ---------------------------------------------------------\n\t\t\t# POST /api/auth17/browser/access/actions : la route \u00ab self.credentials \u00bb\n\t\t\t# contient \u00ab .credentials \u00bb, que CRS 930120 lit comme un fichier sensible\n\t\t\t# (403) ; le Portal ne pouvait pas \u00e9mettre de credential d'agent. Seule\n\t\t\t# la r\u00e8gle 930120, pour le seul argument \u00ab json.route \u00bb, de cette seule\n\t\t\t# m\u00e9thode et de ce seul chemin, est retir\u00e9e ; le reste reste inspect\u00e9.\n\t\t\tSecRule REQUEST_METHOD \"@streq POST\" \\\n\t\t\t\t\"id:900541,phase:1,pass,nolog,chain\"\n\t\t\t\tSecRule REQUEST_FILENAME \"@streq /api/auth17/browser/access/actions\" \\\n\t\t\t\t\t\"ctl:ruleRemoveTargetById=930120;ARGS:json.route\"\n\t\t",
+                            "handler": "waf",
+                            "include": [],
+                            "load_owasp_crs": true
+                          },
+                          {
+                            "handler": "reverse_proxy",
+                            "transport": {
+                              "protocol": "http",
+                              "read_timeout": 1800000000000,
+                              "response_header_timeout": 1800000000000,
+                              "write_timeout": 1800000000000
+                            },
+                            "upstreams": [
+                              {
+                                "dial": "hivemind:8002"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "group": "group4",
+                "match": [
+                  {
+                    "expression": {
+                      "expr": "{env.HIVEMIND_MESH_ENABLED} == \"true\"",
+                      "name": "mesh_enabled"
+                    },
+                    "path": [
+                      "/mesh/v1*"
+                    ]
+                  }
+                ],
+                "handle": [
+                  {
+                    "handler": "subroute",
+                    "routes": [
+                      {
+                        "handle": [
+                          {
+                            "handler": "request_body",
+                            "max_size": 262144
+                          },
+                          {
+                            "directives": "\n\t\t\tInclude @coraza.conf-recommended\n\t\t\tInclude @crs-setup.conf.example\n            # Closed binary route: the application validates MIME, gzip/tar,\n            # manifest and all hashes before any restore effect. CRS still\n            # inspects URI/headers and rate limiting remains unchanged.\n            SecRule REQUEST_URI \"@rx ^/api/backups/archive(?:\\?|$)\" \\\n                \"id:900540,phase:1,pass,nolog,ctl:requestBodyAccess=Off,ctl:responseBodyAccess=Off,ctl:ruleRemoveById=920420\"\n\t\t\tInclude @owasp_crs/*.conf\n\n\t\t\tSecRuleEngine On\n\n\t\t\tSecAction \"id:900110,phase:1,pass,nolog,\\\n\t\t\t\tsetvar:tx.inbound_anomaly_score_threshold=5,\\\n\t\t\t\tsetvar:tx.outbound_anomaly_score_threshold=4\"\n\n\t\t\tSecRequestBodyLimit 75000000\n\t\t\tSecRequestBodyNoFilesLimit 75000000\n\t\t\tSecRequestBodyLimitAction ProcessPartial\n\n\t\t\tSecAction \"id:900220,phase:1,pass,nolog,\\\n\t\t\t\tsetvar:'tx.allowed_request_content_type=|application/json|text/plain|multipart/form-data|application/x-www-form-urlencoded|application/octet-stream|'\"\n\n\t\t\tSecRule REQUEST_URI \"@beginsWith /mesh/v1\" \"id:900490,phase:1,pass,nolog,ctl:requestBodyAccess=Off\"\n\n\n\n\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Exclusion cibl\u00e9e : console admin authentifi\u00e9e (/api/tool)\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Le corps de POST /api/tool transporte du markdown l\u00e9gitime\n\t\t\t# (rules de Memory Bank : caract\u00e8res '<', mot 'delete', '**',\n\t\t\t# backticks\u2026) que l'OWASP CRS prend pour des attaques XSS/SQLi.\n\t\t\t# Le score d'anomalie d\u00e9passe le seuil \u2192 403 \u00e0 corps vide, que\n\t\t\t# l'UI affiche comme \"Empty response\" (\u00e9chec de space_create).\n\t\t\t#\n\t\t\t# Cet endpoint est d\u00e9j\u00e0 prot\u00e9g\u00e9 : cookie HttpOnly + permission\n\t\t\t# write obligatoire, et il ne proxifie que des appels d'outils\n\t\t\t# structur\u00e9s {tool, arguments}. On d\u00e9sactive donc l'inspection\n\t\t\t# du CORPS pour ce seul chemin (m\u00eame logique assum\u00e9e que /mcp*).\n\t\t\t# Restent actifs : rate-limiting, limites de taille, inspection\n\t\t\t# de l'URI et des headers (path traversal, scanners, etc.).\n\t\t\tSecRule REQUEST_URI \"@beginsWith /api/tool\" \\\n\t\t\t\t\"id:900500,phase:1,pass,nolog,ctl:requestBodyAccess=Off\"\n\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Exclusion cibl\u00e9e : redirect_uri OAuth loopback (#1264)\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Les clients MCP natifs (Claude Code, Codex) re\u00e7oivent le code\n\t\t\t# sur http://localhost:<port>/callback ou http://127.0.0.1:<port>/\u2026\n\t\t\t# (RFC 8252 \u00a77.3). CRS 931100 (URL \u00e0 adresse IP) et 934110 (SSRF\n\t\t\t# \u00ab metadata URL \u00bb) prennent ce param\u00e8tre pour une attaque et\n\t\t\t# bloquaient /oauth/authorize et /oauth/token (403 v\u00e9rifi\u00e9).\n\t\t\t# Hivemind n'\u00e9met jamais de requ\u00eate vers redirect_uri : il le compare\n\t\t\t# exactement aux r\u00e8gles enregistr\u00e9es du client (port seul variable en\n\t\t\t# loopback natif). On retire donc ces deux r\u00e8gles pour ce seul\n\t\t\t# argument de ces deux seules routes ; tout le reste reste inspect\u00e9.\n\t\t\tSecRule REQUEST_FILENAME \"@rx ^/oauth/(?:authorize|token)$\" \\\n\t\t\t\t\"id:900510,phase:1,pass,nolog,ctl:ruleRemoveTargetById=931100;ARGS:redirect_uri,ctl:ruleRemoveTargetById=934110;ARGS:redirect_uri\"\n\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Exclusion cibl\u00e9e : installation OIDC, champ JSON \u00ab secrets \u00bb (#1570)\n\t\t\t# ---------------------------------------------------------\n\t\t\t# POST /api/auth17/oidc/install transporte {parent_request_id, domain,\n\t\t\t# connection, secrets}. Le processeur JSON de Coraza nomme le tableau\n\t\t\t# \u00ab json.secrets \u00bb et ses \u00e9l\u00e9ments \u00ab json.secrets.N \u00bb ; CRS 930120 (acc\u00e8s\n\t\t\t# fichier OS) y lit le fragment \u00ab .secrets \u00bb de sa liste de fichiers\n\t\t\t# sensibles et r\u00e9pondait 403. Le serveur ne fait jamais de lecture de fichier \u00e0 partir de ces\n\t\t\t# noms : le champ est un tableau ferm\u00e9 de secrets base64. On retire donc\n\t\t\t# la seule r\u00e8gle 930120, pour les seules cibles ARGS_NAMES \u00ab json.secrets[.N] \u00bb,\n\t\t\t# de cette seule m\u00e9thode et de ce seul chemin. Le reste du corps (dont\n\t\t\t# les valeurs de \u00ab secrets \u00bb) et toutes les autres r\u00e8gles restent\n\t\t\t# inspect\u00e9s. Identifiants 900520/900530 : 900510 est l'exclusion OAuth\n\t\t\t# loopback ci-dessus et ne doit pas \u00eatre r\u00e9utilis\u00e9.\n\t\t\tSecRule REQUEST_METHOD \"@streq POST\" \\\n\t\t\t\t\"id:900520,phase:1,pass,nolog,chain\"\n\t\t\t\tSecRule REQUEST_FILENAME \"@streq /api/auth17/oidc/install\" \\\n\t\t\t\t\t\"ctl:ruleRemoveTargetById=930120;ARGS_NAMES:/^json\\.secrets(?:\\.[0-9]+)?$/\"\n\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Exclusion cibl\u00e9e : callback Google, param\u00e8tre \u00ab scope \u00bb (#1570)\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Google renvoie sur le callback les scopes accord\u00e9s, par exemple\n\t\t\t# \u00ab https://www.googleapis.com/auth/userinfo.profile \u00bb. CRS 930120 y lit\n\t\t\t# \u00ab .profile \u00bb (fichier de configuration shell) et r\u00e9pondait 403 \u00e0 un\n\t\t\t# callback valide. Seule la r\u00e8gle 930120, pour le seul argument \u00ab scope \u00bb,\n\t\t\t# de la seule requ\u00eate GET sur le callback Google document\u00e9\n\t\t\t# (docs/AUTH17_OIDC_INSTALL.md), est retir\u00e9e ; \u00ab code \u00bb, \u00ab state \u00bb et tous\n\t\t\t# les autres arguments restent inspect\u00e9s. Hivemind ignore ce param\u00e8tre :\n\t\t\t# il n'est jamais une identit\u00e9, un droit ni un chemin de fichier.\n\t\t\tSecRule REQUEST_METHOD \"@streq GET\" \\\n\t\t\t\t\"id:900530,phase:1,pass,nolog,chain\"\n\t\t\t\tSecRule REQUEST_FILENAME \"@streq /auth/oidc/google/callback\" \\\n\t\t\t\t\t\"ctl:ruleRemoveTargetById=930120;ARGS:scope\"\n\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Exclusion cibl\u00e9e : actions d'acc\u00e8s du Portal, champ \u00ab route \u00bb (#1827)\n\t\t\t# ---------------------------------------------------------\n\t\t\t# POST /api/auth17/browser/access/actions : la route \u00ab self.credentials \u00bb\n\t\t\t# contient \u00ab .credentials \u00bb, que CRS 930120 lit comme un fichier sensible\n\t\t\t# (403) ; le Portal ne pouvait pas \u00e9mettre de credential d'agent. Seule\n\t\t\t# la r\u00e8gle 930120, pour le seul argument \u00ab json.route \u00bb, de cette seule\n\t\t\t# m\u00e9thode et de ce seul chemin, est retir\u00e9e ; le reste reste inspect\u00e9.\n\t\t\tSecRule REQUEST_METHOD \"@streq POST\" \\\n\t\t\t\t\"id:900541,phase:1,pass,nolog,chain\"\n\t\t\t\tSecRule REQUEST_FILENAME \"@streq /api/auth17/browser/access/actions\" \\\n\t\t\t\t\t\"ctl:ruleRemoveTargetById=930120;ARGS:json.route\"\n\t\t",
+                            "handler": "waf",
+                            "include": [],
+                            "load_owasp_crs": true
+                          },
+                          {
+                            "handler": "reverse_proxy",
+                            "transport": {
+                              "protocol": "http",
+                              "read_timeout": 300000000000,
+                              "response_header_timeout": 300000000000,
+                              "write_timeout": 300000000000
+                            },
+                            "upstreams": [
+                              {
+                                "dial": "hivemind:8002"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "group": "group4",
+                "match": [
+                  {
+                    "path": [
+                      "/mcp*"
+                    ]
+                  }
+                ],
+                "handle": [
+                  {
+                    "handler": "subroute",
+                    "routes": [
+                      {
+                        "handle": [
+                          {
+                            "handler": "request_body",
+                            "max_size": 78643200
+                          },
+                          {
+                            "flush_interval": -1,
+                            "handler": "reverse_proxy",
+                            "transport": {
+                              "protocol": "http",
+                              "read_timeout": 1800000000000,
+                              "response_header_timeout": 1800000000000,
+                              "write_timeout": 1800000000000
+                            },
+                            "upstreams": [
+                              {
+                                "dial": "hivemind:8002"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "group": "group4",
+                "handle": [
+                  {
+                    "handler": "subroute",
+                    "routes": [
+                      {
+                        "handle": [
+                          {
+                            "directives": "\n\t\t\tInclude @coraza.conf-recommended\n\t\t\tInclude @crs-setup.conf.example\n            # Closed binary route: the application validates MIME, gzip/tar,\n            # manifest and all hashes before any restore effect. CRS still\n            # inspects URI/headers and rate limiting remains unchanged.\n            SecRule REQUEST_URI \"@rx ^/api/backups/archive(?:\\?|$)\" \\\n                \"id:900540,phase:1,pass,nolog,ctl:requestBodyAccess=Off,ctl:responseBodyAccess=Off,ctl:ruleRemoveById=920420\"\n\t\t\tInclude @owasp_crs/*.conf\n\n\t\t\tSecRuleEngine On\n\n\t\t\tSecAction \"id:900110,phase:1,pass,nolog,\\\n\t\t\t\tsetvar:tx.inbound_anomaly_score_threshold=5,\\\n\t\t\t\tsetvar:tx.outbound_anomaly_score_threshold=4\"\n\n\t\t\tSecRequestBodyLimit 75000000\n\t\t\tSecRequestBodyNoFilesLimit 75000000\n\t\t\tSecRequestBodyLimitAction ProcessPartial\n\n\t\t\tSecAction \"id:900220,phase:1,pass,nolog,\\\n\t\t\t\tsetvar:'tx.allowed_request_content_type=|application/json|text/plain|multipart/form-data|application/x-www-form-urlencoded|application/octet-stream|'\"\n\n\t\t\t# Mesh feature explicitly disabled: request body inspection remains enabled.\n\n\n\n\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Exclusion cibl\u00e9e : console admin authentifi\u00e9e (/api/tool)\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Le corps de POST /api/tool transporte du markdown l\u00e9gitime\n\t\t\t# (rules de Memory Bank : caract\u00e8res '<', mot 'delete', '**',\n\t\t\t# backticks\u2026) que l'OWASP CRS prend pour des attaques XSS/SQLi.\n\t\t\t# Le score d'anomalie d\u00e9passe le seuil \u2192 403 \u00e0 corps vide, que\n\t\t\t# l'UI affiche comme \"Empty response\" (\u00e9chec de space_create).\n\t\t\t#\n\t\t\t# Cet endpoint est d\u00e9j\u00e0 prot\u00e9g\u00e9 : cookie HttpOnly + permission\n\t\t\t# write obligatoire, et il ne proxifie que des appels d'outils\n\t\t\t# structur\u00e9s {tool, arguments}. On d\u00e9sactive donc l'inspection\n\t\t\t# du CORPS pour ce seul chemin (m\u00eame logique assum\u00e9e que /mcp*).\n\t\t\t# Restent actifs : rate-limiting, limites de taille, inspection\n\t\t\t# de l'URI et des headers (path traversal, scanners, etc.).\n\t\t\tSecRule REQUEST_URI \"@beginsWith /api/tool\" \\\n\t\t\t\t\"id:900500,phase:1,pass,nolog,ctl:requestBodyAccess=Off\"\n\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Exclusion cibl\u00e9e : redirect_uri OAuth loopback (#1264)\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Les clients MCP natifs (Claude Code, Codex) re\u00e7oivent le code\n\t\t\t# sur http://localhost:<port>/callback ou http://127.0.0.1:<port>/\u2026\n\t\t\t# (RFC 8252 \u00a77.3). CRS 931100 (URL \u00e0 adresse IP) et 934110 (SSRF\n\t\t\t# \u00ab metadata URL \u00bb) prennent ce param\u00e8tre pour une attaque et\n\t\t\t# bloquaient /oauth/authorize et /oauth/token (403 v\u00e9rifi\u00e9).\n\t\t\t# Hivemind n'\u00e9met jamais de requ\u00eate vers redirect_uri : il le compare\n\t\t\t# exactement aux r\u00e8gles enregistr\u00e9es du client (port seul variable en\n\t\t\t# loopback natif). On retire donc ces deux r\u00e8gles pour ce seul\n\t\t\t# argument de ces deux seules routes ; tout le reste reste inspect\u00e9.\n\t\t\tSecRule REQUEST_FILENAME \"@rx ^/oauth/(?:authorize|token)$\" \\\n\t\t\t\t\"id:900510,phase:1,pass,nolog,ctl:ruleRemoveTargetById=931100;ARGS:redirect_uri,ctl:ruleRemoveTargetById=934110;ARGS:redirect_uri\"\n\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Exclusion cibl\u00e9e : installation OIDC, champ JSON \u00ab secrets \u00bb (#1570)\n\t\t\t# ---------------------------------------------------------\n\t\t\t# POST /api/auth17/oidc/install transporte {parent_request_id, domain,\n\t\t\t# connection, secrets}. Le processeur JSON de Coraza nomme le tableau\n\t\t\t# \u00ab json.secrets \u00bb et ses \u00e9l\u00e9ments \u00ab json.secrets.N \u00bb ; CRS 930120 (acc\u00e8s\n\t\t\t# fichier OS) y lit le fragment \u00ab .secrets \u00bb de sa liste de fichiers\n\t\t\t# sensibles et r\u00e9pondait 403. Le serveur ne fait jamais de lecture de fichier \u00e0 partir de ces\n\t\t\t# noms : le champ est un tableau ferm\u00e9 de secrets base64. On retire donc\n\t\t\t# la seule r\u00e8gle 930120, pour les seules cibles ARGS_NAMES \u00ab json.secrets[.N] \u00bb,\n\t\t\t# de cette seule m\u00e9thode et de ce seul chemin. Le reste du corps (dont\n\t\t\t# les valeurs de \u00ab secrets \u00bb) et toutes les autres r\u00e8gles restent\n\t\t\t# inspect\u00e9s. Identifiants 900520/900530 : 900510 est l'exclusion OAuth\n\t\t\t# loopback ci-dessus et ne doit pas \u00eatre r\u00e9utilis\u00e9.\n\t\t\tSecRule REQUEST_METHOD \"@streq POST\" \\\n\t\t\t\t\"id:900520,phase:1,pass,nolog,chain\"\n\t\t\t\tSecRule REQUEST_FILENAME \"@streq /api/auth17/oidc/install\" \\\n\t\t\t\t\t\"ctl:ruleRemoveTargetById=930120;ARGS_NAMES:/^json\\.secrets(?:\\.[0-9]+)?$/\"\n\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Exclusion cibl\u00e9e : callback Google, param\u00e8tre \u00ab scope \u00bb (#1570)\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Google renvoie sur le callback les scopes accord\u00e9s, par exemple\n\t\t\t# \u00ab https://www.googleapis.com/auth/userinfo.profile \u00bb. CRS 930120 y lit\n\t\t\t# \u00ab .profile \u00bb (fichier de configuration shell) et r\u00e9pondait 403 \u00e0 un\n\t\t\t# callback valide. Seule la r\u00e8gle 930120, pour le seul argument \u00ab scope \u00bb,\n\t\t\t# de la seule requ\u00eate GET sur le callback Google document\u00e9\n\t\t\t# (docs/AUTH17_OIDC_INSTALL.md), est retir\u00e9e ; \u00ab code \u00bb, \u00ab state \u00bb et tous\n\t\t\t# les autres arguments restent inspect\u00e9s. Hivemind ignore ce param\u00e8tre :\n\t\t\t# il n'est jamais une identit\u00e9, un droit ni un chemin de fichier.\n\t\t\tSecRule REQUEST_METHOD \"@streq GET\" \\\n\t\t\t\t\"id:900530,phase:1,pass,nolog,chain\"\n\t\t\t\tSecRule REQUEST_FILENAME \"@streq /auth/oidc/google/callback\" \\\n\t\t\t\t\t\"ctl:ruleRemoveTargetById=930120;ARGS:scope\"\n\n\t\t\t# ---------------------------------------------------------\n\t\t\t# Exclusion cibl\u00e9e : actions d'acc\u00e8s du Portal, champ \u00ab route \u00bb (#1827)\n\t\t\t# ---------------------------------------------------------\n\t\t\t# POST /api/auth17/browser/access/actions : la route \u00ab self.credentials \u00bb\n\t\t\t# contient \u00ab .credentials \u00bb, que CRS 930120 lit comme un fichier sensible\n\t\t\t# (403) ; le Portal ne pouvait pas \u00e9mettre de credential d'agent. Seule\n\t\t\t# la r\u00e8gle 930120, pour le seul argument \u00ab json.route \u00bb, de cette seule\n\t\t\t# m\u00e9thode et de ce seul chemin, est retir\u00e9e ; le reste reste inspect\u00e9.\n\t\t\tSecRule REQUEST_METHOD \"@streq POST\" \\\n\t\t\t\t\"id:900541,phase:1,pass,nolog,chain\"\n\t\t\t\tSecRule REQUEST_FILENAME \"@streq /api/auth17/browser/access/actions\" \\\n\t\t\t\t\t\"ctl:ruleRemoveTargetById=930120;ARGS:json.route\"\n\t\t",
+                            "handler": "waf",
+                            "include": [],
+                            "load_owasp_crs": true
+                          }
+                        ]
+                      },
+                      {
+                        "handle": [
+                          {
+                            "handler": "reverse_proxy",
+                            "transport": {
+                              "protocol": "http",
+                              "read_timeout": 300000000000,
+                              "response_header_timeout": 300000000000,
+                              "write_timeout": 300000000000
+                            },
+                            "upstreams": [
+                              {
+                                "dial": "hivemind:8002"
+                              }
+                            ]
+                          }
+                        ],
+                        "match": [
+                          {
+                            "path": [
+                              "/api/*"
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        "handle": [
+                          {
+                            "handler": "reverse_proxy",
+                            "upstreams": [
+                              {
+                                "dial": "hivemind:8002"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ],
+            "logs": {
+              "default_logger_name": "log0"
+            }
+          }
+        }
+      }
+    }
+  }
+}

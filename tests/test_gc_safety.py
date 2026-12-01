@@ -8,6 +8,7 @@ substitution cannot pass the delete precondition.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -73,14 +74,18 @@ class GCStorage(WriteSinkFakeStorage):
         return sorted(prefixes)
 
     async def list_and_get(
-        self, prefix: str, exclude_keep: bool = True
+        self, prefix: str, exclude_keep: bool = True, *, nested: list | None = None
     ) -> list[dict[str, str]]:
-        return [
-            {"key": key, "content": self.objects[key]}
+        keys = [
+            key
             for key in sorted(self.objects)
             if key.startswith(prefix)
             and (not exclude_keep or not key.endswith(".keep"))
         ]
+        if nested is not None:
+            nested.extend(key for key in keys if "/" in key[len(prefix):])
+            keys = [key for key in keys if "/" not in key[len(prefix):]]
+        return [{"key": key, "content": self.objects[key]} for key in keys]
 
     async def delete(self, key: str) -> None:
         if key in self.fail_delete:
@@ -1144,6 +1149,76 @@ async def test_consolidator_write_results_reports_partial_live_note_cleanup(
     assert second in storage.objects
 
 
+
+async def test_consolidator_counts_each_mid_file_written_for_its_space(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2170: one MID file written per bank write that reached storage."""
+    from types import SimpleNamespace
+
+    from live_mem.core import analytics
+
+    seen = []
+    meter = SimpleNamespace(add=lambda space, counts: seen.append((space, counts)))
+    monkeypatch.setattr(analytics, "get_writer", lambda: SimpleNamespace(usage=meter))
+    storage = GCStorage()
+    sid = "consolidator-mid-files"
+    first = _old_key(sid, "first")
+    _seed_space(storage, sid, first)
+    monkeypatch.setattr(consolidator_module, "get_storage", lambda: storage)
+    service = object.__new__(ConsolidatorService)
+    output = _normal_success_output(notes=[1])
+    output["file_edits"].append({**output["file_edits"][0], "filename": "people.md"})
+
+    result = await service._write_results(
+        space_id=sid, llm_output=output, bank_files=[], notes_keys=[first],
+        notes_count=1, usage={}, skip_meta=True,
+    )
+
+    assert result["bank_files_created"] == 2
+    assert seen == [(sid, (0, 0, 0, 1, 0)), (sid, (0, 0, 0, 1, 0))]
+
+
+@pytest.mark.parametrize("signal", [RuntimeError, asyncio.CancelledError])
+async def test_consolidator_marks_a_bank_write_that_may_have_persisted_uncertain(
+    monkeypatch: pytest.MonkeyPatch, signal
+) -> None:
+    """#2170: a PUT that persisted then raised is never left out as unwritten."""
+    from types import SimpleNamespace
+
+    from live_mem.core import analytics
+
+    seen = []
+    meter = SimpleNamespace(add=lambda space, counts: seen.append((space, counts)))
+    monkeypatch.setattr(analytics, "get_writer", lambda: SimpleNamespace(usage=meter))
+
+    class PersistThenRaise(GCStorage):
+        async def put(self, key, content, content_type="text/plain"):
+            await super().put(key, content, content_type)
+            if key.endswith("/bank/people.md"):
+                raise signal("persisted, then raised")
+
+    storage = PersistThenRaise()
+    sid = "consolidator-mid-uncertain"
+    first = _old_key(sid, "first")
+    _seed_space(storage, sid, first)
+    monkeypatch.setattr(consolidator_module, "get_storage", lambda: storage)
+    service = object.__new__(ConsolidatorService)
+    output = _normal_success_output(notes=[1])
+    output["file_edits"].append({**output["file_edits"][0], "filename": "people.md"})
+
+    try:
+        await service._write_results(
+            space_id=sid, llm_output=output, bank_files=[], notes_keys=[first],
+            notes_count=1, usage={}, skip_meta=True,
+        )
+    except (RuntimeError, asyncio.CancelledError):
+        pass
+
+    assert f"{sid}/bank/people.md" in storage.objects  # it did persist
+    assert seen == [(sid, (0, 0, 0, 1, 0)), (sid, (0, 0, 0, 0, 1))]
+
+
 async def test_consolidator_keeps_all_sources_when_a_bank_edit_is_invalid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1547,30 +1622,13 @@ async def test_only_exact_gc_selection_treats_max_notes_truncation_as_partial(
 
 
 async def _deferred_batch_write_result(*_args, **kwargs) -> dict:
-    """Faithful ``consolidate()`` writer double for run-level finalization.
+    """Real prepared-byte persistence behind the orchestration spy.
 
-    Normal batches persist and verify bank/synthesis independently, then defer
-    metadata and one consolidated ``delete_many`` to the run-level finalizer.
-    If a later batch fails, that finalizer still handles the verified prefix.
-    Tests stubbing the writer must return the private proof token that the
-    orchestrator checks before it can finalize sources.
+    The journal verifies these bank/synthesis bytes before source finalization;
+    a counter-only success double cannot provide that persistence proof.
     """
-
-    notes_keys = kwargs["notes_keys"]
-    notes_count = kwargs["notes_count"]
-    return {
-        "status": "ok",
-        "notes_processed": notes_count,
-        "notes_deleted": 0,
-        "notes_delete_failed": 0,
-        "bank_files_created": 0,
-        "bank_files_updated": 0,
-        "bank_files_total": 0,
-        "operations_applied": 0,
-        "operations_failed": 0,
-        "_deferred_note_keys": tuple(notes_keys),
-        "_deferred_dispositions": (),
-    }
+    writer=object.__new__(ConsolidatorService)
+    return await writer._write_results(**kwargs)
 
 
 def _pipeline_service(
@@ -1601,13 +1659,12 @@ def _pipeline_service(
         }
     )
     service._build_prompt = lambda **_kwargs: []
-    service._call_llm = AsyncMock(
-        return_value={
-            "status": "ok",
-            "data": _normal_success_output(),
-            "usage": {},
-        }
-    )
+    count={'value':0}
+    def next_plan(*args,**kwargs):
+        count['value']+=1
+        filename='facts.md' if count['value']==1 else f'facts-{count["value"]}.md'
+        return {'status':'ok','data':_normal_success_output(filename),'usage':{}}
+    service._call_llm = AsyncMock(side_effect=next_plan)
     service._write_results = AsyncMock(side_effect=_deferred_batch_write_result)
     return service
 
@@ -2022,7 +2079,11 @@ async def test_consolidator_ok_writer_without_deferred_proof_never_finalizes_sou
     put_json.assert_not_awaited()
     assert old in storage.objects
     assert storage.objects[f"{sid}/_meta.json"] == "{}"
-    assert storage.snapshot() == before
+    assert all(storage.objects[key] == value for key,value in before.items())
+    assert storage.objects[f"{sid}/bank/facts.md"] == "# Facts\n\nIntegrated fact.\n"
+    assert "Integrated safely." in storage.objects[f"{sid}/_synthesis.md"]
+    assert all(key in before or key in (f"{sid}/bank/facts.md",f"{sid}/_synthesis.md")
+               or key.startswith(f"{sid}/journal/") for key in storage.objects)
 
 
 async def test_consolidator_later_batch_failure_reports_exact_failed_batch(

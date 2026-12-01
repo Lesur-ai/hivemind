@@ -6,7 +6,7 @@ import vm from 'node:vm';
 const viewPath = process.argv[2];
 assert.ok(viewPath, 'space-detail view path is required');
 // Use the shipped string-only contract, like the Maintenance harness.
-const shellSource = fs.readFileSync(path.join(path.dirname(viewPath), '../admin-app.js'), 'utf8');
+const shellSource = fs.readFileSync(path.join(path.dirname(viewPath), 'legacy-host.js'), 'utf8');
 const escDeclaration = shellSource.match(/^const esc = .*;$/m);
 assert.ok(escDeclaration, 'the shared esc declaration must be available');
 const shellEsc = vm.runInNewContext(`${escDeclaration[0]}\nesc;`);
@@ -40,7 +40,7 @@ const elements = {
     sdShortAgent: node(''),
     sdShortSince: node(''),
 };
-function tierHtml() { return elements.sdTierPanel.innerHTML + (elements.sdTierPanel.dataset.memoryTier === 'mid' ? elements.sdMidCompactionActions.innerHTML + elements.sdMidCompactionReport.innerHTML : ''); }
+function tierHtml() { return elements.sdTierPanel.innerHTML + (elements.sdTierPanel.dataset.memoryMount === 'joint' ? elements.sdMidCompactionActions.innerHTML + elements.sdMidCompactionReport.innerHTML : ''); }
 const calls = [];
 const toasts = [];
 let modal = null;
@@ -240,11 +240,13 @@ assert.match(tierHtml(), /data-action="sd-compact-dry"/);
 assert.match(tierHtml(), /Check files for compaction/);
 assert.equal(tierHtml().includes('Compact files…'), false);
 
-view.tier = 'short';
-context.__spaceDetail.renderTier(view);
-assert.equal(tierHtml().includes('sd-compact-dry'), false, 'compaction is MID-only');
-view.tier = 'mid';
-context.__spaceDetail.renderTier(view);
+// #781 joint Memory: compaction stays inside the MID panel, never in the
+// SHORT filters or timeline, whichever panel the route focuses.
+const frame = elements.sdTierPanel.innerHTML;
+const shortPart = frame.slice(frame.indexOf('id="sdShortFilters"'), frame.indexOf('id="sdMidPanel"'));
+assert.ok(shortPart.includes('id="sdShortPanel"'), 'the SHORT region precedes the MID panel');
+assert.equal(shortPart.includes('sd-compact-dry'), false, 'compaction is MID-only');
+assert.ok(frame.slice(frame.indexOf('id="sdMidPanel"')).includes('sd-compact-dry'));
 
 context.__spaceDetail.confirmCompact(view);
 assert.equal(modal, null, 'Apply must not open before a successful dry run');

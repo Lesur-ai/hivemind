@@ -95,6 +95,10 @@ class ExtractionResult(BaseModel):
     # Occurrence extraction off (#999): spontaneous temporal fields removed
     # from the model output before validation. Diagnostic only, never stored.
     temporal_output_discarded: int = 0
+    # Targeted endpoint corrections (#2743): provider calls spent on them and
+    # relations the model explicitly withdrew. Diagnostic counts, never stored.
+    endpoint_corrections: int = 0
+    relations_withdrawn: int = 0
     # Candidate-only handoff. T04 owns durable retained-text storage.
     source_text: Optional[str] = None
     text_provenance: Dict[str, Any] = Field(default_factory=dict)
@@ -150,6 +154,9 @@ class Memory(BaseModel):
     description: Optional[str] = None
     ontology: str = Field(default="default", description="Ontology used for extraction")
     ontology_uri: Optional[str] = Field(None, description="S3 URI of the copied ontology")
+    ontology_setup_mode: Optional[str] = None
+    ontology_setup_id: Optional[str] = None
+    ontology_setup_yaml: Optional[str] = None
     created_at: datetime = Field(default_factory=datetime.utcnow)
     owner_token: Optional[str] = Field(None, description="Owner token")
 

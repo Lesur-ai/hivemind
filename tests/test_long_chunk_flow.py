@@ -61,11 +61,22 @@ class World:
     """Fake Neo4j and S3 holding exactly what the real pipeline hands them."""
 
     def __init__(self):
+        from hivemind_storage.references import DocumentReferenceResolver
+        from mcp_memory.core.graph import GraphService
+        self.references = DocumentReferenceResolver(native_bucket="test-bucket")
+        self.normalize_source_path = GraphService.normalize_source_path
         self.documents, self.extractions, self.texts, self.objects, self.originals = {}, {}, {}, {}, {}
 
     # graph
     async def get_memory(self, memory_id):
         return SimpleNamespace(ontology="general")
+
+    async def get_document(self, memory_id, doc_id):
+        return await self.get_document_details(memory_id=memory_id, doc_id=doc_id)
+
+    async def has_other_original_reference(self, memory_id, doc_id, aliases):
+        return any(d["memory_id"] == memory_id and key != doc_id and d["uri"] in aliases
+                   for key, d in self.documents.items())
 
     async def add_document(self, **fields):
         self.documents[fields["doc_id"]] = dict(fields)
@@ -93,9 +104,16 @@ class World:
     def compute_hash(content):
         return hashlib.sha256(content).hexdigest()
 
-    async def upload_document(self, *, memory_id, filename, content, metadata=None):
+    def generation_key(self, memory_id, document_id):
+        return self.references.key(memory_id, f"{memory_id}/documents/by-id/{document_id}")
+
+    async def upload_document(self, *, memory_id, filename, content, metadata=None,
+                              document_id, archive_token=None):
         digest = hashlib.sha256(content).hexdigest()
-        key = f"{memory_id}/documents/{digest[:8]}_{filename}"
+        key = self.generation_key(memory_id, document_id)
+        if archive_token and key in self.originals:
+            assert self.originals[key] == content
+            return {"uri": self.objects[key]["uri"], "size_bytes": len(content)}
         self.originals[key] = content
         self.objects[key] = {"key": key, "uri": f"s3://test-bucket/{key}", "size_bytes": len(content),
                              "metadata": {"memory_id": memory_id, "original_filename": filename, "doc_hash": digest}}
@@ -557,11 +575,13 @@ async def test_reindex_refuses_unverifiable_sources_and_activates_nothing(journe
 # --- occurrence extraction off by default (T11 / #999) ---------------------------
 
 # Provider messages of the 1.6.2 extractor (private main c4a50a5d, VERSION 1.6.2)
-# for TEXT, the YAML catalogue and the replies below, captured once from that
-# commit with this canonical JSON (PLAN-999). The default ingestion sends them.
+# for TEXT, the YAML catalogue and the replies below. #1887 fixes the shared
+# reply fixture to declare Router; recaptured from that same 1.6.2 extractor,
+# with the old fixture/hash pair reproduced as a control. No prompt hash was
+# derived from the implementation under test (PLAN-999).
 PROMPT_1_6_2 = {
-    "single_with_correction": "e28ae0d78551055b4f7c12d2ece9b4bd641199077aeb7a4c302a5b7c571fd2c5",
-    "chunked_cumulative": "545fb8b588d9f5907abb2f11508f446d897270ed20926c4ab8bacd08003140b3",
+    "single_with_correction": "76473fedda1b9b53a50079d261d3e9c1c6334617f8e97206ca965ebb353fa225",
+    "chunked_cumulative": "56ebbde04711cad7866c611a970433e34c4470ba445ab3036890208cdb4e01ea",
 }
 
 
@@ -646,10 +666,10 @@ async def test_default_ingestion_keeps_source_context_without_requesting_occurre
 
 
 # A date stated once at the top, far from the passage, with and without an
-# introduction beyond the contract's 2,048 code points.
+# introduction beyond the shared context allowance.
 DISTANT_TEXT = "Recorded 12 April 2022.\n\n" + "".join(
     f"Line {i} describes the shelter routine in plain words.\n" for i in range(60)) + "\nMira adopted Pip last week.\n"
-OVERFLOW_TEXT = "Recorded 12 April 2022. " + "H" * 5000 + "\n\nMira adopted Pip last week.\n"
+OVERFLOW_TEXT = "Recorded 12 April 2022. " + "H" * 10000 + "\n\nMira adopted Pip last week.\n"
 
 
 @pytest.mark.parametrize(("source_text", "status"), [(DISTANT_TEXT, "complete"), (OVERFLOW_TEXT, "partial")],
@@ -664,7 +684,7 @@ async def test_default_ingestion_bounds_distant_context_and_never_claims_a_cut_o
     assert "Recorded 12 April 2022" not in row["chunk_text"]  # the passage itself does not carry the date
     intro = next(e for e in row["source_context"] if e["role"] == "introduction")
     assert intro["evidence"][0]["quote"].startswith("Recorded 12 April 2022.")
-    assert len(intro["evidence"][0]["quote"]) <= 2048
+    assert len(intro["evidence"][0]["quote"]) <= 8192
     assert "]: Recorded 12 April 2022." in row["text"]
     assert (row["annotation_origin"], row["context_status"]) == ("context_only", status)
     warning = {"memory_id": MEMORY, "doc_id": row["doc_id"], "reason": "context_budget_exceeded"}
@@ -794,6 +814,89 @@ async def test_same_file_name_in_both_namespaces_never_crosses_anchors_or_identi
     assert (result["partial"], result["warnings"]) == (False, [])
 
 
+async def test_retained_capture_read_gap_closes_only_after_exact_document_ack(retrieval_case, journey, monkeypatch):
+    """Real Qdrant fact retrieval and projector ACK, controlled Graph/S3 transport."""
+    from live_mem.core.engines import EngineRegistry
+    from live_mem.core.locks import LockManager
+    from live_mem.core.mid_archive import source_path
+    from live_mem.core.mid_archive_projection import MidArchiveProjector
+    from mcp_memory.core import ingest_pipeline
+    from mcp_memory.core.temporal import ExtractionSource
+    from tests.test_mid_archive_projection import LongDouble
+    from tests.test_mid_archive_retrieval import PENDING_WARNING, retain_capture
+    from dataclasses import replace
+
+    c = await two_namespaces(retrieval_case, journey)
+    async def query_vector(_query):
+        # Test preservation, not model similarity. An orthogonal deterministic
+        # vector avoids local float32 cosine rounding just above 1 for the
+        # fixture's deliberately colliding checksum vectors.
+        return replace(_embedding_result(['query']), vectors=((0.0, 0.0, 1.0),))
+    monkeypatch.setattr(journey.embedder, 'embed_query_result', query_vector)
+    text = ARCHIVE_TEXT.replace('14 August 2022', '22 December 2022')
+    await c.storage.put('space-a/bank/progress.md', text)
+    key, retained = await retain_capture(c, text)
+    record = await c.storage.get_json(key)
+    path = source_path(record, record['documents'][0])
+    # Model the compactor's replacement after its real durable capture writer.
+    await c.storage.put('space-a/bank/progress.md', '# Current focus\n')
+    before = await c.engine.query('space-a', 'Mira adopted Pip', limit=5)
+    assert before['partial'] is True and before['warnings'] == [PENDING_WARNING]
+    assert not any('22 December 2022' in row['text'] for row in before['rag_chunks'])
+
+    metadata = dict(provenance='mid_archive', preimage_id=record['preimage_id'],
+                    captured_at=record['created_at'], bank_path='progress.md')
+    journey.extractor._complete = AsyncMock(return_value=SimpleNamespace(
+        text=json.dumps(sessions_response(ExtractionSource(text, markdown=True)))))
+    ingested = await ingest_pipeline.run_ingest_pipeline(
+        memory_id=c.archive_id, content=text.encode(), filename='progress.md',
+        doc_hash=hashlib.sha256(text.encode()).hexdigest(), ontology=YAML,
+        source_path=path, metadata=metadata)
+    assert ingested['status'] == 'ok'
+    doc_id = ingested['document_id']
+    actual = journey.world.documents[doc_id]
+    old_meta = journey.world.get_documents_meta
+    async def source_meta(memory_id, doc_ids):
+        rows = await old_meta(memory_id, doc_ids)
+        if doc_id in rows:
+            rows[doc_id].update(sha256=actual['doc_hash'], **actual['metadata'])
+        return rows
+    monkeypatch.setattr(journey.world, 'get_documents_meta', source_meta)
+    previous = c.client.call_tool.side_effect
+    wrong_sha = True
+    async def read(name, args):
+        if name == 'document_get' and args.get('memory_id') == c.archive_id and args.get('source_path') == path:
+            return {'status': 'ok', 'document': {
+                'id': doc_id, 'source_path': actual['source_path'],
+                'sha256': 'c' * 64 if wrong_sha else actual['doc_hash'],
+                'ingestion_status': actual['ingestion_status']}}
+        return await previous(name, args)
+    c.client.call_tool.side_effect = read
+    async def delete(key):
+        c.storage.objects.pop(key, None)
+    monkeypatch.setattr(c.storage, 'delete', delete, raising=False)
+    long = LongDouble()
+    long.get_archive_document = c.engine.get_archive_document
+    clock = [2_000_000_000.0]
+    worker_args = dict(storage=c.storage, long_engine=long,
+        registry=EngineRegistry(storage=c.storage), locks=LockManager(), clock=lambda: clock[0])
+    await MidArchiveProjector(**worker_args).run_space('space-a')
+    assert (await c.storage.get_json(key))['error'] == 'document_unverified'
+    assert (await c.engine.query('space-a', 'Mira adopted Pip'))['partial'] is True
+    # Restart after backoff: no extraction replay, only exact stored-document proof.
+    wrong_sha = False
+    clock[0] += 4000
+    await MidArchiveProjector(**worker_args).run_space('space-a')
+    assert await c.storage.get_json(key) is None and long.submissions == []
+    assert await c.storage.get(retained) == text
+    final = await c.engine.query('space-a', 'Mira adopted Pip', limit=5)
+    assert (final['partial'], final['warnings']) == (False, [])
+    rows = [r for r in final['rag_chunks'] if r['doc_id'] == doc_id]
+    assert any('22 December 2022' in r['text'] for r in rows)
+    assert all(r['source_path'] == path and r['sha256'] == actual['doc_hash']
+               and r['preimage_id'] == record['preimage_id'] for r in rows)
+
+
 async def test_annotated_and_legacy_passages_coexist_across_namespaces_without_mislabelling(retrieval_case, journey):
     c = await two_namespaces(retrieval_case, journey, archive_annotated=False)
     result = await c.engine.query("space-a", "Mira adopted Pip", limit=5)
@@ -878,3 +981,48 @@ async def test_question_answer_gives_an_annotated_passage_its_own_anchor_not_a_l
     assert "Selected anchor: 12 April 2022" in prompt and "Selected anchor: 12 January 2024" in prompt
     assert "Legacy context" not in prompt and "legacy_unannotated" not in prompt
     assert result.get("legacy_context_cost", {}).get("source_reads", 0) == 0  # no original was read
+
+
+async def test_partial_batch_failure_rolls_back_candidate_vectors_and_preserves_active_document(journey):
+    """#1090: a real first batch exists even though store_chunks never returns."""
+    from qdrant_client.http import models as qmodels
+    from qdrant_client.http.api.points_api import jsonable_encoder
+    from mcp_memory.core import ingest_pipeline
+    import mcp_memory.core.vector_store as vector_module
+
+    before = await ingest(journey.world, journey.extractor)
+    assert before['status'] == 'ok'
+    old_doc = before['document_id']
+    old_bundle = await journey.store.export_collection(MEMORY)
+    assert len(old_bundle['points']) == 2
+    ceiling = max(len(jsonable_encoder(qmodels.PointsList(points=[qmodels.PointStruct(**point)])).encode())
+                  for point in old_bundle['points'])
+    journey.monkeypatch.setattr(vector_module, 'MAX_QDRANT_UPSERT_BYTES', ceiling)
+    real_upsert = journey.raw.upsert
+    writes, cleanups = [], []
+
+    def fail_second(**kwargs):
+        writes.append(kwargs)
+        if len(writes) == 2:
+            raise TimeoutError('ambiguous candidate batch')
+        return real_upsert(**kwargs)
+
+    async def cleanup(memory_id, doc_id, **kwargs):
+        cleanups.append((memory_id, doc_id, kwargs['delete_vectors']))
+        deleted = await journey.store.delete_document_chunks(memory_id, doc_id) if kwargs['delete_vectors'] else 0
+        journey.world.documents.pop(doc_id, None)
+        return {'neo4j_deleted': True, 'qdrant_chunks_deleted': deleted, 's3_deleted': True, 'errors': []}
+
+    journey.monkeypatch.setattr(journey.raw, 'upsert', fail_second)
+    journey.monkeypatch.setattr(ingest_pipeline, 'delete_document_everywhere', cleanup)
+    failed = await ingest(journey.world, journey.extractor)
+    assert failed['status'] == 'error'
+    assert 'transport_ambiguous' in failed['message']
+    assert len(writes) == 2
+    assert len(writes[0]['points']) == 1
+    candidate = writes[0]['points'][0].payload['doc_id']
+    assert candidate != old_doc
+    assert cleanups == [(MEMORY, candidate, True)]
+    assert await journey.world.get_active_doc_ids(MEMORY) == [old_doc]
+    after = await journey.store.export_collection(MEMORY)
+    assert after['points'] == old_bundle['points']

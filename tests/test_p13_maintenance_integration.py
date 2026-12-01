@@ -19,6 +19,7 @@ import types
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Awaitable, Callable
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -152,6 +153,7 @@ async def test_delete_document_everywhere_is_guarded_before_qdrant(
     monkeypatch,
 ) -> None:
     from mcp_memory.core import ingest_pipeline
+    from hivemind_storage.references import DocumentReferenceResolver
 
     effects: list[object] = []
 
@@ -169,7 +171,15 @@ async def test_delete_document_everywhere_is_guarded_before_qdrant(
                 "relations_deleted": 3,
             }
 
+        async def has_other_original_reference(self, memory_id: str, doc_id: str, aliases: list[str]):
+            return False
+
     class Storage:
+        references = DocumentReferenceResolver(native_bucket="bucket")
+
+        async def delete_extracted_text(self, memory_id: str, doc_id: str):
+            return True
+
         async def delete_document(self, memory_id: str, uri: str):
             effects.append(("s3.delete", memory_id, uri))
             return True
@@ -182,7 +192,7 @@ async def test_delete_document_everywhere_is_guarded_before_qdrant(
         return await ingest_pipeline.delete_document_everywhere(
             memory_id,
             "doc-1",
-            uri=f"s3://bucket/{memory_id}/doc-1",
+            uri=f"s3://bucket/{memory_id}/documents/doc-1",
         )
 
     owner, other = await _exercise_active_maintenance(
@@ -416,8 +426,9 @@ async def test_vector_mutations_share_one_gate_across_service_instances(
             self.label = label
 
         def upsert(self, *, collection_name, points, wait):
+            from qdrant_client.http import models as qmodels
             effects.append((self.label, "upsert", collection_name, len(points), wait))
-            return SimpleNamespace(status="completed")
+            return qmodels.UpdateResult(operation_id=1, status=qmodels.UpdateStatus.COMPLETED)
 
         def count(self, *, collection_name, count_filter, exact):
             effects.append((self.label, "count", collection_name, exact))
@@ -425,11 +436,9 @@ async def test_vector_mutations_share_one_gate_across_service_instances(
 
         def delete(self, *, collection_name, points_selector, wait):
             effects.append((self.label, "delete", collection_name, wait))
-            return SimpleNamespace(status="completed")
 
         def delete_collection(self, *, collection_name):
             effects.append((self.label, "delete_collection", collection_name))
-            return True
 
     def make_store(label: str) -> VectorStoreService:
         service = VectorStoreService(
@@ -638,8 +647,10 @@ async def test_backup_restore_wrappers_gate_before_first_backend_effect(
     method_name: str,
 ) -> None:
     from mcp_memory.core.backup import BackupService
+    from mcp_memory.core.storage import StorageService
 
     effects: list[object] = []
+    closed: list[str] = []
     service = object.__new__(BackupService)
     service._prefix = "_backups"
 
@@ -650,15 +661,18 @@ async def test_backup_restore_wrappers_gate_before_first_backend_effect(
             effects.append(("restore_backup", memory_id))
             raise _BackendReached
 
+        def close(self):
+            closed.append("storage")
+
     class Graph:
         async def get_memory(self, memory_id: str):
             effects.append(("restore_from_archive", memory_id))
             raise _BackendReached
 
-    service._storage = SimpleNamespace(
-        _bucket="bucket",
-        _client=StorageClient(),
-    )
+    storage = StorageService.__new__(StorageService)
+    storage._bucket = "bucket"
+    storage._client = storage._client_v2 = storage._client_v4 = StorageClient()
+    service._storage = storage
     service._graph = Graph()
 
     async def invoke(memory_id: str):
@@ -671,16 +685,28 @@ async def test_backup_restore_wrappers_gate_before_first_backend_effect(
             return {"status": "restored", "memory_id": memory_id}
         raise AssertionError("the fake backup backend boundary was not reached")
 
-    owner, other = await _exercise_active_maintenance(
-        owner_call=lambda: invoke(MEMORY_A),
-        rejected_call=lambda: invoke(MEMORY_A),
-        other_call=lambda: invoke(MEMORY_B),
-        effects=effects,
-    )
+    try:
+        async with get_maintenance_coordinator().ordinary(MEMORY_A):
+            with pytest.raises(MaintenanceAdmissionError) as denied:
+                await invoke(MEMORY_A)
+            assert denied.value.reason == MaintenanceRejectionReason.ORDINARY_MUTATION_ACTIVE
+            assert not effects
 
-    assert owner == {"status": "restored", "memory_id": MEMORY_A}
-    assert other == {"status": "restored", "memory_id": MEMORY_B}
-    assert [effect[1] for effect in effects] == [MEMORY_A, MEMORY_B]
+        owner, other = await _exercise_active_maintenance(
+            owner_call=lambda: invoke(MEMORY_A),
+            rejected_call=lambda: invoke(MEMORY_A),
+            other_call=lambda: invoke(MEMORY_B),
+            effects=effects,
+        )
+
+        assert owner == {"status": "restored", "memory_id": MEMORY_A}
+        assert other == {"status": "restored", "memory_id": MEMORY_B}
+        assert [effect[1] for effect in effects] == [MEMORY_A, MEMORY_B]
+    finally:
+        await storage.close()
+    assert storage._owned_calls.sealed
+    assert not storage._owned_calls.pending
+    assert closed == ["storage"]
 
 
 @pytest.mark.parametrize(
@@ -1038,6 +1064,7 @@ async def test_archive_restore_auth_uses_nested_manifest_before_service(
 async def test_storage_cleanup_obeys_per_memory_maintenance_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from hivemind_storage.references import DocumentReferenceResolver
     from mcp_memory import server
 
     orphan_key = f"{MEMORY_A}/documents/orphan.txt"
@@ -1059,6 +1086,9 @@ async def test_storage_cleanup_obeys_per_memory_maintenance_gate(
         }
 
     class Storage:
+        references = DocumentReferenceResolver(native_bucket="bucket")
+        document_key = references.key
+
         async def delete_objects(self, keys: list[str]):
             deleted.extend(keys)
             return {"deleted_count": len(keys), "error_count": 0}
@@ -1066,6 +1096,9 @@ async def test_storage_cleanup_obeys_per_memory_maintenance_gate(
     monkeypatch.setattr(server, "check_admin_permission", lambda: None)
     monkeypatch.setattr(server, "storage_check", storage_check)
     monkeypatch.setattr(server, "get_storage", lambda: Storage())
+    monkeypatch.setattr(server, "get_graph", lambda: SimpleNamespace(
+        list_original_references=AsyncMock(return_value=set()),
+    ))
 
     coordinator = get_maintenance_coordinator()
     async with coordinator.maintenance(MEMORY_A):
@@ -1077,6 +1110,11 @@ async def test_storage_cleanup_obeys_per_memory_maintenance_gate(
         "status": "error",
         "message": "Namespace maintenance is active",
     }
+    assert deleted == []
+
+    async with coordinator.ordinary(MEMORY_A):
+        busy = await asyncio.create_task(server.storage_cleanup(dry_run=False))
+    assert busy["status"] == "error"
     assert deleted == []
 
     result = await server.storage_cleanup(dry_run=False)

@@ -27,7 +27,8 @@ embedding cardinality/dimension/non-finite values, refusals, and unsupported
 ``/models`` discovery.
 
 Script entries are consumed in request order; each is ``None`` (canned
-success) or a dict with any of:
+success), a callable receiving the recorded request and returning such an
+entry, or a dict with any of:
 
 - ``status``: integer HTTP status (default 200);
 - ``body``: JSON-serializable payload (default: canned for the path);
@@ -208,11 +209,13 @@ class InferenceEmulator:
         documents ``encoding_format`` as unsupported. Without this mode the
         emulator silently accepts any field, which is precisely how a
         universally-pinned parameter could appear valid while being incompatible
-        with a frozen reference profile.
+        with a frozen reference profile. A callable script handles every request
+        unless a finite scripted override has been queued.
         """
         self.requests: list[dict] = []
         self.connections = 0
-        self.scripted = list(scripted or [])
+        self._request_script = scripted if callable(scripted) else None
+        self.scripted = [] if self._request_script is not None else list(scripted or [])
         self.embedding_dimensions = embedding_dimensions
         self.rejected_fields = tuple(rejected_fields)
         self._server = None
@@ -334,7 +337,11 @@ class InferenceEmulator:
                 )
                 await writer.drain()
                 return
-            action = self.scripted.pop(0) if self.scripted else None
+            action = self.scripted.pop(0) if self.scripted else self._request_script
+            if callable(action):
+                # Request-dependent scripting: the entry sees the recorded
+                # request and returns an ordinary entry (``None`` or a dict).
+                action = action(record)
             if isinstance(action, dict) and action.get("action") == "stall":
                 await self._stall.wait()
                 return

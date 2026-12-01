@@ -9,6 +9,7 @@ P10-1 contract: ``DESIGN/hivemind/P10_MCP_DISCOVERY_CONTRACT.md``.
 """
 
 from __future__ import annotations
+from live_mem.auth.context import read_authority
 
 import re
 from dataclasses import dataclass
@@ -156,6 +157,10 @@ TOOL_EXPOSURES: tuple[ToolExposure, ...] = (
         operation=_R,
         space_scope_argument="space_id",
     ),
+    _entry("journal_query", audience=_CORE, permission=_READ, operation=_R, space_scope_argument="space_id"),
+    # #1211: explicit recovery of SHORT notes consumed by consolidation.
+    _entry("short_trash_list", audience=_CORE, permission=_READ, operation=_R, space_scope_argument="space_id"),
+    _entry("short_trash_read", audience=_CORE, permission=_READ, operation=_R, space_scope_argument="space_id"),
     _entry(
         "bank_consolidation_queues",
         audience=_CORE,
@@ -218,11 +223,12 @@ TOOL_EXPOSURES: tuple[ToolExposure, ...] = (
         operation=_M,
         space_scope_argument="space_id",
     ),
+    _entry("short_trash_restore", audience=_CORE, permission=_WRITE, operation=_M, space_scope_argument="space_id"),
     # manage discovery additions; admin deliberately adds none
     _entry(
         "long_ingest",
         audience=_CORE,
-        permission=_MANAGE,
+        permission=_WRITE,
         operation=_M,
         space_scope_argument="space_id",
     ),
@@ -242,6 +248,31 @@ TOOL_EXPOSURES: tuple[ToolExposure, ...] = (
         space_scope_argument="space_id",
     ),
     # Hidden operator / compatibility surface
+    # ACCESS-2 is advertised only by current managed user-linked discovery.
+    _entry("space_personal", audience=_OPERATOR, permission=_READ, operation=_M),
+    # PUB-1 (#714) is advertised only by managed discovery; handlers revalidate current authority.
+    _entry("publication_draft", audience=_OPERATOR, permission=_WRITE, operation=_M),
+    _entry("publication_revise", audience=_OPERATOR, permission=_WRITE, operation=_M),
+    _entry("publication_submit", audience=_OPERATOR, permission=_WRITE, operation=_M),
+    _entry("publication_cancel", audience=_OPERATOR, permission=_WRITE, operation=_M),
+    _entry("publication_apply", audience=_OPERATOR, permission=_WRITE, operation=_M),
+    _entry("publication_get", audience=_OPERATOR, permission=_READ, operation=_R),
+    _entry("publication_list", audience=_OPERATOR, permission=_READ, operation=_R),
+    _entry("publication_review", audience=_OPERATOR, permission=_MANAGE, operation=_M),
+    _entry(
+        "publication_policy_get",
+        audience=_OPERATOR,
+        permission=_READ,
+        operation=_R,
+        space_scope_argument="space_id",
+    ),
+    _entry(
+        "publication_policy_set",
+        audience=_OPERATOR,
+        permission=_MANAGE,
+        operation=_M,
+        space_scope_argument="space_id",
+    ),
     _entry(
         "space_update",
         audience=_OPERATOR,
@@ -251,6 +282,13 @@ TOOL_EXPOSURES: tuple[ToolExposure, ...] = (
     ),
     _entry(
         "space_update_rules",
+        audience=_OPERATOR,
+        permission=_MANAGE,
+        operation=_M,
+        space_scope_argument="space_id",
+    ),
+    _entry(
+        "space_auto_consolidation",
         audience=_OPERATOR,
         permission=_MANAGE,
         operation=_M,
@@ -331,11 +369,22 @@ TOOL_EXPOSURES: tuple[ToolExposure, ...] = (
         space_scope_argument="space_id",
     ),
     _entry(
+        "long_archive_reindex",
+        audience=_OPERATOR,
+        permission=_MANAGE,
+        operation=_M,
+        space_scope_argument="space_id",
+    ),
+    _entry(
         "ontology_list",
         audience=_OPERATOR,
         permission=_READ,
         operation=_R,
         space_scope_argument="space_id",
+    ),
+    _entry(
+        "long_ontology_set", audience=_OPERATOR, permission=_MANAGE,
+        operation=_M, space_scope_argument="space_id",
     ),
     _entry(
         "ontology_get",
@@ -367,6 +416,13 @@ TOOL_EXPOSURES: tuple[ToolExposure, ...] = (
     ),
     _entry(
         "long_ingest_list",
+        audience=_OPERATOR,
+        permission=_READ,
+        operation=_R,
+        space_scope_argument="space_id",
+    ),
+    _entry(
+        "long_pending_list",
         audience=_OPERATOR,
         permission=_READ,
         operation=_R,
@@ -416,6 +472,7 @@ TOOL_EXPOSURES: tuple[ToolExposure, ...] = (
     _entry("backup_restore", audience=_OPERATOR, permission=_MANAGE, operation=_M),
     _entry("backup_download", audience=_OPERATOR, permission=_READ, operation=_R),
     _entry("backup_delete", audience=_OPERATOR, permission=_MANAGE, operation=_M),
+    _entry("admin_configuration", audience=_OPERATOR, permission=_ADMIN, operation=_R),
     _entry("admin_audit_recent", audience=_OPERATOR, permission=_ADMIN, operation=_R),
     _entry("admin_create_token", audience=_OPERATOR, permission=_ADMIN, operation=_M),
     _entry("admin_list_tokens", audience=_OPERATOR, permission=_ADMIN, operation=_R),
@@ -434,6 +491,38 @@ TOOL_EXPOSURES: tuple[ToolExposure, ...] = (
         audience=_OPERATOR,
         permission=_ADMIN,
         operation=_M,
+        space_scope_argument="space_id",
+    ),
+    # #697 (ADR-0032): permission-scoped analytics reads, callable and not
+    # advertised in agent-core discovery.
+    _entry(
+        "space_activity_summary",
+        audience=_OPERATOR,
+        permission=_READ,
+        operation=_R,
+        space_scope_argument="space_ids",
+    ),
+    _entry(
+        "space_activity_operations",
+        audience=_OPERATOR,
+        permission=_READ,
+        operation=_R,
+        space_scope_argument="space_ids",
+    ),
+    # #1457: authorized newest-ten hourly summaries and their sources,
+    # callable and not advertised in agent-core discovery.
+    _entry(
+        "space_hourly_summaries",
+        audience=_OPERATOR,
+        permission=_READ,
+        operation=_R,
+        space_scope_argument="space_ids",
+    ),
+    _entry(
+        "space_hourly_sources",
+        audience=_OPERATOR,
+        permission=_READ,
+        operation=_R,
         space_scope_argument="space_id",
     ),
 )
@@ -466,6 +555,9 @@ _FROZEN_READ_NAMES = (
     "mid_list",
     "mid_read",
     "mid_read_all",
+    "journal_query",
+    "short_trash_list",
+    "short_trash_read",
     "bank_consolidation_queues",
     "bank_consolidation_status",
     "bank_stale_spaces",
@@ -476,9 +568,10 @@ _FROZEN_WRITE_NAMES = _FROZEN_READ_NAMES + (
     "short_note",
     "long_push",
     "mid_consolidate",
+    "short_trash_restore",
+    "long_ingest",
 )
 _FROZEN_MANAGE_NAMES = _FROZEN_WRITE_NAMES + (
-    "long_ingest",
     "space_create",
     "token_create",
     "space_invite_token",
@@ -496,6 +589,10 @@ DISCOVERY_NAMES_BY_PERMISSION: Mapping[ToolPermission, tuple[str, ...]] = (
 
 _FROZEN_CORE_MINIMUMS: Mapping[str, ToolPermission] = MappingProxyType(
     {
+        "journal_query": _READ,
+        "short_trash_list": _READ,
+        "short_trash_read": _READ,
+        "short_trash_restore": _WRITE,
         "system_about": _PUBLIC,
         "system_health": _PUBLIC,
         "system_whoami": _READ,
@@ -516,7 +613,7 @@ _FROZEN_CORE_MINIMUMS: Mapping[str, ToolPermission] = MappingProxyType(
         "short_note": _WRITE,
         "long_push": _WRITE,
         "mid_consolidate": _WRITE,
-        "long_ingest": _MANAGE,
+        "long_ingest": _WRITE,
         "space_create": _MANAGE,
         "token_create": _MANAGE,
         "space_invite_token": _MANAGE,
@@ -525,8 +622,20 @@ _FROZEN_CORE_MINIMUMS: Mapping[str, ToolPermission] = MappingProxyType(
 
 _FROZEN_OPERATOR_MINIMUMS: Mapping[str, ToolPermission] = MappingProxyType(
     {
+        "space_personal": _READ,
+        "publication_draft": _WRITE,
+        "publication_revise": _WRITE,
+        "publication_submit": _WRITE,
+        "publication_cancel": _WRITE,
+        "publication_apply": _WRITE,
+        "publication_get": _READ,
+        "publication_list": _READ,
+        "publication_review": _MANAGE,
+        "publication_policy_get": _READ,
+        "publication_policy_set": _MANAGE,
         "space_update": _WRITE,
         "space_update_rules": _MANAGE,
+        "space_auto_consolidation": _MANAGE,
         "space_export": _READ,
         "space_delete": _MANAGE,
         "mid_write": _MANAGE,
@@ -537,12 +646,15 @@ _FROZEN_OPERATOR_MINIMUMS: Mapping[str, ToolPermission] = MappingProxyType(
         "long_connect": _WRITE,
         "long_disconnect": _WRITE,
         "long_reindex": _MANAGE,
+        "long_archive_reindex": _MANAGE,
+        "long_ontology_set": _MANAGE,
         "ontology_list": _READ,
         "ontology_get": _READ,
         "ontology_validate": _READ,
         "long_ingest_async": _MANAGE,
         "long_ingest_status": _READ,
         "long_ingest_list": _READ,
+        "long_pending_list": _READ,
         "long_ingest_cancel": _WRITE,
         "long_document_list": _READ,
         "long_document_get": _READ,
@@ -552,6 +664,7 @@ _FROZEN_OPERATOR_MINIMUMS: Mapping[str, ToolPermission] = MappingProxyType(
         "backup_restore": _MANAGE,
         "backup_download": _READ,
         "backup_delete": _MANAGE,
+        "admin_configuration": _ADMIN,
         "admin_audit_recent": _ADMIN,
         "admin_create_token": _ADMIN,
         "admin_list_tokens": _ADMIN,
@@ -561,6 +674,10 @@ _FROZEN_OPERATOR_MINIMUMS: Mapping[str, ToolPermission] = MappingProxyType(
         "admin_update_token": _ADMIN,
         "admin_bulk_update_tokens": _ADMIN,
         "admin_gc_notes": _ADMIN,
+        "space_activity_summary": _READ,
+        "space_activity_operations": _READ,
+        "space_hourly_summaries": _READ,
+        "space_hourly_sources": _READ,
     }
 )
 
@@ -573,17 +690,30 @@ _FROZEN_READ_OPERATION_NAMES = frozenset(
         "ontology_validate",
         "long_ingest_status",
         "long_ingest_list",
+        "long_pending_list",
         "long_document_list",
         "long_document_get",
         "backup_list",
         "backup_download",
+        "admin_configuration",
         "admin_audit_recent",
         "admin_list_tokens",
+        "space_activity_summary",
+        "space_activity_operations",
+        "space_hourly_summaries",
+        "space_hourly_sources",
+        "publication_get",
+        "publication_list",
+        "publication_policy_get",
     }
 )
 
 _FROZEN_SPACE_SCOPE_ARGUMENTS: Mapping[str, str] = MappingProxyType(
     {
+        "journal_query": "space_id",
+        "short_trash_list": "space_id",
+        "short_trash_read": "space_id",
+        "short_trash_restore": "space_id",
         "space_info": "space_id",
         "space_rules": "space_id",
         "space_summary": "space_id",
@@ -603,6 +733,7 @@ _FROZEN_SPACE_SCOPE_ARGUMENTS: Mapping[str, str] = MappingProxyType(
         "space_create": "space_id",
         "space_update": "space_id",
         "space_update_rules": "space_id",
+        "space_auto_consolidation": "space_id",
         "space_export": "space_id",
         "space_delete": "space_id",
         "mid_write": "space_id",
@@ -613,12 +744,15 @@ _FROZEN_SPACE_SCOPE_ARGUMENTS: Mapping[str, str] = MappingProxyType(
         "long_connect": "space_id",
         "long_disconnect": "space_id",
         "long_reindex": "space_id",
+        "long_archive_reindex": "space_id",
+        "long_ontology_set": "space_id",
         "ontology_list": "space_id",
         "ontology_get": "space_id",
         "ontology_validate": "space_id",
         "long_ingest_async": "space_id",
         "long_ingest_status": "space_id",
         "long_ingest_list": "space_id",
+        "long_pending_list": "space_id",
         "long_ingest_cancel": "space_id",
         "long_document_list": "space_id",
         "long_document_get": "space_id",
@@ -626,6 +760,12 @@ _FROZEN_SPACE_SCOPE_ARGUMENTS: Mapping[str, str] = MappingProxyType(
         "backup_list": "space_id",
         "admin_gc_notes": "space_id",
         "space_invite_token": "space_id",
+        "space_activity_summary": "space_ids",
+        "space_activity_operations": "space_ids",
+        "space_hourly_summaries": "space_ids",
+        "space_hourly_sources": "space_id",
+        "publication_policy_get": "space_id",
+        "publication_policy_set": "space_id",
     }
 )
 
@@ -716,6 +856,18 @@ def discovery_names_for_token(
     return discovery_names_for_permission(permission, registry)
 
 
+def line_unavailable_tool_names() -> tuple[str, ...]:
+    """Tool names this release line must never register (#2500).
+
+    The receipted SHORT tools are retired from 1.7.0; the registry validation
+    below fails startup if any of them is registered or classified.
+    """
+
+    from .short_receipts import TOOL_NAMES
+
+    return TOOL_NAMES
+
+
 def console_capability_manifest(
     registry: Sequence[ToolExposure] = TOOL_EXPOSURES,
 ) -> dict[str, dict[str, str | None]]:
@@ -758,6 +910,10 @@ def exposure_manifest(
                 ToolPermission.ADMIN,
             )
         },
+        # #2500: names this line never registers.
+        "line_unavailable": list(line_unavailable_tool_names()),
+        # Kept outside ``discovery``, whose keys are the authenticated profiles.
+        "local_discovery": list(local_discovery_names(registry)),
         "entries": [
             {
                 "canonical_name": entry.canonical_name,
@@ -897,6 +1053,13 @@ def validate_tool_exposure_registry(
     tools = getattr(mcp._tool_manager, "_tools", {})
     registered_names = set(tools)
     exposure_names = set(owners)
+    # #2500: the 1.7 line never serves the retired receipted SHORT tools, even
+    # if a registration or a registry entry reappears through a later merge.
+    retired = set(line_unavailable_tool_names()) & (registered_names | exposure_names)
+    if retired:
+        raise RuntimeError(
+            f"tools retired on this release line are registered: {sorted(retired)}"
+        )
     if registered_names != exposure_names:
         missing = sorted(registered_names - exposure_names)
         unregistered = sorted(exposure_names - registered_names)
@@ -954,6 +1117,580 @@ def validate_tool_exposure_registry(
                     )
 
 
+# ─────────────────────────────────────────────────────────────
+# #1257 (ACCESS-1a): what a managed AUTH17 credential may call
+# ─────────────────────────────────────────────────────────────
+
+
+class ManagedAccess(StrEnum):
+    """Call-time class of a tool for a managed caller (AUTH-0 §5.1).
+
+    ``READ`` and ``NATIVE`` reach the handler, which then checks the current
+    resource right. Every other class is refused before the handler runs with
+    its value as the stable error code: the route has no qualified managed
+    path yet (commit ticket, remote barrier or operator workflow), or it is
+    reserved to legacy unbound issuance.
+    """
+
+    READ = "read"
+    NATIVE = "native"
+    COMMIT = "commit"
+    GRAPH = "graph"
+    COMMIT_UNQUALIFIED = "auth17_commit_unqualified"
+    REMOTE_UNQUALIFIED = "auth17_remote_unqualified"
+    OPERATOR_UNQUALIFIED = "auth17_operator_unqualified"
+    LEGACY_ONLY = "auth17_legacy_only"
+
+
+_MREAD, _MNATIVE, _MTICKET = ManagedAccess.READ, ManagedAccess.NATIVE, ManagedAccess.COMMIT
+_MCOMMIT, _MREMOTE = ManagedAccess.COMMIT_UNQUALIFIED, ManagedAccess.REMOTE_UNQUALIFIED
+_MOPERATOR, _MLEGACY = ManagedAccess.OPERATOR_UNQUALIFIED, ManagedAccess.LEGACY_ONLY
+_MGRAPH = ManagedAccess.GRAPH
+
+# #1281: Graph mutations a managed caller may run through Core's bridge to the
+# embedded native Graph, with the level each needs on its space argument
+# (AUTH-0 §5.1). Graph commits each durable effect under a Core ticket for
+# that caller. Volatile ingestion needs manage; ordinary async Ingest uses
+# write and carries an operation-bound marker, never a credential flag.
+MANAGED_GRAPH_LEVELS: Mapping[str, str] = MappingProxyType({
+    "long_push": "write",
+    "long_ingest_async": "write",
+    "long_ingest_cancel": "write",
+    "long_reindex": "manage",
+    "long_archive_reindex": "manage",
+    "long_ontology_set": "manage",
+})
+
+# Keyed by canonical name; aliases share their canonical's class. A total
+# literal, validated against the registry at startup, so a new tool cannot be
+# served to a managed caller before it is classified here.
+MANAGED_ACCESS: Mapping[str, ManagedAccess] = MappingProxyType(
+    {
+        "system_about": _MREAD,
+        "system_health": _MREAD,
+        "system_whoami": _MREAD,
+        "space_list": _MREAD,
+        "space_personal": _MNATIVE,
+        "publication_draft": _MNATIVE,
+        "publication_revise": _MNATIVE,
+        "publication_submit": _MNATIVE,
+        "publication_cancel": _MNATIVE,
+        "publication_apply": _MNATIVE,
+        "publication_get": _MNATIVE,
+        "publication_list": _MNATIVE,
+        "publication_review": _MNATIVE,
+        "publication_policy_get": _MNATIVE,
+        "publication_policy_set": _MNATIVE,
+        "space_info": _MREAD,
+        "space_rules": _MREAD,
+        "space_summary": _MREAD,
+        "short_read": _MREAD,
+        "short_search": _MREAD,
+        "journal_query": _MREAD,
+        "short_trash_list": _MREAD,
+        "short_trash_read": _MREAD,
+        # No qualified ticketed path re-creates a live note under AUTH17 (#1211).
+        "short_trash_restore": _MCOMMIT,
+        "mid_list": _MREAD,
+        "mid_read": _MREAD,
+        "mid_read_all": _MREAD,
+        "bank_consolidation_queues": _MREAD,
+        "bank_consolidation_status": _MREAD,
+        "bank_stale_spaces": _MREAD,
+        "long_query": _MREAD,
+        "long_status": _MREAD,
+        "short_note": _MNATIVE,
+        "long_push": _MGRAPH,
+        "mid_consolidate": _MNATIVE,
+        "long_ingest": _MREMOTE,
+        "space_create": _MOPERATOR,
+        "token_create": _MLEGACY,
+        "space_invite_token": _MLEGACY,
+        "space_update": _MTICKET,
+        "space_update_rules": _MTICKET,
+        "space_auto_consolidation": _MTICKET,
+        "space_export": _MREAD,
+        "space_delete": _MCOMMIT,
+        "mid_write": _MTICKET,
+        "mid_delete": _MTICKET,
+        "bank_repair": _MCOMMIT,
+        "mid_archive_retry": _MCOMMIT,
+        "bank_compact": _MCOMMIT,
+        "long_connect": _MOPERATOR,
+        "long_disconnect": _MOPERATOR,
+        "long_reindex": _MGRAPH,
+        "long_archive_reindex": _MGRAPH,
+        "long_ontology_set": _MGRAPH,
+        "ontology_list": _MREAD,
+        "ontology_get": _MREAD,
+        "ontology_validate": _MREAD,
+        "long_ingest_async": _MGRAPH,
+        "long_ingest_status": _MREAD,
+        "long_ingest_list": _MREAD,
+        "long_pending_list": _MREAD,
+        "long_ingest_cancel": _MGRAPH,
+        "long_document_list": _MREAD,
+        "long_document_get": _MREAD,
+        "inference_self_test": _MOPERATOR,
+        "backup_create": _MCOMMIT,
+        "backup_list": _MREAD,
+        "backup_restore": _MCOMMIT,
+        "backup_download": _MREAD,
+        "backup_delete": _MCOMMIT,
+        "admin_configuration": _MOPERATOR,
+        "admin_audit_recent": _MOPERATOR,
+        "admin_create_token": _MLEGACY,
+        "admin_list_tokens": _MLEGACY,
+        "admin_revoke_token": _MLEGACY,
+        "admin_delete_token": _MLEGACY,
+        "admin_purge_tokens": _MLEGACY,
+        "admin_update_token": _MLEGACY,
+        "admin_bulk_update_tokens": _MLEGACY,
+        "admin_gc_notes": _MNATIVE,
+        "space_activity_summary": _MREAD,
+        "space_activity_operations": _MREAD,
+        "space_hourly_summaries": _MREAD,
+        "space_hourly_sources": _MREAD,
+    }
+)
+
+# #1618: the deployment-operator tools a signed-in browser session may run. A
+# closed literal checked against the registry class at startup, so a tool is
+# never opened to sessions by drift. Each one persists nothing and mints no
+# credential: it reports settings (a draft is inert), the in-process audit ring
+# or the bounded inference readiness. Every call re-reads the session's operator
+# capability from the current Root (``AuthRuntime.browser_operator``); managed
+# (agent) callers keep their ``auth17_operator_unqualified`` refusal. The other
+# operator and legacy tools (token administration, LONG binding, automatic
+# consolidation) have no native session path and stay refused (PLAN-1618).
+BROWSER_OPERATOR_TOOLS: frozenset = frozenset({"admin_configuration", "admin_audit_recent", "inference_self_test"})
+
+
+def browser_operator_tool(name: object) -> bool:
+    """Whether ``name`` (canonical or alias) is a tool a browser operator may run."""
+
+    entry = exposure_by_registered_name().get(name) if isinstance(name, str) else None
+    return entry is not None and entry.canonical_name in BROWSER_OPERATOR_TOOLS
+
+
+# #1259: resource level a COMMIT tool needs on its space argument. Each durable
+# effect then runs through one MID commit ticket (``MidWriteSink``); MID's
+# manager selection itself requires manage, read and write on the space.
+MANAGED_COMMIT_LEVELS: Mapping[str, str] = MappingProxyType(
+    {
+        "space_update": "write",
+        "space_update_rules": "manage",
+        "space_auto_consolidation": "manage",
+        "mid_write": "manage",
+        "mid_delete": "manage",
+    }
+)
+_LEVEL_ACTIONS = MappingProxyType({"write": frozenset({"read", "write"}),
+                                   "manage": frozenset({"manage", "read", "write"})})
+
+_MANAGED_REFUSAL_MESSAGES: Mapping[ManagedAccess, str] = MappingProxyType(
+    {
+        _MCOMMIT: "is not yet available to a managed AUTH17 credential (no qualified commit ticket)",
+        _MREMOTE: "is not yet available to a managed AUTH17 credential (no qualified Graph/Mesh commit barrier)",
+        _MOPERATOR: "is a deployment operator action with no qualified managed operator path",
+        _MLEGACY: "is reserved to legacy unbound credentials",
+    }
+)
+
+
+def managed_access_for(
+    name: object, registry: Sequence[ToolExposure] = TOOL_EXPOSURES
+) -> ManagedAccess | None:
+    """Class of a registered name (canonical or alias); ``None`` when unknown."""
+
+    entry = exposure_by_registered_name(registry).get(name) if isinstance(name, str) else None
+    if entry is not None and entry.canonical_name == 'long_ingest':
+        from ..core.auth_runtime import get_auth_runtime
+        runtime = get_auth_runtime()
+        return _MGRAPH if getattr(runtime, 'authority', None) is not None else _MREMOTE
+    return None if entry is None else MANAGED_ACCESS.get(entry.canonical_name)
+
+
+# #2962: mutating tools outside the local maintenance barrier of the tool
+# gate: the backup tools own the pause (creating, importing, deleting an
+# artifact), and space_create targets a space that does not exist yet.
+_LOCAL_UNPAUSED = frozenset({'backup_create', 'backup_restore', 'backup_delete', 'space_create'})
+
+
+def local_refusal(name: object) -> dict | None:
+    """LOCAL-2 (§5): refusal of a canonical tool for the current ``off`` request.
+
+    ``None`` in an ``on`` process and for profile-L tools. In an ``off`` process
+    a call without the ingress caller is refused: no handler runs anonymously.
+    """
+    from ..core.local_mode import local_mode_active, local_tool_refusal
+
+    if not local_mode_active():
+        return None
+    from ..auth.context import get_local_caller
+
+    if get_local_caller() is None:
+        return {"status": "error", "code": "local_caller_required",
+                "message": "Local mode requires a request admitted by the local ingress"}
+    return local_tool_refusal(name)
+
+
+def local_discovery_names(registry: Sequence[ToolExposure] = TOOL_EXPOSURES) -> tuple[str, ...]:
+    """Every canonical name of profile L, in registry order (discovery grants nothing).
+
+    #2916: unlike authenticated discovery, the audience does not filter: under
+    ``off`` there is no operator and the MCP client is often the only interface,
+    so the operator-audience tools of profile L (lifecycle, backups, LONG
+    maintenance) are advertised. Refused classes and aliases never are.
+    """
+    from ..core.local_mode import LOCAL_ACCESS, LOCAL_COMMON
+
+    return tuple(entry.canonical_name for entry in registry
+                 if LOCAL_ACCESS.get(entry.canonical_name) == LOCAL_COMMON)
+
+
+def managed_refusal(name: object, *, space_id: object = None) -> dict | None:
+    """Refusal of ``name`` for the effective request when it is managed.
+
+    ``None`` for other identities, managed READ/NATIVE tools and an explicitly
+    qualified personal backup target. Unknown names retain the strict refusal.
+    """
+
+    from ..auth.context import get_effective_token_info, is_browser, is_managed, session_unavailable
+
+    info = get_effective_token_info()
+    if is_browser(info):
+        from ..auth.backup_authority import TOOLS as BACKUP_TOOLS
+        if name in BACKUP_TOOLS:
+            return None  # Backup handlers re-prove current resource/operator authority.
+        from ..core.auth_maintenance import TOOLS
+        from ..auth.long_session import LEVELS
+        if name in TOOLS or name in LEVELS or name == 'graph_push':
+            return None
+        # MID and LONG each enter their operation-specific ticket adapter; lifecycle
+        # tools use their B1 owner. Handlers re-prove current native authority at
+        # their own boundary.
+        if managed_access_for(name) in (_MREAD, _MTICKET) or name in {"space_create", "space_delete"}:
+            return None
+        if browser_operator_tool(name):
+            # #1618: decided by the session's operator capability, read now.
+            from ..auth.context import browser_operator_refusal
+            return browser_operator_refusal(name)
+        return session_unavailable(str(name))
+    if not is_managed(info):
+        return None
+    access = managed_access_for(name)
+    if access in (_MREAD, _MNATIVE, _MTICKET, _MGRAPH) or name == 'space_create':
+        return None
+    code = access.value if access is not None else "auth17_unclassified"
+    message = _MANAGED_REFUSAL_MESSAGES.get(access, "is not classified for a managed AUTH17 credential")
+    return {"status": "error", "code": code, "message": f"'{name}' {message}"}
+
+
+def validate_managed_access(registry: Sequence[ToolExposure] = TOOL_EXPOSURES) -> None:
+    """Fail startup unless every canonical tool has exactly one managed class."""
+
+    canonical = {entry.canonical_name for entry in registry}
+    missing, extra = canonical - set(MANAGED_ACCESS), set(MANAGED_ACCESS) - canonical
+    if missing or extra:
+        raise RuntimeError(f"managed access classification drift: missing={sorted(missing)} extra={sorted(extra)}")
+    stray = sorted(name for name in BROWSER_OPERATOR_TOOLS
+                   if name not in canonical or MANAGED_ACCESS[name] is not _MOPERATOR)
+    if stray:
+        raise RuntimeError(f"browser operator tools must be registered operator-class tools: {stray}")
+    for entry in registry:
+        access = MANAGED_ACCESS[entry.canonical_name]
+        # A managed caller never reaches a mutation through the read class.
+        if access is _MREAD and entry.operation is not ToolOperation.READ:
+            raise RuntimeError(f"{entry.canonical_name}: mutation classified as managed read")
+        if (access is _MTICKET) != (entry.canonical_name in MANAGED_COMMIT_LEVELS) or (
+                access is _MTICKET and entry.space_scope_argument is None):
+            raise RuntimeError(f"{entry.canonical_name}: managed commit needs one level and a space argument")
+        if (access is _MGRAPH) != (entry.canonical_name in MANAGED_GRAPH_LEVELS) or (
+                access is _MGRAPH and entry.space_scope_argument is None):
+            raise RuntimeError(f"{entry.canonical_name}: managed Graph mutation needs one level and a space argument")
+
+
+def install_managed_gate(mcp: MCPServer, registry: Sequence[ToolExposure] = TOOL_EXPOSURES) -> None:
+    """Refuse non-opened tools to managed callers before their handler runs.
+
+    Wraps each distinct registered handler once and assigns the same wrapper
+    to every name sharing it, so aliases keep one handler identity. MCP calls
+    and the ``/api/tool`` proxy both invoke ``tool.fn``.
+    """
+
+    import functools
+
+    validate_managed_access(registry)
+    from ..core.analytics.activity import READ_TOOLS
+    from ..core.local_mode import validate_local_access
+    validate_local_access(entry.canonical_name for entry in registry)
+    tools = getattr(mcp._tool_manager, "_tools", {})
+    wrappers: dict[int, Any] = {}
+    for name in registered_exposure_names(registry):
+        tool = tools[name]
+        handler = tool.fn
+        if getattr(handler, "__managed_gate__", False):
+            continue
+        entry = exposure_by_registered_name(registry)[name]
+        canonical = entry.canonical_name
+        gated = wrappers.get(id(handler))
+        if gated is None:
+
+            @functools.wraps(handler)
+            async def gated(*args, __handler=handler, __name=canonical, __space=entry.space_scope_argument,
+                            __operation=entry.operation, **kwargs):
+                # One gate for MCP tools/call, every alias and /api/tool (LOCAL-2 §5).
+                refusal = local_refusal(__name)
+                if refusal is not None:
+                    return refusal
+                refusal = managed_refusal(__name, space_id=kwargs.get(__space))
+                if refusal is not None:
+                    return refusal
+                from hivemind_inference.selective_maintenance import operation
+                from hivemind_inference.maintenance import MaintenanceError
+                from ..auth.context import enter_browser_operator, leave_browser_operator
+                kind = ('read' if __operation is _R else
+                        'short' if __name == 'short_note' else 'mutation')
+                # #1618: the handler's operator checks honour exactly this call.
+                operator_scope = enter_browser_operator(__name)
+                try:
+                    async with operation('core', kwargs.get(__space) or '*', kind):
+                        async def dispatch():
+                            from ..auth.context import get_effective_token_info, is_browser
+                            from ..core.auth_maintenance import TOOLS, call
+                            if is_browser(get_effective_token_info()) and __name in TOOLS:
+                                return await call(__handler, __name, kwargs.get(__space), args, kwargs)
+                            if MANAGED_ACCESS.get(__name) is _MTICKET:
+                                return await _managed_commit_call(__handler, __name, kwargs.get(__space), args, kwargs)
+                            if managed_access_for(__name) is _MGRAPH:
+                                return await _managed_graph_call(__handler, __name, kwargs.get(__space), args, kwargs)
+                            if (MANAGED_ACCESS.get(__name) is _MREAD and __space
+                                    and (__name.startswith('long_') or
+                                         __name == 'ontology_get' and kwargs.get('scope') is not None)):
+                                return await _managed_personal_long_read(__handler, kwargs.get(__space), args, kwargs)
+                            return await __handler(*args, **kwargs)
+                        if __operation is not _R and __space and __name not in _LOCAL_UNPAUSED:
+                            # #2962: under ``off`` a mutating call on a space is, whole,
+                            # one effect behind the maintenance pause (no-op otherwise).
+                            from ..core.local_mode import local_tool_call
+                            return await local_tool_call(kwargs.get(__space), dispatch)
+                        return await dispatch()
+                except MaintenanceError as error:
+                    return {'status': 'error', 'code': str(error),
+                            'message': 'Maintenance admission refused; inspect the current operation.'}
+                finally:
+                    leave_browser_operator(operator_scope)
+
+            gated.__managed_gate__ = True
+            if canonical in READ_TOOLS:
+                gated = _counting_reads(gated, canonical, entry.space_scope_argument)
+            wrappers[id(handler)] = gated
+        tool.fn = gated
+
+
+def _counting_reads(gated, name, space_argument):
+    """Count a successful agent read of a memory tier after the gate (#2171).
+
+    The count is in memory and cannot fail or delay the read: ``observe_read``
+    never raises and never awaits.
+    """
+    import functools
+
+    from ..core.analytics.activity import observe_read
+
+    @functools.wraps(gated)
+    async def counted(*args, **kwargs):
+        result = await gated(*args, **kwargs)
+        observe_read(name, kwargs.get(space_argument), result)
+        return result
+
+    counted.__managed_gate__ = True
+    counted.__counts_reads__ = name
+    return counted
+
+
+async def _managed_commit_call(handler, name, space_id, args, kwargs):
+    """Admit one managed mutation call for exactly its space and level (#1259).
+
+    Non-managed identities run the handler untouched. A managed caller needs
+    MID commit qualification and the level's current actions on the space
+    argument; the handler then writes only through ``MidWriteSink``.
+    """
+    from ..auth.context import _managed_commit, get_effective_token_info, is_browser, is_managed, managed_actions
+    from ..core.auth_runtime import get_auth_runtime
+
+    info = get_effective_token_info()
+    if is_browser(info):
+        return await _browser_commit_call(handler, name, space_id, args, kwargs)
+    if not is_managed(info):
+        return await handler(*args, **kwargs)
+    if name == 'space_auto_consolidation':
+        return {'status': 'error', 'code': 'auth17_user_session_required',
+                'message': 'Automatic maintenance authorization requires a current user session.'}
+    runtime = get_auth_runtime()
+    if runtime is None or not runtime.mid.ready:
+        return {"status": "error", "code": ManagedAccess.COMMIT_UNQUALIFIED.value,
+                "message": f"'{name}' has no qualified managed commit: " + (getattr(runtime, "storage_delete_reason", None) or "storage_qualification_pending")}
+    level = MANAGED_COMMIT_LEVELS[name]
+    if name == 'space_update_rules' and 'manage' not in (await read_authority(managed_actions, info, space_id)):
+        # #1731: the personal-rules exception was resolved from the retired ledger; manage is required.
+        return {"status": "error", "message": f"Access denied to space '{space_id}'"}
+    if type(space_id) is not str or not _LEVEL_ACTIONS[level] <= (await read_authority(managed_actions, info, space_id)):
+        return {"status": "error", "message": f"Access denied to space '{space_id}'"}
+    token = _managed_commit.set((space_id, level))
+    try:
+        return await handler(*args, **kwargs)
+    finally:
+        _managed_commit.reset(token)
+
+
+async def _browser_commit_call(handler, name, space_id, args, kwargs):
+    """Admit one signed-in session's mutation call for exactly its space and level (#1612).
+
+    Same contract as an agent's: MID commit qualification and the level's
+    current actions on the space argument, here read from the session and the
+    user's current grants. The handler then writes only through ``MidWriteSink``
+    (one session commit ticket per effect). A missing and a forbidden space get
+    the same ``access_denied``. Manage is never reduced to write.
+    """
+    from ..auth.context import ACCESS_DENIED, _managed_commit, get_effective_token_info, managed_actions
+    from ..core.auth_runtime import get_auth_runtime
+
+    info = get_effective_token_info()
+    runtime = get_auth_runtime()
+    if runtime is None or not runtime.mid.ready:
+        return {"status": "error", "code": ManagedAccess.COMMIT_UNQUALIFIED.value,
+                "message": f"'{name}' has no qualified commit: " + (getattr(runtime, "storage_delete_reason", None) or "storage_qualification_pending")}
+    level = MANAGED_COMMIT_LEVELS[name]
+    if type(space_id) is not str or not _LEVEL_ACTIONS[level] <= (await read_authority(managed_actions, info, space_id)):
+        return {"status": "error", "code": ACCESS_DENIED, "message": f"Access denied to space '{space_id}'"}
+    token = _managed_commit.set((space_id, level))
+    try:
+        return await handler(*args, **kwargs)
+    finally:
+        _managed_commit.reset(token)
+
+
+async def _managed_graph_call(handler, name, space_id, args, kwargs):
+    """Admit one managed Graph mutation for exactly its space and level (#1281).
+
+    Non-managed identities run the handler untouched. A managed caller needs
+    the level's current actions on the space argument; the bridge forwards
+    this exact operation binding, including its ingestion marker, only to the
+    embedded native Graph, which tickets each commit.
+    """
+    from ..auth.context import (_managed_commit, get_effective_token_info, graph_caller_scope,
+                                is_managed, managed_actions)
+    from ..core.auth_runtime import get_auth_runtime
+
+    info = get_effective_token_info()
+    from ..auth.context import is_browser
+    if is_browser(info):
+        from ..auth.long_session import call
+        return await call(handler, name, space_id, args, kwargs)
+    if not is_managed(info):
+        return await handler(*args, **kwargs)
+    runtime = get_auth_runtime()
+    if runtime is None or not runtime.native_route_ready:
+        return {"status": "error", "code": ManagedAccess.REMOTE_UNQUALIFIED.value,
+                "message": f"'{name}' has no qualified managed Graph barrier on this deployment"}
+    volatile = name in ("long_push", "long_ingest", "long_ingest_async") and kwargs.get("include_volatile") is True
+    if name == "long_ingest":
+        from ..core.auth_policy import long_ingest_permission
+        level = long_ingest_permission(volatile)
+    else:
+        level = "manage" if volatile else MANAGED_GRAPH_LEVELS[name]
+    if name == "long_ingest_cancel" and type(space_id) is str and _LEVEL_ACTIONS["manage"] <= (await read_authority(managed_actions, info, space_id)):
+        # Owner-or-manage cancellation: a current manager may cancel any job.
+        level = "manage"
+    if type(space_id) is not str or not _LEVEL_ACTIONS[level] <= (await read_authority(managed_actions, info, space_id)):
+        return {"status": "error", "message": f"Access denied to space '{space_id}'"}
+    ingest = name == "long_ingest_async"
+    caller = dict(agent_id=info["agent_id"], credential_id=info["credential_id"],
+                  association_revision=info["association_revision"], space_id=space_id,
+                  level=level, ingest=ingest)
+    token = _managed_commit.set((space_id, level))
+    try:
+        with graph_caller_scope(caller):
+            return await handler(*args, **kwargs)
+    finally:
+        _managed_commit.reset(token)
+
+
+async def _managed_personal_long_read(handler, space, args, kwargs):
+    """Carry the current read-only identity through the embedded Core bridge."""
+    from ..auth.context import get_effective_token_info, is_managed
+    from ..core.auth_runtime import get_auth_runtime
+    info, runtime = get_effective_token_info(), get_auth_runtime()
+    from ..auth.context import is_browser
+    if runtime is not None and is_browser(info):
+        # #1592 (R1-F2): the signed-in person, never an agent or Core itself.
+        from ..auth.context import graph_session_caller_scope
+        caller = {field: info.get(field) for field in ('session_id', 'user_id', 'binding_id')}
+        with graph_session_caller_scope(dict(caller, space_id=space)):
+            return await handler(*args, **kwargs)
+    if not is_managed(info):
+        return await handler(*args, **kwargs)
+    if runtime is None or not runtime.native_route_ready:
+        return {'status': 'error', 'code': 'auth17_remote_unqualified',
+                'message': 'Managed LONG reads require the native Core bridge'}
+    from ..auth.context import graph_caller_scope, managed_actions
+    if type(space) is not str or 'read' not in await read_authority(managed_actions, info, space):
+        return {'status': 'error', 'message': f"Access denied to space '{space}'"}
+    caller = {key: info[key] for key in ('agent_id', 'credential_id', 'association_revision')}
+    with graph_caller_scope(dict(caller, space_id=space, level='read', ingest=False)):
+        return await handler(*args, **kwargs)
+
+
+def managed_discovery_names(token_info: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Advertised names for a managed request, in registry order.
+
+    The read tier when managed resource access is active, plus the native
+    names already qualified on this runtime (MID consolidation only with the
+    delete qualification). Discovery grants nothing: every handler still
+    evaluates the current resource right.
+    """
+
+    from ..core.auth_runtime import get_auth_runtime
+
+    runtime = get_auth_runtime()
+    if (runtime is None or not runtime.native_route_ready or not isinstance(token_info, Mapping)
+            or token_info.get("mode") != "managed"):
+        return ()
+    names = [name for name in _FROZEN_READ_NAMES if MANAGED_ACCESS[name] is _MREAD] + ["short_note"]
+    try:
+        from ..core.auth_policy import store_managed_identity
+        q = runtime.authority_reader()
+        oauth = runtime.native.oauth
+        policy = None if oauth is None else oauth.policy
+        identity = store_managed_identity(q, dict(token_info), runtime.clock(),
+            issuer=None if policy is None else policy.issuer, audience=None if policy is None else policy.resource)
+        agent_row = q.scoped(identity.tenant_id).get('agents', (identity.principal_id,))
+        owned = agent_row is not None and agent_row['kind'] == 'owned'
+        from ..core.auth_spaces import agent_can_create_space
+        if agent_can_create_space(q, identity):
+            names.append('space_create')
+        if owned:
+            # PUB-1 (#714): advertised with personal first use; every handler proves current rights itself,
+            # and a standalone manager agent still reaches the reviewer tools by exact name.
+            names += ['space_personal', 'publication_draft', 'publication_revise', 'publication_submit',
+                      'publication_cancel', 'publication_apply', 'publication_get', 'publication_list',
+                      'publication_review',
+                      'publication_policy_get', 'publication_policy_set']
+    except Exception:
+        return ()
+    if runtime.mid.ready:
+        names += ["mid_consolidate"]
+        try:
+            if runtime.managed_operator(dict(token_info)):
+                names += ['admin_gc_notes']
+        except Exception:
+            pass  # Refuse discovery if the retained authority is unavailable.
+    order = registered_exposure_names()
+    return tuple(sorted(set(names), key=order.index))
+
+
 class HivemindMCPServer(MCPServer):
     """MCPServer whose low-level list handler is permission-aware by construction.
 
@@ -971,9 +1708,16 @@ class HivemindMCPServer(MCPServer):
         if len(by_name) != len(complete):
             raise RuntimeError("duplicate tool names in MCPServer list_tools result")
         has_mcp_context, token_info = get_mcp_request_token_info()
+        from ..auth.context import get_local_caller
+        if has_mcp_context and get_local_caller() is not None:
+            names = local_discovery_names()
+            return [by_name[name] for name in names]
         if not has_mcp_context or token_info is None:
             return []
-        names = discovery_names_for_token(token_info)
+        if token_info.get('type') == 'auth17':
+            names = (await read_authority(managed_discovery_names, token_info))
+        else:
+            names = discovery_names_for_token(token_info)
         missing = [name for name in names if name not in by_name]
         if missing:
             raise RuntimeError(

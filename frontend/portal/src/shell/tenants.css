@@ -1,0 +1,20 @@
+/* Tenants screen (#2191) and the sidebar's tenant menu. Layout only: the design system owns type, colour, surfaces
+   and controls; the screen otherwise reuses the identity screens' composition (identity.css). */
+/* A member: decorative Avatar, then the name over its secondary text (as the space Overview's agent roster). */
+.hm-tenants-person { display: inline-flex; align-items: center; gap: var(--hm-space-075); min-width: 0; max-width: 100%; }
+/* The name column of the drawer's member table is bounded, so TruncatedText cuts a long name or email to one line. */
+.hm-tenants-person-name { display: grid; min-width: 0; max-width: 15rem; }
+/* Sidebar footer: the label, then the tenant's name or the menu trigger, which keeps to the footer's width. */
+.hm-tenant-menu { display: grid; gap: var(--hm-space-025); justify-items: start; min-width: 0; }
+.hm-tenant-menu > [data-slot="banner"] { justify-self: stretch; }
+.hm-tenant-menu-trigger { max-width: 100%; }
+.hm-tenant-menu-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The ghost trigger's own padding would push the tenant's name off the footer's text column; it overhangs instead. */
+.hm-tenant-menu-overhang { margin-inline-start: calc(-1 * (var(--hm-space-150) + 1px)); }
+/* A role badge never breaks inside its narrow drawer column. */
+.hm-tenants-role { white-space: nowrap; }
+/* A failed read of the other tenants: the note and its Retry share one wrapping line under the tenant's name. */
+.hm-tenant-menu-retry { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-050); }
+/* The tenant ID's CodeBlock clips its own content; its copy button's 44px pointer region must reach past the block's
+   edge, so the block lets it overflow (its rounded surface is its own background, which stays clipped by its radius). */
+.hm-tenants-id { overflow: visible; }

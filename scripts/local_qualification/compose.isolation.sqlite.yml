@@ -1,0 +1,44 @@
+# Isolation overlay for qualification runs of the shipped local SQLite profile (#758).
+#
+# It renames every fixed container name and every locally built image tag so a
+# qualification stack can run next to another Hivemind on the same Docker host
+# without touching it, and it gives the project network an explicit subnet for
+# hosts whose default address pools are exhausted. It changes nothing that the
+# profile contract checks: ports, environment, volumes and security options come
+# from the shipped files. Always validate the RESOLVED configuration of the
+# three files together:
+#
+#   export QUAL_PREFIX=hmqual QUAL_TAG=$(git rev-parse --short=8 HEAD)
+#   F="-f docker-compose.yml -f docker-compose.local.yml -f scripts/local_qualification/compose.isolation.sqlite.yml"
+#   docker compose -p "$QUAL_PREFIX" $F --profile sqlite-init --profile operational-init build
+#   docker compose -p "$QUAL_PREFIX" $F config --format json | python3 scripts/check_local_compose.py -
+#
+# The external-S3 variant of the earlier run is compose.isolation.yml.
+name: ${QUAL_PREFIX:-hmqual}
+services:
+  hivemind-secrets-init:
+    container_name: ${QUAL_PREFIX:-hmqual}-secrets-init
+    image: ${QUAL_PREFIX:-hmqual}-core:${QUAL_TAG:-local}
+  hivemind-operational-init:
+    image: ${QUAL_PREFIX:-hmqual}-core:${QUAL_TAG:-local}
+  hivemind-sqlite-init:
+    image: ${QUAL_PREFIX:-hmqual}-core:${QUAL_TAG:-local}
+  hivemind:
+    container_name: ${QUAL_PREFIX:-hmqual}-core
+    image: ${QUAL_PREFIX:-hmqual}-core:${QUAL_TAG:-local}
+  hivemind-worker:
+    image: ${QUAL_PREFIX:-hmqual}-core:${QUAL_TAG:-local}
+  graph-memory:
+    container_name: ${QUAL_PREFIX:-hmqual}-graph
+    image: ${QUAL_PREFIX:-hmqual}-graph:${QUAL_TAG:-local}
+  graph-sqlite-init:
+    image: ${QUAL_PREFIX:-hmqual}-graph:${QUAL_TAG:-local}
+  neo4j:
+    container_name: ${QUAL_PREFIX:-hmqual}-neo4j
+  qdrant:
+    container_name: ${QUAL_PREFIX:-hmqual}-qdrant
+networks:
+  hivemind-network:
+    ipam:
+      config:
+        - subnet: ${QUAL_SUBNET:-10.243.58.0/24}

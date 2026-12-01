@@ -1245,3 +1245,39 @@ def test_dotenv_trailing_backslash_roundtrip(tmp_path, monkeypatch):
     value = "local\\model\\"
     set_key(str(path), "INFERENCE_CHAT_MODEL", value)
     assert merged_environment(str(path))["INFERENCE_CHAT_MODEL"] == value
+
+
+@pytest.mark.parametrize('name,base', [
+    ('INFERENCE_EMBEDDING_MAX_INPUT_BYTES', NEW_EMBEDDING),
+    ('LLMAAS_EMBEDDING_MAX_INPUT_BYTES', LEGACY_PAIR),
+])
+@pytest.mark.parametrize('value', ['1', '256', '32768'])
+def test_embedding_byte_capacity_is_resolved(name, base, value):
+    profile = _resolve({**base, name: value}).embedding
+    assert profile.input_max_bytes == int(value)
+
+
+@pytest.mark.parametrize('value', ['', '0', '-1', '1.5', 'nan', 'secret-value', '9' * 100])
+@pytest.mark.parametrize('name,base', [
+    ('INFERENCE_EMBEDDING_MAX_INPUT_BYTES', NEW_EMBEDDING),
+    ('LLMAAS_EMBEDDING_MAX_INPUT_BYTES', LEGACY_PAIR),
+])
+def test_embedding_byte_capacity_invalid_is_value_free(name, base, value):
+    errors = _errors({**base, name: value})
+    assert any(name in error for error in errors)
+    assert 'secret-value' not in str(errors)
+
+
+def test_openai_byte_capacity_does_not_generalize_to_other_profiles():
+    from dataclasses import replace
+    profile = _resolve({
+        **NEW_EMBEDDING,
+        'INFERENCE_EMBEDDING_PROVIDER': 'openai',
+        'INFERENCE_EMBEDDING_API_URL': 'https://api.openai.com/v1',
+        'INFERENCE_EMBEDDING_MODEL': 'text-embedding-3-large',
+    }).embedding
+    assert profile.input_max_bytes == 8192
+    assert replace(profile, max_input_bytes=100000).input_max_bytes == 8192
+    assert replace(profile, max_input_bytes=100).input_max_bytes == 100
+    assert replace(profile, configured_model='unknown').input_max_bytes is None
+    assert replace(profile, provider_id='openai-compatible').input_max_bytes is None

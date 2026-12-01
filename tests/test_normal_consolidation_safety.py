@@ -13,6 +13,7 @@ from hivemind_inference.records import ChatResult
 from live_mem.core import consolidator as consolidator_module
 from live_mem.core.consolidator import ConsolidatorService
 from tests.test_write_sink import WriteSinkFakeStorage
+from live_mem.core.write_sink import DirectLocalWriteSink
 
 
 SPACE = "normal-safety"
@@ -46,15 +47,19 @@ class RecordingStorage(WriteSinkFakeStorage):
         return await super().get(key)
 
     async def list_and_get(
-        self, prefix: str, exclude_keep: bool = True
+        self, prefix: str, exclude_keep: bool = True, *, nested: list | None = None
     ) -> list[dict[str, str]]:
         self.list_and_get_calls.append((prefix, exclude_keep))
-        return [
-            {"key": key, "content": content}
-            for key, content in sorted(self.objects.items())
+        keys = [
+            key
+            for key in sorted(self.objects)
             if key.startswith(prefix)
             and (not exclude_keep or not key.endswith(".keep"))
         ]
+        if nested is not None:
+            nested.extend(key for key in keys if "/" in key[len(prefix):])
+            keys = [key for key in keys if "/" not in key[len(prefix):]]
+        return [{"key": key, "content": self.objects[key]} for key in keys]
 
     async def delete(self, key: str) -> None:
         self.events.append(("delete", key))
@@ -3524,7 +3529,7 @@ async def test_metadata_readback_failure_keeps_deferred_notes(
         }
     )
     service._resolve_direct_local_compaction_sink = AsyncMock(
-        return_value=SimpleNamespace(storage=storage)
+        return_value=DirectLocalWriteSink(storage)
     )
     service._build_prompt = lambda **_kwargs: []
     service._call_llm = AsyncMock(
@@ -3543,6 +3548,188 @@ async def test_metadata_readback_failure_keeps_deferred_notes(
     assert result["notes_deleted"] == 0
     assert result["notes_remaining"] == 1
     assert NOTE in storage.objects
+
+
+def _run_service(storage: RecordingStorage) -> ConsolidatorService:
+    """A service running the real input collection over the recording storage."""
+
+    service = _service()
+    service._chat_profile = object()
+    service._cooldown_seconds = 0
+    service._max_notes = 100
+    service._batch_size = 10
+    service._validation_enabled = False
+    service._bank_file_max_size = 35000
+    service._resolve_direct_local_compaction_sink = AsyncMock(
+        return_value=DirectLocalWriteSink(storage)
+    )
+    service._call_llm = AsyncMock(
+        return_value={"status": "ok", "data": _output(_create("metadata.md")), "usage": {}}
+    )
+    return service
+
+
+# Search: test_invalid_metadata_is_not_overwritten_or_finalized (same four
+# documents) proves the direct writer's final control, and
+# test_metadata_readback_failure_keeps_deferred_notes the run-level readback.
+# Neither observes that a run whose counters are invalid from the start pays
+# for inference and bank writes first. New oracle (CONS-1, AC-3): no model
+# call, no prompt, no write, on the metadata the run has already read.
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        [],
+        {"consolidation_count": True},
+        {"consolidation_count": -1},
+        {"total_notes_processed": 1.5},
+    ],
+    ids=["wrong-type", "boolean-counter", "negative-counter", "float-counter"],
+)
+async def test_initially_invalid_metadata_is_refused_before_any_model_call(
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: object,
+) -> None:
+    storage = RecordingStorage()
+    _seed(storage)
+    storage.objects[META_KEY] = json.dumps(metadata)
+    before = storage.snapshot()
+    monkeypatch.setattr(consolidator_module, "get_storage", lambda: storage)
+    service = _run_service(storage)
+    service._build_prompt = lambda **_kwargs: pytest.fail("no prompt may be built")
+
+    result = await service.consolidate(SPACE, enforce_cooldown=False)
+
+    assert service._call_llm.await_count == 0
+    assert result["status"] == "error"
+    assert result["failure_reason"] == "metadata_invalid"
+    assert (result["notes_total"], result["notes_processed"], result["notes_remaining"]) == (1, 0, 1)
+    assert result["synthesis_written"] is False
+    assert result["diagnostic"] == {
+        "cause": "metadata_invalid",
+        "category": "permanent",
+        "phase": "preflight",
+        "acquired": {"notes": 0},
+        "remaining": {"notes": 1},
+    }
+    assert storage.snapshot() == before
+    assert not [event for event in storage.events if event[0] != "get"]
+    # The check reuses the document the run read once; it adds no read.
+    assert storage.events.count(("get", META_KEY)) == 1
+
+
+# Search: no existing case observes an exception that escapes consolidate().
+# The run still raises the SAME exception (callers and their handling are
+# unchanged); new oracle (CONS-1): it remembers the phase it crossed, so a
+# capacity bound met while reading is told apart from one met while writing.
+@pytest.mark.parametrize(
+    ("stage", "expected"),
+    [
+        ("admission", {"cause": "authority_refused", "category": "unknown", "phase": "admission"}),
+        ("collection", {"cause": "capacity_exceeded", "category": "permanent", "phase": "collection"}),
+        ("preflight", {"cause": "capacity_exceeded", "category": "permanent", "phase": "preflight"}),
+    ],
+)
+async def test_an_escaping_fixed_code_refusal_remembers_the_phase_it_crossed(
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    expected: dict,
+) -> None:
+    from live_mem.core.control_errors import ControlError
+    from live_mem.core.stop_diagnostics import exception_diagnostic
+
+    class RefusingStorage(RecordingStorage):
+        async def list_and_get(self, prefix, exclude_keep=True, *, nested=None):
+            if stage == "collection" and prefix.endswith("/live/"):
+                raise ControlError("control_capacity")
+            return await super().list_and_get(prefix, exclude_keep, nested=nested)
+
+        async def preflight_consolidation(self, notes, batches):
+            if stage == "preflight":
+                raise ControlError("control_capacity")
+
+    storage = RefusingStorage()
+    _seed(storage)
+    before = storage.snapshot()
+    monkeypatch.setattr(consolidator_module, "get_storage", lambda: storage)
+    service = _run_service(storage)
+    if stage == "admission":
+        service._resolve_direct_local_compaction_sink = AsyncMock(
+            side_effect=ControlError("control_authority")
+        )
+
+    with pytest.raises(ControlError) as refused:
+        await service.consolidate(SPACE, enforce_cooldown=False)
+
+    assert str(refused.value) == ("control_authority" if stage == "admission" else "control_capacity")
+    assert exception_diagnostic(refused.value) == expected
+    # The first phase crossed is kept: an outer frame cannot relabel the stop.
+    from live_mem.core.stop_diagnostics import tag_phase
+
+    assert exception_diagnostic(tag_phase(refused.value, "persistence")) == expected
+    assert service._call_llm.await_count == 0 and storage.snapshot() == before
+    # The same refusal without a remembered phase is never claimed permanent.
+    assert exception_diagnostic(ControlError("control_capacity")) == {
+        "cause": "write_capacity_exceeded", "category": "unknown", "phase": "unknown"}
+
+
+async def test_valid_metadata_passes_the_preflight_and_nothing_is_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The preflight neither refuses nor marks a healthy run (same reads, no key)."""
+
+    storage = RecordingStorage()
+    _seed(storage)
+    monkeypatch.setattr(consolidator_module, "get_storage", lambda: storage)
+    service = _run_service(storage)
+    service._build_prompt = lambda **_kwargs: []
+
+    result = await service.consolidate(SPACE, enforce_cooldown=False)
+
+    assert result["status"] == "ok" and service._call_llm.await_count == 1
+    assert "diagnostic" not in result and "failure_reason" not in result
+    assert NOTE not in storage.objects
+    assert json.loads(storage.objects[META_KEY])["consolidation_count"] == 1
+
+
+async def test_metadata_corrupted_after_the_preflight_is_still_refused_by_the_final_control(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A concurrent change after the early check must not be finalized (race)."""
+
+    corrupt = json.dumps({"consolidation_count": -1})
+
+    class CorruptedDuringTheRun(RecordingStorage):
+        async def put(
+            self, key: str, content: str, content_type: str = "text/plain"
+        ) -> None:
+            await super().put(key, content, content_type)
+            if key.startswith(f"{SPACE}/bank/"):
+                # Another writer damages the counters once inference is paid.
+                self.objects[META_KEY] = corrupt
+
+    storage = CorruptedDuringTheRun()
+    _seed(storage)
+    monkeypatch.setattr(consolidator_module, "get_storage", lambda: storage)
+    service = _run_service(storage)
+    service._build_prompt = lambda **_kwargs: []
+
+    result = await service.consolidate(SPACE, enforce_cooldown=False)
+
+    assert service._call_llm.await_count == 1  # the preflight saw valid counters
+    assert result["status"] == "partial"
+    assert result["metadata_update_failed"] is True
+    assert result["failure_reason"] == "metadata_update_failed"
+    assert result["notes_deleted"] == 0 and result["notes_remaining"] == 1
+    assert NOTE in storage.objects
+    assert storage.objects[META_KEY] == corrupt
+    assert all(event != ("put_json", META_KEY) for event in storage.events)
+    assert result["diagnostic"] == {
+        "cause": "metadata_update_failed",
+        "category": "unknown",
+        "phase": "finalization",
+        "acquired": {"notes": 0, "batches": 1},
+        "remaining": {"notes": 1, "batches": 0},
+    }
     assert all(event[0] != "delete_many" for event in storage.events)
 
 
@@ -4359,7 +4546,7 @@ async def test_direct_consolidate_projects_normal_failures_without_queue(
         }
     )
     service._resolve_direct_local_compaction_sink = AsyncMock(
-        return_value=SimpleNamespace(storage=storage)
+        return_value=DirectLocalWriteSink(storage)
     )
     service._build_prompt = lambda **_kwargs: []
     service._call_llm = AsyncMock(
@@ -4431,7 +4618,7 @@ async def test_later_batch_failure_finalizes_only_the_verified_prefix(
         }
     )
     service._resolve_direct_local_compaction_sink = AsyncMock(
-        return_value=SimpleNamespace(storage=storage)
+        return_value=DirectLocalWriteSink(storage)
     )
     service._build_prompt = lambda **_kwargs: []
     service._call_llm = AsyncMock(
@@ -4461,6 +4648,10 @@ async def test_later_batch_failure_finalizes_only_the_verified_prefix(
     assert NOTE not in storage.objects
     assert second_note in storage.objects
     assert f"{SPACE}/bank/first-batch.md" in storage.objects
+    from live_mem.core.consolidation_journal import Journal
+    history = (await Journal(storage, SPACE).query())["entries"]
+    assert len(history) == 1 and history[0]["application_status"] == "applied"
+    assert [n["content"] for n in history[0]["notes"]] == ["first source note"]
     metadata = await storage.get_json(META_KEY)
     assert metadata["consolidation_count"] == 1
     assert metadata["total_notes_processed"] == 1
@@ -4515,7 +4706,7 @@ async def test_later_persistence_failure_retains_the_verified_prefix(
         }
     )
     service._resolve_direct_local_compaction_sink = AsyncMock(
-        return_value=SimpleNamespace(storage=storage)
+        return_value=DirectLocalWriteSink(storage)
     )
     service._build_prompt = lambda **_kwargs: []
     service._call_llm = AsyncMock(
@@ -4602,7 +4793,7 @@ async def test_nonterminal_completion_in_full_consolidation_keeps_storage_unchan
         }
     )
     service._resolve_direct_local_compaction_sink = AsyncMock(
-        return_value=SimpleNamespace(storage=storage)
+        return_value=DirectLocalWriteSink(storage)
     )
     service._build_prompt = lambda **_kwargs: []
 
@@ -5903,7 +6094,7 @@ async def test_multibatch_corrective_completion_resolves_unclassified_notes(
     service._bank_file_max_size = 35000
     service._complete_chat = mock_complete
     service._resolve_direct_local_compaction_sink = AsyncMock(
-        return_value=SimpleNamespace(storage=storage)
+        return_value=DirectLocalWriteSink(storage)
     )
 
     result = await service.consolidate(SPACE, enforce_cooldown=False)
@@ -5986,3 +6177,366 @@ async def test_normal_multibyte_utf8_reduction_boundary() -> None:
     )
     assert isinstance(prepared, consolidator_module._NormalBatchPreparationFailure)
     assert any(f.get("reason") == "normal_rewrite_reduction_refused" for f in prepared.operation_failures)
+
+
+# ── PR #2232 R1-F2: a refusal consumed inside the write path keeps its cause ──
+
+_REFUSALS = {
+    "authority": ("authority_refused", "unknown"),
+    "maintenance": ("maintenance_paused", "intervention"),
+    "pending": ("effect_unsettled", "intervention"),
+    # A bound met while writing depends on the generated plan: never permanent.
+    "capacity": ("write_capacity_exceeded", "unknown"),
+    # Not a fixed-code class: its text is never read, the reason's own cause stays.
+    "arbitrary": (None, "unknown"),
+}
+#: site -> (failure_reason, phase, cause when the exception is not a fixed-code refusal)
+_WRITE_SITES = {
+    "bank_put": ("batch_write_failed", "persistence", "storage_failed"),
+    "bank_readback": ("batch_write_failed", "persistence", "storage_failed"),
+    "synthesis_put": ("batch_write_failed", "persistence", "storage_failed"),
+    "metadata_put": ("metadata_update_failed", "finalization", "metadata_update_failed"),
+    "retention": ("trash_retention_failed", "finalization", "storage_failed"),
+    "delete": ("note_delete_failed", "finalization", "storage_failed"),
+}
+
+
+def _refusal(kind: str) -> Exception:
+    from live_mem.core.auth_mid import WritePending
+    from live_mem.core.control_errors import ControlError
+    from live_mem.core.store_effect_guard import MaintenanceRefusal
+
+    return {
+        "authority": lambda: ControlError("control_authority"),
+        "maintenance": lambda: MaintenanceRefusal("maintenance_paused"),
+        "pending": WritePending,
+        "capacity": lambda: ControlError("control_capacity"),
+        "arbitrary": lambda: RuntimeError("control_authority PRIVATE_BACKEND_TEXT"),
+    }[kind]()
+
+
+# Search: test_invalid_metadata_is_not_overwritten_or_finalized,
+# test_metadata_readback_failure_keeps_deferred_notes and the bank/synthesis
+# readback cases of this file prove WHAT a failed write leaves behind, with
+# arbitrary exceptions. None raises a fixed-code refusal from inside the write
+# path, where the exception is consumed. New oracle: the closed cause observed
+# at that site reaches the run diagnostic, and nothing else about the stop
+# (status, retained sources, order, journal) changes.
+@pytest.mark.parametrize("site", sorted(_WRITE_SITES))
+@pytest.mark.parametrize("kind", sorted(_REFUSALS))
+async def test_a_refusal_consumed_inside_the_write_path_keeps_its_closed_cause(
+    monkeypatch: pytest.MonkeyPatch,
+    site: str,
+    kind: str,
+) -> None:
+    from live_mem.core import short_trash
+
+    synthesis_key = f"{SPACE}/_synthesis.md"
+    new_bank_key = f"{SPACE}/bank/metadata.md"
+
+    class RefusingStorage(RecordingStorage):
+        bank_written = False
+
+        async def put(self, key, content, content_type="text/plain"):
+            if (site == "bank_put" and key == new_bank_key) or (site == "synthesis_put" and key == synthesis_key):
+                raise _refusal(kind)
+            await super().put(key, content, content_type)
+            self.bank_written = self.bank_written or key == new_bank_key
+
+        async def get(self, key):
+            if site == "bank_readback" and key == new_bank_key and self.bank_written:
+                raise _refusal(kind)
+            return await super().get(key)
+
+        async def put_json(self, key, data):
+            if site == "metadata_put" and key == META_KEY:
+                raise _refusal(kind)
+            await super().put_json(key, data)
+
+        async def delete(self, key):
+            if site == "delete" and key == NOTE:
+                raise _refusal(kind)
+            await super().delete(key)
+
+    storage = RefusingStorage()
+    _seed(storage)
+    original_meta = storage.objects[META_KEY]
+    monkeypatch.setattr(consolidator_module, "get_storage", lambda: storage)
+    if site == "retention":
+        async def refuse_retention(*_args, **_kwargs):
+            raise _refusal(kind)
+
+        monkeypatch.setattr(short_trash, "retain", refuse_retention)
+    service = _run_service(storage)
+    service._build_prompt = lambda **_kwargs: []
+
+    result = await service.consolidate(SPACE, enforce_cooldown=False)
+
+    reason, phase, plain_cause = _WRITE_SITES[site]
+    cause, category = _REFUSALS[kind]
+    in_batch = phase == "persistence"
+    assert service._call_llm.await_count == 1
+    # The stop itself is exactly what it was: partial, same reason, same stage.
+    assert result["status"] == "partial" and result["failure_reason"] == reason
+    assert result.get("failure_stage") == ("persistence" if in_batch else None)
+    assert result["diagnostic"] == {
+        "cause": cause or plain_cause,
+        "category": category,
+        "phase": phase,
+        "acquired": {"notes": 0, "batches": 0 if in_batch else 1},
+        "remaining": {"notes": 1, "batches": 1 if in_batch else 0},
+    }
+    # Sources are retained and no later step ran after the refused one.
+    assert NOTE in storage.objects and result["notes_deleted"] == 0 and result["notes_remaining"] == 1
+    if in_batch:
+        assert storage.objects[META_KEY] == original_meta
+        assert all(event[0] not in ("put_json", "delete", "delete_many") for event in storage.events)
+        assert (site == "bank_put") == (new_bank_key not in storage.objects)
+        assert synthesis_key not in storage.objects
+    elif site == "metadata_put":
+        assert storage.objects[META_KEY] == original_meta
+        assert all(event[0] not in ("delete", "delete_many") for event in storage.events)
+    else:
+        assert json.loads(storage.objects[META_KEY])["consolidation_count"] == 1
+    # Closed codes only: no exception text, and the cause is not written into
+    # the bank, the journal or any other stored object, nor relayed as a key.
+    rendered = repr(result)
+    assert "PRIVATE_BACKEND_TEXT" not in rendered and "control_authority" not in rendered
+    assert "write_pending" not in rendered and "stop_causes" not in rendered
+    assert "control_capacity" not in rendered
+    stored = "\n".join(value for value in storage.objects.values() if isinstance(value, str))
+    for token in ("authority_refused", "maintenance_paused", "effect_unsettled", "write_capacity_exceeded",
+                  "PRIVATE_BACKEND_TEXT"):
+        assert token not in stored
+
+
+async def test_the_first_refusal_inside_the_writer_names_the_stop_not_a_later_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bank write is refused first; a later, different refusal must not rename it."""
+
+    from live_mem.core.control_errors import ControlError
+    from live_mem.core.store_effect_guard import MaintenanceRefusal
+
+    class PausedThenUnauthorized(RecordingStorage):
+        refused = False
+
+        async def put(self, key, content, content_type="text/plain"):
+            if key.startswith(f"{SPACE}/bank/"):
+                self.refused = True
+                raise MaintenanceRefusal("maintenance_paused")
+            await super().put(key, content, content_type)
+
+        async def put_create_once(self, key, content):
+            if self.refused:
+                # What the journal meets when it records the partial outcome.
+                raise ControlError("control_authority")
+            return await super().put_create_once(key, content)
+
+    storage = PausedThenUnauthorized()
+    _seed(storage)
+    monkeypatch.setattr(consolidator_module, "get_storage", lambda: storage)
+    service = _run_service(storage)
+    service._build_prompt = lambda **_kwargs: []
+
+    result = await service.consolidate(SPACE, enforce_cooldown=False)
+
+    assert result["status"] == "partial" and result["failure_reason"] == "batch_write_failed"
+    assert (result["diagnostic"]["cause"], result["diagnostic"]["phase"]) == ("maintenance_paused", "persistence")
+    assert NOTE in storage.objects
+
+
+# ── PR #2232 R1-F2: the cause relay is local to one consolidate() call ───────
+
+OTHER_SPACE = "normal-safety-other"
+_NOTE_NAME = NOTE.rsplit("/", 1)[-1]
+
+
+def _seed_space(storage: RecordingStorage, space: str) -> str:
+    storage.objects[f"{space}/_meta.json"] = json.dumps({"consolidation_count": 0})
+    storage.objects[f"{space}/bank/facts.md"] = FACTS
+    storage.objects[f"{space}/live/{_NOTE_NAME}"] = "source note"
+    return f"{space}/live/{_NOTE_NAME}"
+
+
+def _write_stop(cause: str, category: str) -> dict:
+    return {
+        "cause": cause,
+        "category": category,
+        "phase": "persistence",
+        "acquired": {"notes": 0, "batches": 0},
+        "remaining": {"notes": 1, "batches": 1},
+    }
+
+
+class _TwoCallStorage(RecordingStorage):
+    """One storage, two spaces, one service: call A (SPACE) can be held mid-flight.
+
+    ``hold`` is where A waits until released: at its bank PUT (before any
+    refusal is consumed) or at the journal write that follows a consumed
+    refusal (so A already holds its cause while B runs).
+    """
+
+    def __init__(self, *, hold, a_put, b_put, a_journal=None) -> None:
+        import asyncio
+
+        super().__init__()
+        self.hold, self.a_put, self.b_put, self.a_journal = hold, a_put, b_put, a_journal
+        self.entered, self.release = asyncio.Event(), asyncio.Event()
+        self.a_consumed = False
+
+    async def _wait(self) -> None:
+        self.entered.set()
+        await self.release.wait()
+
+    async def put(self, key, content, content_type="text/plain"):
+        if key.endswith("/bank/metadata.md"):
+            if key.startswith(f"{SPACE}/"):
+                if self.hold == "put":
+                    await self._wait()
+                kind = self.a_put
+                self.a_consumed = kind is not None
+            else:
+                kind = self.b_put
+            if kind is not None:
+                raise _refusal(kind)
+        await super().put(key, content, content_type)
+
+    async def put_create_once(self, key, content):
+        if key.startswith(f"{SPACE}/") and self.hold == "journal" and self.a_consumed:
+            # The journal records A's partial outcome after A consumed its refusal.
+            await self._wait()
+            if self.a_journal is not None:
+                raise _refusal(self.a_journal)
+        return await super().put_create_once(key, content)
+
+
+# Search: test_a_refusal_consumed_inside_the_write_path_keeps_its_closed_cause
+# runs one call at a time. Nothing proves that two spaces consolidating on the
+# SAME service, interleaved, keep their own cause. New oracle (R1-F2,
+# concurrency): no cause is exchanged, inherited by a healthy or plain-failed
+# call, renamed by the other call, or left behind by a cancelled one.
+@pytest.mark.parametrize(
+    ("hold", "a_put", "b_put", "a_end", "expected_a", "expected_b"),
+    [
+        # A waits in its PUT while B is refused for another reason, then A is refused.
+        ("put", "maintenance", "authority", "finish",
+         ("maintenance_paused", "intervention"), ("authority_refused", "unknown")),
+        # A already consumed its refusal; B succeeds meanwhile and reports nothing.
+        ("journal", "maintenance", None, "finish", ("maintenance_paused", "intervention"), None),
+        # ... or B fails with no closed cause: it must not show A's.
+        ("journal", "maintenance", "arbitrary", "finish",
+         ("maintenance_paused", "intervention"), ("storage_failed", "unknown")),
+        # ... or A then raises while recording its outcome: its first cause stays, B keeps its own.
+        ("journal", "maintenance", "authority", "raise",
+         ("maintenance_paused", "intervention"), ("authority_refused", "unknown")),
+        # ... even when B succeeded meanwhile and so left nothing of its own.
+        ("journal", "maintenance", None, "raise", ("maintenance_paused", "intervention"), None),
+        # ... or A is cancelled after consuming its refusal: nothing of it is left behind.
+        ("journal", "maintenance", "arbitrary", "cancel", "cancelled", ("storage_failed", "unknown")),
+        # A healthy call interleaved with a refused one carries no diagnostic.
+        ("put", None, "authority", "finish", None, ("authority_refused", "unknown")),
+    ],
+    ids=["exchanged", "inherited-by-success", "inherited-by-plain-failure", "renamed-by-later-raise",
+         "renamed-after-a-healthy-neighbour", "left-by-cancellation", "healthy-beside-refused"],
+)
+async def test_two_spaces_interleaved_on_one_service_keep_their_own_stop_cause(
+    monkeypatch: pytest.MonkeyPatch,
+    hold: str,
+    a_put: str | None,
+    b_put: str | None,
+    a_end: str,
+    expected_a: object,
+    expected_b: object,
+) -> None:
+    import asyncio
+
+    storage = _TwoCallStorage(hold=hold, a_put=a_put, b_put=b_put,
+                              a_journal="pending" if a_end == "raise" else None)
+    note_a, note_b = _seed_space(storage, SPACE), _seed_space(storage, OTHER_SPACE)
+    monkeypatch.setattr(consolidator_module, "get_storage", lambda: storage)
+    service = _run_service(storage)  # ONE service instance for both spaces
+    service._build_prompt = lambda **_kwargs: []
+
+    call_a = asyncio.create_task(service.consolidate(SPACE, enforce_cooldown=False))
+    await asyncio.wait_for(storage.entered.wait(), 5)
+    assert not call_a.done()  # A is in flight ...
+    result_b = await service.consolidate(OTHER_SPACE, enforce_cooldown=False)  # ... while B runs to its end
+    assert not call_a.done()
+    if a_end == "cancel":
+        call_a.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call_a
+    else:
+        storage.release.set()
+        result_a = await asyncio.wait_for(call_a, 5)
+
+    def check(result: dict, expected: object, note: str) -> None:
+        if expected is None:
+            assert result["status"] == "ok" and "diagnostic" not in result and "failure_reason" not in result
+            assert note not in storage.objects
+        else:
+            assert result["status"] == "partial" and result["failure_reason"] == "batch_write_failed"
+            assert result["diagnostic"] == _write_stop(*expected)
+            assert note in storage.objects
+
+    check(result_b, expected_b, note_b)
+    if a_end != "cancel":
+        check(result_a, expected_a, note_a)
+        return
+    # The cancelled call consumed a maintenance refusal before it was cancelled.
+    # A later call on ITS OWN space that fails without a closed cause must not
+    # report that stale cause either.
+    assert storage.a_consumed and note_a in storage.objects
+    storage.hold, storage.a_put = None, "arbitrary"
+    again = await service.consolidate(SPACE, enforce_cooldown=False)
+    check(again, ("storage_failed", "unknown"), note_a)
+
+
+async def test_two_spaces_interleaved_keep_their_own_cause_while_finalizing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same oracle for the causes consumed after the writes (note deletion).
+
+    B is held inside its own note deletion while A runs to its end and has its
+    deletion refused for an unsettled effect; B then fails with no closed cause.
+    """
+
+    import asyncio
+
+    class HeldDeletion(RecordingStorage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered, self.release = asyncio.Event(), asyncio.Event()
+
+        async def delete(self, key):
+            if key == f"{SPACE}/live/{_NOTE_NAME}":
+                raise _refusal("pending")
+            if key == f"{OTHER_SPACE}/live/{_NOTE_NAME}":
+                self.entered.set()
+                await self.release.wait()
+                raise _refusal("arbitrary")
+            await super().delete(key)
+
+    storage = HeldDeletion()
+    note_a, note_b = _seed_space(storage, SPACE), _seed_space(storage, OTHER_SPACE)
+    monkeypatch.setattr(consolidator_module, "get_storage", lambda: storage)
+    service = _run_service(storage)
+    service._build_prompt = lambda **_kwargs: []
+
+    call_b = asyncio.create_task(service.consolidate(OTHER_SPACE, enforce_cooldown=False))
+    await asyncio.wait_for(storage.entered.wait(), 5)
+    result_a = await service.consolidate(SPACE, enforce_cooldown=False)
+    assert not call_b.done()
+    storage.release.set()
+    result_b = await asyncio.wait_for(call_b, 5)
+
+    def finalization(cause: str, category: str) -> dict:
+        return {"cause": cause, "category": category, "phase": "finalization",
+                "acquired": {"notes": 0, "batches": 1}, "remaining": {"notes": 1, "batches": 0}}
+
+    for result in (result_a, result_b):
+        assert result["status"] == "partial" and result["failure_reason"] == "note_delete_failed"
+    assert result_a["diagnostic"] == finalization("effect_unsettled", "intervention")
+    assert result_b["diagnostic"] == finalization("storage_failed", "unknown")
+    assert note_a in storage.objects and note_b in storage.objects

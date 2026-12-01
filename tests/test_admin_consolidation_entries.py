@@ -28,7 +28,7 @@ def test_consolidation_entry_points_runtime() -> None:
 
 @pytest.mark.parametrize(("source_path", "old", "new", "failure"), [
     (DASHBOARD, "if (!_current(ctx) || !result", "if (!result", "late callback does not navigate after route exit"),
-    (SPACES, " || !spaces.some(space => space.space_id === spaceId)", "", "only a valid loaded row may launch"),
+    (SPACES, " || !_selectableIds().includes(spaceId)", "", "only a valid loaded row may launch"),
 ])
 def test_consolidation_entry_guards_are_mutation_proven(tmp_path: Path, source_path: Path, old: str, new: str, failure: str) -> None:
     source = source_path.read_text(encoding="utf-8")

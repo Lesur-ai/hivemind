@@ -251,10 +251,11 @@ async def test_update_meta_non_hivemind_byte_identical() -> None:
     )
 
     with _Patched(storage):
-        res = await SpaceService().update("plain", description="new", owner="bob")
+        res = await SpaceService().update("plain", description="new")
 
     assert res["status"] == "ok"
-    assert set(res["updated_fields"]) == {"description", "owner"}
+    # #2810: a stored legacy owner key stays as it was and is never returned.
+    assert set(res["updated_fields"]) == {"description"} and "owner" not in res
     assert not any(k.startswith("plain/_hivemind/") for k in storage.objects)
 
     # Parallel direct read-mutate-put_json -> identical bytes (local fields kept).
@@ -270,7 +271,6 @@ async def test_update_meta_non_hivemind_byte_identical() -> None:
     )
     meta = await direct.get_json("plain/_meta.json")
     meta["description"] = "new"
-    meta["owner"] = "bob"
     await direct.put_json("plain/_meta.json", meta)
     assert storage.objects["plain/_meta.json"] == direct.objects["plain/_meta.json"]
 
@@ -298,7 +298,7 @@ async def test_update_meta_hivemind_fails_closed_no_write() -> None:
     before = storage.snapshot()
     with _Patched(storage):
         with pytest.raises(StagedWriteNotImplemented):
-            await SpaceService().update("hive-a", description="new", owner="bob")
+            await SpaceService().update("hive-a", description="new")
 
     # _meta.json unchanged; no staging tree, no commit, no direct write.
     assert storage.objects == before
@@ -340,7 +340,7 @@ async def test_update_meta_hivemind_via_tool_surfaces_safe_error() -> None:
         )
         try:
             space_update = _tool("space_update")
-            res = await space_update("hive-a", description="new", owner="bob")
+            res = await space_update("hive-a", description="new")
         finally:
             current_token_info.reset(tok)
 

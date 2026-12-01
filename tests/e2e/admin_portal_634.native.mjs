@@ -7,8 +7,8 @@ import { test, routePortal, configureViewport, evidence, VIEWPORTS, ORIGIN } fro
 test('634 native zoom setup records real Chrome preferences and pixel dimensions', async ({ page }, info) => {
     await configureViewport(page, VIEWPORTS[3]);
     const state = await routePortal(page);
-    await page.goto(`${ORIGIN}/admin.html#/dashboard`);
-    await expect(page.locator('#dashRunningJobs')).not.toBeEmpty();
+    await page.goto(`${ORIGIN}/#/dashboard`);
+    await expect(page.locator('#dashKpis .dash-kpi').first()).toBeVisible();
     await evidence(page, state, info, 'native-zoom-setup', VIEWPORTS[3]);
     const packet = JSON.parse(fs.readFileSync(info.outputPath('native-zoom-setup.json'), 'utf8'));
     expect(packet.zoomMethod).toBe('Chrome Settings native 200%');

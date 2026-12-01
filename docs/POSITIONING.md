@@ -76,8 +76,12 @@ revisit each boundary; until then, describe only the bounded behavior below.
    are later evolutions, not V1.
 2. **No permanent master.** There is no central permanent master role after
    bootstrap.
-3. **Mono-tenant only.** No tenant object, no row-level security, no per-tenant
-   bucket/key isolation in the open-source edition. `space_ids` is an allowlist,
+3. **Mono-tenant only.** No row-level security and no per-tenant bucket/key
+   isolation in the open-source edition. The 1.7 authority store keeps tenant
+   records, and the operator **Tenants** screen can create another tenant.
+   Tenants share the deployment's storage and secrets, and the guarantee of
+   complete tenant isolation has not yet been audited in depth: we recommend
+   not treating it as airtight in 1.7. `space_ids` is an allowlist,
    **not** tenancy; treating it as tenancy is a violation. Multi-tenant behavior
    belongs in an independently operated downstream extension and is never a
    public-repository dependency.

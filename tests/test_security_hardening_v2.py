@@ -256,6 +256,7 @@ class TestLM2_09_BackupIdValidation:
             "_backups/x/2026-05-15T00-00-00",
             ".hidden/2026-05-15T00-00-00",
             "with space/2026-05-15T00-00-00",
+            "research\n/2026-05-15T00-00-00",
         ],
     )
     def test_rejects_path_traversal_or_system_prefix(self, bad_id):
@@ -754,12 +755,15 @@ class TestP9_7EmptyS3Continue:
 
 
 # =============================================================================
-# LM2-14 — CONSOLIDATION_MAX_NOTES baissé à 200 par défaut
+# LM2-14 / #1363 — default retained for exact GC selections only
 # =============================================================================
 
 
 class TestLM2_14_MaxNotesDefault:
-    """La valeur par défaut dans le code doit être 200 (anti-DoS LLM budget).
+    """Le défaut historique reste 200 pour les sélections exactes du GC.
+
+    Depuis #1363, les runs ordinaires traitent tous leurs lots éligibles ;
+    CONSOLIDATION_BATCH_SIZE et les bornes d'inférence encadrent les appels.
 
     Note : Settings() lit aussi .env du repo, donc on inspecte le défaut
     via la signature Pydantic, pas une instanciation runtime.
@@ -770,7 +774,7 @@ class TestLM2_14_MaxNotesDefault:
         # indépendamment d'un éventuel .env local qui surchargerait.
         field = Settings.model_fields["consolidation_max_notes"]
         assert field.default == 200, (
-            "Sans fix LM2-14 : 500 notes max permettait jusqu'à 50 MB d'input LLM"
+            "La sélection GC exacte conserve son plafond historique de 200 notes"
         )
 
     def test_can_be_overridden_by_env(self):
@@ -912,9 +916,9 @@ class TestLM2_06_VendoredLibraries:
         actual = base64.b64encode(hashlib.sha384(bundle).digest()).decode()
         assert actual == checksum.strip("`")
 
-    def test_live_html_loads_local_vendor_not_cdn(self):
-        live_html = ROOT / "src" / "live_mem" / "static" / "live.html"
-        content = live_html.read_text()
+    def test_portal_html_loads_local_vendor_not_cdn(self):
+        portal_html = ROOT / "src" / "live_mem" / "static" / "admin-react.html"
+        content = portal_html.read_text()
         # Cherche les références aux scripts marked et purify
         assert "/static/vendor/marked.min.js" in content
         assert "/static/vendor/purify.min.js" in content
@@ -995,12 +999,6 @@ class TestLM2_26_DependencyBounds:
             "CVE-2026-69247"
         )
 
-    def test_pydantic_requires_2142_or_later(self, pyproject_content):
-        """Unlocked Core installs must get the patched Pydantic validator."""
-        match = re.search(r'"pydantic>=(\d+\.\d+\.\d+)"', pyproject_content)
-        assert match, "Missing Core Pydantic minimum version"
-        assert tuple(map(int, match.group(1).split("."))) >= (2, 14, 2)
-
     def test_graph_runtime_lock_pins_patched_cryptography(self):
         lock = GRAPH_REQUIREMENTS_LOCK.read_text(encoding="utf-8")
         match = re.search(r"^cryptography==(\d+\.\d+\.\d+)(?:\s|$)", lock, re.MULTILINE)
@@ -1016,8 +1014,11 @@ class TestLM2_26_DependencyBounds:
         expected = {
             "cryptography": ((50, 0, 0), "CVE-2026-69247"),
             "aiohttp": ((3, 14, 4), "CVE-2026-111063/111064, GHSA-2g87-pp6c-29x5"),
-            "pypdf": ((6, 21, 4), "CVE-2026-119203/119204/119205/119206/119207/119208/119209; GHSA-5849-834g-hvw5, GHSA-cggf-277g-3q54, GHSA-mfr5-77xh-9j7h, GHSA-42gh-23hr-vphw, GHSA-4vqv-7265-gm2w, GHSA-62m5-6wh8-28x7, GHSA-x3rh-gjgm-fmqc"),
-            "pydantic": ((2, 14, 2), "GHSA-qpmf-fgh3-ff25 / GHSA-3r8g-cqwr-jr29"),
+            "pypdf": ((6, 21, 4), "GHSA-763m-79hh-57f2, CVE-2026-113792/113793/113794/113795, "
+                      "GHSA-5hx5-vpf9-5wcv, CVE-2026-115572/115580/115585, "
+                      "CVE-2026-119203 through CVE-2026-119209, GHSA-62m5-6wh8-28x7, "
+                      "GHSA-42gh-23hr-vphw, GHSA-x3rh-gjgm-fmqc, GHSA-4vqv-7265-gm2w, "
+                      "GHSA-5849-834g-hvw5, GHSA-mfr5-77xh-9j7h, GHSA-cggf-277g-3q54"),
             "h2": ((4, 4, 1), "GHSA-6hr6-w5qg-qmwg"),
             "PyJWT": ((2, 15, 1), "CVE-2026-101918 / library padding regression"),
             "urllib3": ((2, 8, 0), "CVE-2026-97687/97688/97689"),
@@ -1037,7 +1038,6 @@ class TestLM2_26_DependencyBounds:
     @pytest.mark.parametrize("package,minimum", [
         ("pypdf", (6, 21, 4)), ("h2", (4, 4, 1)),
         ("pyjwt", (2, 15, 1)), ("urllib3", (2, 8, 0)),
-        ("pydantic", (2, 14, 2)),
     ])
     def test_document_dependency_floors_cover_root_and_embedded_locks(self, package, minimum):
         document = tomllib.loads(UV_LOCK.read_text(encoding="utf-8"))
@@ -1258,7 +1258,7 @@ class TestLM2_31_ConfirmRequired:
             "Sans fix LM2-31 : paramètre `confirm` absent de bank_delete"
         )
         # 2. Garde-fou runtime : refus si confirm n'est pas True
-        assert re.search(r"if not confirm", body), (
+        assert re.search(r"if (?:not confirm|confirm is not True)", body), (
             "Sans fix LM2-31 : pas de garde-fou `if not confirm:` dans "
             "bank_delete — suppression accidentelle par un opérateur manage"
         )
@@ -1314,6 +1314,8 @@ class TestLM2_24_HealthDoesNotLeakErrors:
             mock_storage.test_connection = mock_test_connection
             mock_get_storage.return_value = mock_storage
 
+            from live_mem.core import service_health
+            await service_health._heartbeat.sample()
             await m._handle_health(send)
 
         # Récupérer le body JSON

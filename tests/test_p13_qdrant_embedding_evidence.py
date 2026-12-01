@@ -225,6 +225,7 @@ def test_ingestion_routes_results_without_precreating_a_collection(gm_modules):
 async def test_invalid_batch_reaches_no_vector_store_operation(
     gm_modules, monkeypatch, case, expected_message
 ):
+    from hivemind_storage.references import DocumentReferenceResolver
     _, _merge_embedding_results = gm_modules
     from mcp_memory import server
     from mcp_memory.core import ingest_pipeline
@@ -241,6 +242,9 @@ async def test_invalid_batch_reaches_no_vector_store_operation(
         async def add_entities_and_relations(self, **kwargs):
             return {}
 
+        async def has_other_original_reference(self, memory_id, doc_id, aliases):
+            return False
+
         async def delete_document(self, memory_id, doc_id):
             self.deleted = True
             return {
@@ -251,12 +255,16 @@ async def test_invalid_batch_reaches_no_vector_store_operation(
 
     class Storage:
         deleted = False
+        references = DocumentReferenceResolver(native_bucket="test-bucket")
 
         async def upload_document(self, **kwargs):
             return {
-                "uri": "s3://test-bucket/memory/document.txt",
+                "uri": f"s3://test-bucket/memory/documents/by-id/{kwargs['document_id']}",
                 "size_bytes": len(kwargs["content"]),
             }
+
+        async def delete_extracted_text(self, memory_id, doc_id):
+            return True
 
         async def delete_document(self, memory_id, uri):
             self.deleted = True
@@ -345,6 +353,7 @@ async def test_invalid_batch_reaches_no_vector_store_operation(
 async def test_identity_refusal_stops_delete_before_graph_and_storage(
     gm_modules, monkeypatch
 ):
+    from hivemind_storage.references import DocumentReferenceResolver
     _, _ = gm_modules
     from mcp_memory.core import ingest_pipeline
     from mcp_memory.core.vector_store import (
@@ -356,10 +365,14 @@ async def test_identity_refusal_stops_delete_before_graph_and_storage(
             raise EmbeddingCollectionReindexRequired("legacy_nonempty")
 
     graph = SimpleNamespace(
-        get_document=AsyncMock(return_value={"uri": "s3://bucket/document"}),
+        get_document=AsyncMock(return_value={"uri": "s3://bucket/memory/documents/document"}),
+        has_other_original_reference=AsyncMock(return_value=False),
         delete_document=AsyncMock(),
     )
-    storage = SimpleNamespace(delete_document=AsyncMock())
+    storage = SimpleNamespace(
+        references=DocumentReferenceResolver(native_bucket="bucket"),
+        delete_document=AsyncMock(),
+    )
     monkeypatch.setattr(ingest_pipeline, "_vector_store", lambda: VectorStore())
     monkeypatch.setattr(ingest_pipeline, "_graph", lambda: graph)
     monkeypatch.setattr(ingest_pipeline, "_storage", lambda: storage)

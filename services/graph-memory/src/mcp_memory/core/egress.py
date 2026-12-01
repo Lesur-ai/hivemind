@@ -54,8 +54,8 @@ def redact_proxy_errors_async(func):
 
     Shared boundary decorator for the classified egress clients (S3 storage,
     extraction, embeddings): botocore ``ProxyConnectionError`` embeds the raw
-    proxy URL, and a provider/proxy error body relayed by the OpenAI client
-    may embed it too. ``e.args`` is rewritten only when
+    proxy URL, and a provider/proxy error body relayed through the shared
+    inference adapters may embed it too. ``e.args`` is rewritten only when
     :func:`redact_proxy_secrets` changes the text — exception type, traceback,
     and attributes (e.g. ``ClientError.response``) are preserved, the nominal
     path is untouched, and the exception always propagates (fail-closed).
@@ -92,9 +92,8 @@ def build_owned_async_http_client(proxy_url: str, timeout):
     """Owned ``httpx.AsyncClient`` routing every request through the proxy.
 
     The caller owns the returned client's lifecycle (same convention as the
-    Hivemind core consolidator/probe clients): AsyncOpenAI does not take
-    ownership of an injected ``http_client``, so the owning service must close
-    it on construction failure and at service shutdown.
+    Hivemind core consolidator/probe clients) and must close it on
+    construction failure and at service shutdown.
     """
     import httpx  # lazy: keep this module import-light for auth/storage tests
 

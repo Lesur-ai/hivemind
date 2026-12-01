@@ -11,6 +11,8 @@ normal async scheduling, but not a process restart.
 """
 
 from __future__ import annotations
+from live_mem.auth.context import read_authority
+from hivemind_authority.loader import offload_read
 
 import asyncio
 import logging
@@ -25,6 +27,7 @@ from .consolidator import (
     _sanitize_normal_operation_failure_payloads,
     get_consolidator,
 )
+from .analytics.activity import ConsolidationActivity, outcome, track_inference
 from .locks import get_lock_manager
 from .reservation_guard import assert_space_not_reserved
 
@@ -62,6 +65,30 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_lane_listener: Callable[[str], None] | None = None
+
+
+def set_lane_listener(listener: Callable[[str], None] | None) -> None:
+    """Register the one OP3 observer notified when a space's lane changes."""
+    global _lane_listener
+    _lane_listener = listener
+
+
+def _lane_changed(space_id: str) -> None:
+    """Tell the operational observer a lane changed.
+
+    Synchronous and I/O-free so it is safe inside the job finalization blocks,
+    which must never suspend. A listener fault can never alter a job outcome.
+    """
+    listener = _lane_listener
+    if listener is None:
+        return
+    try:
+        listener(space_id)
+    except Exception:
+        logger.warning("Lane observation notice failed; the job is unaffected")
+
+
 @dataclass
 class ConsolidationJob:
     job_id: str
@@ -78,14 +105,26 @@ class ConsolidationJob:
     guarantee: str = QUEUE_GUARANTEE
     progress: dict[str, Any] = field(default_factory=dict)
     kind: str = "consolidation"
-    # #1420: selective-maintenance ownership held from acceptance to settlement.
-    ticket: Any = field(default=None, repr=False, compare=False)
+    native_identity: object = field(default=None, repr=False)
+    activity: object = field(default=None, repr=False)
+    origin_context: dict | None = None
+    analytics_binding: tuple | None = field(default=None, repr=False)
+    # LOCAL-2 (§7.5): closed provenance and mode epoch of a local submission.
+    # ``agent`` then holds the selected ``local_actor_id`` or "" (common).
+    local_submission: dict | None = None
+    mode_context: dict | None = None
+    trigger: dict | None = None
+    automatic_incarnation: str | None = field(default=None, repr=False)
+    maintenance_ticket: object = field(default=None, repr=False)
 
 
 class ConsolidationQueueService:
     """FIFO queue with one background worker per active space."""
 
+    parallelism_model = 'one_worker_per_space'
+
     def __init__(self, max_history: int = 100):
+        self._sealed = False
         self._state_lock = asyncio.Lock()
         # Serializes queue admission with Project Mesh source preparation.
         # The lock is per-space so maintenance on one space never stalls the
@@ -105,7 +144,9 @@ class ConsolidationQueueService:
         The tool owns authorization, routing and the existing space lock. This
         record is only bounded process-local visibility, not mutation authority.
         """
+        from .analytics.activity import binding_for
         job = ConsolidationJob(
+            analytics_binding=binding_for(space_id),
             job_id=f"compact_{uuid.uuid4().hex}", space_id=space_id, agent="",
             requested_by=requested_by, queued_at=None, started_at=_now(),
             status="running", kind="manual_compaction", progress={"phase": "compacting"},
@@ -113,6 +154,7 @@ class ConsolidationQueueService:
         async with self._state_lock:
             self._jobs[job.job_id] = job
             self._trim_history_locked()
+            _lane_changed(space_id)
         try:
             result = await operation()
             if type(result) is not dict:
@@ -129,6 +171,10 @@ class ConsolidationQueueService:
             job.result = {"status": "partial", "failed_phase": "unknown",
                           "failure_reason": "compaction_interrupted", "recovery_required": True}
             self._trim_history_locked()
+            _lane_changed(space_id)
+            from .analytics.activity import compaction
+            compaction(space_id, job.job_id, job.result, origin="manual",
+                       started_at=job.started_at, requested_by=requested_by, binding=job.analytics_binding)
             raise
         # Likewise, successful/report-based finalization must never suspend.
         # Aggregate diagnostics only: no Markdown, model output or per-file
@@ -144,9 +190,31 @@ class ConsolidationQueueService:
         if job.status == "failed":
             job.error = "Manual compaction failed. Inspect its result before retrying."
         self._trim_history_locked()
+        _lane_changed(space_id)
+        from .analytics.activity import compaction
+        compaction(space_id, job.job_id, result, origin="manual",
+                   started_at=job.started_at, requested_by=requested_by, binding=job.analytics_binding)
+        # The primary manual receipt above is already terminal. Auxiliary
+        # automatic-admission cleanup cannot orphan or rewrite that result.
+        from .mid_automation import _auto_consolidation_service
+        if _auto_consolidation_service is not None:
+            try:
+                from .auth_maintenance import current_maintenance
+                await _auto_consolidation_service.finish(space_id, result, compaction=True,
+                    identity=current_maintenance.get())
+            except Exception:
+                logger.warning('Automatic consolidation remains paused after manual maintenance')
         return result
 
-    async def enqueue(self, space_id: str, agent: str, requested_by: str) -> dict:
+    async def enqueue(self, space_id: str, agent: str, requested_by: str, *, native_identity=None,
+                      local_submission=None, automatic=False) -> dict:
+        from hivemind_inference.selective_maintenance import operation
+        async with operation('core', space_id, 'mutation'):
+            return await self._enqueue(space_id, agent, requested_by, native_identity=native_identity,
+                local_submission=local_submission, automatic=automatic)
+
+    async def _enqueue(self, space_id: str, agent: str, requested_by: str, *, native_identity=None,
+                       local_submission=None, automatic=False) -> dict:
         """
         Add a consolidation job and start the per-space worker if needed.
 
@@ -161,24 +229,84 @@ class ConsolidationQueueService:
         # waits and then sees PREPARING and fails closed.
         async with self.space_admission_lock(space_id):
             await assert_space_not_reserved(space_id)
+            from .auth_runtime import get_auth_runtime
+            runtime = get_auth_runtime()
+            if runtime is not None and getattr(runtime, 'authority', None) is not None:
+                from .store_effect_guard import admit_memory_effect
+                (await offload_read(getattr(runtime, 'authority', None), admit_memory_effect, runtime, space_id, 'background'))
+            eligibility = None
+            if automatic:
+                if agent or native_identity is not None or local_submission is not None:
+                    raise ValueError('Automatic admission requires the qualified operator scope')
+                async with self._state_lock:
+                    if self._active_jobs.get(space_id) or self._queues.get(space_id):
+                        return {'status': 'waiting', 'reason': 'lane_busy'}
+                from .mid_automation import get_auto_consolidation_service
+                service = get_auto_consolidation_service()
+                eligibility = await service.eligibility(space_id)
+                if eligibility['status'] != 'ready':
+                    return eligibility
+                from .local_mode import automatic_submission, local_mode_active
+                if local_mode_active():
+                    # #2913 (§5, §7.5): the producer's own closed provenance,
+                    # captured now from the admitted epoch; never a caller.
+                    local_submission = automatic_submission()
+                else:
+                    native_identity = (await read_authority(service.native_identity, space_id))
+            origin_context = None
+            from .local_mode import capture_job_context
+            mode_context = capture_job_context()
+            if local_submission is not None:
+                from hivemind_identity.local_mode_values import parse_submission
+                local_submission = parse_submission(local_submission)
+                if native_identity is not None:
+                    raise ValueError('local submission excludes every other identity')
+                origin_context = {k: local_submission[k] for k in (
+                    'caller_kind', 'local_actor_id', 'origin_instance_id', 'mode_epoch')}
+            if native_identity is not None:
+                from .auth_runtime import get_auth_runtime
+                runtime = get_auth_runtime()
+                await runtime.mid.authorize(native_identity, space_id, agent)
+                from .auth_session_ticket import SessionIdentity
+                from .auth_automation_values import AutomaticIdentity
+                instance_id = (await offload_read(getattr(runtime, 'authority', None), runtime.authority_snapshot)).deployment['instance_id']
+                if type(native_identity) is AutomaticIdentity:
+                    origin_context = dict(user_id=native_identity.user_id, authorization_id=native_identity.authorization_id,
+                        origin_instance_id=instance_id)
+                elif isinstance(native_identity, SessionIdentity):
+                    origin_context = dict(user_id=native_identity.user_id, session_id=native_identity.session_id,
+                        origin_instance_id=instance_id)
+                else:
+                    actual = runtime.short_receipts._authorize(native_identity, space_id,
+                        'write' if agent == native_identity.agent_id else 'manage')
+                    principal = (await offload_read(getattr(runtime, 'authority', None), runtime.authority_reader)).scoped(actual.tenant_id).get('agents', (actual.principal_id,))
+                    if principal is None or principal['status'] != 'active' or principal['revision'] != actual.association_revision:
+                        raise RuntimeError('consolidation_authority')
+                    owner = principal['owner_user_id'] if principal['kind'] == 'owned' else None
+                    origin_context = dict(agent_id=actual.principal_id, origin_instance_id=instance_id,
+                        association_kind='user' if owner else 'none', associated_principal_id=owner,
+                        association_revision=actual.association_revision)
             async with self._state_lock:
+                if self._sealed:
+                    raise RuntimeError('maintenance_queue_closed')
                 if agent:
-                    existing_id = self._find_pending_job(space_id, agent)
+                    existing_id = self._find_pending_job(space_id, agent, native_identity,
+                                                         local_submission, mode_context)
                     if existing_id:
                         return self._job_payload(self._jobs[existing_id])
 
-                from .selective_maintenance import get_controller
-
-                # Ownership starts at acceptance, before any state exists, so a
-                # closed barrier refuses cleanly and an accepted job always
-                # keeps its right to finish.
-                ticket = get_controller().hold("mutation", space_id)
                 job_id = f"consol_{uuid.uuid4().hex}"
+                from .analytics.activity import binding_for
                 job = ConsolidationJob(
+                    analytics_binding=binding_for(space_id),
                     job_id=job_id,
                     space_id=space_id,
                     agent=agent,
                     requested_by=requested_by,
+                    native_identity=native_identity,
+                    origin_context=origin_context,
+                    local_submission=local_submission,
+                    mode_context=mode_context,
                     progress={
                         "phase": "queued",
                         "batch_size": get_settings().consolidation_batch_size,
@@ -188,19 +316,28 @@ class ConsolidationQueueService:
                         "batches_done": 0,
                         "current_batch": 0,
                     },
-                    ticket=ticket,
                 )
+                from hivemind_inference.selective_maintenance import retain_current
+                job.maintenance_ticket = retain_current()
+                job.activity = ConsolidationActivity(space_id, job_id, requested_by, queued_at=job.queued_at)
+                if eligibility is not None:
+                    job.trigger = {'kind': 'note_threshold', **{k: eligibility[k]
+                        for k in ('threshold', 'source', 'eligible_notes')}}
+                    job.automatic_incarnation = eligibility['space_created_at']
+                job.activity.record("queued")
                 self._jobs[job_id] = job
 
                 if space_id not in self._active_jobs:
                     job.status = "running"
                     job.started_at = _now()
+                    job.activity.record("running", started_at=job.started_at)
                     self._active_jobs[space_id] = job_id
                 else:
                     self._queues[space_id].append(job_id)
 
                 self._trim_history_locked()
                 self._ensure_worker_locked(space_id)
+                _lane_changed(space_id)
                 return self._job_payload(job)
 
     def space_admission_lock(self, space_id: str) -> asyncio.Lock:
@@ -212,6 +349,19 @@ class ConsolidationQueueService:
         """
 
         return self._admission_locks.setdefault(space_id, asyncio.Lock())
+
+    async def close(self):
+        async with self._state_lock:
+            self._sealed = True
+        drained, failure = set(), None
+        while workers := set(self._workers.values()) - drained:
+            results = await asyncio.gather(*(asyncio.shield(t) for t in workers), return_exceptions=True)
+            drained.update(workers)
+            for result in results:
+                if isinstance(result, BaseException) and failure is None:
+                    failure = result
+        if failure is not None:
+            raise failure
 
     async def get_job(self, job_id: str) -> dict:
         async with self._state_lock:
@@ -250,7 +400,7 @@ class ConsolidationQueueService:
             return {
                 "space_id": space_id,
                 "lane_state": lane_state,
-                "parallelism_model": "one_worker_per_space",
+                "parallelism_model": self.parallelism_model,
                 "guarantee": QUEUE_GUARANTEE,
                 "running_job": self._job_payload(active) if active else None,
                 "queued_count": len(queued_ids),
@@ -278,10 +428,30 @@ class ConsolidationQueueService:
                 "queued_count": len(self._queues.get(space_id, ())),
             }
 
-    def _find_pending_job(self, space_id: str, agent: str) -> str | None:
+    async def lane_activity(self, space_id: str) -> tuple[bool, int, None]:
+        """This queue's jobs run in this process: catalog scopes already see them."""
+        return (*await self.lane_snapshot(space_id), None)
+
+    async def lane_snapshot(self, space_id: str) -> tuple[bool, int]:
+        """Runtime truth of one lane for the operational catalog: (running, queued).
+
+        Deliberately principal-free and outcome-free: neither a terminal status,
+        a result, nor a requester can be derived from it, so it is safe to show
+        to every reader. History stays in process memory and Analytics.
+        """
+
+        async with self._state_lock:
+            running = bool(self._active_jobs.get(space_id)) or any(
+                job.space_id == space_id and job.kind == "manual_compaction" and job.status == "running"
+                for job in self._jobs.values())
+            return running, len(self._queues.get(space_id, ()))
+
+    def _find_pending_job(self, space_id: str, agent: str, native_identity=None,
+                          local_submission=None, mode_context=None) -> str | None:
         for job_id in self._queues.get(space_id, ()):
             job = self._jobs[job_id]
-            if job.agent == agent and job.status == "queued":
+            if (job.agent == agent and job.status == "queued" and job.native_identity == native_identity
+                    and job.local_submission == local_submission and job.mode_context == mode_context):
                 return job_id
         return None
 
@@ -289,7 +459,11 @@ class ConsolidationQueueService:
         worker = self._workers.get(space_id)
         if worker and not worker.done():
             return
-        self._workers[space_id] = asyncio.create_task(self._worker(space_id))
+        # LOCAL-2: a worker serves many jobs and never inherits the submitting
+        # request's local caller (its jobs carry their own provenance).
+        from ..auth.context import detached_local_context
+        self._workers[space_id] = asyncio.create_task(self._worker(space_id),
+                                                      context=detached_local_context())
 
     async def _worker(self, space_id: str) -> None:
         while True:
@@ -304,24 +478,66 @@ class ConsolidationQueueService:
 
                 job = self._jobs[active_id]
 
-            if job.ticket is not None:
-                # The worker predates any later barrier closure: run the job
-                # under the ownership taken at acceptance, never a new one.
-                from .selective_maintenance import get_controller
-
-                get_controller().bind(job.ticket)
+            from hivemind_inference.selective_maintenance import CURRENT
+            maintenance_context = CURRENT.set(job.maintenance_ticket)
             completed_result = None
             try:
                 async def progress_callback(progress: dict) -> None:
                     await self._update_progress(job.job_id, progress)
 
                 async with get_lock_manager().consolidation(space_id):
-                    result = await get_consolidator().consolidate(
-                        space_id,
-                        agent=job.agent,
-                        enforce_cooldown=False,
-                        progress_callback=progress_callback,
-                    )
+                    automatic_ready = None
+                    from .local_mode import EpochJobStorage, held_result, job_hold
+                    epoch_refusal = await job_hold(job.local_submission or job.mode_context, space_id)
+                    from .auth_runtime import get_auth_runtime
+                    runtime = get_auth_runtime()
+                    if runtime is not None and getattr(runtime, 'authority', None) is not None:
+                        from .store_effect_guard import MaintenanceRefusal, admit_memory_effect
+                        try:
+                            (await offload_read(getattr(runtime, 'authority', None), admit_memory_effect, runtime, space_id, 'background'))
+                        except MaintenanceRefusal as error:
+                            epoch_refusal = epoch_refusal or str(error)
+                    if job.trigger is not None and epoch_refusal is None:
+                        from .mid_automation import get_auto_consolidation_service
+                        automatic_ready = await get_auto_consolidation_service().begin(job)
+                    options = {}
+                    if (epoch_refusal is None and job.native_identity is not None
+                            and (automatic_ready is None or automatic_ready['status'] == 'ready')):
+                        options['storage'] = await get_auth_runtime().mid.facade(job.native_identity, space_id, job.agent)
+                    refused = None if epoch_refusal is None else held_result(epoch_refusal)
+                    if job.local_submission is not None:
+                        # LOCAL-2 (§7.5): execution start requires the job's
+                        # epoch and a common space; every effect re-proves it.
+                        from .local_mode import (LocalAutomaticMidStorage, LocalMidStorage, LocalModeError,
+                                                 held_result, prove_local_effect)
+                        from .storage import get_storage
+                        try:
+                            await prove_local_effect(job.local_submission['mode_epoch'], space_id)
+                        except LocalModeError as error:
+                            refused = held_result(str(error))
+                        # #2913: an automatic run selects only this deployment's
+                        # local notes; a caller's job keeps its own selection.
+                        options['storage'] = (LocalAutomaticMidStorage(get_storage(), job.local_submission, space_id)
+                                              if job.trigger is not None else
+                                              LocalMidStorage(get_storage(), job.local_submission, space_id, job.agent))
+                    elif job.mode_context is not None:
+                        from .storage import get_storage
+                        options['storage'] = EpochJobStorage(options.get('storage', get_storage()), job.mode_context, space_id)
+                    if automatic_ready is not None and automatic_ready['status'] != 'ready':
+                        result = {'status': 'not_run', 'notes_processed': 0,
+                                  'message': 'Automatic consolidation was not started because eligibility or space identity changed. Refresh the space status.',
+                                  'automatic_skip_reason': automatic_ready['reason']}
+                    elif refused is not None:
+                        result = refused
+                    else:
+                        with track_inference(job.activity):
+                            result = await get_consolidator().consolidate(
+                                space_id,
+                                agent=job.agent,
+                                enforce_cooldown=False,
+                                progress_callback=progress_callback,
+                                **options,
+                            )
                     if (type(result) is dict and result.get('status') == 'ok'
                             and type(result.get('notes_processed')) is int
                             and result['notes_processed'] > 0):
@@ -331,8 +547,28 @@ class ConsolidationQueueService:
                         from .mid_automation import compact_after_consolidation
                         completed_result = _sanitize_failure_diagnostics_in_result(result)
                         await progress_callback({'phase': 'compacting'})
+                        # #2287: as on the durable queue, every native caller's
+                        # job is followed by the instance's compaction policy.
+                        # #2913: a local job compacts under its own submission.
                         result = {**completed_result, 'auto_compaction':
-                                  await compact_after_consolidation(space_id)}
+                                  await compact_after_consolidation(space_id, native_identity=job.native_identity)
+                                  if job.local_submission is None
+                                  else await compact_after_consolidation(
+                                      space_id, native_identity=None, local_submission=job.local_submission)}
+                    # Cleanup only follows a verified successful result. The
+                    # durable marker remains on failure, interruption or unknown
+                    # writes; policy edits alone never clear it.
+                    from .mid_automation import _auto_consolidation_service
+                    if _auto_consolidation_service is not None and not job.agent:
+                        try:
+                            await _auto_consolidation_service.finish(job.space_id, result,
+                                job_id=job.job_id if job.trigger is not None else None, identity=job.native_identity)
+                        except asyncio.CancelledError as cancelled:
+                            if isinstance(result, dict) and isinstance(result.get('auto_compaction'), dict):
+                                cancelled.mid_auto_compaction_result = result['auto_compaction']
+                            raise
+                        except Exception:
+                            logger.warning('Automatic consolidation admission remains paused')
                 if type(result) is dict:
                     result = _sanitize_failure_diagnostics_in_result(result)
                 async with self._state_lock:
@@ -343,7 +579,8 @@ class ConsolidationQueueService:
                             # au succès complet ; `error` et `partial`
                             # terminent en `failed`.
                             "phase": (
-                                "done" if result.get("status") == "ok" else "failed"
+                                "done" if result.get("status") == "ok"
+                                else "held" if result.get("status") == "held" else "failed"
                             ),
                             "batch_size": result.get(
                                 "batch_size", job.progress.get("batch_size")
@@ -364,8 +601,9 @@ class ConsolidationQueueService:
                         }
                     )
                     job.finished_at = _now()
-                    job.status = "succeeded" if result.get("status") == "ok" else "failed"
-                    if job.status == "failed":
+                    job.status = ("succeeded" if result.get("status") == "ok"
+                                  else "held" if result.get("status") == "held" else "failed")
+                    if job.status != "succeeded":
                         job.error = result.get("message", "Consolidation failed")
                     self._finish_active_locked(space_id, job.job_id)
             except asyncio.CancelledError as cancelled:
@@ -428,8 +666,11 @@ class ConsolidationQueueService:
                 if worker_is_cancelling:
                     raise
                 continue
-            except Exception:
+            except Exception as error:
                 logger.exception("Consolidation job failed — job=%s", job.job_id)
+                # Closed cause of a fixed-code refusal only; never its text.
+                from .stop_diagnostics import exception_diagnostic
+                crash_stop = exception_diagnostic(error)
                 # Ne JAMAIS persister str(e)
                 # dans le payload du job — bank_consolidation_status le
                 # renvoie à tout appelant read et une exception provider/
@@ -441,26 +682,33 @@ class ConsolidationQueueService:
                     "result; check the server logs for details."
                 )
                 async with self._state_lock:
-                    job.status = "failed"
-                    job.error = generic_message
-                    job.result = {
+                    job.status = "succeeded" if completed_result is not None else "failed"
+                    job.error = None if completed_result is not None else generic_message
+                    job.result = {**completed_result, "auto_compaction": {"status": "error"}} if completed_result is not None else {
                         "status": "error",
                         "message": generic_message,
                         "failure_reason": "consolidation_crashed",
+                        **({"diagnostic": crash_stop} if crash_stop is not None else {}),
                     }
                     # P12-1 : même contrat de phase terminale sur le chemin
                     # d'exception — le job ne reste jamais figé sur une phase
                     # de progression intermédiaire.
-                    job.progress.update({"phase": "failed"})
+                    job.progress.update({"phase": "done" if completed_result is not None else "failed"})
                     job.finished_at = _now()
                     self._finish_active_locked(space_id, job.job_id)
+
+            finally:
+                CURRENT.reset(maintenance_context)
 
     async def _update_progress(self, job_id: str, progress: dict[str, Any]) -> None:
         async with self._state_lock:
             job = self._jobs.get(job_id)
             if not job:
                 return
-            job.progress.update(progress)
+            if job.activity is not None:
+                job.activity.observe_progress(progress)
+            job.progress.update({k: v for k, v in progress.items()
+                                 if k not in {"llm_attempt_started", "llm_usage"}})
 
     def _pop_next_job_locked(self, space_id: str) -> str | None:
         queue = self._queues.get(space_id)
@@ -474,35 +722,27 @@ class ConsolidationQueueService:
         job = self._jobs[job_id]
         job.status = "running"
         job.started_at = _now()
+        job.activity.record("running", started_at=job.started_at)
         self._active_jobs[space_id] = job_id
+        _lane_changed(space_id)
         return job_id
 
     def _finish_active_locked(self, space_id: str, job_id: str) -> None:
+        job = self._jobs.get(job_id)
+        if job is not None:
+            from hivemind_inference.selective_maintenance import finish_job
+            finish_job(job.maintenance_ticket)
+        if job is not None and job.activity is not None:
+            job.activity.record(outcome(job.result or {}), finished_at=job.finished_at, result=job.result)
+        result = job.result if job is not None else None
+        if type(result) is dict and type(result.get("auto_compaction")) is dict:
+            from .analytics.activity import compaction
+            compaction(space_id, job_id + ":compact", result["auto_compaction"],
+                       origin="automatic", parent=job_id, binding=job.analytics_binding)
         if self._active_jobs.get(space_id) == job_id:
             self._active_jobs.pop(space_id, None)
-        job = self._jobs.get(job_id)
-        if job is not None and job.ticket is not None:
-            # Settle exactly once. Only a cancelled job leaves an unknown
-            # physical effect; an ordinary failure has settled its work.
-            from .selective_maintenance import get_controller
-
-            ticket, job.ticket = job.ticket, None
-            result = job.result or {}
-            compaction = result.get("auto_compaction")
-            # A cancelled consolidation, or a cancelled/unresolved automatic
-            # compaction recorded under the preserved consolidation result,
-            # leaves effects nobody can vouch for.
-            unresolved = (
-                isinstance(compaction, dict)
-                and (compaction.get("recovery_required") is True
-                     or compaction.get("status") == "cancelled")
-            )
-            get_controller().finish(
-                ticket,
-                unknown=result.get("failure_reason") == "consolidation_cancelled"
-                or unresolved,
-            )
         self._trim_history_locked()
+        _lane_changed(space_id)
 
     def _queue_position_locked(self, job: ConsolidationJob) -> int:
         if job.kind == "manual_compaction":
@@ -536,6 +776,13 @@ class ConsolidationQueueService:
             "next_action": NO_AUTO_POLLING_NEXT_ACTION,
             "polling": dict(NO_AUTO_POLLING_CONTRACT),
         }
+        if job.local_submission is not None:
+            payload["submission"] = dict(job.local_submission)
+            payload["scope_label"] = (f"Local actor: {job.agent}" if job.agent
+                                      else "This deployment's local notes (automatic)" if job.trigger is not None
+                                      else "All notes (explicit common selection)")
+        if job.mode_context is not None:
+            payload.update(job.mode_context)
         if job.kind == "manual_compaction":
             payload.update({"kind": job.kind, "scope": "manual_compaction",
                             "scope_label": "Manual compaction"})
@@ -556,8 +803,18 @@ class ConsolidationQueueService:
                 "completion by default. Use bank_consolidation_status only "
                 "for an explicit status check."
             )
+        if job.origin_context is not None:
+            payload['origin_context'] = dict(job.origin_context)
+        if job.trigger is not None:
+            payload['trigger'] = dict(job.trigger)
         if job.result is not None:
             payload["result"] = job.result
+            # Same place as the durable queue: the closed stop description sits
+            # beside the result, re-sanitized, and grants nothing.
+            from hivemind_authority.job_diagnostics import safe_diagnostic
+            stop = safe_diagnostic(job.result.get("diagnostic")) if isinstance(job.result, dict) else None
+            if stop is not None:
+                payload["diagnostic"] = stop
         if job.error:
             payload["error"] = job.error
         return payload
@@ -577,13 +834,44 @@ class ConsolidationQueueService:
                 self._jobs.pop(job_id, None)
 
 
+class DeferredConsolidationQueue:
+    """Resolve the queue for a pre-start consumer only when it is used."""
+
+    def space_admission_lock(self, space_id):
+        return get_consolidation_queue().space_admission_lock(space_id)
+
+    async def get_space_readiness_summary(self, space_id):
+        return await get_consolidation_queue().get_space_readiness_summary(space_id)
+
+
 _queue_service: ConsolidationQueueService | None = None
 
 
 def get_consolidation_queue() -> ConsolidationQueueService:
     global _queue_service
+    from .auth_runtime import get_auth_runtime
+    runtime = get_auth_runtime()
+    durable = (runtime is not None and getattr(runtime, 'authority', None) is not None
+               and get_settings().hivemind_auth != 'off')
     if _queue_service is None:
-        _queue_service = ConsolidationQueueService()
+        if durable:
+            from .durable_queue import DurableConsolidationQueue
+            _queue_service = DurableConsolidationQueue(runtime)
+        else:
+            _queue_service = ConsolidationQueueService()
+    elif durable:
+        from .durable_queue import DurableConsolidationQueue
+        if not isinstance(_queue_service, DurableConsolidationQueue) or _queue_service.runtime is not runtime:
+            raise RuntimeError('consolidation_queue_runtime_changed')
+    else:
+        from .durable_queue import DurableConsolidationQueue
+        if isinstance(_queue_service, DurableConsolidationQueue):
+            raise RuntimeError('consolidation_queue_runtime_changed')
+    return _queue_service
+
+
+def peek_consolidation_queue() -> ConsolidationQueueService | None:
+    """The live queue if one exists; never creates one (unlike the getter)."""
     return _queue_service
 
 

@@ -13,7 +13,7 @@ function harness(stored = null, storageThrows = false) {
     const timers = [], writes = [], events = [], listeners = {};
     let epoch = 1, generation = 1, now = 1000;
     const context = {
-        console, Date: { now: () => ++now }, Promise,
+        console, Date: { now: () => now }, Promise,
         AdminRouter: { get epoch() { return epoch; } },
         sessionGenerationIsCurrent: value => value === generation,
         localStorage: {
@@ -36,7 +36,7 @@ function harness(stored = null, storageThrows = false) {
     return {
         api, context, writes, events, pending,
         register(refresh, canAuto) { api.register({ refresh, canAuto }, { epoch, sessionGeneration: generation }); },
-        async fire(timer = pending()[0]) { assert.ok(timer, 'expected a pending timer'); timer.fired = true; timer.fn(); await settle(); },
+        async fire(timer = pending()[0], beforeSettle = () => {}) { assert.ok(timer, 'expected a pending timer'); timer.fired = true; now += timer.ms; timer.fn(); beforeSettle(); await settle(); },
         async visibility(hidden) { context.document.hidden = hidden; listeners.visibilitychange(); await settle(); },
         nextEpoch() { epoch += 1; }, nextSession() { generation += 1; },
     };
@@ -250,4 +250,39 @@ for (const change of ['route', 'session', 'disable', 'clear', 'logout']) {
     await h.api.refresh(); assert.equal(calls, 2, 'terminal detail remains manually readable');
     h.api.clearRoute(); assert.equal(h.api.state().available, false);
 }
+// #781 consumer request hint: passed through only on an explicit consumer
+// call; shell refreshes, timers and busy cycles never carry it.
+{
+    const h = harness(); const seen = []; let gate = null;
+    h.api.beginSession(); h.register(async options => { seen.push(Object.hasOwn(options, 'request') ? options.request : 'none'); if (gate) await gate.promise; return {}; });
+    await h.api.refresh(); await h.api.refresh({ memory: ['short'] });
+    assert.deepEqual(JSON.parse(JSON.stringify(seen)), ['none', { memory: ['short'] }]);
+    gate = deferred(); const flight = h.api.refresh(); await settle();
+    assert.equal(h.api.refresh({ memory: ['mid'] }), flight, 'a busy cycle returns the running flight');
+    gate.resolve(); await flight; gate = null;
+    assert.equal(seen.length, 3, 'the request made during a busy cycle starts no read');
+    assert.equal(seen.at(-1), 'none');
+    h.api.configure({ enabled: true, intervalSeconds: 15 }); await h.fire();
+    assert.equal(seen.at(-1), 'none', 'automatic cycles never carry a consumer request');
+}
 console.log('portal refresh runtime: preferences, ownership, single-flight, visibility, backoff and terminal follow: ok');
+
+// #804 uses this same timer for cached health, independently of view-data opt-in.
+{
+    const h = harness(); let health = 0, views = 0;
+    h.api.setHealthReader(async () => { health++; });
+    h.api.beginSession(); h.register(async () => { views++; });
+    assert.equal(h.pending().length, 1);
+    await h.fire(); assert.equal(health, 1); assert.equal(views, 0);
+    h.api.configure({enabled:true, intervalSeconds:60});
+    await h.fire(); assert.equal(health, 2); assert.equal(views, 0);
+    await h.fire(); assert.equal(health, 3); assert.equal(views, 1, 'health does not postpone the 60s view deadline');
+    assert.equal(h.pending().length, 1, 'one scheduler, never a second health timer');
+    await h.visibility(true); assert.equal(h.pending().length, 0);
+    await h.visibility(false); assert.equal(health, 4);
+    h.api.endSession(); assert.equal(h.pending().length, 0);
+    h.api.beginSession();
+    await h.fire(undefined, () => h.api.endSession());
+    assert.equal(health, 4, 'a queued callback cannot read after session end');
+    assert.equal(h.pending().length, 0);
+}

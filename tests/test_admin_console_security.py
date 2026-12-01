@@ -95,7 +95,8 @@ class TestADM01_EscEscapesQuotes:
             / "live_mem"
             / "static"
             / "js"
-            / "admin-app.js"
+            / "admin"
+            / "legacy-host.js"
         )
         content = js_path.read_text()
 
@@ -124,7 +125,8 @@ class TestADM01_EscEscapesQuotes:
             / "live_mem"
             / "static"
             / "js"
-            / "admin-app.js"
+            / "admin"
+            / "legacy-host.js"
         )
         content = js_path.read_text()
         match = re.search(r"^const esc\s*=\s*s\s*=>.*$", content, re.MULTILINE)
@@ -184,24 +186,26 @@ class TestADM03_CspHeadersOnHtml:
     """ADM-03 HIGH: _serve_file must add CSP on HTML, not rely on WAF."""
 
     @pytest.mark.asyncio
-    async def test_admin_html_has_csp_header(self):
+    async def test_portal_html_has_csp_header(self, monkeypatch):
         """
         Attack: access the app directly on port 8002 (bypass WAF).
         Without CSP, any XSS is directly exploitable.
 
-        Verify: serving admin.html includes Content-Security-Policy header.
+        Verify: serving the root Portal includes Content-Security-Policy header.
         """
         from live_mem.auth.middleware import StaticFilesMiddleware
 
+        monkeypatch.delenv("HIVEMIND_PORTAL_SHELL", raising=False)
         m = StaticFilesMiddleware(None)
         send_fn, messages = _make_send()
-        await m._serve_file(send_fn, "admin.html", "text/html; charset=utf-8")
+        await m._serve_file(send_fn, "admin-react.html", "text/html; charset=utf-8")
+        assert messages[0]["status"] == 200
 
         headers = _response_headers(messages)
         csp = headers.get(b"content-security-policy", b"").decode()
 
         assert csp, (
-            "ADM-03 BROKEN: admin.html served without Content-Security-Policy. "
+            "ADM-03 BROKEN: Portal served without Content-Security-Policy. "
             "Without WAF, the console has ZERO XSS protection."
         )
         assert "script-src 'self'" in csp, (
@@ -233,13 +237,15 @@ class TestADM03_CspHeadersOnHtml:
         )
 
     @pytest.mark.asyncio
-    async def test_xframe_options_on_html(self):
+    async def test_xframe_options_on_html(self, monkeypatch):
         """Verify X-Frame-Options: DENY is set on HTML pages."""
         from live_mem.auth.middleware import StaticFilesMiddleware
 
+        monkeypatch.delenv("HIVEMIND_PORTAL_SHELL", raising=False)
         m = StaticFilesMiddleware(None)
         send_fn, messages = _make_send()
-        await m._serve_file(send_fn, "admin.html", "text/html; charset=utf-8")
+        await m._serve_file(send_fn, "admin-react.html", "text/html; charset=utf-8")
+        assert messages[0]["status"] == 200
 
         headers = _response_headers(messages)
         xfo = headers.get(b"x-frame-options", b"").decode()
@@ -1197,6 +1203,15 @@ def _read_admin_source(*parts: str) -> str:
 
 
 _ADMIN_APP_JS = "js/admin-app.js"
+# #1195: the shared shell block (router, modal, components, esc) moved from
+# admin-app.js into the legacy host; shell oracles read both owners.
+_ADMIN_HOST_JS = "js/admin/legacy-host.js"
+
+
+def _read_shell_source() -> str:
+    return _read_admin_source(_ADMIN_HOST_JS) + "\n" + _read_admin_source(_ADMIN_APP_JS)
+
+
 _ADMIN_API_JS = "js/admin-api.js"
 _VIEW_MODULE_FILES = [
     "js/admin/views-dashboard.js",
@@ -1204,8 +1219,13 @@ _VIEW_MODULE_FILES = [
     "js/admin/views-space-detail.js",
     "js/admin/views-consolidation.js",
     "js/admin/views-audit.js",
-    "js/admin/views-access.js",
     "js/admin/views-operator.js",
+]
+# #698: pure data, chart and panel modules of the statistical Dashboard; they register no view.
+_DASHBOARD_MODULE_FILES = [
+    "js/admin/dashboard-model.js",
+    "js/admin/dashboard-charts.js",
+    "js/admin/dashboard-panels.js",
 ]
 _VIEW_STUB_FILES = [
     path for path in _VIEW_MODULE_FILES if path != "js/admin/views-audit.js"
@@ -1224,7 +1244,7 @@ class TestP81ShowModalEscape:
         `${esc(title)}` and contains NO literal `${title}` anywhere
         (the raw, unescaped interpolation pattern that caused the bug).
         """
-        content = _read_admin_source(_ADMIN_APP_JS)
+        content = _read_shell_source()
 
         assert "${esc(title)}" in content, (
             "P8-1 XSS FIX MISSING: admin-app.js does not escape showModal's "
@@ -1243,7 +1263,7 @@ class TestP81AdminApiGuards:
 
     def test_truncation_guard_in_shared_api_layer(self):
         api_src = _read_admin_source(_ADMIN_API_JS)
-        app_src = _read_admin_source(_ADMIN_APP_JS)
+        app_src = _read_shell_source()
 
         assert "_truncated" in api_src, (
             "P8-1 BROKEN: admin-api.js does not check the _truncated body flag."
@@ -1279,9 +1299,12 @@ class TestP81AdminApiGuards:
     def test_read_only_blocked_state(self):
         api_src = _read_admin_source(_ADMIN_API_JS)
 
-        assert "This token is read-only" in api_src, (
-            "P8-1 BROKEN: missing the mandated read-only blocked-state copy."
+        # v1.7.0 (#598, §5.0/§17.8): read tokens open a read-only session, so
+        # a refused tool names the permission and never redirects to /live.
+        assert "Not available with this token's permissions." in api_src, (
+            "#598 BROKEN: missing the read_only sentinel copy."
         )
+        assert "use /live" not in api_src
         # Distinct from the 401 branch.
         assert "r.status === 401" in api_src
         assert "r.status === 403" in api_src
@@ -1321,7 +1344,7 @@ class TestP81AdminApiCallToolBehavior:
         system_whoami, but must render their own specific, mandated message
         (e.g. the §7.1.4 read-only blocked-state copy) — not be silently
         swallowed into the generic 'Identity unavailable' state."""
-        app_src = _read_admin_source(_ADMIN_APP_JS)
+        app_src = _read_shell_source()
         boot_match = re.search(
             r"async function _bootAuthenticated\(\)\s*\{(.*?)\n\}",
             app_src,
@@ -1348,7 +1371,7 @@ class TestP81AdminApiCallToolBehavior:
         """The sentinel set _bootAuthenticated checks for must be exactly
         the three statuses callTool() can actually return (§5.0), no more
         and no fewer."""
-        app_src = _read_admin_source(_ADMIN_APP_JS)
+        app_src = _read_shell_source()
         api_src = _read_admin_source(_ADMIN_API_JS)
         for status in ("read_only", "rate_limited", "truncated"):
             assert f"'{status}'" in app_src, (
@@ -1412,6 +1435,11 @@ class TestP81RouteMatcher:
                 return {"view": "audit", "params": {}}
             if raw == "/access":
                 return {"view": "access", "params": {}}
+            # #1458: Operations alone carries a query (its scope); every other
+            # path keeps its previous matching, a question mark included.
+            path, question, query = raw.partition("?")
+            if path == "/operator/operations":
+                return {"view": "operations", "params": {"query": query if question else ""}}
             if raw == "/operator/backups":
                 return {"view": "operator", "params": {"tab": "backups"}}
             if raw == "/operator/maintenance":
@@ -1458,15 +1486,25 @@ class TestP81RouteMatcher:
             "#/spaces": "spaces",
             "#/consolidation": "consolidation",
             "#/audit": "audit",
-            "#/access": "access",
             "#/operator/backups": "operator",
             "#/operator/maintenance": "operator",
+            "#/operator/operations": "operations",
         }
         for hash_value, expected_view in cases.items():
             result = match(hash_value)
             assert result["view"] == expected_view, (
                 f"P8-1 route-matcher BROKEN for {hash_value}: {result}"
             )
+
+    def test_operations_route_carries_its_scope_and_nothing_else_does(self):
+        match = self._extract_match_route()
+        assert match("#/operator/operations?window=24h&space=alpha") == {
+            "view": "operations", "params": {"query": "window=24h&space=alpha"},
+        }
+        assert match("#/operator/operations?") == {"view": "operations", "params": {"query": ""}}
+        for bogus in ("#/operator/backups?x=1", "#/operator/maintenance?x=1", "#/dashboard?x=1",
+                      "#/operator?x=1", "#/operator/operations/", "#/operator/operationsx"):
+            assert match(bogus)["view"] is None, f"{bogus!r} must stay unknown"
 
     def test_space_detail_without_tier(self):
         match = self._extract_match_route()
@@ -1526,7 +1564,7 @@ class TestP81RouteMatcher:
         """Source-inspection companion: the real router in admin-app.js
         must encode the same regex-equivalent route table (defends against
         the Python mirror above drifting from the real implementation)."""
-        content = _read_admin_source(_ADMIN_APP_JS)
+        content = _read_shell_source()
         assert "short|mid|long" in content or (
             "'short'" in content and "'mid'" in content and "'long'" in content
         )
@@ -1538,7 +1576,7 @@ class TestP81RouteMatcher:
         """Source-inspection pin: _matchSpaceDetail
         must not early-return view:null based on SPACE_ID_RE — that
         validation belongs to the Space Detail module (§3.1.2 step 3)."""
-        content = _read_admin_source(_ADMIN_APP_JS)
+        content = _read_shell_source()
         match = re.search(
             r"function _matchSpaceDetail\([^)]*\)\s*\{(.*?)\n\}",
             content,
@@ -1557,7 +1595,7 @@ class TestP81SessionWipe:
     5-item list). Source-pin style, mirroring ADM-01."""
 
     def test_wipe_session_defined_and_wired(self):
-        content = _read_admin_source(_ADMIN_APP_JS)
+        content = _read_shell_source()
 
         assert "function wipeSession" in content, (
             "P8-1 BROKEN: wipeSession() is not defined in admin-app.js."
@@ -1592,7 +1630,7 @@ class TestP81SessionWipe:
     def test_hash_is_never_touched_by_wipe_or_showlogin(self):
         """The hash must be preserved across logout/expiry so re-login
         returns the operator to where they were."""
-        content = _read_admin_source(_ADMIN_APP_JS)
+        content = _read_shell_source()
         wipe_idx = content.find("function wipeSession")
         wipe_body = content[wipe_idx : wipe_idx + 900]
         assert "location.hash" not in wipe_body
@@ -1643,6 +1681,259 @@ class TestP81FontServingAndContentType:
         assert "/static/fonts/" in css
 
 
+class TestPortalProbeDelivery:
+    """#1194: opt-in is required on both entry aliases and direct assets."""
+
+    def test_compiled_archive_boundary_and_font_identity(self):
+        import hashlib
+        import json
+        import tarfile
+
+        root = Path(__file__).resolve().parents[1]
+        vendor = root / "third_party/hivemind-ui"
+        archive = vendor / "hivemind-ui.tgz"
+        provenance = json.loads((vendor / "provenance.json").read_text())
+        assert hashlib.sha256(archive.read_bytes()).hexdigest() == provenance["sha256"]
+        with tarfile.open(archive) as packed:
+            names = packed.getnames()
+            assert all(name.startswith("package/dist/") or name in {
+                "package/package.json", "package/THIRD_PARTY_NOTICES.txt",
+            } for name in names)
+            assert not any(name.endswith(".map") or any(part in name.split("/") for part in (
+                "src", "tokens", "stories", "tests",
+            )) for name in names)
+            for name in ("InstrumentSans.woff2", "InstrumentSans-Italic.woff2"):
+                assert packed.extractfile(f"package/dist/fonts/{name}").read() == (
+                    root / "src/live_mem/static/portal" / name
+                ).read_bytes()
+
+    @pytest.mark.parametrize("damage", ["bytes", "missing", "extra"])
+    def test_installed_output_hash_guard_refuses_drift(self, tmp_path, monkeypatch, damage):
+        import shutil
+        import live_mem
+        from scripts.portal_delivery import verify_assets
+
+        root = tmp_path / "live_mem"
+        target = root / "static" / "portal"
+        source = Path(live_mem.__file__).resolve().parent / "static" / "portal"
+        shutil.copytree(source, target)
+        monkeypatch.setattr(live_mem, "__file__", str(root / "__init__.py"))
+        if damage == "bytes":
+            (target / "portal.js").write_bytes(b"changed")
+        elif damage == "missing":
+            (target / "InstrumentSans.woff2").unlink()
+        else:
+            (target / "portal.js.map").write_text("unexpected map")
+        with pytest.raises(ValueError, match="portal (integrity|inventory) mismatch"):
+            verify_assets()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("flag", [None, "0", "true", "yes"])
+    async def test_probe_assets_fail_closed_without_exact_opt_in(self, monkeypatch, tmp_path, flag):
+        from live_mem.auth.middleware import AuthMiddleware, StaticFilesMiddleware
+
+        if flag is None:
+            monkeypatch.delenv("HIVEMIND_PORTAL_PROBE", raising=False)
+        else:
+            monkeypatch.setenv("HIVEMIND_PORTAL_PROBE", flag)
+        monkeypatch.setenv("HIVEMIND_PORTAL_SHELL", "legacy")
+        import shutil
+        from urllib.parse import unquote
+
+        static = StaticFilesMiddleware(None)
+        target = tmp_path / "static"
+        shutil.copytree(Path(static._static_dir) / "portal", target / "portal")
+        (target / "asset-alias").symlink_to("portal", target_is_directory=True)
+        static._static_dir = str(target)
+        middleware = AuthMiddleware(static)
+        for path in (
+            "/static/portal/probe.html", "/static/portal/portal.js",
+            "/admin/portal-probe", "/admin/portal-probe/",
+            "/static/./portal/probe.html", "/static/%2e/portal/portal.js",
+            "/static/.%2Fportal/manifest.json", "/static/.//portal/portal.js",
+            "/static/portal//portal.js", "/static/Portal/probe.html",
+            "/static/PORTAL/portal.js", "/static/asset-alias/portal.js",
+            # Only canonical /static/portal/... URLs may reach shell assets,
+            # including when a symlink aliases the portal directory.
+            "/static/asset-alias/shell.js",
+        ):
+            send, messages = _make_send()
+            # ASGI path is decoded by the HTTP server; raw_path retains escapes.
+            await middleware({"type": "http", "path": unquote(path), "raw_path": path.encode(),
+                              "method": "GET"}, _make_receive(b""), send)
+            assert messages[0]["status"] == 404, path
+            assert b"script-src 'self'" in _response_headers(messages)[b"content-security-policy"]
+
+    @pytest.mark.asyncio
+    async def test_probe_opt_in_serves_probe_assets_and_root_portal(self, monkeypatch):
+        from live_mem.auth.middleware import AuthMiddleware, StaticFilesMiddleware
+
+        monkeypatch.setenv("HIVEMIND_PORTAL_PROBE", "1")
+        monkeypatch.setenv("HIVEMIND_PORTAL_SHELL", "legacy")
+        middleware = AuthMiddleware(StaticFilesMiddleware(None))
+        for path, mime in (
+            ("/admin/portal-probe", b"text/html; charset=utf-8"),
+            ("/static/portal/probe.html", b"text/html; charset=utf-8"),
+            ("/static/portal/portal.js", b"application/javascript; charset=utf-8"),
+            ("/static/portal/portal.css", b"text/css; charset=utf-8"),
+            ("/static/portal/InstrumentSans.woff2", b"font/woff2"),
+            ("/static/portal/InstrumentSans-Italic.woff2", b"font/woff2"),
+            ("/", b"text/html; charset=utf-8"),
+        ):
+            send, messages = _make_send()
+            await middleware({"type": "http", "path": path, "method": "GET"}, _make_receive(b""), send)
+            assert messages[0]["status"] == 200, path
+            headers = _response_headers(messages)
+            assert headers[b"content-type"] == mime
+            assert headers[b"cache-control"] == b"no-cache"
+            if path == "/admin/portal-probe":
+                assert b"/static/portal/portal.js" in messages[-1]["body"]
+                assert b"admin-app.js" not in messages[-1]["body"]
+                assert b"font-src 'self'" in headers[b"content-security-policy"]
+            elif path == "/":
+                assert b'data-hm-shell="react"' in messages[-1]["body"]
+                assert b"/static/portal/shell.js" in messages[-1]["body"]
+        # Enabling the qualified canonical routes does not admit alias spellings.
+        for path in ("/static/./portal/portal.js", "/static/portal//portal.js", "/static/Portal/probe.html"):
+            send, messages = _make_send()
+            await middleware({"type": "http", "path": path, "method": "GET"}, _make_receive(b""), send)
+            assert messages[0]["status"] == 404, path
+
+
+class TestPortalRootEntry:
+    """The React shell is the only Hivemind Portal entry."""
+
+    async def _get(self, middleware, path):
+        from urllib.parse import unquote
+
+        send, messages = _make_send()
+        await middleware({"type": "http", "path": unquote(path), "raw_path": path.encode(),
+                          "method": "GET"}, _make_receive(b""), send)
+        return messages
+
+    @pytest.mark.asyncio
+    async def test_retired_viewer_redirects_to_space_overview_or_spaces(self):
+        from live_mem.auth.middleware import AuthMiddleware, StaticFilesMiddleware
+
+        middleware = AuthMiddleware(StaticFilesMiddleware(None))
+        for path, query, destination in (
+            ("/live", b"space=billing-api", b"/#/spaces/billing-api"),
+            ("/live/", b"space=billing%2Dapi", b"/#/spaces/billing-api"),
+            ("/live", b"", b"/#/spaces"),
+            ("/live", b"space=foreign%2Flive&token=ignored", b"/#/spaces"),
+            ("/live", b"space=alpha&space=beta", b"/#/spaces"),
+            ("/live", b"space=%0d%0a", b"/#/spaces"),
+        ):
+            send, messages = _make_send()
+            await middleware({"type": "http", "path": path, "query_string": query, "method": "GET"},
+                             _make_receive(b""), send)
+            assert messages[0]["status"] == 302
+            assert _response_headers(messages)[b"location"] == destination
+            assert messages[-1]["body"] == b""
+        retired = await self._get(middleware, "/static/live.html")
+        assert retired[0]["status"] == 404
+
+    @pytest.mark.asyncio
+    async def test_root_serves_react_even_when_retired_shell_flag_is_set(self, monkeypatch, caplog):
+        from live_mem.auth.middleware import AuthMiddleware, StaticFilesMiddleware
+        from live_mem.middleware import ResponseLimitMiddleware
+        from pathlib import Path
+
+        monkeypatch.setenv("HIVEMIND_PORTAL_SHELL", "legacy")
+        monkeypatch.delenv("HIVEMIND_PORTAL_PROBE", raising=False)
+        static = StaticFilesMiddleware(None)
+        middleware = ResponseLimitMiddleware(AuthMiddleware(static),
+            path_limits=StaticFilesMiddleware.PORTAL_RESPONSE_LIMITS)
+        assert "HIVEMIND_PORTAL_SHELL is retired" in caplog.text
+        messages = await self._get(middleware, "/")
+        assert messages[0]["status"] == 200
+        body = messages[-1]["body"]
+        headers = _response_headers(messages)
+        assert b'data-hm-shell="react"' in body
+        assert b'<script type="module" src="/static/portal/shell.js"></script>' in body
+        assert b"/static/js/admin/legacy-host.js" in body
+        assert b"admin-app.js" not in body
+        assert b"script-src 'self';" in headers[b"content-security-policy"]
+        assert b"font-src 'self';" in headers[b"content-security-policy"]
+        assert b"form-action 'self'" in headers[b"content-security-policy"]
+        assert b"unsafe-eval" not in headers[b"content-security-policy"]
+        assert b"script-src 'self' 'unsafe-inline'" not in headers[b"content-security-policy"]
+        monkeypatch.delenv("HIVEMIND_PORTAL_SHELL")
+        alias = await self._get(middleware, "/static/admin-react.html")
+        assert alias[0]["status"] == 200
+        assert alias[-1]["body"].startswith(b'<!DOCTYPE html>')
+        for path in ("/static/portal/shell.js", "/static/portal/shell-space.js"):
+            asset = await self._get(middleware, path)
+            assert asset[0]["status"] == 200
+            assert b"x-response-truncated" not in _response_headers(asset)
+            expected = Path(__file__).parents[1] / "src/live_mem/static/portal" / path.rsplit("/", 1)[-1]
+            assert asset[-1]["body"] == expected.read_bytes()
+            assert len(asset[-1]["body"]) <= 524288
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["/admin", "/admin/"])
+    async def test_admin_aliases_redirect_permanently_to_root(self, monkeypatch, path):
+        from live_mem.auth.middleware import AuthMiddleware, StaticFilesMiddleware
+
+        monkeypatch.delenv("HIVEMIND_PORTAL_SHELL", raising=False)
+        middleware = AuthMiddleware(StaticFilesMiddleware(None))
+        messages = await self._get(middleware, path)
+        assert messages[0]["status"] == 301
+        headers = _response_headers(messages)
+        assert headers[b"location"] == b"/"
+        assert messages[-1]["body"] == b""
+
+    @pytest.mark.asyncio
+    async def test_retired_legacy_document_and_aliases_remain_generic_404(self, monkeypatch):
+        from live_mem.auth.middleware import AuthMiddleware, StaticFilesMiddleware
+
+        monkeypatch.delenv("HIVEMIND_PORTAL_SHELL", raising=False)
+        middleware = AuthMiddleware(StaticFilesMiddleware(None))
+        for path in ("/static/admin.html", "/static/./admin.html", "/static/ADMIN.html", "/static//admin.html"):
+            messages = await self._get(middleware, path)
+            assert messages[0]["status"] == 404, path
+            assert b"admin.html" not in messages[-1]["body"]
+            assert b"script-src 'self'" in _response_headers(messages)[b"content-security-policy"]
+
+    @pytest.mark.asyncio
+    async def test_probe_and_react_shell_are_independent(self, monkeypatch):
+        from live_mem.auth.middleware import AuthMiddleware, StaticFilesMiddleware
+
+        monkeypatch.setenv("HIVEMIND_PORTAL_PROBE", "1")
+        monkeypatch.setenv("HIVEMIND_PORTAL_SHELL", "legacy")
+        middleware = AuthMiddleware(StaticFilesMiddleware(None))
+        for path in ("/static/portal/portal.js", "/static/portal/shell.js", "/admin/portal-probe"):
+            assert (await self._get(middleware, path))[0]["status"] == 200, path
+
+    def test_react_entry_loads_legacy_islands_without_a_second_shell(self):
+        base = Path(__file__).parent.parent / "src" / "live_mem" / "static"
+        react = (base / "admin-react.html").read_text()
+        scripts = re.findall(r'<script src="([^"]+)"></script>', react)
+        assert "/static/js/admin/legacy-host.js" in scripts
+        assert "/static/js/admin-app.js" not in scripts
+        assert re.findall(r"<script\b[^>]*>", react)[-1] == '<script type="module" src="/static/portal/shell.js">'
+        assert re.search(r"<script\b[^>]*>\s*[^<\s]", react) is None, "no inline script"
+        for hook in ('id="loginOverlay"', 'class="app hm-shell-app"', 'id="toastStack"'):
+            assert hook in react
+        assert react.index('<link rel="stylesheet" href="/static/css/admin.css">') < react.index(
+            '<link rel="stylesheet" href="/static/portal/shell.css">')
+
+    def test_every_portal_journey_uses_the_root_entry(self):
+        e2e = Path(__file__).parent / "e2e"
+        hardcoded, legacy_urls = [], []
+        for source in sorted(e2e.glob("**/*.mjs")):
+            if "node_modules" in source.parts:
+                continue
+            text = source.read_text(encoding="utf-8")
+            rel = source.relative_to(e2e).as_posix()
+            if re.search(r"/admin\.html#|/admin-react\.html#", text):
+                hardcoded.append(rel)
+            if "'/admin.html'" in text or '"/admin.html"' in text:
+                legacy_urls.append(rel)
+        assert hardcoded == [], f"Portal journeys must use /: {hardcoded}"
+        assert legacy_urls == [], f"Portal journeys must not select the retired entry: {legacy_urls}"
+
+
 class TestP81ForbiddenSinks:
     """Source-inspection assertions: the
     grep-based escaping audit alone is insufficient — pin the forbidden
@@ -1650,7 +1941,7 @@ class TestP81ForbiddenSinks:
     their stub-to-implementation lifecycle."""
 
     def _all_new_frontend_files(self):
-        files = [_ADMIN_APP_JS] + _VIEW_MODULE_FILES + ["js/admin/portal-refresh.js"]
+        files = [_ADMIN_APP_JS] + _VIEW_MODULE_FILES + _DASHBOARD_MODULE_FILES + ["js/admin/portal-refresh.js", _ADMIN_HOST_JS]
         return {f: _read_admin_source(f) for f in files}
 
     def test_no_document_write(self):
@@ -1673,7 +1964,7 @@ class TestP81ForbiddenSinks:
 
 class TestP81EmojiGuard:
     """Emoji-guard fence (visual-system regression, protects the whole P8
-    wave): admin.html, admin.css, admin-app.js and every view module must be
+    wave): admin-react.html, admin.css, admin-app.js and every view module must be
     completely emoji-free."""
 
     EMOJI_RE = re.compile(
@@ -1687,10 +1978,11 @@ class TestP81EmojiGuard:
     def _files(self):
         base = Path(__file__).parent.parent / "src" / "live_mem" / "static"
         paths = [
-            base / "admin.html",
+            base / "admin-react.html",
+            base / "js" / "admin" / "legacy-host.js",
             base / "js" / "admin-app.js",
             base / "css" / "admin.css",
-        ] + [base / "js" / "admin" / Path(f).name for f in _VIEW_MODULE_FILES]
+        ] + [base / "js" / "admin" / Path(f).name for f in _VIEW_MODULE_FILES + _DASHBOARD_MODULE_FILES]
         return paths
 
     def test_no_emoji_in_admin_sources(self):
@@ -1753,7 +2045,7 @@ class TestP81PrReviewFindings:
         -> shared result modal via callTool()) must be KEPT in P8-1, same
         POST /api/tool path, same TOOL_TITLES mechanism — restyled per §2,
         not dropped. The shared action path is part of the public shell contract."""
-        content = _read_admin_source(_ADMIN_APP_JS)
+        content = _read_shell_source()
         assert "TOOL_TITLES" in content, (
             "P8-1 BROKEN: TOOL_TITLES mechanism (contract §4 row S2) is missing."
         )
@@ -1782,7 +2074,7 @@ class TestP81PrReviewFindings:
         error branches if AdminRouter.epoch has since changed (§3.3.2 rule
         3) — otherwise a stale result/error modal can paint over a view the
         operator has already navigated away from."""
-        content = _read_admin_source(_ADMIN_APP_JS)
+        content = _read_shell_source()
         run_and_show_match = re.search(
             r"function runAndShow\(tool, args\)\s*\{(.*?)\n\}",
             content,
@@ -1813,7 +2105,7 @@ class TestP81PrReviewFindings:
         `epoch` property, not just pass a snapshot through ctx. Missing this
         blocks every P8-2..P8-6 view from implementing the mandatory
         stale-async-response guard without reopening admin-app.js."""
-        content = _read_admin_source(_ADMIN_APP_JS)
+        content = _read_shell_source()
         router_match = re.search(
             r"const AdminRouter = \(\(\) => \{(.*?)\n\}\)\(\);",
             content,
@@ -1831,7 +2123,7 @@ class TestP81PrReviewFindings:
         """Contract §2.4.6 / §7.4.4: destructive confirms must use the
         Critical Red family (danger button, alert-icon header) — showModal's
         default primary-button styling is not enough on its own."""
-        content = _read_admin_source(_ADMIN_APP_JS)
+        content = _read_shell_source()
         destructive_match = re.search(
             r"function showDestructiveModal\(opts\)\s*\{(.*?)\n\}",
             content,

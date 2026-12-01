@@ -1,0 +1,55 @@
+Hivemind compiled design-system distribution grant
+
+Rights holder: Lesur.ai
+Approved on 2026-10-29 by Guillaume Lesur, founder of Lesur.ai, as a standing
+grant replacing the earlier per-archive grants.
+
+Scope. This grant applies to every compiled @lesur-ai/hivemind-ui archive
+built with the package's documented build from a commit on the protected
+main branch of the private design-system repository. Merging a design-system pull request
+into that main branch is the identified human authorization of the archives
+built from it; no further per-archive authorization is required. The exact
+retained archive is identified by the adjacent provenance.json: package
+version, design-system source commit, SHA256 and npm integrity.
+
+For the original design-system elements in a covered archive, Lesur.ai
+grants a free, worldwide, non-exclusive, perpetual authorization to use,
+copy, incorporate, modify and redistribute the compiled elements in Hivemind
+and its derivatives, including source distributions carrying the compiled
+dependencies needed to rebuild them.
+
+A covered archive may be redistributed unchanged as a rebuild dependency of
+those distributions. This grant does not authorize standalone registry
+publication or sale as a separate design system. It grants no access to,
+or right to publish, the private design-system sources. Third-party rights
+and notices apply separately. DS and third-party notices must accompany the
+archive and derived distributions. Changes to compiled elements must be
+identified. Recipients of Hivemind distributions receive the same rights
+needed for use, modification and redistribution under these terms.
+
+This grant is separate from the Apache license on Hivemind's own code. An
+archive that was not built from a commit on that main branch is not
+covered.
+
+Approved retention and destinations:
+- Canonical private consumer repository: third_party/hivemind-ui/
+- The future public Lesur-ai/hivemind export: identical path and archive bytes.
+- Public consumer sources: frontend/portal/ (exact export-policy entries).
+- Compiled consumer output: src/live_mem/static/portal/, with notices in
+  wheel, sdist and container distributions.
+
+A covered archive includes compiled CSS/JS tokens and type declarations;
+these are covered compiled-package elements, not the private token/source
+inputs. Design-system sources, source tokens, stories, tests and sourcemaps
+are not exported. No npm registry publication is authorized.
+
+Rebuild limitations: consumer sources and the retained archive permit a
+public consumer rebuild without private credentials. Rebuilding the DS
+archive from source or modifying its source components requires separately
+authorized access to the private DS repository. Compiled-element modification
+is permitted under the terms above.
+
+Actual public Git publication, tags, releases, image publication, deployment
+and frontend activation retain their separate approval gates.
+
+Authorization record: Hivemind issue 1469.

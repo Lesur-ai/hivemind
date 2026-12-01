@@ -1,0 +1,20 @@
+/* #1514 space conditions (alerts) shown above every Space tab; the Overview itself is the live view (#2157). */
+.hm-overview-alerts { overflow-wrap: anywhere; }
+.hm-overview-alerts { display: flex; flex-direction: column; min-width: 0; }
+.hm-overview-alerts:empty { display: none; }
+.hm-overview-alerts > p, .hm-overview-alerts > button { margin: var(--hm-space-100) var(--hm-space-300); align-self: flex-start; }
+.hm-overview-alerts button, [role="dialog"]:has(.hm-overview-dialog) button { position: relative; }
+.hm-overview-alerts button::after, [role="dialog"]:has(.hm-overview-dialog) button::after { content: ""; position: absolute; min-width: 44px; min-height: 44px; inset: 50% auto auto 50%; transform: translate(-50%,-50%); }
+.hm-overview-capture-actions { display: flex; flex-wrap: wrap; gap: var(--hm-space-150); }
+.hm-overview-alerts [data-slot="banner"] { margin: 0; border-radius: 0; border-inline: 0; border-top: 0; padding-inline: var(--hm-space-300); align-items: center; }
+.hm-overview-dialog { overflow-wrap: anywhere; }
+.hm-overview-dialog p { margin-block: var(--hm-space-150); }
+.hm-overview-alerts-more { display: flex; align-items: center; min-height: 40px; padding-inline: 48px; border-bottom: 1px solid var(--hm-color-border-default); }
+.hm-overview-alerts-more button { padding-inline: 0; min-width: 0; }
+
+/* Grouped conditions (#1966): one full-width row that opens the rest, aligned with the banners it holds. */
+.hm-overview-alert-group { border-bottom: 1px solid var(--hm-color-border-default); }
+.hm-overview-alert-group > [data-slot="collapsible-trigger"] { min-height: 44px; align-items: center; border-radius: 0; padding-inline: var(--hm-space-300); }
+.hm-overview-alert-group [data-slot="collapsible-panel"] > div { padding: 0; }
+.hm-overview-alert-group [data-slot="banner"] + [data-slot="banner"], .hm-overview-alert-group > [data-slot="collapsible-panel"] > div > div + div { border-top: 1px solid var(--hm-color-border-default); }
+.hm-overview-alert-meta { display: block; margin-top: var(--hm-space-050); color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); }

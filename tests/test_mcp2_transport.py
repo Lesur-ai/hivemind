@@ -1,12 +1,15 @@
 """SDK 2 wire contract through the production factories and auth middleware.
 
-No provider/store traffic: process-owned infrastructure hooks are covered by the
-lifespan suites. These tests isolate the actual MCP HTTP app/auth boundary.
+No external provider/storage traffic: Core identity uses the existing isolated
+native store fixture. Process infrastructure remains covered by lifespan owners.
+These tests isolate the actual MCP HTTP app/auth boundary.
 """
 import asyncio
 from contextlib import asynccontextmanager
 import json
 import socket
+from types import SimpleNamespace
+from uuid import uuid4
 
 import uvicorn
 
@@ -14,6 +17,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from tests.fakes.inference_fakes import apply_graph_memory_baseline_env
+from tests.store_memory_fixtures import STAMP, store_runtime  # noqa: F401
 
 KEY = "mcp2-wire-fixture-bootstrap-key-32chars"
 HEADERS = {"Authorization": f"Bearer {KEY}",
@@ -21,16 +25,49 @@ HEADERS = {"Authorization": f"Bearer {KEY}",
            "Accept": "application/json, text/event-stream"}
 
 
+def _native_core_runtime(monkeypatch, native):
+    """Reuse the native store fixture; lifecycle preparation does not authenticate."""
+    from hivemind_authority.protocol import Audit
+    from live_mem.core import auth_runtime
+    from live_mem.core.auth_browser import hashed
+    from live_mem.core.auth_runtime import AuthRuntime
+    from tests.test_asgi_lifespan_integration import _prepare_core_session_preflight
+
+    preflight = _prepare_core_session_preflight(monkeypatch)
+    runtime, identity, deployment = native
+    # The internal startup credential stays with the lifecycle-only preflight;
+    # the HTTP caller below is authenticated by the real native token methods.
+    runtime.authenticate = preflight.authenticate
+
+    def register(tx):
+        q = tx.scoped(runtime.test_tenant)
+        credential = dict(q.get('credentials', (identity.credential_id,)))
+        q.put('credentials', credential | {'secret_hash': hashed(KEY)})
+        agent = dict(q.get('agents', (identity.agent_id,)))
+        q.put('agents', agent | {'kind': 'owned', 'owner_user_id': runtime.test_user,
+                                'revision': agent['revision'] + 1})
+
+    runtime.authority.transact(None, runtime.authority.store_version,
+        Audit(str(uuid4()), STAMP, 'system', deployment, 'system', deployment,
+              'fixture', 'deployment', deployment, 'success'), register)
+    runtime._store_only = True
+    runtime.native = SimpleNamespace(oauth=None, human=None)
+    for name in ('token_info', 'managed_actions', 'managed_spaces', 'managed_operator',
+                 'managed_capability_flags'):
+        setattr(runtime, name, getattr(AuthRuntime, name).__get__(runtime))
+    monkeypatch.setattr(auth_runtime, 'get_auth_runtime', lambda: runtime)
+    return runtime
+
+
 @pytest.fixture(params=["core", "graph"])
-def wire_app(request, monkeypatch):
+def wire_app(request, monkeypatch, store_runtime):
     if request.param == "core":
         from live_mem import server
         from live_mem.auth.context import bind_mcp_request_identity
         from live_mem.auth.middleware import AuthMiddleware
         from live_mem.tools import register_all_tools
         from live_mem.tools.exposure import HivemindMCPServer
-        from tests.test_asgi_lifespan_integration import _prepare_core_session_preflight
-        _prepare_core_session_preflight(monkeypatch)
+        _native_core_runtime(monkeypatch, store_runtime)
         mcp = HivemindMCPServer("core-wire", version="1.6.1",
                                lifespan=server._lifespan,
                                middleware=[bind_mcp_request_identity])
@@ -41,17 +78,36 @@ def wire_app(request, monkeypatch):
         factory = server.create_app()
         limit = server.settings.mcp_request_max_bytes
     else:
-        from mcp.server.mcpserver import MCPServer
-        apply_graph_memory_baseline_env(monkeypatch)
-        from mcp_memory import server
-        from mcp_memory.auth.context import bind_mcp_auth
-        from mcp_memory.auth.middleware import AuthMiddleware
-        mcp = MCPServer("graph-wire", tools=server.mcp._tool_manager.list_tools(),
-                        middleware=[bind_mcp_auth])
-        monkeypatch.setattr(server, "mcp", mcp)
-        monkeypatch.setattr(server.settings, "admin_bootstrap_key", KEY)
-        factory = server._create_app()
-        limit = server.settings.mcp_request_max_bytes
+        return graph_wire_app.__wrapped__(request, monkeypatch)
+    # Preserve the factory's SDK configuration, isolate infrastructure hooks,
+    # and put the real component auth middleware around its HTTP transport.
+    inner = factory
+    while hasattr(inner, "app"):
+        inner = inner.app
+    return AuthMiddleware(inner), limit, request.param
+
+
+@pytest.fixture(params=["graph"])
+def graph_wire_app(request, monkeypatch):
+    """Graph's production factory, independent of Core's native-store fixture."""
+    from mcp.server.mcpserver import MCPServer
+    apply_graph_memory_baseline_env(monkeypatch)
+    from mcp_memory import server
+    from mcp_memory.auth.context import bind_mcp_auth
+    from mcp_memory.auth.middleware import AuthMiddleware
+    mcp = MCPServer("graph-wire", tools=server.mcp._tool_manager.list_tools(),
+                    middleware=[bind_mcp_auth])
+    if request.param == 'graph-sse':
+        streamable_http_app = mcp.streamable_http_app
+        monkeypatch.setattr(mcp, 'streamable_http_app', lambda **kwargs:
+                            streamable_http_app(**(kwargs | {'json_response': False})))
+    monkeypatch.setattr(server, "mcp", mcp)
+    monkeypatch.setattr(server.settings, "admin_bootstrap_key", KEY)
+    # #2776: this wire fixture authenticates with the 1.6 bootstrap key, a declared mode.
+    from tests.fakes.inference_fakes import declare_graph_legacy_auth
+    declare_graph_legacy_auth(monkeypatch)
+    factory = server._create_app()
+    limit = server.settings.mcp_request_max_bytes
     # Preserve the factory's SDK configuration, isolate infrastructure hooks,
     # and put the real component auth middleware around its HTTP transport.
     inner = factory
@@ -81,6 +137,7 @@ def _initialize(client, *, size=None):
     }, size=size)
 
 
+@pytest.mark.parametrize('store_runtime', [pytest.param('sqlite', id=pytest.HIDDEN_PARAM)], indirect=True)
 def test_factory_accepts_above_four_mib_and_exact_wire_limit(wire_app):
     app, limit, _ = wire_app
     assert limit == 75 * 1024 * 1024
@@ -90,7 +147,8 @@ def test_factory_accepts_above_four_mib_and_exact_wire_limit(wire_app):
         assert _initialize(client, size=limit + 1).status_code == 413
 
 
-def test_modern_stateless_request_preserves_real_auth_context(wire_app):
+@pytest.mark.parametrize('store_runtime', [pytest.param('sqlite', id=pytest.HIDDEN_PARAM)], indirect=True)
+def test_modern_stateless_request_preserves_real_auth_context(wire_app, store_runtime):
     app, _, kind = wire_app
     params = {
         "name": "system_whoami", "arguments": {},
@@ -114,8 +172,14 @@ def test_modern_stateless_request_preserves_real_auth_context(wire_app):
             message = response.json()
         result = json.loads(message["result"]["content"][0]["text"])
         assert result["status"] == "ok"
-        assert result["auth_type"] == "bootstrap"
-        assert {"read", "write", "admin"} <= set(result["permissions"])
+        if kind == 'core':
+            assert result['auth_type'] == 'auth17'
+            assert result['client_name'] == store_runtime[1].agent_id
+            assert result['permissions'] == []
+            assert result['allowed_spaces'] == ['team']
+        else:
+            assert result["auth_type"] == "bootstrap"
+            assert {"read", "write", "admin"} <= set(result["permissions"])
         denied = _rpc(client, "tools/call", params, headers={
             "Content-Type": "application/json",
             "MCP-Protocol-Version": "2026-07-28",
@@ -125,8 +189,32 @@ def test_modern_stateless_request_preserves_real_auth_context(wire_app):
 
 
 @asynccontextmanager
-async def _running_http(app):
+async def _running_http(app, *, lifespan="on", traffic=None):
     from sse_starlette.sse import AppStatus
+
+    if traffic is not None:
+        downstream = app
+
+        async def app(scope, receive, send):
+            if scope['type'] != 'http':
+                return await downstream(scope, receive, send)
+            row = {'method': scope['method'], 'port': scope['client'][1],
+                   'headers': dict(scope['headers']), 'body': bytearray()}
+            traffic.append(row)
+
+            async def observed_receive():
+                message = await receive()
+                if message['type'] == 'http.request':
+                    row['body'].extend(message.get('body', b''))
+                return message
+
+            async def observed_send(message):
+                if message['type'] == 'http.response.start':
+                    row['status'] = message['status']
+                    row['response_headers'] = dict(message['headers'])
+                await send(message)
+
+            return await downstream(scope, observed_receive, observed_send)
 
     # sse-starlette 3.3.4 observes Uvicorn shutdown via process-global state.
     # Closing this test server must not drain the next test's fresh server.
@@ -135,7 +223,7 @@ async def _running_http(app):
         sock.bind(("127.0.0.1", 0))
         sock.listen()
         server = uvicorn.Server(uvicorn.Config(
-            app, log_config=None, lifespan="on", access_log=False,
+            app, log_config=None, lifespan=lifespan, access_log=False,
         ))
         task = asyncio.create_task(server.serve(sockets=[sock]))
         try:
@@ -154,7 +242,8 @@ async def _running_http(app):
                 AppStatus.should_exit = previous_sse_exit
 
 
-async def test_owned_cli_and_bridge_clients_over_real_http(wire_app):
+@pytest.mark.parametrize('store_runtime', [pytest.param('sqlite', id=pytest.HIDDEN_PARAM)], indirect=True)
+async def test_owned_cli_and_bridge_clients_over_real_http(wire_app, store_runtime):
     """Exercise both shipped Python adapters against each production transport."""
     from scripts.cli.client import MCPClient
     from live_mem.core.graph_bridge import GraphMemoryClient
@@ -165,14 +254,23 @@ async def test_owned_cli_and_bridge_clients_over_real_http(wire_app):
         bridge = GraphMemoryClient(url, KEY, timeout=5)
         results = [await cli.call_tool("system_whoami", {}),
                    await bridge.call_tool("system_whoami", {})]
-        results += await bridge.call_tools_batch([
+        delivered = []
+        batch = await bridge.call_tools_batch([
             ("system_whoami", {}), ("system_whoami", {}),
-        ])
+        ], on_result=lambda index, reply: delivered.append((index, reply)))
+        results += batch
+        assert delivered == list(enumerate(batch))  # OP3: each reply is delivered as it completes
         assert len(results) == 4
         for result in results:
             assert result["status"] == "ok", (kind, result)
-            assert result["auth_type"] == "bootstrap"
-            assert {"read", "write", "admin"} <= set(result["permissions"])
+            if kind == 'core':
+                assert result['auth_type'] == 'auth17'
+                assert result['client_name'] == store_runtime[1].agent_id
+                assert result['permissions'] == []
+                assert result['allowed_spaces'] == ['team']
+            else:
+                assert result["auth_type"] == "bootstrap"
+                assert {"read", "write", "admin"} <= set(result["permissions"])
 
 
 def _response_message(response):
@@ -183,33 +281,51 @@ def _response_message(response):
     return response.json()
 
 
-def test_production_core_discovery_binds_current_identity(monkeypatch):
+@pytest.mark.parametrize('store_runtime', [pytest.param('sqlite', id=pytest.HIDDEN_PARAM)], indirect=True)
+def test_production_core_discovery_binds_current_identity(monkeypatch, store_runtime):
     """Do not replace server.mcp: pin its actual registration and middleware.
 
-    A session opened by an admin must project the reader's current permissions,
+    A session opened by an owned agent must project the next agent's current rights,
     and modern stateless discovery must use the same production wiring.
     """
     from live_mem import server
     from live_mem.auth.middleware import AuthMiddleware
-    from live_mem.tools.exposure import DISCOVERY_NAMES_BY_PERMISSION, ToolPermission
-    from tests.test_asgi_lifespan_integration import _prepare_core_session_preflight
+    from live_mem.tools.exposure import DISCOVERY_NAMES_BY_PERMISSION, registered_exposure_names
+    from live_mem.core.auth_browser import hashed
+    from hivemind_authority.protocol import Audit
 
-    _prepare_core_session_preflight(monkeypatch)
+    runtime = _native_core_runtime(monkeypatch, store_runtime)
+    reader_agent, reader_credential = str(uuid4()), str(uuid4())
+    deployment = store_runtime[2]
+
+    def reader(tx):
+        q = tx.scoped(runtime.test_tenant)
+        q.put('agents', dict(agent_id=reader_agent, tenant_id=runtime.test_tenant,
+            name='reader', kind='system', status='active', owner_user_id=None, revision=1))
+        q.put('credentials', dict(credential_id=reader_credential, tenant_id=runtime.test_tenant,
+            kind='agent', principal_kind='agent', principal_id=reader_agent,
+            secret_hash=hashed('reader-fixture'), not_after=None, revoked_at=None))
+        q.put('grants', dict(grant_id=str(uuid4()), tenant_id=runtime.test_tenant,
+            subject_kind='agent', subject_id=reader_agent, scope_kind='space', scope_id='team',
+            level='read', created_by=None, revoked_at=None))
+
+    runtime.authority.transact(None, runtime.authority.store_version,
+        Audit(str(uuid4()), STAMP, 'system', deployment, 'system', deployment,
+              'fixture', 'deployment', deployment, 'success'), reader)
     monkeypatch.setattr(server.settings, "hivemind_mesh_enabled", "false")
     monkeypatch.setattr(server.settings, "admin_bootstrap_key", KEY)
     app = server.create_app()
     while hasattr(app, "app"):
         app = app.app
     app = AuthMiddleware(app)
-    validate_token = app._validate_token
-
-    async def validate_fixture(token):
-        if token == "reader-fixture":
-            return {"type": "token", "client_name": "reader",
-                    "permissions": ["read"], "allowed_resources": ["fixture"]}
-        return await validate_token(token)
-
-    monkeypatch.setattr(app, "_validate_token", validate_fixture)
+    # Same exact native set as the real startup transport owner, with MID ready.
+    # #2500: receipted SHORT tools are not offered on the 1.7 line.
+    common = set(DISCOVERY_NAMES_BY_PERMISSION['read']) | {'short_note', 'mid_consolidate'}
+    receipted = {'short_note_once', 'short_note_receipt'}
+    owned_tools = {'space_personal', 'publication_draft', 'publication_revise',
+        'publication_submit', 'publication_cancel', 'publication_apply', 'publication_get',
+        'publication_list', 'publication_review', 'publication_policy_get', 'publication_policy_set'}
+    order = registered_exposure_names()
     with TestClient(app, base_url="http://localhost:8002") as client:
         initialized = _initialize(client)
         assert initialized.status_code == 200
@@ -220,8 +336,8 @@ def test_production_core_discovery_binds_current_identity(monkeypatch):
                             json={"jsonrpc": "2.0", "method": "notifications/initialized"})
         assert ready.status_code == 202
         for modern in (False, True):
-            for permission, token in ((ToolPermission.ADMIN, KEY),
-                                      (ToolPermission.READ, "reader-fixture")):
+            for owned, token, agent in ((True, KEY, store_runtime[1].agent_id),
+                                        (False, 'reader-fixture', reader_agent)):
                 headers = {**(HEADERS if modern else session_headers),
                            "Authorization": f"Bearer {token}"}
                 params = {}
@@ -232,8 +348,19 @@ def test_production_core_discovery_binds_current_identity(monkeypatch):
                         "io.modelcontextprotocol/clientCapabilities": {},
                     }
                 message = _response_message(_rpc(client, "tools/list", params, headers=headers))
-                assert [tool["name"] for tool in message["result"]["tools"]] == list(
-                    DISCOVERY_NAMES_BY_PERMISSION[permission])
+                expected = common | (owned_tools if owned else set())
+                assert [tool['name'] for tool in message['result']['tools']] == sorted(expected, key=order.index)
+                assert not receipted & {tool['name'] for tool in message['result']['tools']}
+                whoami = _response_message(_rpc(client, 'tools/call',
+                    {'name': 'system_whoami', 'arguments': {}, **params}, headers=headers))
+                caller = json.loads(whoami['result']['content'][0]['text'])
+                assert caller['auth_type'] == 'auth17' and caller['client_name'] == agent
+                assert caller['allowed_spaces'] == ['team'] and caller['permissions'] == []
+                about = _response_message(_rpc(client, 'tools/call',
+                    {'name': 'system_about', 'arguments': {}, **params}, headers=headers))
+                about = json.loads(about['result']['content'][0]['text'])
+                assert about['capabilities']['short_write_receipts'] == {'version': 1, 'available': False}
+                assert {tool['name'] for tool in about['tools']} == expected
 
 
 def test_production_graph_installs_request_identity_boundary(monkeypatch):

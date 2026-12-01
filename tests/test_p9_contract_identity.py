@@ -80,6 +80,8 @@ async def test_system_health_uses_real_status_enum_and_hivemind_name(
     # P13-1C: "LLM not configured" is now a resolved-profile fact, not a pair
     # of settings strings. No role configured -> the historical warning block.
     with core_inference_runtime(chat=False, embedding=False):
+        from live_mem.core import service_health
+        await service_health._heartbeat.sample()
         result = await _system_handler("system_health")()
 
     assert result["status"] == "degraded"
@@ -105,9 +107,15 @@ def test_public_docs_distinguish_authenticated_transport_from_baseline_tools() -
 
 def test_mcp_spec_matches_optional_default_space_rules_and_identifier_charset() -> None:
     spec = _read("docs/MCP_TOOLS_SPEC.md")
-    assert 'rules: str = ""' in spec
-    assert "empty loads DEFAULT_RULES_FILE" in spec
-    assert "letters, numbers, underscore, hyphen" in spec
+    create = spec.split("### `space_create`", 1)[1].split("### `space_update`", 1)[0]
+    create = " ".join(create.split())
+    assert 'rules: str = ""' in create
+    assert "empty loads DEFAULT_RULES_FILE" in create
+    assert ("For new browser and local slugs on the authority-store lifecycle, use up to 64 "
+            "lowercase ASCII letters, digits and single hyphens.") in create
+    assert "Slugs remain reserved after retirement." in create
+    assert ("These callers pass a stable name using the existing "
+            "letters, numbers, underscore and hyphen grammar.") in create
 
 
 def test_long_query_discloses_its_embedding_provider_dependency() -> None:
@@ -116,17 +124,23 @@ def test_long_query_discloses_its_embedding_provider_dependency() -> None:
     assert "performs no\ngenerative/chat completion" in section
     assert "configured embedding endpoint" in section
     assert "(no-LLM)" not in section
+    # The opt-in answer mode is the only chat-provider call, and it is disclosed.
+    assert "`answer_scopes`" in section
+    assert "one chat completion" in section
 
 
 def test_long_query_registered_schema_discloses_embedding_without_chat() -> None:
     mcp = MCPServer(name="p9-long-query-contract")
-    assert graph_tools.register(mcp) == 16
+    assert graph_tools.register(mcp) == 19
     tool = mcp._tool_manager._tools["long_query"]
     schema_text = str(tool.description) + str(tool.parameters)
 
     assert "configured embedding endpoint" in schema_text
     assert "no generative chat completion" in schema_text
     assert "no language model is invoked" not in schema_text
+    # Retrieval stays chat-free; the explicit answer mode states its provider call.
+    assert "calls the configured chat provider" in schema_text
+    assert "answer_scopes" in tool.parameters["properties"]
 
 
 def test_public_onboarding_requires_complete_provider_model_configuration() -> None:
@@ -163,7 +177,8 @@ def test_public_docs_lock_resolved_shared_restore_contract() -> None:
 
 
 def test_readme_tool_tables_keep_manage_and_confirmation_contracts() -> None:
-    for relative in ("README.md", "README.fr.md"):
+    # #2656: the English operator table lives in docs/MEMORY_OPERATIONS.md.
+    for relative in ("docs/MEMORY_OPERATIONS.md", "README.fr.md"):
         readme = _read(relative)
         for tool in ("bank_compact", "bank_repair", "bank_write", "bank_delete"):
             row = next(
@@ -270,8 +285,10 @@ def test_mesh_activation_release_notes_are_versioned_and_bound_recovery() -> Non
 
 
 def test_public_docker_quickstarts_pin_the_compose_feature_floor() -> None:
+    # #2656: the English README carries only the local profile and points to
+    # the quickstart for its versions; the standard-stack floor stays in
+    # docs/DEPLOYMENT.md, where the former README quickstart moved.
     for relative in (
-        "README.md",
         "README.fr.md",
         "docs/DEPLOYMENT.md",
         "CLAUDE_CODE_INTEGRATION.md",
@@ -504,8 +521,9 @@ def test_faq_avoids_unbounded_capacity_and_unsourced_latency_claims() -> None:
 
 
 def test_public_mesh_docs_expose_the_two_node_pairing_limit() -> None:
+    # #2656: the English README no longer mentions Project Mesh.
     for relative in (
-        "README.md",
+        "docs/product/concepts/index.md",
         "README.fr.md",
         "docs/PROJECT_MESH.md",
         "docs/DEPLOYMENT.md",

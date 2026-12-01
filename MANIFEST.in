@@ -1,0 +1,5 @@
+recursive-include src/live_mem/static *
+recursive-include frontend/portal *.json *.js *.mjs *.jsx *.css *.html *.md
+prune frontend/portal/node_modules
+recursive-include third_party/hivemind-ui *.tgz *.json *.txt
+include VERSION

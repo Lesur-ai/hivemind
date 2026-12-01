@@ -1,0 +1,207 @@
+/* Space V2 gutters and Dashboard spacing. The DS owns all component paint. */
+[data-documents-tab] .hm-knowledge {
+  padding: var(--hm-space-300) var(--hm-space-gutter) var(--hm-space-400);
+}
+
+.hm-knowledge {
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.hm-knowledge-header,
+.hm-knowledge-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--hm-space-150);
+}
+
+.hm-knowledge-header,
+.hm-knowledge-actions {
+  justify-content: space-between;
+}
+
+.hm-knowledge > .hm-knowledge-views {
+  gap: var(--hm-space-300);
+}
+
+[data-documents-tab] > .hm-space-document-views {
+  gap: 0;
+}
+
+.hm-knowledge-heading,
+.hm-knowledge-source,
+.hm-knowledge-form,
+.hm-knowledge-ask,
+.hm-knowledge-answer {
+  display: grid;
+  min-width: 0;
+  gap: var(--hm-space-200);
+}
+
+.hm-knowledge-heading {
+  gap: var(--hm-space-050);
+}
+
+.hm-knowledge-heading :is(h2, p),
+.hm-knowledge-context,
+.hm-knowledge-answer p,
+.hm-knowledge-source p {
+  margin: 0;
+}
+
+.hm-knowledge-heading h2 {
+  font: var(--hm-font-heading-large-weight) var(--hm-font-heading-large-size)/var(--hm-font-heading-large-line-height) var(--hm-font-heading-large-family);
+  letter-spacing: var(--hm-font-heading-large-letter-spacing);
+}
+
+.hm-knowledge-heading p,
+.hm-knowledge-muted {
+  color: var(--hm-color-text-subtle);
+}
+
+.hm-knowledge-muted {
+  font-size: var(--hm-font-body-small-size);
+}
+
+.hm-knowledge-actions > button {
+  margin-inline-start: auto;
+}
+
+.hm-knowledge-ask {
+  gap: var(--hm-space-300);
+}
+
+.hm-knowledge-context {
+  font: var(--hm-font-heading-medium-weight) var(--hm-font-heading-medium-size)/var(--hm-font-heading-medium-line-height) var(--hm-font-heading-medium-family);
+  letter-spacing: var(--hm-font-heading-medium-letter-spacing);
+  overflow-wrap: anywhere;
+}
+
+.hm-knowledge-reply {
+  display: grid;
+  gap: var(--hm-space-050);
+}
+
+.hm-knowledge-reply p,
+.hm-knowledge-passage,
+.hm-knowledge-source {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* #2031: the DS has no heading-small role. "Answer" and "Sources" follow the DS sub-heading
+   pattern (Banner title): heading-medium family and weight at the body size of their context. */
+.hm-knowledge-answer h4 {
+  margin: 0;
+  font-family: var(--hm-font-heading-medium-family);
+  font-weight: var(--hm-font-heading-medium-weight);
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.hm-knowledge-sources {
+  border-block-start: 1px solid var(--hm-color-border-default);
+  padding-block-start: var(--hm-space-150);
+}
+
+.hm-knowledge-sources ul {
+  display: grid;
+  row-gap: var(--hm-space-150);
+  padding: 0;
+  margin: var(--hm-space-050) 0 0;
+  list-style: none;
+}
+
+.hm-knowledge-sources li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--hm-space-050);
+}
+
+.hm-knowledge-sources button {
+  max-width: 100%;
+  white-space: normal;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.hm-knowledge-source [data-slot="badge"] {
+  justify-self: start;
+}
+
+.hm-knowledge-pending {
+  display: flex;
+  align-items: center;
+  gap: var(--hm-space-100);
+}
+
+.hm-knowledge .hm-space-graph-explorer { min-height: 540px; }
+.hm-knowledge .hm-space-graph-canvas { min-height: 420px; }
+
+@media (max-width: 640px) {
+  [data-documents-tab] .hm-knowledge {
+    padding-block-start: var(--hm-space-200);
+  }
+
+  .hm-knowledge > .hm-knowledge-views { gap: var(--hm-space-200); }
+
+  .hm-knowledge-header > [role="tablist"] { flex: none; }
+  .hm-knowledge .hm-space-graph-explorer { min-height: 0; }
+  .hm-knowledge .hm-space-graph-canvas { min-height: 300px; }
+}
+
+/* The space question (Product Designer, 2026-11-17). In the header: a field that opens the panel, with its shortcut. */
+/* The field keeps its catalogue paint (32px); its wrapper's block padding is the product's 44px pointer region, and the
+   matching negative margin keeps the prototype's layout. A press on that region opens the panel too. */
+.hm-space-ask {
+  --hm-space-ask-hit: max(0px, calc((44px - var(--hm-size-control-sm)) / 2));
+  width: auto; margin-inline-end: var(--hm-space-250); min-width: 0;
+  padding-block: var(--hm-space-ask-hit); margin-block: calc(-1 * var(--hm-space-ask-hit)); cursor: pointer;
+}
+.hm-space-ask [data-slot="input"] { cursor: pointer; }
+.hm-space-ask [data-slot="input"]:disabled { cursor: not-allowed; }
+.hm-space-ask-keys { display: inline-flex; padding-inline-end: var(--hm-space-050); }
+
+.hm-ask-panel { display: flex; flex-direction: column; min-width: 0; }
+.hm-ask-form { padding: var(--hm-space-100) var(--hm-space-250); border-bottom: 1px solid var(--hm-color-border-default); }
+.hm-ask-body { min-width: 0; max-height: min(62vh, 640px); overflow: auto; }
+.hm-ask-section { display: flex; flex-direction: column; gap: var(--hm-space-150); padding: var(--hm-space-200) var(--hm-space-250); min-width: 0; }
+.hm-ask-section + .hm-ask-section { padding-top: 0; }
+.hm-ask-label { margin: 0; color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); font-weight: var(--hm-font-weight-medium); }
+/* The product's 44px pointer regions (#2701): 12px between wrapped pill rows keeps their regions apart, and each Recent
+   row is a 44px row, as elsewhere in the Portal. */
+.hm-ask-suggestions { display: flex; flex-wrap: wrap; gap: var(--hm-space-150) var(--hm-space-100); }
+.hm-ask-recent { gap: var(--hm-space-075); }
+.hm-ask-history { display: flex; flex-direction: column; margin: 0 calc(-1 * var(--hm-space-100)); padding: 0; list-style: none; }
+/* #2701 D4: Recent rows are DS ghost Buttons. This class only lays them out: full width, start-aligned, one line,
+   44px tall (the row is its own pointer region). */
+.hm-ask-history .hm-ask-recent-row { width: 100%; min-height: 44px; justify-content: flex-start; text-align: start; }
+.hm-ask-recent-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hm-ask-searching { align-items: center; justify-content: center; gap: var(--hm-space-150); padding-block: var(--hm-space-400); color: var(--hm-color-text-subtle); text-align: center; }
+.hm-ask-source-title {
+  margin: 0; overflow-wrap: anywhere;
+  font: var(--hm-font-heading-medium-weight) var(--hm-font-heading-medium-size)/var(--hm-font-heading-medium-line-height) var(--hm-font-heading-medium-family);
+}
+.hm-ask-section .hm-knowledge-answer { gap: var(--hm-space-200); }
+.hm-ask-hints {
+  display: flex; justify-content: flex-end; gap: var(--hm-space-250); padding: var(--hm-space-100) var(--hm-space-250);
+  border-top: 1px solid var(--hm-color-border-default); color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size);
+}
+.hm-ask-hints > span { display: inline-flex; align-items: center; gap: var(--hm-space-075); }
+
+/* Loader: the header graph in miniature, turning in 3D (GraphSpinner). */
+.hm-ask-graph { display: block; flex-shrink: 0; overflow: visible; }
+.hm-ask-graph-edge { stroke: var(--hm-color-border-default); stroke-width: .5; }
+
+/* Motion (Product Designer, 2026-11-17): the panel rises in; the area under the field glides between heights while
+   each view fades in after the previous one faded out, so nothing jumps or flashes. Nothing moves when reduced. */
+.hm-ask-smooth { overflow: hidden; }
+@media (prefers-reduced-motion: no-preference) {
+  .hm-ask-smooth { transition: height .34s cubic-bezier(.2, .8, .2, 1); }
+  .hm-ask-view { animation: hm-ask-view-in .28s .08s cubic-bezier(.2, .8, .2, 1) both; }
+  .hm-ask-searching { transition: opacity .18s ease, transform .18s ease; }
+  .hm-ask-searching.is-leaving { opacity: 0; transform: translateY(-6px); }
+  @keyframes hm-ask-view-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+}

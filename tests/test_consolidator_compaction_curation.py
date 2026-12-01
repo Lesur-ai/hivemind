@@ -44,13 +44,23 @@ async def test_history_is_distilled_before_it_can_reach_current_work():
     assert all(call.kwargs["retry_policy"] == "none" for call in calls)
 
 
-async def test_original_duplicate_h1s_and_line_endings_are_code_owned():
-    source = "prefix\r\n# Root\r\n\r\n" + "first history " * 100 + "\r\n# Root\r\n\r\n" + "second history " * 100
+@pytest.mark.parametrize('provenance', [0, 1, 2], ids=['plain-prefix', 'v1-provenance-prefix', 'v2-journal-prefix'])
+async def test_original_duplicate_h1s_and_line_endings_are_code_owned(provenance):
+    from live_mem.core.auth_authorship import decorate_sources, read_sources
+    prefix = "prefix\r\n"
+    if provenance:
+        from live_mem.core.auth_authorship import journal_reference
+        refs = ([journal_reference('a'*64, 'space/bank/facts.md')] if provenance == 2 else
+                [dict(kind='unclaimed', key='space/bank/facts.md', origin_instance_id=None, content_sha256='a'*64)])
+        prefix = decorate_sources('', refs, version=provenance).replace('\n', '\r\n')
+    source = prefix + "# Root\r\n\r\n" + "first history " * 100 + "\r\n# Root\r\n\r\n" + "second history " * 100
     service = make_service()
     service._complete_chat = AsyncMock(side_effect=[reply("# Generated title\nFirst conclusion."), reply("## Another label\nSecond conclusion.")])
     candidate, details = await service._plan_single_file_compaction("facts.md", source, 100, "")
     assert candidate is not None
-    assert candidate.startswith("prefix\r\n# Root\r\n")
+    assert candidate.startswith(prefix + "# Root\r\n")
+    if provenance:
+        assert read_sources(candidate) == read_sources(source)
     assert [h.heading for h in module._strict_compaction_sections(candidate) if h.level == 1] == ["# Root", "# Root"]
     assert not candidate.endswith(("\n", "\r"))
     assert "\n" not in candidate.replace("\r\n", "")

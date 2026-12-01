@@ -27,6 +27,25 @@ def _flat(text: str) -> str:
     return " ".join(text.split())
 
 
+def test_temporal_validity_and_uncertainty_contract_in_all_templates():
+    root = Path(__file__).resolve().parents[1]
+    assert "recording date is NOT the validity date" in SYSTEM_PROMPT_ENGLISH
+    assert "undated" in SYSTEM_PROMPT_ENGLISH and "conflict to" in SYSTEM_PROMPT_ENGLISH
+    for template in (root / 'RULES').glob('*.memory.bank.md'):
+        content = template.read_text()
+        assert 'effective/validity date' in content and 'source\n  authority' in content, template
+        assert '`superseded`' in content and 'undated conflict' in content, template
+        assert '`journal_query`' in content and 'earlier consolidations are unavailable' in content, template
+
+
+def test_temporal_live_oracle_rejects_copying_neutral_input():
+    import pytest
+    from tests.test_consolidation_temporal_live import CURRENT, SOURCES, assert_temporal_bank
+    with pytest.raises(AssertionError, match='identify'):
+        assert_temporal_bank('T3', {'file':CURRENT+'\n\n'+SOURCES['T3']}, 'file')
+    assert_temporal_bank('T3', {'file':CURRENT+'\n\nUNVERIFIED undated claim: 32k; conflict requires verification.'}, 'file')
+
+
 def _service() -> ConsolidatorService:
     # Prompt construction needs no constructor state (same seam as the sibling
     # prompt tests): only the pure builder is exercised.

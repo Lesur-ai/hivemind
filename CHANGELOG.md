@@ -15,6 +15,576 @@ linked guides when installing or upgrading.
 
 ## [Unreleased] — Hivemind public release
 
+- Roadmap planning (2026-10-29): target external Plakar backup integration for
+  1.8.0, replacing the internal per-space scheduler proposal. Hivemind retains
+  coherent capture and guarded restore. Align roadmap references; no backup
+  implementation, runtime qualification or release is delivered by this plan.
+
+## [1.7.0] — 2026-12-01
+
+Hivemind 1.7.0 gives every person and every agent an identity of their own.
+People sign in to the Portal, connect their MCP clients through OAuth and get
+a personal space. Operators manage users, agents, groups and access from the
+Portal. Memory operations become recoverable and easier to follow.
+
+[Compatibility](#compatibility) lists the clients and identity providers 1.7
+was tested with, and [Known limits](#known-limits) what 1.7 does not cover.
+
+**Release identity.** Hivemind now reports runtime version `1.7.0`.
+
+**Upgrade.** The upgrade from 1.6 is offline and one-way: it runs an import,
+which replacing the images alone does not perform. Read
+[Upgrading from 1.6](#upgrading-from-16) below, then follow the
+[1.6 to 1.7 upgrade guide](docs/UPGRADE_1_6_TO_1_7.md).
+
+Hivemind OSS is strictly mono-tenant; the `space_id` allowlist is not a tenant
+boundary; the Portal extension seam is described in
+[`docs/EXTENSION_POINTS.md`](docs/EXTENSION_POINTS.md). Upgrading from
+separate Live Memory and Graph Memory services is covered by the
+[migration guide](docs/MIGRATION_LIVE_GRAPH_TO_HIVEMIND.md).
+
+### Upgrading from 1.6
+
+- **Offline, one-way import.** Stop every 1.6 service and back up the
+  deployment. A one-time job moves the internal `long` credential to the Core
+  data volume, then the importer runs a dry run whose report you review before
+  applying it. Do not initialize a fresh installation over an existing 1.6
+  bucket.
+- **Your 1.6 tokens keep working for MCP.** A token with an email becomes an
+  agent owned by a pending user, with the same rights. A token without an
+  email becomes a standalone system agent. `admin` tokens become operator
+  grants. Tokens keep their expiry: one created without an expiry works until
+  you revoke it.
+- **Token administration moves to the Portal.** The 1.6 token tools are still
+  listed but refused. Manage agents, credentials and grants under **Account**
+  or **Operator tools → Identity & Groups**.
+- **Identity provider connections are declared again**, in the server's OIDC
+  connections file. The import does not carry them over.
+- **Bring your own S3 bucket.** Hivemind no longer ships an S3 server. An
+  S3-backed deployment uses an external S3-compatible bucket that honours
+  conditional writes, and sets `S3_ENDPOINT_URL` and `S3_BUCKET_NAME`
+  explicitly for both Core and the `long` runtime. A deployment on the local
+  SQLite profile (`STORAGE_BACKEND=sqlite`) leaves the S3 endpoint, credential
+  and encryption settings unset; Core refuses to start otherwise.
+- **One Core volume to back up.** It now holds the authority store together
+  with the credential and binding of the `long` runtime. Back it up as one
+  unit, with the memory objects taken in the same stopped window.
+- **Declare the embedding input ceiling.** An embedding profile without a
+  built-in ceiling must set `INFERENCE_EMBEDDING_MAX_INPUT_BYTES`; ingestion
+  and queries are refused otherwise.
+- **Private certificate authorities.** On Linux, outgoing HTTPS calls use the
+  operating system's CA store, not `SSL_CERT_FILE` or `SSL_CERT_DIR`. Check
+  your identity provider connection before activation.
+- **The Portal opens at `/`.** `/admin` redirects there during 1.7.x.
+- **Authority stores from earlier 1.7 candidates** must be upgraded offline to
+  schema 5 before this build starts.
+
+### Added
+
+#### Identity and access
+
+- Sign in to the Portal with a local account (email, password and
+  authenticator code) or through your organization's identity provider over
+  OpenID Connect. Signing in grants no rights by itself.
+- Manage users, agents, groups, projects and access grants in the Portal. An
+  agent is either linked to a person, and never exceeds that person's rights,
+  or standalone. Each agent credential issued by 1.7 has an expiry and is
+  shown once.
+- Deployment operators administer users, agents, groups, tenants and projects
+  but hold no right on space content by default.
+- Every identity or access change is written with its audit event, in one
+  authority store. It runs on SQLite; see [Known limits](#known-limits) for
+  PostgreSQL.
+- Protected actions on identity, access and Mesh ask you to confirm your
+  identity again in the same browser session. A confirmation stays valid for
+  15 minutes by default (`AUTH_BROWSER_STEP_UP_SECONDS`).
+
+#### MCP clients
+
+- Connect Claude Code and Codex CLI with OAuth: sign in, approve the
+  connection, then choose or create the agent. When you are not signed in,
+  the approval page offers to sign in first, including with a local account.
+  A credential pasted into a client configuration keeps working.
+- Claude Auto-connect lets a Claude Team or Enterprise organization connect
+  its members through Claude's managed authorization. Each eligible member
+  gets a dedicated agent with their current read and write rights. Operators
+  set it up under **Operator tools → Identity & Groups**, following
+  [Connect a Claude organization](docs/product/connect/claude-organization.md).
+- The OAuth policy can allow the client identities published by the Claude
+  apps and by ChatGPT.
+
+#### Personal memory
+
+- Each person has one personal space, refused to other users and their
+  agents.
+- Publish selected personal content to a shared space. You confirm the exact
+  content, and a manager of the destination approves it unless that space
+  allows direct publication. An interrupted publication can be resumed.
+
+#### Memory
+
+- **Recoverable notes.** Notes processed by consolidation stay in a trash for
+  30 days by default (`SHORT_TRASH_RETENTION_DAYS`). Agents can list and read
+  them; people restore them from the Portal.
+- **Automatic consolidation, per space.** It stays off until someone with
+  Read, Write and Manage on the space saves a policy from the Portal. The
+  default threshold is 50 notes.
+- **Document ingestion as a background job.** An agent with read and write
+  access can ingest a document into `long` memory. The first ingestion binds
+  `long` memory and builds the space's ontology.
+- **Complete space archives.** Capture SHORT, MID and LONG of a space as one
+  verified archive from the Backups page, without the former 64 MiB ceiling,
+  and import it into a new space. Operators can also import a space archive
+  made by 1.6.
+- **Space display names.** A space gets an editable display name. The
+  `space_id` chosen at creation stays stable and remains reserved after
+  deletion.
+- **Activity history** for each space, with optional hourly summaries that an
+  operator turns on (`HOURLY_SUMMARIES_ENABLED`).
+- New MCP tools cover publication (`publication_*`), the note trash
+  (`short_trash_list`, `short_trash_read`), activity
+  (`space_activity_summary`, `space_activity_operations`) and the personal
+  space (`space_personal`). `space_list` gains optional pagination, search and
+  sorting. Existing tool names and aliases are unchanged; see
+  [MCP tools](docs/product/reference/tools.md).
+
+#### Portal and operations
+
+- A redesigned Portal: a Home page with recent activity, a sortable Spaces
+  list with consolidation of several spaces at once, and one page per space
+  with Overview, Short, Mid, Long, Documents, Activity, Access and Settings
+  tabs.
+- Create a space in guided steps: rules, ontology, consolidation settings and
+  access.
+- **Memory Operations** shows memory job outcomes and access across a tenant
+  without exposing memory content.
+- **Operator configuration** shows the effective settings and prepares `.env`
+  changes without applying them.
+- Project Mesh has one workspace page and a guided **Join a Mesh space**
+  dialog that validates a pasted invitation before anything is created.
+- **Local mode without authentication** for one person's computer: a
+  loopback-only instance where local programs connect without a credential.
+  See the [local mode guide](docs/LOCAL_MODE.md).
+- In the CLI, `agent create` and `agent issue-token` let you review an
+  agent's access and token duration, then finish in **Account → Agents**.
+
+### Changed
+
+- **Consolidation is sturdier.** It resumes verified work after an
+  interruption without processing it twice, can finish while agents keep
+  writing in the same space, and replays a refused batch note by note instead
+  of stopping the run. A note too large to process stays in SHORT, is counted
+  in the result (`quarantined_notes`) and no longer holds back the notes after
+  it.
+- **SHORT writes are bounded.** `short_note` accepts up to 64 tags of 256
+  characters each and a note of at most 1 MiB; larger input is refused before
+  anything is written. With authentication enabled, a space at its
+  pending-note capacity refuses new notes with `short_capacity` until they are
+  consolidated.
+- **A stopped consolidation says why.** Job status and the CLI report the
+  cause, and whether it is temporary, permanent or needs an operator.
+- **Compaction runs after every successful consolidation**, including one an
+  agent starts, so bank files stay near their target size.
+- **`long` answers use more of the provider's context.** The former fixed cuts
+  (2,048-character introduction, 4,000-character passage, four sources) are
+  gone.
+- The Portal shows Memory Vault captures and ingested documents separately,
+  each with its own ontology and status.
+- The Python CLI requires Python 3.14. The authority-store stack requires
+  Docker Compose 2.30 or later.
+- Core and Graph Memory read `.env` files the same way, with python-dotenv
+  1.2.4. Compatible dependency refreshes: httpx2 and httpcore2 2.16.0 in Core;
+  httpx2 2.16.0, aiohttp 3.14.5, boto3 1.43.118, pydantic-settings 2.16.1 and
+  tenacity 9.2.1 in Graph Memory.
+- The shipped CI and release workflows pin setup-node 7.1.0, setup-uv 10.3.0,
+  upload-artifact 7.0.2 and download-artifact 8.0.2.
+
+### Removed
+
+- The bundled S3 server and the Compose `dev` profile that started it.
+  Existing `minio_data` volumes are not touched; see
+  [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) to move their data.
+- The standalone graph console and its browser-only API. Use the Portal; the
+  embedded `long` runtime and its MCP tools are unchanged.
+
+### Fixed
+
+- Consolidation no longer stops on a space that holds nested objects under
+  `live/`. They are left in place and reported in the job result.
+- Two backups of the same space started in the same second no longer
+  overwrite each other.
+- Full Graph backups keep every document when several share a filename, and
+  check that the original files are intact. These archives use format 1.2;
+  restore them with a release that supports it.
+- Replacing or cleaning up a document keeps its retained original. Downloads
+  are checked against the original checksum when one is available.
+
+### Security
+
+- A pending installed or imported account must be assigned to its OIDC
+  connection explicitly (`pending_user_connections`), or finish local setup,
+  before its first sign-in.
+- Graph Memory's Soup Sieve dependency is updated to address CSS selector
+  denial-of-service vulnerabilities.
+- The OpenTelemetry API dependency is updated to address a trace parsing
+  denial-of-service vulnerability.
+
+### Compatibility
+
+| Area | 1.7.0 |
+| --- | --- |
+| MCP tools | Canonical names and historical aliases are unchanged; `short_note` remains the note-writing tool. |
+| MCP clients over OAuth | Tested with Claude Code 2.1.286 and Codex CLI 0.162.1. |
+| Claude.ai, Claude Desktop and mobile | Needs Hivemind reachable from the public Internet over HTTPS with a publicly trusted certificate. |
+| ChatGPT connector | Its client identity can be allowed in the OAuth policy. |
+| Identity providers | Tested with Keycloak 26.8.1. Google and JumpCloud follow the same generic contract. |
+| Authority store | SQLite. PostgreSQL install, import and recovery workflows are not supported in 1.7. |
+| Local mode | Long-memory ingestion and search need Docker Engine 28 or later and Docker Compose 2.30.1 or later. |
+
+### Known limits
+
+**Not in 1.7:**
+
+- SCIM directory provisioning, planned for 1.8.0.
+- Automatic offboarding from the identity provider. Suspend the person and
+  revoke their credentials in Hivemind.
+- Dynamic Client Registration for MCP clients. Use client metadata documents
+  or a pre-registered client.
+- Several organizations per deployment. Hivemind OSS is mono-tenant: use one
+  deployment per organization.
+- User-level project screens, planned for 1.8.0. Operators manage projects.
+- Receipted SHORT writes (`short_note_once`, `short_note_receipt`). Use
+  `short_note`, which is unchanged.
+
+**Identity and clients:**
+
+- An agent holds at most 16 live Claude access tokens.
+- MFA is as strong as the identity provider's policy; Hivemind does not
+  enforce a universal MFA or back-channel logout claim.
+- An MCP session idle for 30 minutes is closed and the client must start a
+  new one.
+
+**Agents and personal content:**
+
+- Agent credentials cannot yet create, restore or delete backups, restore a
+  note from the trash, delete a space, or compact or repair a bank. People do
+  these from the Portal. Turning on automatic consolidation also needs a
+  person signed in to the Portal.
+- The owner's confirmation applies to publications only. An agent allowed to
+  read a personal space and to write in a shared space can copy personal
+  content there as an ordinary note.
+- A publication is applied as a note. A revision that carries a document is
+  refused, and the destination cannot be a Mesh space.
+
+**Memory and display:**
+
+- Some annotated `long` passages can still be shortened without a
+  partial-result warning.
+- Consolidation handles at most 512 objects per inventory; paging beyond that
+  is deferred to 1.8.0. Automatic recovery reuses only proven work: an
+  ambiguous effect still needs an operator.
+- The Portal access inventory is not paginated and refuses responses above
+  450,000 JSON bytes. Expired and revoked OAuth records are not swept yet;
+  plan storage capacity.
+
+**Installation:**
+
+- A fresh installation's first-owner setup code is valid for 24 hours.
+  Complete the owner's local sign-in before relying on an identity provider.
+
+### Further changes and fixes
+
+- Operators can read Configuration with or without an OAuth policy configured.
+
+- The Space LONG reader now lists the entities each archive or document contributed
+  to the graph.
+
+- The Space header shows the Memory vault and Documents graphs side by side in
+  depth and counts the Memory vault's entities separately from documents.
+
+- The ontology line of a space's Documents tab now reads "Ontology", shows its type as a
+  coloured badge with an explanation on hover, and opens a clearer definition panel with
+  titled tables.
+
+- The Long tab shows the Memory Vault archives beside their list, grouped by
+  compaction, instead of in a drawer.
+
+- The Mid tab shows the Memory Bank files beside their list instead of in a
+  drawer.
+
+- Questions are asked of the whole space from the Space header, in a command
+  palette opened with Cmd/Ctrl+K.
+
+- Entities listed for a file open the knowledge graph on themselves, and a file
+  can be shown in the graph.
+
+- Switching between the Long and Documents tabs of a space no longer fetches the space graph a second time.
+
+- Rotate a sealed OIDC client secret or private key offline without recreating
+  the connection or disrupting linked accounts; interrupted rotations can be
+  resumed with the same command and value.
+
+- The Hivemind image no longer contains build, CI and test tooling that the service never runs.
+
+- Long-term memory extraction recovers more often from relations whose entities the model forgot to declare: it now lets
+  the model declare them or withdraw those relations, and reports how many corrections and withdrawals took place.
+
+- The Portal no longer labels API tokens that never expire as Expired.
+
+- The Core and Graph Memory images no longer ship the unused OpenAI Python SDK; inference keeps its existing HTTP client.
+
+- Keyboard focus returns to the Account agent drawer after cancelling or saving
+  an agent rename, including when the rename dialog closes under load.
+
+- The archive list of a space's Long tab now updates with Refresh and Auto-refresh, without leaving the tab.
+
+- Closing the space question palette always returns keyboard focus to its
+  trigger, and an answer no longer flashes when it appears.
+
+- Sharing access now requires an active recipient, in the Portal (including
+  for operator-created grants) and through the native system API. A linked
+  agent must belong to the sharing person unless the person is an operator.
+
+- Creating a space with the shipped standard rules passed explicitly now starts it with the standard memory bank, as
+  creating it without rules already did, so its first consolidation no longer fails with `normal_create_without_body`.
+  Custom rules keep an empty bank. Existing spaces are unchanged: to repair one that has an empty bank, write the
+  standard documents with `mid_write` before consolidating. Thanks to giuliano-ippoliti (#157, #158).
+
+- A paused automatic transfer prompts you only when MID captures are waiting to be indexed.
+
+- Download a copy of your SHORT notes and MID Memory Bank from your personal space's Settings.
+
+- Creating a personal backup in the Portal keeps the 32 newest personal backups for that space. The oldest is removed only after its replacement has been verified.
+
+- Retry when the Portal cannot verify your sign-in. If the session has ended, sign in again to return to your current view after entering your authenticator code.
+
+- Shared spaces now show who created them, in the Spaces list and in the space details. The list no longer has an Owner column, filter or sort, and the creation wizard no longer asks for an owner.
+  - Hivemind records the account or agent that creates a space and shows its current name. Nobody can edit it.
+  - A space upgraded from 1.6 shows its former owner label, marked **From legacy Owner field**. A space restored from an archive is marked **Restored from an archive**.
+  - Personal spaces show **System** as creator and the user separately as owner.
+
+- Consolidation lists in the Portal now name another member's agent, as **Agent <name>**, instead of **Author unavailable** when its owner cannot be shown to you.
+
+- Fix LONG reindex failures on S3-compatible storage that returns an empty continuation token on the last page.
+
+- Clarify local-mode setup and lifecycle operations, including inference settings,
+  direct backup/deletion calls, deleted-space backup limits and stack removal.
+
+- Graph Memory refuses to start if its configured embedding profile has no
+  effective byte ceiling. Before upgrading, set the ceiling using
+  `INFERENCE_EMBEDDING_MAX_INPUT_BYTES` or `LLMAAS_EMBEDDING_MAX_INPUT_BYTES`
+  if the profile has no built-in ceiling. The startup log names the required
+  variable. Core reports missing chat variables when hourly summaries are
+  active. Operators can review verified missing settings for running services
+  in Configuration.
+
+- Fix duplicate originals blocking Memory Vault rebuilds after an interrupted MID archive ingestion.
+
+- The knowledge graph keeps your selected node, neighborhood and zoom during automatic refresh.
+
+- Operators can find blocked spaces and act on archive indexes from Memory Operations. Storage, errors and recent activity remain visible by project.
+
+- Explore the knowledge graph in full screen, follow facts and relations, and ask a question in the bottom panel to read a generated answer with its sources.
+
+- Consolidations requested by OAuth agents no longer fail silently when the
+  worker was not recreated after enabling OAuth: the worker logs an error at
+  start, the job reports `oauth_policy_missing`, and the OAuth setup guide
+  recreates Core and the worker together.
+
+- Consolidations requested through an OAuth connection, including Claude
+  Auto-connect, no longer fail when the access token expires or is refreshed
+  before the job runs. A job stops only when its authorization is revoked or
+  ended, and then reports `authorization_revoked` or `authorization_expired`.
+  Jobs queued by a static agent token keep running after that token is revoked
+  or rotated; disable the agent to stop them.
+
+- Agent, group, project and tenant names can no longer contain `@` or invisible characters, so an agent cannot pass for a person or an e-mail address in access lists. Existing names are unchanged.
+
+- Local mode improvements:
+  - Local mode no longer answers `429 Too Many Requests` when local programs
+    and the Portal send many requests; authenticated deployments keep their
+    rate limits. If you bind `waf/Caddyfile` into your own WAF container, also
+    bind `waf/rate-limits.caddy` beside it at `/etc/caddy/rate-limits.caddy`, or
+    the WAF refuses to start.
+  - In local mode, the Portal now lets you create a space from the Spaces
+    screen, including when no space exists yet.
+  - In local mode, Claude Code, Codex and other MCP clients now see and can
+    call the backup, restore, space deletion, document ingestion and index
+    rebuild tools. Reconnect a client that was already connected to see them.
+  - Local mode now consolidates, compacts and archives memory automatically, so
+    the Memory Vault fills without manual calls; any local program can read and
+    change a space's consolidation threshold, MID size target and automatic
+    archive setting.
+  - A new local installation now consolidates notes in batches of 5 instead of
+    2, so a consolidation needs fewer model calls. Authenticated deployments are
+    unchanged. An existing local installation keeps its value until you set
+    `CONSOLIDATION_BATCH_SIZE=5` in its `.env` and start it again.
+  - After you create a space, the Spaces screen now lists it reliably instead of
+    sometimes showing an error.
+  - In local mode, back up a space completely (notes, memory bank and long-memory
+    documents), download the archive and import it into a fresh local
+    deployment to recover a deleted space. An archive is limited to 64 MiB
+    compressed on the SQLite profile.
+  - In local mode, the Portal now lets you consolidate notes, edit a space's
+    rules, send the bank to long-term memory, upload and reindex documents, set
+    the automatic consolidation threshold, and delete a space.
+  - In local mode, writes into a space are briefly refused with
+    `maintenance_paused` while a complete backup or an import of that space
+    runs; nothing is written, so retry a moment later. The archive no longer
+    risks mixing states captured before and after a concurrent write.
+
+- Asking a question in the graph explorer shows the entities and sources behind the answer. Dismiss the answer to return to your previous view.
+
+- See past failures and current incidents side by side for each space in Memory Operations.
+
+- Email addresses are no longer case sensitive: `Alice@example.org` and
+  `alice@example.org` are the same account everywhere, including the 1.6
+  import, which now merges such tokens into one user. If an existing
+  installation already has two accounts that differ only by case, each one
+  signs in only with its exact spelling until an operator keeps one;
+  `maintenance_cli email-collisions` lists them. Run the 1.6 import dry run again before applying if it was made
+  with an earlier version.
+
+- Space → Access in the Portal now lets you grant, change and remove direct
+  access for your agents, other users and groups on a shared space, add all
+  your agents at once, and shows access inherited from projects and groups.
+
+- The personal-space guide, FAQ and sign-in guide now state that a deployment
+  operator who adds or resets local sign-in on an account can sign in as that
+  person, personal space included, without asking or notifying them. The
+  action is audited under the operator's identity.
+
+- The space deletion page now states that deleting a space does not remove its long memory in 1.7.0, and that no Portal or tool action removes it.
+
+- Deployments that ran an earlier 1.7 candidate with an OIDC connection review
+  the OIDC links of installed and imported accounts once after upgrading:
+  `maintenance_cli oidc-bindings-review` lists, read-only, those not on the
+  connection assigned to the account.
+
+- Creating, adding, resetting or disabling a local sign-in now always requires
+  a signed-in operator in the Portal with a recent identity confirmation; API
+  bearer credentials are no longer accepted for these actions. To issue a first
+  setup access, use the offline `local setup --user` command.
+
+- The collapsed Portal menu now shows the hivemind logo at the top.
+
+- Asking a space about its Memory now answers from the latest version of each
+  bank file first, and searches older versions only when the latest ones do not
+  answer.
+
+- The personal-space guide and FAQ again state that administrators cannot read
+  your personal space through Hivemind, and describe the one exception: a
+  deployment operator who sets up a new password sign-in on your account can
+  sign in as you.
+
+- Claude Auto-connect now admits only the e-mail domains an operator declares for each tenant with `maintenance_cli claude-domains`. The authority store moves to schema 5: after the offline upgrade, declare the domains before members connect again, because an empty list admits nobody.
+
+- The OAuth policy file no longer caps the refresh-family lifetime or the
+  number of active OAuth connections: the operator chooses them. The
+  recommended values are now 90 days, 500 connections per tenant and 16 per
+  agent.
+
+- On the Portal sign-in page, what you start typing before the page has
+  finished loading now stays in the field you chose.
+
+- `long_query` on a space that has not been projected to long-term memory yet
+  now tells the agent that the first `long_push` or ingestion connects it,
+  instead of asking for `graph_connect`, which is not needed.
+
+- In local mode, Home now says plainly that hourly summaries are not
+  available, instead of suggesting they are on their way.
+
+- A Core with a long audit history now starts, exports and prunes its audit
+  log without restarting in a loop, and keeps answering requests meanwhile.
+
+- In local mode, Home no longer promises agent names that cannot appear: it
+  says that the agent ranking is not available in this mode.
+
+- The "Connect local agents" dialog no longer describes a mode change and a
+  per-space exposure that local mode does not offer, and its "Copy code"
+  buttons are easier to hit.
+
+- In local mode, loading the Portal no longer logs a failed sign-in session
+  request in the browser console and in the Core audit log.
+
+- The local install guide now covers HTTPS on `localhost`, the trusted proxy
+  setting and certificate trust, so the first owner can sign in from a browser.
+
+- The local install guide prepares `.env` with `configure_dev_env.py
+  --s3-bucket-from-installer`, which no longer asks for a bucket name before
+  the installer allocates one.
+
+- The Portal sign-in page no longer offers an Access token field: people sign
+  in with their own account, and agent access tokens are for MCP clients and
+  the CLI. A token sent to the old sign-in endpoint is refused with a clear
+  error instead of opening a session that ended at once.
+
+- The release notes and the troubleshooting page now explain how to recognize
+  a consolidation held by an unconfirmed write (`effect_unsettled`), and when a
+  clean worker restart releases its space.
+
+- The embedded long-memory service now refuses to start when its Core binding
+  is missing, instead of starting in a degraded mode. Always start the stack
+  with the Compose overlay of the deployment (`docker-compose.auth17.yml` or
+  `docker-compose.local.yml`), including when recreating a single service.
+
+- A space's Access page now shows people who have access but have never
+  signed in, marked "Pending · never signed in", so a manager can see that
+  access and reduce or remove it.
+
+- The documentation site can be packaged from an exact allowlist of sources
+  and deployed to GitHub Pages by a manual workflow gated by a protected
+  environment.
+
+- The OAuth pages now list OpenCode among the clients an administrator can
+  allow, with the policy entry it needs.
+
+- The worker's periodic lease renewal of a running job no longer slows down as
+  its space accumulates history, so it no longer delays the job's own memory
+  writes long enough to leave a consolidation held with `effect_unsettled`.
+
+- A space held by an unconfirmed memory write no longer keeps the authority
+  database busy while it waits: the worker checks it again at most about once a
+  minute, and runs it within about a minute once the write is settled.
+
+- A consolidation no longer stays held with `effect_unsettled` because the
+  authority database was busy for a few seconds while the worker recorded one
+  of its writes: the worker keeps trying for 15 seconds and records it, and
+  logs a line naming the write when it cannot.
+
+- A consolidation whose storage write lost its confirmation no longer stays
+  running until the worker is restarted: the worker checks the write itself
+  and the space runs again about a minute later. A job that still needs an
+  operator (an unconfirmed deletion) is shown as `Needs attention` in the
+  Portal and makes `/health` report `degraded`.
+
+- Resuming a paused space no longer stops Core on deployments with a long
+  audit history. When the maintenance command cannot read Core's answer to a
+  change, it now says the outcome is unknown instead of reporting Core as
+  unavailable.
+
+- A consolidation held on an unconfirmed deletion now finishes once an
+  operator settles that deletion, instead of failing. When a consolidation
+  ended in failure after writing to the bank, the next consolidation of the
+  same agent completes it without a new model call, even if other agents
+  changed the bank in between. A failed attempt now names the check that
+  stopped it in the worker log.
+
+- The documentation site has a "Why Hivemind" page, follows the Hivemind
+  design system and states product limits as facts where a reader needs them.
+
+- An uninitialized Memory Vault now shows an empty or waiting state.
+  A Vault that cannot be read still shows an availability warning.
+
+- The Access page of a shared space now lists your agents, other users and
+  groups in separate sections.
+
+- The 1.6 to 1.7 upgrade guides now provision the operational volume before
+  the import, give runnable commands for every step, cover the configuration,
+  HTTPS sign-in and long memory checks, and describe every list of the import
+  report. The backup and restore guide now covers the stop timeout, audit
+  export, Core volume copy, replacement buckets and sign-in after a restore.
+
 ---
 
 ## [1.6.6] — 2026-11-07

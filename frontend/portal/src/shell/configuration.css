@@ -1,0 +1,70 @@
+/* Layout only. DS owns typography, surfaces, controls and semantic colors.
+   Composition follows the accepted Dashboard: eyebrow header, one filter card,
+   DS card sections with label/value rows and DS disclosures for detail. */
+.hm-config-island > .content { background:var(--hm-elevation-surface-default); padding:var(--hm-space-300); }
+.hm-configuration { display:grid; gap:var(--hm-space-300); min-width:0; max-width:1600px; margin-inline:auto; padding-block:var(--hm-space-100) var(--hm-space-400); color:var(--hm-color-text-default); font-family:var(--hm-font-body-family); font-size:var(--hm-font-body-large-size); line-height:var(--hm-font-body-large-line-height); }
+.hm-configuration :is(h1,h2,p,dl,dd) { margin:0; }
+.hm-configuration :is(h1,h2,h3) { color:inherit; }
+.hm-configuration :is(section,article,header,div) { min-width:0; }
+.hm-config-header { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:var(--hm-space-200); }
+.hm-config-header h1 { font:var(--hm-font-heading-xlarge-weight) var(--hm-font-heading-xlarge-size)/var(--hm-font-heading-xlarge-line-height) var(--hm-font-heading-xlarge-family); letter-spacing:var(--hm-font-heading-xlarge-letter-spacing); margin-block:var(--hm-space-050); }
+.hm-config-eyebrow,.hm-config-muted,.hm-config-lede { color:var(--hm-color-text-subtle); }
+.hm-config-eyebrow,.hm-config-muted,.hm-config-network-value small,.hm-config-source small { font-size:var(--hm-font-body-small-size); }
+.hm-config-hidden { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+
+/* Filter region: scope, search and family on one row, stacked on narrow screens. */
+.hm-config-filters { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,2fr) minmax(0,1fr); gap:var(--hm-space-200); align-items:end; }
+.hm-config-field { min-width:0; }
+.hm-config-search:last-child { grid-column:span 2; }
+
+/* Sections: DS Card plus a vertical rhythm for its body. */
+.hm-config-section { display:grid; gap:var(--hm-space-150); min-width:0; }
+.hm-config-catalogue { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--hm-space-200); align-items:start; }
+.hm-config-entry { display:grid; gap:var(--hm-space-100); padding-block:var(--hm-space-200); border-block-start:1px solid var(--hm-color-border-default); overflow-wrap:anywhere; }
+.hm-config-entries > .hm-config-entry:first-child { border-block-start:0; padding-block-start:0; }
+.hm-config-entry-heading { display:flex; align-items:start; justify-content:space-between; flex-wrap:wrap; gap:var(--hm-space-100) var(--hm-space-200); }
+.hm-config-entry-label { flex:1 1 170px; font-weight:var(--hm-font-weight-medium); }
+.hm-config-value { font-weight:var(--hm-font-weight-medium); text-align:end; max-width:100%; white-space:pre-wrap; font-variant-numeric:tabular-nums; }
+.hm-config-tags,.hm-config-actions,.hm-config-loading,.hm-config-route { display:flex; flex-wrap:wrap; gap:var(--hm-space-100); align-items:center; }
+.hm-config-route { justify-content:space-between; gap:var(--hm-space-200); }
+.hm-config-observed { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:var(--hm-space-150); width:100%; }
+.hm-config-section code { font-family:var(--hm-font-code-family,monospace); overflow-wrap:anywhere; }
+.hm-configuration [data-slot="tabs-content"] { display:grid; gap:var(--hm-space-200); }
+
+/* Keep DS 32/40px paint; the transparent pointer region is 44px. */
+.hm-config-requirements, .hm-config-requirements dd { margin:0; }
+.hm-config-requirements dt { display:flex; flex-wrap:wrap; align-items:center; gap:var(--hm-space-100); }
+:is(.hm-configuration, [data-slot="dialog-popup"]:has(.hm-config-requirements)) button,.hm-configuration [data-slot="input-control"] { position:relative; }
+:is(.hm-configuration, [data-slot="dialog-popup"]:has(.hm-config-requirements)) button::after,.hm-configuration [data-slot="input-control"]::after { content:""; position:absolute; inset:50% auto auto 50%; transform:translate(-50%,-50%); width:100%; height:100%; min-width:44px; min-height:44px; }
+.hm-configuration [data-slot="input-control"] { isolation:isolate; }
+.hm-configuration [data-slot="input-control"]::after { z-index:-1; }
+.hm-configuration button { margin-block:var(--hm-space-025); }
+.hm-config-actions button[aria-disabled="true"] { cursor:not-allowed; opacity:0.6; }
+
+/* Per-hop observations: a DS table; rows restack as labelled blocks on phones. */
+.hm-config-network [data-slot="table-cell"] { vertical-align:top; }
+.hm-config-network-label { font-weight:var(--hm-font-weight-medium); }
+.hm-config-network-value,.hm-config-source { display:grid; gap:var(--hm-space-075); min-width:0; overflow-wrap:anywhere; }
+.hm-config-network-value .hm-config-value { text-align:start; }
+.hm-config-network-value small,.hm-config-source small { color:var(--hm-color-text-subtle); }
+.hm-config-source { border-block-start:1px solid var(--hm-color-border-default); padding-block-start:var(--hm-space-150); }
+.hm-config-mobile-label { display:none; }
+
+/* The draft stays in flow at every width: a docked bar hid the field being edited. */
+.hm-config-draft { min-width:0; }
+
+@media (max-width:1100px) { .hm-config-filters { grid-template-columns:minmax(0,1fr) minmax(0,1fr); } .hm-config-search { grid-column:1/-1; grid-row:2; } }
+@media (max-width:900px) { .hm-config-catalogue { grid-template-columns:1fr; } }
+@media (max-width:700px) {
+  .hm-config-network [data-slot="table-header"] { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+  .hm-config-network :is([data-slot="table"],[data-slot="table-body"]) { display:block; width:100%; }
+  .hm-config-network [data-slot="table-row"] { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--hm-space-150); padding-block:var(--hm-space-200); border-block-end:1px solid var(--hm-color-border-default); }
+  .hm-config-network [data-slot="table-cell"] { display:block; padding:0; border:0; height:auto; }
+  .hm-config-network [data-slot="table-cell"]:is(:first-child,:last-child) { grid-column:1/-1; }
+  .hm-config-mobile-label { display:block; color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); }
+}
+@media (max-width:600px) { .hm-config-filters { grid-template-columns:1fr; } .hm-config-search { grid-column:auto; grid-row:auto; } .hm-config-island > .content { padding:var(--hm-space-200); } }
+/* Automatic consolidation policy, also rendered in a space's Settings. */
+.hm-config-form-row { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--hm-space-200); align-items:start; }
+.hm-config-policy-form { border-block-start:1px solid var(--hm-color-border-default); padding-block-start:var(--hm-space-200); }
+@media (max-width:600px) { .hm-config-form-row { grid-template-columns:1fr; } }

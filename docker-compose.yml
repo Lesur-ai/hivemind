@@ -1,17 +1,21 @@
-# docker-compose.yml — Hivemind MCP service + WAF + embedded long runtime + optional dev MinIO
+# docker-compose.yml — Hivemind MCP service + WAF + embedded long runtime
 #
-# Usage:
-#   docker compose build
-#   docker compose up -d                      # default: WAF + hivemind + embedded long (graph-memory + Neo4j + Qdrant)
-#   docker compose --profile dev up -d        # dev: also brings up MinIO (local S3)
-#   docker compose logs -f
+# Usage: this base file is always combined with one deployment overlay, for
+# every command, including a single-service `up`:
+#   docker compose -f docker-compose.yml -f docker-compose.auth17.yml ...   # production (scripts/authority-compose.sh)
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml ...    # loopback-only local profile
+# Alone it is not a deployment: Core needs an installed authority store and
+# Graph refuses to start without the binding the overlay mounts (#2776).
 #
 # Network architecture:
 #   Internet -> WAF (port 8080) -> hivemind (port 8002, internal only)
 #   The embedded long runtime (graph-memory:8002), Neo4j and Qdrant stay on the
 #   internal Docker network with NO host ports and NO WAF route — only Hivemind
 #   is the public MCP entrypoint.
-#   MinIO S3 (console 9001 exposed for admin) — dev profile only.
+#
+# Storage (#823): Hivemind ships no S3 server. Every deployment, including
+# local development, points S3_* at an external S3-compatible service that
+# supports conditional writes (If-None-Match / If-Match). See docs/DEPLOYMENT.md.
 #
 # Embedded long runtime (mandatory, ADR-0019):
 #   Since P7 the long ontology/knowledge-graph engine is a repository-shipped
@@ -25,64 +29,15 @@
 x-hivemind-image: &hivemind-image
   build:
     context: .
-  image: hivemind:latest
-  pull_policy: build
+  image: ${HIVEMIND_IMAGE:-hivemind:latest}
+  pull_policy: ${HIVEMIND_PULL_POLICY:-build}
 
 services:
   # External image indexes below were verified on 2026-07-19. Tags document
   # the upstream release; digests make pulls immutable across architectures.
-  # ─────────────────────────────────────────────────────────────
-  # MinIO — S3-compatible object storage (local dev)
-  # ─────────────────────────────────────────────────────────────
-  minio:
-    profiles: [dev]
-    image: minio/minio:RELEASE.2025-09-07T16-13-09Z@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
-    # RA-2 : bloque l'escalade de privilège intra-conteneur (setuid, etc.).
-    security_opt:
-      - "no-new-privileges:true"
-    command: server /data --console-address ":9001"
-    ports:
-      - "9001:9001"       # Web console only — S3 API stays internal
-    environment:
-      MINIO_ROOT_USER: ${S3_ACCESS_KEY_ID:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${S3_SECRET_ACCESS_KEY:-minioadmin}
-      MINIO_DRIVE_MAX_TIMEOUT: 1m
-    volumes:
-      - minio_data:/data
-    restart: unless-stopped
-    networks:
-      - hivemind-network
-    healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 10s
-      timeout: 5s
-      start_period: 5s
-      retries: 3
-
-  # ─────────────────────────────────────────────────────────────
-  # MinIO init — creates the bucket on first run, then exits
-  # ─────────────────────────────────────────────────────────────
-  minio-init:
-    profiles: [dev]
-    image: minio/mc:RELEASE.2025-08-13T08-35-41Z@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727
-    security_opt:
-      - "no-new-privileges:true"     # RA-2
-    depends_on:
-      minio:
-        condition: service_healthy
-    entrypoint: >
-      /bin/sh -c "
-        mc alias set local http://minio:9000 \"$${MINIO_ROOT_USER}\" \"$${MINIO_ROOT_PASSWORD}\";
-        mc mb --ignore-existing local/\"$${BUCKET_NAME}\";
-        echo 'Bucket ready';
-      "
-    environment:
-      MINIO_ROOT_USER: ${S3_ACCESS_KEY_ID:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${S3_SECRET_ACCESS_KEY:-minioadmin}
-      BUCKET_NAME: ${S3_BUCKET_NAME:-hivemind}
-    networks:
-      - hivemind-network
-
+  #
+  # No object-storage server is packaged (#823): Core and Graph use the
+  # operator-supplied external S3 service configured in the env file.
   # ─────────────────────────────────────────────────────────────
   # WAF — Caddy + Coraza OWASP CRS + Rate Limiting
   # ─────────────────────────────────────────────────────────────
@@ -109,6 +64,9 @@ services:
       # - "443:443"
     volumes:
       - ./waf/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Rate-limit selector: enforces the zones of waf/Caddyfile. Only the
+      # local overlay replaces it (#2883); a missing file stops Caddy.
+      - ./waf/rate-limits.caddy:/etc/caddy/rate-limits.caddy:ro
       # Uncomment to persist Let's Encrypt certificates:
       # - caddy_data:/data
       # - caddy_config:/config
@@ -151,6 +109,26 @@ services:
     healthcheck:
       disable: true
 
+  # Explicit first-volume provisioning; repeat verifies, never recreates a
+  # missing DB behind a retained instance marker. No network or new daemon.
+  hivemind-operational-init:
+    <<: *hivemind-image
+    profiles: ["operational-init"]
+    command: ["python", "-m", "live_mem.core.operational", "--initialize"]
+    network_mode: none
+    read_only: true
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    environment:
+      - OPERATIONAL_DIRECTORY=/data/operational
+    volumes:
+      - hivemind_operational:/data/operational
+    restart: "no"
+    healthcheck:
+      disable: true
+
   # ─────────────────────────────────────────────────────────────
   # Hivemind — MCP server (formerly Live Memory service)
   # ─────────────────────────────────────────────────────────────
@@ -171,6 +149,7 @@ services:
       - ALL
     env_file: .env
     environment:
+      - AUTH_BROWSER_TRUSTED_PROXIES=${AUTH_BROWSER_TRUSTED_PROXIES:-[]}
       - MCP_REQUEST_MAX_BYTES=${MCP_REQUEST_MAX_BYTES:-78643200}
       # Embedded long runtime binding. The URL is the
       # internal compose service, not localhost/external. LONG_EMBEDDED_TOKEN is
@@ -181,10 +160,17 @@ services:
       # Compose deliberately fixes this basename so the isolated initializer
       # can validate an exact entry grammar without receiving any environment.
       - LONG_EMBEDDED_TOKEN_FILE=/data/secrets/long_embedded_token
+      - OPERATIONAL_DIRECTORY=/data/operational
+      # The deployer supplies the digest of the exact pulled Core image.
+      - AUTHORITY_IMAGE_DIGEST=${HIVEMIND_IMAGE_DIGEST:-${AUTHORITY_IMAGE_DIGEST:-}}
     volumes:
+      - hivemind_core_data:/data/core
       # Local-only secret store for the startup-created embedded long token
       # (survives restarts). Never shared, never routed through the WAF/host.
       - hivemind_secrets:/data/secrets
+      - hivemind_operational:/data/operational
+      # Sanitized host collector output; never grants Docker/SSH capabilities.
+      - ./operator-reports:/data/operator:ro
     depends_on:
       hivemind-secrets-init:
         condition: service_completed_successfully
@@ -199,6 +185,38 @@ services:
       timeout: 5s
       start_period: 10s
       retries: 3
+
+  # One worker owns all durable background jobs for this deployment.
+  hivemind-worker:
+    <<: *hivemind-image
+    command: ["hivemind-worker"]
+    # Let the existing 35 s request/drain bound finish before Docker kills it.
+    stop_grace_period: 45s
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    env_file: .env
+    environment:
+      # The worker does not serve Mesh; do not inherit the peer signing key.
+      - HIVEMIND_MESH_PRIVATE_KEY=
+      - LONG_EMBEDDED_URL=${LONG_EMBEDDED_URL:-http://graph-memory:8002}
+      - LONG_EMBEDDED_TOKEN=${LONG_EMBEDDED_TOKEN:-}
+      - LONG_EMBEDDED_TOKEN_FILE=/data/secrets/long_embedded_token
+      - OPERATIONAL_DIRECTORY=/data/operational
+      - AUTHORITY_IMAGE_DIGEST=${HIVEMIND_IMAGE_DIGEST:-${AUTHORITY_IMAGE_DIGEST:-}}
+    volumes:
+      - hivemind_core_data:/data/core
+      - hivemind_secrets:/data/secrets
+      - hivemind_operational:/data/operational
+    depends_on:
+      hivemind:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - hivemind-network
+    healthcheck:
+      disable: true
 
   # ─────────────────────────────────────────────────────────────
   # Embedded long runtime — Graph Memory (mandatory, ADR-0019)
@@ -242,12 +260,13 @@ services:
       # bleed Hivemind's public identity into the embedded service handshake/logs.
       - MCP_SERVER_NAME=hivemind-graph-memory
       - MCP_SERVER_DEBUG=${MCP_SERVER_DEBUG:-false}
-      # Unified token authority: the embedded service
-      # validates Hivemind's token store; there is NO separate Graph Memory
-      # token. ADMIN_BOOTSTRAP_KEY is the single shared admin credential and the
-      # token store key is local-only; localhost auth-bypass is disabled so the
-      # service fails closed on a missing/rejected credential.
-      - ADMIN_BOOTSTRAP_KEY=${ADMIN_BOOTSTRAP_KEY}
+      # Graph authenticates callers through Core only. Its binding (graph.env on
+      # the Core volume) is mounted by the deployment overlay: docker-compose.auth17.yml
+      # or docker-compose.local.yml. With this file alone Graph has no binding and
+      # refuses to start (#2776); it never falls back to 1.6 authentication.
+      # The Core bootstrap key is never passed to Graph: the explicit empty value
+      # wins over env_file inheritance. Localhost auth-bypass stays disabled.
+      - ADMIN_BOOTSTRAP_KEY=
       - LOCALHOST_AUTH_BYPASS=false
       - HIVEMIND_TOKENS_S3_KEY=${HIVEMIND_TOKENS_S3_KEY:-_system/tokens.json}
     depends_on:
@@ -327,7 +346,8 @@ networks:
     driver: bridge
 
 volumes:
-  minio_data:  # dev profile only — not created in prod
+  hivemind_core_data:
+  hivemind_operational:
   neo4j_data:
   neo4j_logs:
   qdrant_data:

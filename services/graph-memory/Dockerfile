@@ -12,7 +12,9 @@
 
 # Image officielle multi-architecture vérifiée le 2026-07-21. Toute mise à jour
 # doit conserver un tag patch-level et un digest, puis repasser le build.
-FROM python:3.14.8-slim-bookworm@sha256:44e000a07b48bef1517a2b14adc93c17af728ca98858b5e24c6e1b18de1b2ef2
+# Same runtime base as Core since 2026-11-10: Debian trixie links SQLite 3.46.1,
+# whose integrity check does not misreport valid rows as bookworm's 3.40.1 did (#2214).
+FROM python:3.14.8-slim-trixie@sha256:fbecd461fc72d21b2143c6eaba25143738079154a6d0ea3da3aec724f50eed4a
 
 # Public artifact identity; upstream provenance remains in THIRD_PARTY_NOTICES.md.
 LABEL org.opencontainers.image.title="Hivemind embedded long runtime"
@@ -35,7 +37,9 @@ COPY services/graph-memory/requirements.txt services/graph-memory/requirements.l
 RUN pip install --no-cache-dir --require-hashes -r requirements.lock
 
 # Créer un utilisateur non-root pour la sécurité
-RUN groupadd -r mcp && useradd -r -g mcp -d /app -s /sbin/nologin mcp
+RUN groupadd -r mcp && useradd -r -g mcp -d /app -s /sbin/nologin mcp \
+    && useradd -r -u 10001 -g mcp -d /app -s /sbin/nologin hivemind-local \
+    && install -d -o hivemind-local -g mcp -m 0700 /data/graph /data/maintenance
 
 # Copie des ontologies
 COPY services/graph-memory/ONTOLOGIES/ ./ONTOLOGIES/
@@ -50,14 +54,25 @@ COPY services/graph-memory/src/ ./src/
 # python-dotenv) sont déjà hash-lockées dans requirements.lock.
 COPY src/hivemind_inference/ ./hivemind_inference/
 
+# Inactive AUTH0 identity values: exact same package as Core, independent of inference.
+COPY src/hivemind_identity/ ./hivemind_identity/
+
+# LS2 (#1432): the shared local object primitive, the exact package Core ships,
+# so a SQLite-backed Graph never forks the storage engine.
+COPY src/hivemind_storage/ ./hivemind_storage/
+
 # Donner les droits à l'utilisateur mcp
-RUN chown -R mcp:mcp /app
+RUN chown -R mcp:mcp /app && chmod -R g+rwX /app/ONTOLOGIES
 
 # Port exposé
 EXPOSE 8002
 
 # Passer en utilisateur non-root
 USER mcp
+
+# Verify the actual linked SQLite runtime; store connections verify journal/sync policy.
+# The build fails on a SQLite whose integrity check misreports valid rows (#2214).
+RUN python -c "import json; from hivemind_storage.sqlite import runtime_info; print(json.dumps(runtime_info(), sort_keys=True))"
 
 # Readiness includes the process-local mutation-admission invariants.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \

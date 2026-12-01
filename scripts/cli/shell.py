@@ -47,6 +47,7 @@ from .display import (
     show_bank_compact_failure,
     show_graph_connected,
     show_graph_status,
+    show_archive_reindex,
     show_ingest_job,
     show_graph_push_result,
     show_graph_disconnected,
@@ -64,14 +65,20 @@ from .display import (
 # =============================================================================
 
 SHELL_COMMANDS = {
+    "agent create": "Create an owned agent (agent create --help; user account)",
+    "agent issue-token": "Review API token issuance and continue in the Portal (agent issue-token AGENT_ID)",
+    "personal": "personal ensure --confirm | read short|mid [CURSOR]",
+    "tool": "tool NAME [ARGUMENTS.json] — Portal tools, current rights",
+    "access": "access inventory | action ROUTE REQUEST.json --confirm — user account",
     "help": "Show help",
     "health": "Health status",
     "whoami": "Current token identity (name, permissions, spaces)",
     "about": "Service information",
-    "space create": 'Create a space (manage; space create <id> -d "desc" -r <rules.md> [-o owner])',
+    "space create": 'Create a space (manage; space create <id> -d "desc" -r <rules.md>)',
     "space invite": "Add a token to one space (space invite <space_id> <full_hash>)",
-    "space update": 'Update description/owner (space update <id> -d "desc" [-o "owner"])',
+    "space update": 'Update the description (space update <id> -d "desc")',
     "space update-rules": "Update rules (space update-rules <id> -f <rules.md>) manage",
+    "space auto-consolidation": "Set automatic trigger (space auto-consolidation <id> --threshold <count|default>) manage",
     "space list": "List spaces",
     "space info": "Space details (space info <id>)",
     "space status": "SHORT → MID → LONG progress (space status <id>)",
@@ -108,6 +115,7 @@ SHELL_COMMANDS = {
     "graph status": "Graph Memory connection status (graph status <space>)",
     "graph query": "Semantic long-tier query (graph query <space> <query> [--limit 10])",
     "graph job": "Ingestion job details (graph job <space> <job-id> [--archive])",
+    "graph archive-reindex": "Rebuild the pinned Memory Vault index (graph archive-reindex <space>)",
     "graph disconnect": "Disconnect from Graph Memory (graph disconnect <space>)",
     "graph use-local": "Replace a legacy override with the embedded/local graph (graph use-local <space>) manage",
     "backup create": "Create a backup (backup create <space> or backup create --all)",
@@ -126,6 +134,10 @@ SHELL_COMMANDS = {
 
 # Subcommands by verb (for contextual help)
 VERB_SUBCOMMANDS = {
+    "agent": {
+        "create": SHELL_COMMANDS["agent create"],
+        "issue-token": SHELL_COMMANDS["agent issue-token"],
+    },
     "space": {
         k.split(" ", 1)[1]: v
         for k, v in SHELL_COMMANDS.items()
@@ -180,6 +192,15 @@ async def dispatch(client: MCPClient, user_input: str, json_output: bool):
             _show_help()
         return
 
+    # Shared Portal surface; request files never enter command history as secrets.
+    if cmd in ("tool", "access", "personal"):
+        from .admin_commands import run
+        try:
+            show_json(await run(client, [cmd, *args]))
+        except (ValueError, OSError):
+            show_error("Invalid Portal command or request file. Use tool NAME [ARGUMENTS.json] or access inventory/action with --confirm.")
+        return
+
     # ── System ──
     if cmd == "health":
         result = await client.call_tool("system_health", {})
@@ -194,6 +215,12 @@ async def dispatch(client: MCPClient, user_input: str, json_output: bool):
         (show_json if json_output else show_about_result)(result)
 
     # ── Verbs with subcommands ──
+    elif cmd == "agent":
+        if args and args[0] in VERB_SUBCOMMANDS["agent"]:
+            await _handle_agent(client, args, json_output)
+        else:
+            _show_verb_help("agent")
+
     elif cmd == "space":
         if not args or args[0] == "help":
             _show_verb_help("space")
@@ -297,6 +324,33 @@ async def dispatch(client: MCPClient, user_input: str, json_output: bool):
 # =============================================================================
 
 
+async def _handle_agent(client, args, json_out):
+    import click
+
+    from .agents import create_agent, issue_agent_token
+    from .commands import agent_create_cmd, agent_issue_token_cmd
+    from .user_session import SessionUnavailable
+
+    sub, *options = args
+    if sub == "create":
+        command, action = agent_create_cmd, create_agent
+    else:
+        command, action = agent_issue_token_cmd, issue_agent_token
+    try:
+        with command.make_context(f"agent {sub}", options) as ctx:
+            values = dict(ctx.params)
+        values["json_output"] = values["json_output"] or json_out
+        await action(client, **values)
+    except click.exceptions.Exit:
+        return
+    except click.Abort:
+        show_warning("Agent creation cancelled." if sub == "create" else "API token deferred.")
+    except click.ClickException as exc:
+        show_error(exc.format_message())
+    except SessionUnavailable as exc:
+        show_error(str(exc))
+
+
 async def _handle_space(client, args, json_out):
     """Handler for space commands."""
     sub = args[0] if args else ""
@@ -306,7 +360,8 @@ async def _handle_space(client, args, json_out):
         description = ""
         rules = ""
         rules_file = ""
-        owner = ""
+        ontology = "auto"
+        ontology_file = ""
         remaining = args[1:]  # after "create"
         i = 0
         positional = []
@@ -321,9 +376,17 @@ async def _handle_space(client, args, json_out):
             elif flag == "--rules" and i + 1 < len(remaining):
                 rules = remaining[i + 1]
                 i += 2
-            elif flag in ("-o", "--owner") and i + 1 < len(remaining):
-                owner = remaining[i + 1]
+            elif flag == "--ontology" and i + 1 < len(remaining):
+                ontology = remaining[i + 1]
                 i += 2
+            elif flag == "--ontology-file" and i + 1 < len(remaining):
+                ontology_file = remaining[i + 1]
+                i += 2
+            elif flag.startswith("-") and flag != "-":
+                # #2810: an unknown or removed option (such as --owner) is
+                # refused, never read as a description or rules.
+                show_error(f"Unknown option: {flag}")
+                return
             else:
                 positional.append(flag)
                 i += 1
@@ -352,13 +415,22 @@ async def _handle_space(client, args, json_out):
                 "[yellow]   or: space create <space_id> <description> <rules_inline>[/yellow]"
             )
             return
-        if not rules:
-            show_error('Rules required: -r <file.md> or --rules "inline content"')
+        from .user_session import UserSessionClient
+        if not rules and not isinstance(client, UserSessionClient):
+            show_error("Rules required in MCP-key mode: --rules-file or --rules.")
             return
-
         tool_args = {"space_id": space_id, "description": description, "rules": rules}
-        if owner:
-            tool_args["owner"] = owner
+        if ontology_file and ontology != "auto":
+            show_error("Choose --ontology or --ontology-file.")
+            return
+        if ontology != "auto" or ontology_file:
+            tool_args["ontology"] = ontology
+        if ontology_file:
+            try:
+                tool_args["ontology_yaml"] = Path(ontology_file).read_text(encoding="utf-8")
+            except OSError:
+                show_error("Could not read the ontology file.")
+                return
         result = await client.call_tool("space_create", tool_args)
         if json_out:
             show_json(result)
@@ -389,24 +461,22 @@ async def _handle_space(client, args, json_out):
 
     elif sub == "update" and len(args) >= 2:
         space_id = args[1]
-        # Parse named options
+        # Parse named options; anything else (such as the removed --owner) is refused.
         description = ""
-        owner = ""
-        for i, a in enumerate(args):
-            if a in ("-d", "--description") and i + 1 < len(args):
+        i = 2
+        while i < len(args):
+            if args[i] in ("-d", "--description") and i + 1 < len(args):
                 description = args[i + 1]
-            elif a in ("-o", "--owner") and i + 1 < len(args):
-                owner = args[i + 1]
-        if not description and not owner:
+                i += 2
+            else:
+                show_error(f"Unknown option: {args[i]}")
+                return
+        if not description:
             console.print(
-                '[yellow]Usage: space update <space_id> -d "description" [-o "owner"][/yellow]'
+                '[yellow]Usage: space update <space_id> -d "description"[/yellow]'
             )
             return
-        tool_args = {"space_id": space_id}
-        if description:
-            tool_args["description"] = description
-        if owner:
-            tool_args["owner"] = owner
+        tool_args = {"space_id": space_id, "description": description}
         result = await client.call_tool("space_update", tool_args)
         if result.get("status") == "ok":
             show_space_updated(result)
@@ -436,6 +506,22 @@ async def _handle_space(client, args, json_out):
         (show_json if json_out else show_rules_updated)(result) if result.get(
             "status"
         ) == "ok" else show_error(result.get("message", "?"))
+
+    elif sub == "auto-consolidation" and len(args) >= 2:
+        if len(args) != 4 or args[2] != '--threshold':
+            show_error('Usage: space auto-consolidation <id> --threshold <count|default>')
+            return
+        threshold = args[3]
+        if threshold != 'default':
+            try:
+                threshold = int(threshold)
+                if threshold < 0:
+                    raise ValueError
+            except ValueError:
+                show_error('Threshold must be a non-negative count or default')
+                return
+        result = await client.call_tool('space_auto_consolidation', {'space_id': args[1], 'threshold': threshold})
+        show_json(result)
 
     elif sub == "list":
         result = await client.call_tool("space_list", {})
@@ -631,7 +717,7 @@ async def _handle_bank(client, args, json_out):
         consolidate_args = {"space_id": args[1]}
         if "--all-agents" in args[2:]:
             consolidate_args["agent"] = ""
-        result = await client.call_tool("bank_consolidate", consolidate_args)
+        result = await client.call_tool("mid_consolidate", consolidate_args)
         (show_json if json_out else show_consolidation_response)(result) if result.get(
             "status"
         ) in ("ok", "running", "queued") else show_error(result.get("message", "?"))
@@ -833,7 +919,7 @@ async def _handle_bank(client, args, json_out):
                 consolidate_args = {"space_id": sid}
                 if all_agents:
                     consolidate_args["agent"] = ""
-                job = await client.call_tool("bank_consolidate", consolidate_args)
+                job = await client.call_tool("mid_consolidate", consolidate_args)
                 if json_out:
                     show_json(job)
                 elif job.get("status") in ("running", "queued"):
@@ -860,6 +946,10 @@ def _validate_permissions(perms: str) -> bool:
 
 async def _handle_token(client, args, json_out):
     """Handler for token commands."""
+    from .user_session import UserSessionClient
+    if isinstance(client, UserSessionClient):
+        show_error("Human accounts use access inventory/action and native self.agents/self.credentials. Legacy tokens use MCP keys.")
+        return
     sub = args[0] if args else ""
 
     if sub == "create" and len(args) >= 2:
@@ -1194,6 +1284,10 @@ async def _handle_graph(client, args, json_out):
             "status"
         ) == "ok" else show_error(result.get("message", "?"))
 
+    elif sub == "archive-reindex" and len(args) == 2:
+        result = await client.call_tool("long_archive_reindex", {"space_id": args[1]})
+        (show_json if json_out else show_archive_reindex)(result)
+
     elif sub == "job":
         if len(args) not in (3, 4) or (len(args) == 4 and args[3] != "--archive"):
             show_warning("Usage: graph job <space> <job-id> [--archive]")
@@ -1251,8 +1345,28 @@ async def _handle_graph(client, args, json_out):
 async def _handle_backup(client, args, json_out):
     """Handler for backup commands."""
     sub = args[0] if args else ""
+    from .user_session import UserSessionClient, download_archive, import_archive
+    human = isinstance(client, UserSessionClient)
+    if human and sub == "download":
+        if len(args) != 4 or args[2] != "--output":
+            show_error("Use backup download BACKUP_ID --output FILE.tar.gz.")
+            return
+        show_json(await download_archive(client, args[1], args[3]))
+        return
+    if sub == "import":
+        if not human or len(args) != 4 or args[3] != "--confirm":
+            show_error("User import: backup import BACKUP_ID FILE.tar.gz --confirm.")
+            return
+        show_json(await import_archive(client, args[1], args[2]))
+        return
 
     if sub == "create":
+        if human:
+            if len(args) != 2 or args[1].startswith("--"):
+                show_error("Complete backups are per space: backup create SPACE_ID.")
+                return
+            show_json(await client.call_tool("backup_create", {"space_id": args[1], "complete": True}))
+            return
         # Support --all for backing up all spaces
         backup_all = "--all" in args
         if backup_all:
@@ -1290,6 +1404,9 @@ async def _handle_backup(client, args, json_out):
         result = await client.call_tool(
             "backup_restore", {"backup_id": args[1], "confirm": True}
         )
+        if result.get("status") == "accepted":
+            show_json(result)
+            return
         show_success("Restored") if result.get("status") == "ok" else show_error(
             result.get("message", "?")
         )
@@ -1360,9 +1477,13 @@ def _show_verb_help(verb: str):
 # =============================================================================
 
 
-async def run_shell(url: str, token: str):
+async def run_shell(url: str, token: str, user_mode: bool = False):
     """Starts the Hivemind interactive shell."""
-    client = MCPClient(url, token)
+    if user_mode:
+        from .user_session import UserSessionClient
+        client = UserSessionClient(url)
+    else:
+        client = MCPClient(url, token)
 
     # Autocompletion with all keywords
     words = list(SHELL_COMMANDS.keys()) + [
@@ -1387,8 +1508,6 @@ async def run_shell(url: str, token: str):
         "-d",
         "--rules-file",
         "--rules",
-        "--owner",
-        "-o",
         "--email",
         "-e",
         "--content-file",
@@ -1419,9 +1538,10 @@ async def run_shell(url: str, token: str):
             if not user_input.strip():
                 continue
 
-            # Detect --json
-            json_output = "--json" in user_input
-            clean_input = user_input.replace("--json", "").strip()
+            # The issuance handoff parses its own flags in Click.
+            token_handoff = re.match(r"\s*agent\s+issue-token(?:\s|$)", user_input, re.IGNORECASE)
+            json_output = not token_handoff and "--json" in user_input
+            clean_input = user_input if token_handoff else user_input.replace("--json", "").strip()
 
             # Quit
             if clean_input.lower() in ("quit", "exit"):

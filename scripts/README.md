@@ -1,7 +1,7 @@
 # 🖥️ Hivemind CLI, Shell & Tests
 
 > Scriptable CLI, interactive shell, and operational test scripts for Hivemind
-> `1.6.6`.
+> `1.7.0`.
 
 🇫🇷 [Version française](README.fr.md)
 
@@ -22,18 +22,18 @@ export MCP_TOKEN=your_secret_token      # Authentication token
 
 ---
 
-## Relationship with `/admin` and `/live`
+## Relationship with `/` and `/live`
 
 | Surface          | Exposes                                         | Notes                                                                                       |
 | ---------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `mcp_cli.py`     | **45 direct MCP operations**                    | Click commands + interactive shell. This README is the reference list.                       |
-| Web `/admin`     | Curated workflows via `POST /api/tool` proxy   | Authenticated web console (HttpOnly cookie). Sections: Dashboard, Spaces, Space Detail, Consolidation, Audit, Access, and Operator tools (Backups, Maintenance). |
+| `mcp_cli.py`     | **Direct MCP commands and a combined memory status view**                    | Click commands + interactive shell. This README is the reference list.                       |
+| Web `/`     | Curated workflows via `POST /api/tool` proxy   | Authenticated web console (HttpOnly cookie). Sections: Dashboard, Spaces, Space Detail, Consolidation, Audit, Access, and Operator tools (Backups, Maintenance). |
 | Web `/live`      | Read-only viewer of spaces / live notes / bank  | Uses dedicated REST endpoints (`/api/spaces`, `/api/live/<id>`, `/api/bank/<id>`), NOT MCP. |
 
 The MCP server's frozen fixture is the canonical tool surface. The CLI exposes
-45 direct operations, including space invitation and read-only long query, but does not mirror
+direct operations, including space invitation and read-only long query, but does not mirror
 every additive MCP tool or tier alias. **Parity is directional, not
-bijective**: the `/admin` console curates a subset of the surface for operator
+bijective**: the `/` console curates a subset of the surface for operator
 workflows (it does not expose `backup_download`, `space_export`, or
 `admin_bulk_update_tokens`, which remain CLI/MCP-only), and the CLI in turn
 does not mirror every additive MCP tool. `/live` is a read-only convenience UI
@@ -41,6 +41,32 @@ whose capabilities are a subset of `live read`, `bank read`, `bank list`, and
 `space info`.
 
 ---
+
+### Operator journey: `/` and CLI
+
+Both surfaces read the same backend states. The Python command groups are
+`live` (SHORT), `bank` (MID) and `graph` (LONG); MCP tier aliases do not create
+`short`, `mid` or `long` CLI command groups.
+
+| Need | `/` | Python CLI / MCP |
+| --- | --- | --- |
+| See work in this space | Space → Active work: separate rows for consolidation, automatic compaction, manual compaction, document ingestion and MID capture indexing | `space status <id>` (its human view has no manual compaction row) |
+| Start SHORT → MID | Start a consolidation, own notes or all agents according to permission | `bank consolidate <id> [--all-agents]` |
+| Inspect consolidation / automatic compaction | Consolidation job details, distinct compaction outcome | `bank consolidation-status <job_id>` |
+| Compact manually | Check files for compaction, dry-run then confirmed apply. Active work shows the running request and its latest result. | [Manual bank compaction](#manual-bank-compaction). Native apply queues a job. |
+| Inspect MID → LONG | Capture backlog and capture-indexing job lane | `space status <id>`; `graph job <id> <job_id> --archive` |
+| Inspect documentary ingestion | Long memory → Ingestion jobs | `space status <id>`; `graph job <id> <job_id>` |
+| Submit a documentary corpus | No bulk-upload form | Separate `hivemind-ingest run` CLI or `long_ingest_async` MCP tool |
+| Browse ontology/documents or cancel ingestion | Long memory panels and confirmed cancellation | MCP `ontology_*`, `long_document_*`, `long_ingest_cancel`; no dedicated Python commands |
+
+Human timestamps use the browser timezone in `/` and the machine timezone
+in the CLI; JSON keeps UTC. A missing measurement is not zero or success.
+The Portal can read the newest ingestion outcome when no job is active; the
+combined CLI status lists running/queued jobs, and `graph job` inspects a known
+job ID. Their scope is aligned without promising identical screens or history.
+CLI/MCP read operations remain callable with a read token. In the 1.6.x
+releases a read token uses `/live`; the 1.7.0 line adds a read-only Portal
+session for read tokens (#598), and `/live` remains available.
 
 ## Scriptable CLI (Click)
 
@@ -55,7 +81,7 @@ uv run python scripts/mcp_cli.py whoami                              # Current t
 uv run python scripts/mcp_cli.py about                               # Service version, capabilities
 ```
 
-### Space (10 MCP tools + one combined status view)
+### Space (11 MCP tools + one combined status view)
 
 ```bash
 uv run python scripts/mcp_cli.py space list                          # List accessible spaces
@@ -67,6 +93,7 @@ uv run python scripts/mcp_cli.py space rules my-proj                 # Memory Ba
 uv run python scripts/mcp_cli.py space summary my-proj               # Full synthesis (rules + bank + notes counts)
 uv run python scripts/mcp_cli.py space update my-proj -d "New desc"  # Update description / owner
 uv run python scripts/mcp_cli.py space update-rules my-proj -f rules.md  # Replace rules (manage)
+uv run python scripts/mcp_cli.py space auto-consolidation my-proj --threshold 75  # manage; 0 disables, default inherits
 uv run python scripts/mcp_cli.py space export my-proj                # Export as tar.gz
 uv run python scripts/mcp_cli.py space delete my-proj --confirm      # Irreversible; removes all token grants (manage)
 uv run python scripts/mcp_cli.py space delete my-proj --confirm --recover-access-grants  # Known older/interrupted deletion only
@@ -91,10 +118,9 @@ that every current MID file was indexed. If notes need consolidation, run
 `archive_ingest_running`/`archive_ingest_queued` for captures, null when not
 read), plus `recovery_required`, without changing their timestamps. Human
 timestamps use the CLI machine's timezone.
-This RC does not start consolidations automatically.
+Hivemind does not start SHORT consolidations automatically.
 Automatic MID compaction appears as the `compacting` phase of its consolidation
-job; manual `bank compact --apply` remains synchronous and has no separate
-background job or per-file progress endpoint.
+job. Under native authentication, manual apply runs as a separate job.
 
 Before `space delete`, quiesce every writer and background job for that space.
 The CLI renders `status: partial` with exact deletion counts, failed keys,
@@ -123,26 +149,59 @@ uv run python scripts/mcp_cli.py bank consolidate my-proj                   # �
 uv run python scripts/mcp_cli.py bank consolidate my-proj --all-agents      # Explicit global scope (manage/admin)
 uv run python scripts/mcp_cli.py bank consolidation-status <job_id>         # Manual status check (do NOT poll automatically)
 uv run python scripts/mcp_cli.py bank consolidation-queues                  # Lane summary across all accessible spaces
-uv run python scripts/mcp_cli.py bank stale-spaces                          # 🚨 Spaces ≥5 notes / oldest ≥5 days
+uv run python scripts/mcp_cli.py bank stale-spaces                          # Spaces ≥5 notes / oldest ≥5 days
 uv run python scripts/mcp_cli.py bank stale-spaces --min-notes 10 --min-age-days 7 --consolidate  # Trigger caller-scoped bulk consolidation
 uv run python scripts/mcp_cli.py bank stale-spaces --consolidate --all-agents  # Explicit global bulk scope (manage/admin)
 uv run python scripts/mcp_cli.py bank archive-retry my-proj PREIMAGE_ID      # Resume an exact paused MID capture (manage)
-uv run python scripts/mcp_cli.py bank compact my-proj                       # Dry-run scan; reported sizes are UTF-8 bytes
-uv run python scripts/mcp_cli.py bank compact my-proj --apply               # DirectLocal-only apply (manage); shared routes refuse
 uv run python scripts/mcp_cli.py bank repair my-proj                        # Dry-run scan (Unicode / parasitic prefixes)
 uv run python scripts/mcp_cli.py bank repair my-proj --apply                # Apply fixes (manage)
 uv run python scripts/mcp_cli.py bank write my-proj activeContext.md -f ./ctx.md   # Bypass LLM (manage)
 uv run python scripts/mcp_cli.py bank delete my-proj progress.md --confirm  # Delete file + Unicode duplicates (manage)
 ```
 
-### Long tier (5 tools + local-binding maintenance)
+#### Manual bank compaction
 
-Routine flow against the default stack: the first `graph push` auto-binds the
+With native authentication, both the dry-run and apply require a signed-in
+Portal user with `manage` on the space. The default MCP agent credential is
+refused with `auth17_commit_unqualified`. Apply requires a DirectLocal route.
+
+```bash
+# Replace this with your Portal's HTTPS origin (no path)
+export MCP_URL=https://hivemind.example.com
+uv run python scripts/mcp_cli.py login
+
+# Scan first (dry-run, sizes in UTF-8 bytes)
+uv run python scripts/mcp_cli.py --user bank compact my-proj
+
+# Apply after reviewing the scan and display the job receipt
+uv run python scripts/mcp_cli.py --user bank compact my-proj --apply --json
+
+# Replace JOB_ID with the returned job_id and check it explicitly
+uv run python scripts/mcp_cli.py --user bank consolidation-status JOB_ID --json
+```
+
+The apply receipt reports the job state. A `queued` job is waiting to run and
+a `running` job is in progress. Check its status and result before retrying.
+
+In local mode (`HIVEMIND_AUTH=off`), use the published loopback port and pass an
+empty token to override any configured credentials. Apply runs synchronously
+and returns the compaction report.
+
+```bash
+uv run python scripts/mcp_cli.py --url http://localhost:8080 --token '' bank compact my-proj
+uv run python scripts/mcp_cli.py --url http://localhost:8080 --token '' bank compact my-proj --apply
+```
+
+### Long tier (6 tools + local-binding maintenance)
+
+For an explicit MID bootstrap, the first `graph push` auto-binds the
 space to the embedded long runtime — no `graph connect` step.
 
 ```bash
 uv run python scripts/mcp_cli.py graph push my-proj                         # Push bank → graph (first push auto-binds; delete + re-ingest)
 uv run python scripts/mcp_cli.py graph status my-proj                       # Connection + graph stats
+uv run python scripts/mcp_cli.py graph job my-proj <job_id>                 # Reported ingestion state, step and progress
+uv run python scripts/mcp_cli.py graph job my-proj <job_id> --archive       # MID capture indexing job
 uv run python scripts/mcp_cli.py graph query my-proj "deployment" --limit 10  # Read-only semantic query
 # Advanced override / diagnostic only (external engine, non-default ontology):
 uv run python scripts/mcp_cli.py graph connect my-proj <url> <token> <memory_id> [-o ontology]
@@ -200,7 +259,7 @@ JSON result for `status: "partial"` and the actual processed/deleted/failed
 counts before retrying with a new dry run.
 
 `admin_audit_recent` deliberately has **no CLI command**. It is an
-admin-gated MCP tool used by the `/admin` Audit view; call it through an MCP
+admin-gated MCP tool used by the `/` Audit view; call it through an MCP
 client when raw access is needed. The Admin CLI therefore remains the 8
 commands above.
 
@@ -282,7 +341,7 @@ uv run python scripts/test_recette.py --suite graph \
   --graph-token TOKEN
 ```
 
-> ⚠️ When Hivemind runs in Docker, use `host.docker.internal` instead of `localhost` in `--graph-url` for an engine running on the host.
+> When Hivemind runs in Docker, use `host.docker.internal` instead of `localhost` in `--graph-url` for an engine running on the host.
 
 ## Common Options
 
@@ -303,8 +362,8 @@ uv run python scripts/test_recette.py --suite graph \
 
 ### Async-ingestion demonstrator — `test_async_ingest_e2e.py`
 
-This is an experimental live example of async submission, status, listing,
-replacement and cancellation calls, **not a release-validation gate**. Inspect
+This is a live example of async submission, status, listing, replacement
+and cancellation calls, not a release-validation gate. Inspect
 its options without contacting a service:
 
 ```bash
@@ -353,7 +412,7 @@ the [MCP contract](../docs/MCP_TOOLS_SPEC.md) for the supported behavior.
 scripts/
 ├── mcp_cli.py                # CLI entry point (Click) + Interactive shell
 ├── test_recette.py           # 🧪 Global test suite (4 suites, ~44 tests)
-├── test_async_ingest_e2e.py  # 🚀 Experimental async-ingestion demonstrator
+├── test_async_ingest_e2e.py  # 🚀 Async-ingestion demonstrator
 ├── configure_dev_env.py      # Secure local .env generator (refuses overwrite)
 ├── README.md                 # Documentation (English) ← You are here
 ├── README.fr.md              # Documentation (French)
@@ -367,4 +426,4 @@ scripts/
 
 ---
 
-*Hivemind CLI — 1.6.6*
+*Hivemind CLI — 1.7.0*

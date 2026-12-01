@@ -313,10 +313,16 @@ async def test_restore_over_hivemind_healthy_with_unsafe_recovery_forces_six_fie
         tombstones=["t-backup-1"],
     )
     _patch_storage(monkeypatch, storage)
+    # #2243 R3-F1: agents the overwritten space remembered (read or only written) do not survive.
+    from live_mem.core import space_agents
+    old = {("name", "old-writer"): ("old-writer", 0.0, 0.0)}
+    monkeypatch.setattr(space_agents, "_seen", type(space_agents._seen)({(SPACE, "x", ""): dict(old)}))
+    monkeypatch.setattr(space_agents, "_written", type(space_agents._written)({SPACE: dict(old)}))
 
     result = await BackupService().restore(BACKUP_ID, unsafe_recovery=True)
 
     assert result["status"] == "ok", result
+    assert not space_agents._seen and not space_agents._written
     # 1. epoch monte à max(5,3)+1 = 6
     membership = await store.get_membership()
     assert membership is not None
@@ -929,6 +935,35 @@ async def test_restore_corrupt_backup_critical_file_refused_fail_closed(
     assert health is None or health.status != HiveNodeStatus.RESYNC_REQUIRED.value
 
 
+@pytest.mark.parametrize('unsafe,marker', [
+    (unsafe, marker) for unsafe in (False, True)
+    for marker in ('{bad-json', '[]', 'null', '{"space_id":"another-space"}')
+] + [(unsafe, marker) for unsafe in (False, True) for marker in ('absent', 'unlisted', 'schema-invalid')])
+async def test_restore_invalid_marker_refuses_before_any_effect(monkeypatch, unsafe, marker):
+    storage = CopyFakeStorage()
+    if unsafe:
+        await _seed_healthy_hive(storage)
+    await _seed_backup(storage)
+    if marker == 'absent':
+        del storage.objects[BACKUP_PREFIX+'_meta.json']
+    elif marker == 'unlisted':
+        original_list = storage.list_objects
+        async def hide_marker(prefix, *args, **kwargs):
+            return [row for row in await original_list(prefix, *args, **kwargs)
+                    if row['Key'] != BACKUP_PREFIX+'_meta.json']
+        monkeypatch.setattr(storage, 'list_objects', hide_marker)
+    elif marker == 'schema-invalid':
+        # #2810: owner is no longer a SpaceMeta field; a typed field keeps the schema oracle.
+        storage.objects[BACKUP_PREFIX+'_meta.json'] = json.dumps(dict(space_id=SPACE, description=[]))
+    else:
+        storage.objects[BACKUP_PREFIX+'_meta.json'] = marker
+    _patch_storage(monkeypatch, storage)
+    before = storage.snapshot()
+    result = await BackupService().restore(BACKUP_ID, unsafe_recovery=unsafe)
+    assert result['status'] == 'error' and result['code'] == 'backup_metadata_invalid'
+    assert storage.objects == before  # includes generation, journal and live data
+
+
 async def test_restore_corrupt_backup_tombstone_refused_fail_closed(monkeypatch):
     """Un tombstone backup non parsable refuse le restore (pas de skip
     silencieux qui ressusciterait une note supprimée)."""
@@ -1523,6 +1558,8 @@ async def test_restore_deletes_live_notes_for_tombstoned_ids(monkeypatch):
     préservé. ``UNSAFE_RECOVERY_RESTORED.payload.live_resurrection_keys``
     contient EXACTEMENT les 2 clés visées."""
     storage = CopyFakeStorage()
+    from tests.test_core_catalog import token_authorizer
+    await token_authorizer(monkeypatch, storage, 'recovery-operator', 'recovery@example.test')
     store = await _seed_healthy_hive(
         storage,
         epoch=5,
@@ -1536,10 +1573,16 @@ async def test_restore_deletes_live_notes_for_tombstoned_ids(monkeypatch):
     storage.objects[f"{SPACE}/live/T2.md"] = "---\nagent: a\n---\nbody-2"
     storage.objects[f"{SPACE}/live/T3.md"] = "---\nagent: a\n---\nbody-3"
     await _seed_backup(storage, epoch=3, term=4, bank_version=8)
+    storage.objects[f'_backups/{BACKUP_ID}/_catalog_transition.json'] = '{"operation":"delete"}'
     _patch_storage(monkeypatch, storage)
 
     result = await BackupService().restore(BACKUP_ID, unsafe_recovery=True)
     assert result["status"] == "ok", result
+    assert f'{SPACE}/_catalog_transition.json' not in storage.objects
+    origin = (await storage.get_json(f'{SPACE}/_meta.json'))['catalog_restore_origin']
+    assert origin == result['catalog_restore_origin']
+    assert origin['source'] == 'backup' and origin['backup_ref'] == BACKUP_ID
+    assert origin['authorized_by']['name'] == 'recovery-operator'
 
     # T1 + T2 supprimés (tombstonés), T3 préservé.
     assert f"{SPACE}/live/T1.md" not in storage.objects

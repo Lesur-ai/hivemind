@@ -108,6 +108,18 @@ def _assert_proof_matrix(shell: str, helper: str) -> None:
     ):
         assert runtime_assertion in helper
 
+    # #2740: the product image no longer ships the helper. The proof layers it
+    # onto its own freshly built image before the first container runs it.
+    build_position = shell.index('compose_for "$PRIMARY_PROJECT" build hivemind-secrets-init')
+    copy_position = shell.index(
+        'docker cp "$REPO_ROOT/scripts/verify_embedded_secret_container.py"', build_position
+    )
+    commit_position = shell.index(
+        'docker commit "$HELPER_CONTAINER" "$HIVEMIND_PROOF_IMAGE"', copy_position
+    )
+    first_use_position = shell.index('seed_volume "$PRIMARY_PROJECT"', build_position)
+    assert build_position < copy_position < commit_position < first_use_position
+
     create_position = shell.index("mesh-lock-create")
     initializer_position = shell.index("PRODUCTION_INIT_NAME=", create_position)
     reacquire_position = shell.index("mesh-lock-reacquire", initializer_position)
@@ -166,6 +178,18 @@ def test_mutation_red_persistence_recreate_proof_removed() -> None:
         "PROOF_RECREATE_OK", "PROOF_RECREATE_REMOVED"
     )
     with pytest.raises(AssertionError):
+        _assert_proof_matrix(
+            shell,
+            _read("scripts/verify_embedded_secret_container.py"),
+        )
+
+
+def test_mutation_red_proof_helper_not_layered() -> None:
+    shell = _read("scripts/verify_embedded_secret_docker.sh")
+    start = shell.index('docker cp "$REPO_ROOT/scripts/verify_embedded_secret_container.py"')
+    end = shell.index("\n", shell.index("/app/scripts/verify_embedded_secret_container.py", start))
+    shell = shell[:start] + shell[end + 1:]
+    with pytest.raises((AssertionError, ValueError)):
         _assert_proof_matrix(
             shell,
             _read("scripts/verify_embedded_secret_container.py"),

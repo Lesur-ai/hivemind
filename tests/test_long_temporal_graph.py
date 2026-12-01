@@ -47,14 +47,15 @@ async def bound(extractor, doc_id, index=0, memory_id=MEMORY):
 
 
 class _Result:
-    def __init__(self, records):
+    def __init__(self, records, *, nodes_created=0, relationships_created=0):
         self._records = list(records)
+        self.counters = SimpleNamespace(nodes_created=nodes_created, relationships_created=relationships_created)
 
     async def single(self):
         return self._records[0] if self._records else None
 
     async def consume(self):
-        return None
+        return SimpleNamespace(counters=self.counters)
 
     def __aiter__(self):
         async def rows():
@@ -72,7 +73,10 @@ class _Session:
 
     async def run(self, query, **params):
         self.calls.append((str(query), params))
-        return _Result(self.responder(str(query), params))
+        rows = self.responder(str(query), params)
+        created = bool(rows and rows[0].get('was_created'))
+        return _Result(rows, nodes_created=int(created and 'MERGE (e:Entity' in str(query)),
+                       relationships_created=int(created and 'MERGE (from)-' in str(query)))
 
 
 def _graph_service(monkeypatch, session):
@@ -168,6 +172,8 @@ def _write_responder(stored=None, written=1, linked=1):
             return [{"written": written, "linked": linked}]
         if "MERGE (e:Entity" in query:
             return [{"was_created": True}]
+        if "MERGE (from)-" in query:
+            return [{"was_created": True}]
         return []
     return responder
 
@@ -192,10 +198,6 @@ async def test_existing_record_is_never_overwritten_and_conflict_precedes_entity
         with pytest.raises(TemporalOccurrenceConflict, match="^temporal_occurrence_conflict$"):
             await service.add_entities_and_relations(MEMORY, DOC_A, extraction)
         assert len(session.calls) == 1 and "WHERE o.id IN $ids" in session.calls[0][0]
-        from mcp_memory.core.selective_maintenance import get_controller
-        controller = get_controller()
-        assert controller.status()["unknown"] == 0
-        assert controller.pause(str(uuid.uuid4()), ["*"], "background")["state"] == "background_paused"
         return
     result = await service.add_entities_and_relations(MEMORY, DOC_A, extraction)
     assert result["occurrences_stored"] == 1
@@ -218,14 +220,109 @@ async def test_unlinked_or_missing_generation_fails_the_candidate(monkeypatch, e
         await service.add_entities_and_relations(MEMORY, DOC_A, extraction)
 
 
-async def test_legacy_extraction_adds_no_temporal_statement(monkeypatch):
-    from mcp_memory.core.models import ExtractedEntity, ExtractionResult
-    session = _Session(_write_responder())
+@pytest.mark.parametrize('created', [False, True])
+@pytest.mark.parametrize('matches', [1, 2])
+async def test_legacy_extraction_adds_no_temporal_statement(monkeypatch, created, matches):
+    from mcp_memory.core.models import ExtractedEntity, ExtractedRelation, ExtractionResult
+    def responder(query, params):
+        return [{'was_created': created}] * matches if 'MERGE' in query else []
+    session = _Session(responder)
     service = _graph_service(monkeypatch, session)
     result = await service.add_entities_and_relations(
-        MEMORY, DOC_A, ExtractionResult(entities=[ExtractedEntity(name="Mira", type="Device")]))
+        MEMORY, DOC_A, ExtractionResult(entities=[ExtractedEntity(name="Mira", type="Device"),
+                                                  ExtractedEntity(name="Pip", type="Device")],
+                                       relations=[ExtractedRelation(from_entity='Mira', to_entity='Pip')]))
     assert result["occurrences_stored"] == 0
     assert all("TemporalOccurrence" not in query for query, _ in session.calls)
+    assert result['entities_created'] == (2 if created else 0)
+    assert result['entities_merged'] == 2 * (matches - int(created))
+    assert result['relations_created'] == int(created)
+    assert result['relations_merged'] == matches - int(created)
+    entity_query = next(q for q, _ in session.calls if 'MERGE (e:Entity' in q)
+    assert 'MATCH (d:Document {id: $doc_id, memory_id: $memory_id})' in entity_query
+    assert entity_query.index('MATCH (d:Document') < entity_query.index('MERGE (e:Entity')
+
+
+@pytest.mark.parametrize('missing', ['document', 'relation_endpoint', 'unknown_endpoint'])
+async def test_graph_write_missing_target_is_never_a_success(monkeypatch, missing):
+    from mcp_memory.core.models import ExtractedEntity, ExtractedRelation, ExtractionResult
+    def responder(query, params):
+        if missing != 'document' and 'MERGE (e:Entity' in query:
+            return [{'was_created': True}]
+        return []
+    session = _Session(responder)
+    service = _graph_service(monkeypatch, session)
+    extraction = ExtractionResult(entities=[ExtractedEntity(name='Mira')],
+                                  relations=[ExtractedRelation(from_entity='Mira', to_entity='Absent')])
+    if missing != 'unknown_endpoint':
+        extraction.entities.append(ExtractedEntity(name='Absent'))
+    expected = 'graph_document_unavailable' if missing == 'document' else 'graph_relation_endpoint_missing'
+    with pytest.raises(ValueError, match='^' + expected + '$') as refusal:
+        await service.add_entities_and_relations(MEMORY, DOC_A, extraction)
+    from mcp_memory.core.graph import UnresolvedRelationEndpoints
+    assert isinstance(refusal.value, UnresolvedRelationEndpoints) == (missing == 'unknown_endpoint')
+    if missing == 'unknown_endpoint':
+        assert all('MERGE' not in q for q, _ in session.calls)
+
+
+@pytest.mark.parametrize('case', ['exact', 'merged_case', 'ambiguous', 'unknown', 'later_chunk', 'persisted_endpoint',
+                                 'cross_type_declared', 'cross_type_exact', 'cross_type_retained',
+                                 'cross_type_ambiguous', 'cross_type_declaration_ambiguous', 'cross_type_distinct'])
+async def test_chunk_merge_keeps_graph_endpoints_on_retained_entities(monkeypatch, extractor, case):
+    from mcp_memory.core.models import ExtractedEntity, ExtractedRelation
+    entities = [ExtractedEntity(name='Acme Corp', type='Organization'),
+                ExtractedEntity(name='ACME Corp', type='Organization'),
+                ExtractedEntity(name='Paris', type='Location')]
+    endpoint = {'exact': 'Acme Corp', 'merged_case': 'ACME Corp',
+                'ambiguous': 'aCmE Corp', 'unknown': 'CloudTemple',
+                'later_chunk': 'Later', 'persisted_endpoint': 'Existing',
+                'cross_type_declared': 'ACME Corp', 'cross_type_exact': 'Acme Corp',
+                'cross_type_retained': 'acme Corp', 'cross_type_ambiguous': 'aCmE Corp',
+                'cross_type_declaration_ambiguous': 'ACME Corp', 'cross_type_distinct': 'ACME Corp'}[case]
+    if case == 'later_chunk':
+        entities.append(ExtractedEntity(name='Later', type='Device'))
+    if case == 'ambiguous':
+        entities.append(ExtractedEntity(name='ACME Corp', type='Service'))
+    if case.startswith('cross_type_'):
+        entities.append(ExtractedEntity(name='acme Corp', type='Service'))
+    if case == 'cross_type_declaration_ambiguous':
+        entities.append(ExtractedEntity(name='ACME Corp', type='Service'))
+    target = 'PARIS' if case == 'merged_case' else 'Paris'
+    relation = ExtractedRelation(from_entity=endpoint, to_entity=target)
+    relations = [relation]
+    if case == 'cross_type_distinct':
+        relation.description = 'organization hq'
+        relations.append(ExtractedRelation(from_entity='acme Corp', to_entity='Paris', type=relation.type,
+                                           description='service region longer'))
+    originals = [r.model_copy(deep=True) for r in relations]
+    merged = extractor._merge_extraction_results(entities, relations, [], [])
+    writes = _write_responder()
+    def responder(query, params):
+        if 'WHERE e.name IN $names' in query:
+            assert params['memory_id'] == MEMORY
+            return [{'name': 'Existing'}] if case == 'persisted_endpoint' else []
+        return writes(query, params)
+    session = _Session(responder)
+    service = _graph_service(monkeypatch, session)
+    if case in ('exact', 'merged_case', 'later_chunk', 'persisted_endpoint',
+                'cross_type_declared', 'cross_type_exact', 'cross_type_retained', 'cross_type_distinct'):
+        assert merged.relations[0].from_entity == (endpoint if case in ('later_chunk', 'persisted_endpoint', 'cross_type_retained') else 'Acme Corp')
+        assert merged.relations[0].to_entity == 'Paris'
+        assert [e.name for e in merged.entities] == ['Acme Corp', 'Paris'] + (['Later'] if case == 'later_chunk' else []) + (['acme Corp'] if case.startswith('cross_type_') else [])
+        result = await service.add_entities_and_relations(MEMORY, DOC_A, merged)
+        assert result['relations_created'] == (2 if case == 'cross_type_distinct' else 1)
+        if case == 'cross_type_distinct':
+            assert {(r.from_entity, r.to_entity, r.type, r.description) for r in merged.relations} == {
+                ('Acme Corp', 'Paris', relation.type, 'organization hq'),
+                ('acme Corp', 'Paris', relation.type, 'service region longer')}
+    else:
+        assert merged.relations[0].from_entity == endpoint
+        with pytest.raises(ValueError, match='^graph_relation_endpoint_missing$'):
+            await service.add_entities_and_relations(MEMORY, DOC_A, merged)
+        assert all('MERGE' not in q for q, _ in session.calls)
+    assert relation.from_entity == endpoint  # The per-chunk source is unchanged.
+    assert relation.to_entity == target
+    assert relations == originals
 
 
 # --- Bounded read (contract §5) ---------------------------------------------
@@ -442,12 +539,35 @@ async def test_import_restores_records_and_publication_state(monkeypatch, extrac
     del data["temporal_schema_version"], data["occurrences"]
     assert "occurrences" not in await legacy.import_memory_data(data)
     assert all("TemporalOccurrence" not in q and "$states" not in q for q, _ in legacy_session.calls)
+    # #1434: a 1.0 export's Document lifecycle is restored too (never retained text).
+    lifecycle = [p["lifecycle"] for q, p in legacy_session.calls if "UNWIND $lifecycle AS state" in q]
+    assert lifecycle == [[{"id": DOC_A, "ingestion_status": "succeeded", "chunk_count": 2,
+                           "last_ingest_job_id": "job-1"}]]
+    assert all("extracted_text_json" not in q for q, _ in legacy_session.calls if "$lifecycle" in q)
+    invalid = _temporal_export([])
+    del invalid["temporal_schema_version"], invalid["occurrences"]
+    invalid["documents"][0]["chunk_count"] = "2"
+    refused = _Session()
+    service = _graph_service(monkeypatch, refused)
+    service.get_memory = AsyncMock(return_value=None)
+    with pytest.raises(ValueError, match="lifecycle state is invalid"):
+        await service.import_memory_data(invalid)
+    assert refused.calls == []  # validated before any import write
+    from mcp_memory.core.temporal import import_temporal_state
+    with pytest.raises(ValueError, match="lifecycle state is invalid"):
+        import_temporal_state(invalid, MEMORY)  # backup restore's pre-effect validation
 
 
 # --- Backup format 1.1 -------------------------------------------------------
 
 def _artifacts(graph_data, **manifest_updates):
-    artifacts = _artifact_set()
+    keys = [
+        {"doc_id": doc["id"], "key": doc["uri"].split("/", 3)[-1],
+         "filename": doc["filename"], "uri": doc["uri"], "hash": doc.get("hash"),
+         "size_bytes": doc.get("size_bytes", 0)}
+        for doc in graph_data["documents"] if doc.get("uri")
+    ]
+    artifacts = _artifact_set(document_keys=keys)
     graph_bytes = json.dumps(graph_data, ensure_ascii=False, indent=2).encode()
     artifacts["graph_data.json"] = graph_bytes
     manifest = json.loads(artifacts["manifest.json"])
@@ -472,7 +592,7 @@ TEMPORAL_GRAPH = dict(GRAPH_DATA, temporal_schema_version=1, occurrences=[])
     ("undeclared_graph", GRAPH_DATA, {"version": "1.1", "temporal_schema_version": 1}),
     ("smuggled_in_legacy", TEMPORAL_GRAPH, {"version": "1.0"}),
     ("declared_legacy", GRAPH_DATA, {"version": "1.0", "temporal_schema_version": 1}),
-    ("unknown_version", TEMPORAL_GRAPH, {"version": "1.2", "temporal_schema_version": 1}),
+    ("unknown_version", TEMPORAL_GRAPH, {"version": "9.0", "temporal_schema_version": 1}),
 ])
 async def test_restore_accepts_only_declared_backup_formats_before_effects(
         backup_module, route, case, graph_data, manifest):
@@ -584,14 +704,49 @@ async def test_real_neo4j_lifecycle_restart_and_round_trip(monkeypatch, extracto
     try:
         await service.initialize_document_schema()
         await service.ensure_document_lookup_index()
+        await service.ensure_document_lookup_index()  # Existing schema / repeat startup.
+        async with service.session(source_effect=False) as session:
+            await (await session.run('CALL db.awaitIndexes(30)')).consume()
+            indexes = await session.run("SHOW INDEXES YIELD name, state WHERE name = 'entity_memory_id_name' RETURN state")
+            assert [r['state'] async for r in indexes] == ['ONLINE']
         await service.create_memory(memory, "T04 qualification")
         a, b = await bound(extractor, doc_a, 0, memory), await bound(extractor, doc_b, 1, memory)
 
         # Two sessions, same triple, different anchors: distinct, both published.
         await document(service, doc_a, "succeeded")
-        await service.add_entities_and_relations(memory, doc_a, a)
+        from mcp_memory.core.models import ExtractionResult, ExtractedRelation
+        foreign = memory + '-other'
+        await service.create_memory(foreign, 'Scoped document witness')
+        await service.add_document(memory_id=foreign, doc_id=doc_a, uri='', filename='foreign.md',
+                                   doc_hash=SHA, ingestion_status='succeeded')
+        legacy = ExtractionResult(entities=a.entities, relations=a.relations)
+        await service.add_entities_and_relations(foreign, doc_a, legacy)
+        result = await service.add_entities_and_relations(memory, doc_a, a)
+        assert (result['entities_created'], result['entities_merged'],
+                result['relations_created'], result['relations_merged']) == (2, 0, 1, 0)
+        async with service.session() as session:
+            rows = await session.run('MATCH (d:Document {memory_id:$m})-[:MENTIONS]->(e:Entity) '
+                                     'WHERE e.memory_id <> $m RETURN count(e) AS crossed', m=foreign)
+            assert (await rows.single())['crossed'] == 0
+        with pytest.raises(ValueError, match='^graph_document_unavailable$'):
+            await service.add_entities_and_relations(memory + '-absent', doc_a, legacy)
+        # References to existing entities also require this exact document.
+        with pytest.raises(ValueError, match='^graph_relation_endpoint_missing$'):
+            await service.add_entities_and_relations(memory, 'missing-doc',
+                legacy.model_copy(update={'entities': []}))
+        for endpoint in ('Absent', 'pip'):
+            invalid = legacy.model_copy(update={'relations': [ExtractedRelation(from_entity='Mira', to_entity=endpoint)]})
+            with pytest.raises(ValueError, match='^graph_relation_endpoint_missing$'):
+                await service.add_entities_and_relations(memory, doc_a, invalid)
+        async with service.session() as session:
+            rows = await session.run('MATCH (e:Entity {memory_id:$m}) RETURN collect(e.mention_count) AS counts', m=memory)
+            assert (await rows.single())['counts'] == [1, 1]
+            rows = await session.run('MATCH (:Entity {memory_id:$m})-[r:RELATED_TO]->() RETURN r.weight AS weight', m=memory)
+            assert (await rows.single())['weight'] == 1
         await document(service, doc_b, "running")
-        await service.add_entities_and_relations(memory, doc_b, b)
+        result = await service.add_entities_and_relations(memory, doc_b, b)
+        assert (result['entities_created'], result['entities_merged'],
+                result['relations_created'], result['relations_merged']) == (0, 2, 0, 1)
         assert await read(service) == {doc_a: "12 April 2022"}  # candidate invisible
         await service.update_document_ingestion(memory, doc_b, "succeeded")
         assert await read(service) == {doc_a: "12 April 2022", doc_b: "12 January 2024"}
@@ -623,11 +778,26 @@ async def test_real_neo4j_lifecycle_restart_and_round_trip(monkeypatch, extracto
         assert (await service.delete_document(memory, doc_d))["occurrences_deleted"] == 1
         assert {d for d, _ in await stored(service)} == {doc_b, doc_c}
         published = await read(service)
+        # Two chunks kept different spelling; use the extractor's existing merge.
+        from mcp_memory.core.models import ExtractedEntity
+        merged = extractor._merge_extraction_results([
+            ExtractedEntity(name='Acme Corp', type='Organization'),
+            ExtractedEntity(name='ACME Corp', type='Organization'),
+            ExtractedEntity(name='Paris', type='Location')],
+            [ExtractedRelation(from_entity='ACME Corp', to_entity='PARIS')], [], [])
+        result = await service.add_entities_and_relations(foreign, doc_a, merged)
+        assert result['entities_created'] == 2 and result['relations_created'] == 1
+        async with service.session() as session:
+            rows = await session.run('MATCH (a:Entity {memory_id:$m})-[:RELATED_TO]->(b:Entity) '
+                                     'WHERE a.name="Acme Corp" RETURN b.name AS name', m=foreign)
+            assert [r['name'] async for r in rows] == ['Paris']
     finally:
+        await service.delete_memory(memory + '-other')
         await service.close()
 
     restarted = graph_module.GraphService()
     try:
+        await restarted.ensure_document_lookup_index()
         assert await read(restarted) == published
         exported = await restarted.export_memory_data(memory)
         assert [o["source_ref"]["doc_id"] for o in exported["occurrences"]] == sorted([doc_b, doc_c])
@@ -732,6 +902,21 @@ async def test_real_neo4j_pipeline_replace_and_cancellation_follow_published_gen
             assert await visible() == [(first["document_id"], "12 April 2022")]
             assert await owners() == {first["document_id"]}
 
+            # Real graph refusal, real pipeline rollback: preserve the old generation.
+            from mcp_memory.core.models import ExtractedRelation, ExtractionResult
+            invalid = ExtractionResult(entities=[], relations=[ExtractedRelation(
+                from_entity='Mira', to_entity='missing-endpoint')])
+            with patch.object(extractor, 'extract_with_ontology_chunked', AsyncMock(return_value=invalid)):
+                refused = await ingest(replace_doc_id=first['document_id'])
+            assert refused['status'] == 'error'
+            assert 'graph_relation_endpoint_missing' in refused['message']
+            assert await visible() == [(first['document_id'], '12 April 2022')]
+            assert await owners() == {first['document_id']}
+            async with service.session() as session:
+                rows = await session.run('MATCH (d:Document {memory_id:$m}) RETURN collect(d.id) AS ids', m=memory)
+                assert (await rows.single())['ids'] == [first['document_id']]
+            storage.delete_extracted_text.assert_awaited()
+
             replaced = await ingest(replace_doc_id=first["document_id"])
             assert replaced["status"] == "ok" and replaced["purge_status"] == "purged"
             assert await visible() == [(replaced["document_id"], "12 January 2024")]
@@ -792,3 +977,36 @@ async def test_real_neo4j_reindex_reads_page_one_published_generation_only(monke
     finally:
         await service.delete_memory(memory)
         await service.close()
+
+
+async def test_complete_backup_graph_export_is_bounded_while_collecting(monkeypatch):
+    read = []
+    def responder(query, params):
+        if 'MATCH (m:Memory {id: $id})' in query:
+            return [{'m': {'id': MEMORY, 'ontology': 'general'}}]
+        if 'RETURN e' in query:
+            read.append('entities')
+            return [{'e': {'name': 'Mira'}}, {'e': {'name': 'Pip'}}]
+        read.append('later')
+        return []
+    service = _graph_service(monkeypatch, _Session(responder))
+    with pytest.raises(ValueError, match='backup_export_capacity'):
+        await service.export_memory_data(MEMORY, max_records=1, max_bytes=4096)
+    assert read[-1] == 'entities'  # refused before later queries/whole export
+    with pytest.raises(ValueError, match='backup_export_capacity'):
+        await service.export_memory_data(MEMORY, max_records=100, max_bytes=8)
+
+
+@pytest.mark.asyncio
+async def test_complete_graph_import_keeps_relation_creation_instant(monkeypatch, extractor):
+    session = _Session(lambda query,params: [{'created':len(params['rows'])}] if 'RETURN count(o) AS created' in query else [])
+    service = _graph_service(monkeypatch, session)
+    service.get_memory = AsyncMock(return_value=None)
+    data = _temporal_export([])
+    instant = '2026-10-29T20:00:00+00:00'
+    data['relations'] = [dict(from_name='Mira',to_name='Pip',type='CONNECTS',weight=1.0,
+                              source_doc=DOC_A,created_at=instant)]
+    await service.import_memory_data(data)
+    calls = [(q,p) for q,p in session.calls if 'CREATE (from)-[r:RELATED_TO' in q]
+    assert len(calls) == 1 and calls[0][1].get('created_at') == instant
+    assert 'created_at' in calls[0][0]

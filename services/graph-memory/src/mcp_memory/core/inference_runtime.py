@@ -17,7 +17,8 @@ unchanged) are closed on the ASGI lifespan shutdown path.
 
 from __future__ import annotations
 
-from hivemind_inference import InferenceRuntime, ResolvedEmbeddingProfile
+from hivemind_inference import InferenceConfigError, InferenceRuntime, ResolvedEmbeddingProfile
+from hivemind_inference.config import InferenceConfig
 from hivemind_inference.holder import InferenceRuntimeHolder
 
 from ..config import get_settings
@@ -54,7 +55,18 @@ def validate_inference_startup() -> None:
     terminal flag, the refusal to start over a previous window's unreleased
     transports, and the publish-on-success ordering.
     """
-    _holder.validate_startup()
+    _holder.validate_startup(check_requirements=_require_embedding_capacity)
+
+
+def _require_embedding_capacity(config: InferenceConfig) -> None:
+    profile = config.embedding
+    if profile is not None and profile.input_max_bytes is None:
+        key = ("LLMAAS_EMBEDDING_MAX_INPUT_BYTES" if config.legacy_active
+               else "INFERENCE_EMBEDDING_MAX_INPUT_BYTES")
+        raise InferenceConfigError([
+            f"{key} is required for the active Graph Memory embedding profile. "
+            "Set a qualified positive ceiling in UTF-8 bytes.",
+        ])
 
 
 async def close_inference_runtime_if_initialized() -> None:

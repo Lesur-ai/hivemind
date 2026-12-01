@@ -8,7 +8,7 @@ import pytest
 from live_mem.core.mid_archive import projection_status, source_path
 from tests.test_mid_archive_projection import SPACE, PREIMAGE, TEXT, setup_case
 from tests.test_mid_archive_auto_projection import auto_case
-from tests.test_automatic_ontology_construction import Provider, Saved, catalogue, construct, document, result
+from tests.test_automatic_ontology_construction import Provider, Saved, catalogue, construct, document, result, string_values
 from mcp_memory.core import ontology_construction as core
 
 
@@ -38,6 +38,36 @@ async def test_admission_does_not_erase_failed_cycle_or_backoff(automatic):
     assert await storage.get('_backups/' + PREIMAGE + '/bank/nested/progress.md') == TEXT
 
 
+async def test_archive_reindex_holds_worker_and_retry_until_index_is_ready():
+    from live_mem.core.mid_archive import pending_files
+
+    storage, docs, key, long, now, worker = await auto_case()
+    record = await storage.get_json(key)
+    record.update(error='projection_unavailable', failures=3, next_attempt_at=now[0])
+    await storage.put_json(key, record)
+    long.embedding_collection = {'state': 'reindex_required', 'reason': 'static_profile_mismatch'}
+    before = storage.snapshot()
+
+    await worker.run_space(SPACE)
+    assert storage.snapshot() == before
+    assert not long.prepare_calls and not long.archive_submissions
+
+    reply = await worker.retry_capture(SPACE, PREIMAGE)
+    assert reply['failure_reason'] == 'archive_reindex_required' and not reply['resumed']
+    assert storage.snapshot() == before
+    pending = await pending_files(storage, long, SPACE)
+    assert pending['captures'][0]['hold'] == {
+        'code': 'archive_reindex_required', 'reason': 'static_profile_mismatch',
+        'action': 'long_archive_reindex',
+    }
+
+    long.embedding_collection = {'state': 'ready'}
+    await worker.run_space(SPACE)
+    assert len(long.archive_submissions) == 1
+    assert await storage.get(key) is None
+    assert await storage.get('_backups/' + PREIMAGE + '/bank/nested/progress.md') == TEXT
+
+
 async def paused_case():
     storage, docs, key, long, now, worker = await auto_case()
     long.complete_immediately = False
@@ -52,6 +82,179 @@ async def paused_case():
         assert record['failures'] == failure
         now[0] = record['next_attempt_at']
     return storage, docs, key, long, now, worker
+
+
+async def test_manual_backoff_retry_is_one_schedule_for_concurrent_requests(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    storage, docs, key, long, now, worker = await setup_case()
+    record = await storage.get_json(key)
+    record.update(error='projection_unavailable', failures=7, next_attempt_at=now[0] + 3600)
+    await storage.put_json(key, record)
+    assert (await projection_status(storage, SPACE))['blocked'] == 0
+    read = storage.get_json
+    async def interleaved_read(path):
+        value = await read(path)
+        if path == key: await asyncio.sleep(0)
+        return value
+    monkeypatch.setattr(storage, 'get_json', interleaved_read)
+    worker._save = AsyncMock(wraps=worker._save)
+    first, second = await asyncio.gather(worker.retry_capture(SPACE, PREIMAGE), worker.retry_capture(SPACE, PREIMAGE))
+    assert [first['outcome'], second['outcome']] == ['accepted', 'pending']
+    assert first['resumed'] is True and second['resumed'] is False
+    worker._save.assert_awaited_once()
+    scheduled = await storage.get_json(key)
+    assert scheduled['next_attempt_at'] == 0 and scheduled['error'] is None
+    assert all(scheduled[k] == record[k] for k in ('documents', 'jobs', 'completed', 'binding_sha256'))
+    assert not long.submissions
+    await worker.run_space(SPACE)
+    assert len(long.submissions) == 1 and await storage.get(key) is None
+    assert await storage.get('_backups/' + PREIMAGE + '/bank/nested/progress.md') == TEXT
+
+
+@pytest.mark.parametrize('switch,allowed,override,reason', [
+    (False, None, None, 'archive_disabled'),
+    (False, [SPACE], None, 'archive_disabled'),      # #1993: the switch overrides the list.
+    (True, [], None, 'archive_not_allowlisted'),      # Explicit empty list admits no space.
+    (True, ['archive-other'], None, 'archive_not_allowlisted'),
+    (True, [SPACE], False, 'archive_disabled'),
+])
+@pytest.mark.parametrize('paused', [False, True])
+async def test_manual_retry_refuses_disabled_transfer_without_mutation(paused, switch, allowed, override, reason, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    storage, docs, key, long, now, worker = await (paused_case() if paused else setup_case())
+    if not paused:
+        record = await storage.get_json(key)
+        record.update(error='projection_unavailable', failures=7, next_attempt_at=now[0] + 3600)
+        await storage.put_json(key, record)
+    before = storage.snapshot()
+    submitted = (len(long.submissions), len(getattr(long, 'archive_submissions', ())))
+    probes = []
+    for name in ('ingest_status', 'archive_ingest_status', 'get_document', 'get_archive_document'):
+        if hasattr(long, name):
+            original = getattr(long, name)
+            async def probe(*args, _original=original, _name=name, **kwargs):
+                probes.append(_name)
+                return await _original(*args, **kwargs)
+            monkeypatch.setattr(long, name, probe)
+    settings = SimpleNamespace(mid_auto_archive=switch, mid_auto_archive_spaces=allowed)
+    monkeypatch.setattr('live_mem.config.get_settings', lambda: settings)
+    mid_overrides = AsyncMock(return_value=(None, override))
+    monkeypatch.setattr('live_mem.core.mid_policy.mid_overrides', mid_overrides)
+    await worker.run_space(SPACE)
+    reply = await worker.retry_capture(SPACE, PREIMAGE)
+    assert reply['outcome'] == 'refused' and reply['failure_reason'] == reason
+    assert reply['resumed'] is False and storage.snapshot() == before
+    # A refusal neither probes nor submits LONG work.
+    assert not probes
+    assert (len(long.submissions), len(getattr(long, 'archive_submissions', ()))) == submitted
+    # Once the space is eligible again, the same capture resumes through retry.
+    settings.mid_auto_archive, settings.mid_auto_archive_spaces = True, [SPACE]
+    mid_overrides.return_value = (None, None)
+    reply = await worker.retry_capture(SPACE, PREIMAGE)
+    assert reply['outcome'] == 'accepted' and reply['resumed'] is True
+
+
+@pytest.mark.parametrize('job_state', ['queued', 'running', 'wrong_sha', 'wrong_id', 'unknown'])
+async def test_manual_retry_observes_active_job_without_another_admission(job_state):
+    storage, docs, key, long, now, worker = await setup_case()
+    long.complete_immediately = False
+    await worker.run_space(SPACE)
+    record = await storage.get_json(key)
+    record.update(error='projection_unavailable', failures=7, next_attempt_at=now[0] + 3600)
+    await storage.put_json(key, record)
+    job = next(iter(long.jobs.values()))
+    job['status'] = job_state if job_state in ('queued', 'running') else 'unknown' if job_state == 'unknown' else 'running'
+    if job_state == 'wrong_sha': job['sha256'] = '0' * 64
+    if job_state == 'wrong_id': job['job_id'] = 'foreign-job'
+    before = storage.snapshot()
+    if job_state in ('queued', 'running'):
+        reply = await worker.retry_capture(SPACE, PREIMAGE)
+        assert reply['outcome'] == 'already_running' and reply['resumed'] is False
+    else:
+        with pytest.raises(ValueError, match='document_unverified'):
+            await worker.retry_capture(SPACE, PREIMAGE)
+    assert storage.snapshot() == before and len(long.submissions) == 1
+
+
+@pytest.mark.parametrize('state', ['unpinned', 'unpinned_with_destination', 'unpinned_incarnation_changed', 'not_pending'])
+async def test_manual_retry_distinguishes_unpinned_and_absent_capture(state):
+    storage, docs, key, long, now, worker = await setup_case()
+    record = await storage.get_json(key)
+    record.update(error='projection_unavailable', failures=7, next_attempt_at=now[0] + 3600)
+    if state == 'not_pending':
+        await storage.delete(key)
+    else:
+        record['binding_sha256'] = None
+        await storage.put_json(key, record)
+        if state == 'unpinned':
+            meta = await storage.get_json(SPACE + '/_meta.json')
+            meta.pop('graph_memory')
+            await storage.put_json(SPACE + '/_meta.json', meta)
+        elif state == 'unpinned_incarnation_changed':
+            meta = await storage.get_json(SPACE + '/_meta.json')
+            meta['created_at'] = '2026-09-17T09:00:00+00:00'
+            await storage.put_json(SPACE + '/_meta.json', meta)
+    before = storage.snapshot()
+    if state == 'unpinned_incarnation_changed':
+        with pytest.raises(ValueError, match='^identity_changed$'):
+            await worker.retry_capture(SPACE, PREIMAGE)
+    else:
+        reply = await worker.retry_capture(SPACE, PREIMAGE)
+        reason = 'capture_not_pending' if state == 'not_pending' else 'destination_unpinned'
+        assert reply['status'] == 'error' and reply['outcome'] == 'refused'
+        assert reply['failure_reason'] == reason and reply['resumed'] is False
+    assert storage.snapshot() == before and not long.submissions and not long.jobs
+
+
+async def test_manual_retry_reuses_frozen_catalogue_and_stored_success():
+    storage, docs, key, long, now, worker = await auto_case()
+    long.frozen = True
+    record = await storage.get_json(key)
+    record.update(error='projection_unavailable', failures=7, next_attempt_at=now[0] + 3600)
+    await storage.put_json(key, record)
+    first = source_path(record, docs[0])
+    long.documents[(SPACE, first)] = {'source_path': first, 'sha256': docs[0]['sha256'], 'ingestion_status': 'succeeded'}
+    assert (await worker.retry_capture(SPACE, PREIMAGE))['outcome'] == 'accepted'
+    assert not long.archive_submissions and long.prepare_calls == []
+    await worker.run_space(SPACE)
+    assert len(long.archive_submissions) == 1
+    sent, automatic = long.archive_submissions[0]
+    assert automatic is False and [d['source_path'] for d in sent] == [source_path(record, docs[1])]
+    assert await storage.get(key) is None
+    assert await storage.get('_backups/' + PREIMAGE + '/bank/nested/progress.md') == TEXT
+
+
+async def test_manual_retry_refuses_fully_acknowledged_capture():
+    storage, docs, key, long, now, worker = await setup_case()
+    record = await storage.get_json(key)
+    record.update(error='projection_unavailable', failures=1, completed=[source_path(record, docs[0])])
+    await storage.put_json(key, record)
+    before = storage.snapshot()
+    reply = await worker.retry_capture(SPACE, PREIMAGE)
+    assert reply['outcome'] == 'refused' and reply['failure_reason'] == 'no_pending_files'
+    assert reply['resumed'] is False and storage.snapshot() == before
+
+
+async def test_manual_retry_unconfirmed_write_is_unknown_and_retains_capture(monkeypatch):
+    storage, docs, key, long, now, worker = await paused_case()
+    original_get, original_put = storage.get_json, storage.put_json
+    written = False
+    async def put(path, value):
+        nonlocal written
+        await original_put(path, value)
+        if path == key: written = True
+    async def read(path):
+        if path == key and written: raise OSError('PRIVATE STORAGE DETAILS')
+        return await original_get(path)
+    monkeypatch.setattr(storage, 'put_json', put)
+    monkeypatch.setattr(storage, 'get_json', read)
+    reply = await worker.retry_capture(SPACE, PREIMAGE)
+    assert reply['status'] == reply['outcome'] == 'unknown' and reply['resumed'] is False
+    assert 'PRIVATE' not in json.dumps(reply)
+    assert (await original_get(key))['documents'] == docs
+    assert len(long.archive_submissions) == 3
 
 
 async def test_invalid_output_pauses_durably_and_resume_preserves_sources():
@@ -82,7 +285,7 @@ async def test_invalid_output_pauses_durably_and_resume_preserves_sources():
     assert await storage.get('_backups/' + PREIMAGE + '/bank/nested/progress.md') == TEXT
 
 
-@pytest.mark.parametrize('tamper', ['source', 'identity', 'binding', 'space_id', 'route'])
+@pytest.mark.parametrize('tamper', ['source', 'identity', 'binding', 'space_id', 'route', 'record'])
 async def test_resume_refuses_changed_authority_or_source(tamper, monkeypatch):
     storage, docs, key, long, now, worker = await paused_case()
     original = await storage.get_json(key)
@@ -94,6 +297,9 @@ async def test_resume_refuses_changed_authority_or_source(tamper, monkeypatch):
     elif tamper == 'route':
         from unittest.mock import AsyncMock
         worker.registry.resolve_sink = AsyncMock(return_value=object())
+    elif tamper == 'record':
+        original['documents'][0]['sha256'] = 'invalid'
+        await storage.put_json(key, original)
     else:
         meta = await storage.get_json(SPACE + '/_meta.json')
         if tamper == 'identity':
@@ -128,7 +334,7 @@ async def test_reference_transport_rehydrates_owned_quote_before_checkpoint():
 
 
 @pytest.mark.parametrize('kind', ['malformed_json', 'schema_failure', 'evidence_failure'])
-async def test_rejection_category_is_fixed_and_persisted_without_response(kind, monkeypatch):
+async def test_rejection_category_is_fixed_and_persisted_without_response(kind, monkeypatch, caplog):
     async def no_wait(_):
         pass
     monkeypatch.setattr(core.asyncio, 'sleep', no_wait)
@@ -144,7 +350,18 @@ async def test_rejection_category_is_fixed_and_persisted_without_response(kind, 
         await construct([document('one.md', 'Alice knows Bob.')], rejected, state)
     assert failure.value.rejection_reason == kind
     assert [r['rejection_reason'] for r in state['attempts']] == [kind, kind]
-    assert not state['calls'] and 'PRIVATE SOURCE' not in json.dumps(state)
+    assert not state['calls']
+    public = {key: value for key, value in state.items() if key != 'rejected_outputs'}
+    assert not any('PRIVATE SOURCE' in value for value in string_values([public, failure.value.detail]))
+    assert 'PRIVATE SOURCE' not in caplog.text
+    [logical] = state['rejected_outputs']
+    private = state['rejected_outputs'][logical]
+    assert len(private) == 2
+    for row, receipt in zip(private, state['attempts'], strict=True):
+        assert set(row) == {'text', 'request_sha256', 'response_sha256'}
+        assert 'PRIVATE SOURCE' in row['text']
+        assert row['response_sha256'] == hashlib.sha256(row['text'].encode()).hexdigest() == receipt['response_sha256']
+        assert row['request_sha256'] == receipt['request_sha256'] and logical == receipt['logical_call_sha256']
 
 
 async def test_sibling_job_failures_count_one_construction_cycle():
@@ -278,6 +495,25 @@ async def test_retry_tool_returns_only_safe_code_when_storage_fails(monkeypatch)
     assert 'PRIVATE SOURCE' not in json.dumps(reply) and 'secret' not in json.dumps(reply)
 
 
+async def test_retry_tool_manage_admits_failed_backoff_through_registered_handler(monkeypatch):
+    from tests.test_mcp_tool_surface import _build, _token
+    from live_mem.auth.context import current_token_info
+    from live_mem.core import mid_archive_projection
+    storage, docs, key, long, now, worker = await setup_case()
+    record = await storage.get_json(key)
+    record.update(error='projection_unavailable', failures=7, next_attempt_at=now[0] + 3600)
+    await storage.put_json(key, record)
+    monkeypatch.setattr(mid_archive_projection, 'MidArchiveProjector', lambda: worker)
+    mcp, _ = _build()
+    token = current_token_info.set(_token('synthetic-manager', ['manage'], [SPACE]))
+    try:
+        reply = await mcp._tool_manager._tools['mid_archive_retry'].fn(space_id=SPACE, preimage_id=PREIMAGE)
+    finally:
+        current_token_info.reset(token)
+    assert reply['status'] == 'ok' and reply['outcome'] == 'accepted' and reply['resumed'] is True
+    assert (await storage.get_json(key))['next_attempt_at'] == 0 and not long.submissions
+
+
 async def test_framing_mismatch_cannot_write_missing_transport_upgrade():
     docs=[document("one.md", "Alice knows Bob.")]
     state={}
@@ -365,3 +601,24 @@ async def test_three_failed_transport_cycles_pause_only_latest_timeout(codes, pa
     long.complete_immediately = True
     await worker.run_space(SPACE)
     assert len(long.archive_submissions) == 4 and await storage.get(key) is None
+
+
+@pytest.mark.parametrize('job_error', ['graph_relation_endpoint_missing', 'PRIVATE PROVIDER graph_relation_endpoint_missing'])
+async def test_write_stage_endpoint_message_never_spends_extraction_budget(job_error):
+    storage, docs, key, long, now, worker = await setup_case()
+    long.complete_immediately = False
+    for cycle in range(1, 5):
+        await worker.run_space(SPACE)
+        for job in long.jobs.values():
+            job.update(status='failed', error=job_error, current_step='graph_create')
+        now[0] += 30
+        await worker.run_space(SPACE)
+        record = await storage.get_json(key)
+        assert record['error'] == 'projection_unavailable'
+        assert record.get('invalid_output_failures', 0) == 0
+        assert record.get('rejection_reason') is None
+        assert (await projection_status(storage, SPACE))['blocked'] == 0
+        assert 'PRIVATE' not in json.dumps(record)
+        now[0] = record['next_attempt_at']
+    assert len(long.submissions) == 4
+    assert await storage.get('_backups/' + PREIMAGE + '/bank/nested/progress.md') == TEXT

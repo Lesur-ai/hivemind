@@ -86,9 +86,9 @@ def test_consolidation_view_live_refresh_is_bounded() -> None:
         "closed modal keeps following its job",
     ),
     (
-        "                parallelism_model: initialLane.parallelism_model, service_config: initialLane.service_config };",
-        "                parallelism_model: undefined, service_config: undefined };",
-        "embedded worker configuration is lost",
+        "        const labels = new Set(visible.map(job => guaranteeView(job.guarantee).label));",
+        "        const labels = new Set(visible.map(() => guaranteeView('in_memory_best_effort').label));",
+        "embedded history uses in-memory wording for a durable lane",
     ),
     (
         "            document.getElementById(state.data ? 'consolFreshness' : 'consolLanes').innerHTML = unavailable;",
@@ -111,10 +111,7 @@ def test_consumer_guards_mutation_proven(tmp_path, old, new, failure):
             "F4: unrequested denied spaces disappear during a live tick",
         ),
         (
-            "        if (!lanes.length) {\n"
-            "            el.innerHTML = panel(stateEmpty({ title: 'No spaces visible', hint: 'This token cannot see any consolidation lanes.' }));\n"
-            "            return;\n"
-            "        }\n",
+            "        if (!lanes.length) return { state: denied.length ? 'denied' : 'empty', denied };\n",
             "",
             "F5: missing lane visibility is presented as quiet activity",
         ),
@@ -133,3 +130,48 @@ def test_consumer_guards_mutation_proven(tmp_path, old, new, failure):
 def test_round_one_consolidation_fixes_are_mutation_proven(tmp_path: Path, old: str, new: str, finding: str) -> None:
     completed = _run(_mutant(tmp_path, old, new))
     assert completed.returncode != 0, f"the runtime must reject {finding}"
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "failure"),
+    [
+        (
+            "        if (inspector.published) return inspector.open && owned() && state.page.mount.isConnected;",
+            "        if (inspector.published) return owned() && state.page.mount.isConnected;",
+            "#1198: a closed drawer adopts a late job read",
+        ),
+        (
+            "bulk.phase !== 'confirm' || bulk.submitting) return;",
+            "bulk.phase !== 'confirm') return;",
+            "#1198: a second confirmation submits the stale set twice",
+        ),
+        (
+            "        if (!state.bulk || state.bulk.keepFor !== state.renderSeq || !owned()) state.bulk = null;",
+            "        if (!owned()) state.bulk = null;",
+            "#1198: a later visit resurrects the all-stale summary",
+        ),
+        (
+            "            lanes: state.data ? (({ jobs, ...view }) => view)(lanesView(state.data)) : null,",
+            "            lanes: state.data ? lanesView(state.data) : null,",
+            "#1198: raw job payloads cross the presentation boundary",
+        ),
+        (
+            "                if (!live() || !Object.hasOwn(page.draft, name)) return;",
+            "                if (!live()) return;",
+            "#1198: an unknown field enters the threshold draft",
+        ),
+        (
+            "        let minNotes = parseInt(owned() ? state.page.draft.minNotes : notesEl && notesEl.value, 10);",
+            "        let minNotes = parseInt(notesEl && notesEl.value, 10);",
+            "#1198: the published scan ignores the draft thresholds",
+        ),
+        (
+            "        const sub = owned() ? null : document.getElementById('consolSubtitle');",
+            "        const sub = document.getElementById('consolSubtitle');",
+            "#1198: a lane read writes into the React-owned subtitle",
+        ),
+    ],
+)
+def test_react_screen_guards_mutation_proven(tmp_path: Path, old: str, new: str, failure: str) -> None:
+    completed = _run(_mutant(tmp_path, old, new))
+    assert completed.returncode != 0, failure

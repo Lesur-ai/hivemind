@@ -27,8 +27,13 @@ def _header_key(key: str, key_format: str) -> str:
 class _Body:
     def __init__(self, content: bytes) -> None:
         self._content = content
+        self.closed = False
+
+    def close(self):
+        self.closed = True
 
     def read(self, amount: int | None = None) -> bytes:
+        assert not self.closed
         if amount is None:
             return self._content
         return self._content[:amount]
@@ -128,12 +133,23 @@ def _source_fixture():
     return document_key, content, pages, heads, contents
 
 
-@pytest.mark.parametrize("key_format", ["legacy", "hyphen", "capitalized"])
+@pytest.mark.parametrize(
+    ("key_format", "empty_terminal_token"),
+    [
+        pytest.param("legacy", False, id="legacy"),
+        pytest.param("hyphen", False, id="hyphen"),
+        pytest.param("capitalized", False, id="capitalized"),
+        pytest.param("legacy", True, id="qnap-empty-terminal-token"),
+    ],
+)
 async def test_storage_inventory_is_exhaustive_and_returns_config_for_matching(
     monkeypatch: pytest.MonkeyPatch,
     key_format: str,
+    empty_terminal_token: bool,
 ) -> None:
     document_key, content, pages, heads, contents = _source_fixture()
+    if empty_terminal_token:
+        pages["page-2"]["NextContinuationToken"] = ""
     client = _InventoryClient(pages=pages, heads=heads, contents=contents)
     if key_format != "legacy":
         for head in client.heads.values():
@@ -211,27 +227,38 @@ async def test_storage_reindex_calls_are_offloaded_from_the_event_loop(
     document_key, content, pages, heads, contents = _source_fixture()
     client = _InventoryClient(pages=pages, heads=heads, contents=contents)
     storage = _storage(client, _storage_class(monkeypatch))
-    from mcp_memory.core import storage as storage_module
-
-    offloaded: list[str] = []
-
-    async def run_inline_for_proof(callable_, *args, **kwargs):
-        offloaded.append(getattr(callable_, "__name__", type(callable_).__name__))
-        return callable_(*args, **kwargs)
-
-    monkeypatch.setattr(storage_module.asyncio, "to_thread", run_inline_for_proof)
+    import threading
+    from functools import wraps
+    loop_thread = threading.get_ident()
+    offloaded = []
+    for name in ('list_objects_v2', 'head_object', 'get_object'):
+        method = getattr(client, name)
+        def tracked(method=method, name=name):
+            @wraps(method)
+            def call(*args, **kwargs):
+                offloaded.append((name, threading.get_ident()))
+                return method(*args, **kwargs)
+            return call
+        monkeypatch.setattr(client, name, tracked())
+    original_read, original_close = _Body.read, _Body.close
+    def read(self, amount=None):
+        offloaded.append(('read', threading.get_ident()))
+        return original_read(self, amount)
+    def close(self):
+        offloaded.append(('close', threading.get_ident()))
+        return original_close(self)
+    monkeypatch.setattr(_Body, 'read', read)
+    monkeypatch.setattr(_Body, 'close', close)
 
     await storage.list_reindex_objects(_MEMORY_ID)
     await storage.read_reindex_object(_MEMORY_ID, document_key, len(content))
 
-    assert offloaded == [
-        "list_objects_v2",
-        "head_object",
-        "list_objects_v2",
-        "head_object",
-        "get_object",
-        "read_and_close",
+    assert [name for name, _ in offloaded] == [
+        'list_objects_v2', 'head_object', 'list_objects_v2', 'head_object',
+        'get_object', 'read', 'close',
     ]
+    assert all(thread != loop_thread for _, thread in offloaded)
+    assert len({thread for _, thread in offloaded[-3:]}) == 1
 
 
 @pytest.mark.parametrize(
@@ -240,6 +267,7 @@ async def test_storage_reindex_calls_are_offloaded_from_the_event_loop(
         lambda pages, _heads: pages[None].pop("NextContinuationToken"),
         lambda pages, _heads: pages[None].pop("IsTruncated"),
         lambda pages, _heads: pages[None].update({"IsTruncated": False}),
+        lambda pages, _heads: pages["page-2"].update({"NextContinuationToken": None}),
         lambda _pages, heads: heads[next(iter(heads))].update(
             {"ContentLength": 999}
         ),
@@ -251,6 +279,7 @@ async def test_storage_reindex_calls_are_offloaded_from_the_event_loop(
         "missing-page-token",
         "missing-truncated-flag",
         "terminal-page-token",
+        "terminal-page-null-token",
         "head-size-mismatch",
         "non-string-metadata",
     ),
@@ -528,6 +557,7 @@ class _GraphSession:
         ambiguous_constraint_failures: int = 0,
         deferred_normalization_failures: int = 0,
         deferred_lookup_failures: int = 0,
+        lookup_index: str = "document_memory_id_id",
         deferred_fulltext_failures: int = 0,
         deferred_marker_constraint_failures: int = 0,
         deferred_marker_catalog_failures: int = 0,
@@ -549,6 +579,7 @@ class _GraphSession:
         self.ambiguous_constraint_failures = ambiguous_constraint_failures
         self.deferred_normalization_failures = deferred_normalization_failures
         self.deferred_lookup_failures = deferred_lookup_failures
+        self.lookup_index = lookup_index
         self.deferred_fulltext_failures = deferred_fulltext_failures
         self.deferred_marker_constraint_failures = (
             deferred_marker_constraint_failures
@@ -588,7 +619,7 @@ class _GraphSession:
         success_before_failure = False
         on_success = None
         rows = self.rows
-        if "CREATE INDEX document_memory_id_id" in query and self.deferred_lookup_failures:
+        if f"CREATE INDEX {self.lookup_index}" in query and self.deferred_lookup_failures:
             self.deferred_lookup_failures -= 1
             deferred_failure = "planted deferred lookup backend detail"
         elif "CREATE FULLTEXT INDEX" in query and self.deferred_fulltext_failures:
@@ -1488,17 +1519,19 @@ async def test_graph_backup_import_cannot_reintroduce_empty_source_paths(
     ]
 
 
+@pytest.mark.parametrize('lookup_index', ['document_memory_id_id', 'entity_memory_id_name'])
 async def test_best_effort_index_deferred_failures_are_consumed_and_redacted(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    lookup_index: str,
 ) -> None:
     GraphService = _graph_service_class(monkeypatch)
-    session = _GraphSession([], deferred_lookup_failures=1)
+    session = _GraphSession([], deferred_lookup_failures=1, lookup_index=lookup_index)
     graph = object.__new__(GraphService)
     graph._doc_constraints_ready = False
     graph._doc_source_normalization_done = False
     graph._doc_constraints_lock = asyncio.Lock()
-    graph.session = lambda: _SessionContext(session)
+    graph.session = lambda **kwargs: _SessionContext(session)
 
     await graph.ensure_document_lookup_index()
     await graph.initialize_document_schema()
@@ -1506,29 +1539,41 @@ async def test_best_effort_index_deferred_failures_are_consumed_and_redacted(
     stderr = capsys.readouterr().err
     assert graph._doc_constraints_ready is True
     assert any("CREATE INDEX document_memory_id_id" in query for query in session.consumed_queries)
-    assert "Index (memory_id, id) was not created" in stderr
+    assert any("CREATE INDEX entity_memory_id_name" in query and
+               "FOR (e:Entity) ON (e.memory_id, e.name)" in query
+               for query in session.consumed_queries)
+    for label, prefix, variable in (('Document', 'document', 'd'), ('Entity', 'entity', 'e'),
+                                    ('TemporalOccurrence', 'temporal_occurrence', 'o')):
+        assert any(f'CREATE INDEX {prefix}_memory_id IF NOT EXISTS' in query and
+                   f'FOR ({variable}:{label}) ON ({variable}.memory_id)' in query
+                   for query in session.consumed_queries)
+    assert ("Index (memory_id, id) was not created" if lookup_index == 'document_memory_id_id'
+            else "Entity lookup index was not created") in stderr
     assert "planted deferred lookup backend detail" not in stderr
 
 
+@pytest.mark.parametrize('lookup_index', ['document_memory_id_id', 'entity_memory_id_name'])
 async def test_best_effort_lookup_timeout_preserves_the_critical_schema_budget(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    lookup_index: str,
 ) -> None:
     GraphService = _graph_service_class(monkeypatch)
-    session = _GraphSession([], block_pattern="CREATE INDEX document_memory_id_id")
+    session = _GraphSession([], block_pattern=f"CREATE INDEX {lookup_index}")
     graph = object.__new__(GraphService)
     graph._schema_query_timeout_seconds = 1
     graph._doc_constraints_ready = False
     graph._doc_source_normalization_done = False
     graph._doc_migration_marker_ready = False
     graph._doc_constraints_lock = asyncio.Lock()
-    graph.session = lambda: _SessionContext(session)
+    graph.session = lambda **kwargs: _SessionContext(session)
 
     async with asyncio.timeout(0.5):
         await graph.ensure_document_lookup_index()
         await graph.initialize_document_schema()
 
-    assert "Index (memory_id, id) was not created" in capsys.readouterr().err
+    assert ("Index (memory_id, id) was not created" if lookup_index == 'document_memory_id_id'
+            else "Entity lookup index was not created") in capsys.readouterr().err
     assert graph.document_schema_status() == {"status": "ok", "ready": True}
 
 
@@ -1540,7 +1585,7 @@ async def test_fulltext_readiness_never_publishes_after_deferred_failure(
     session = _GraphSession([], deferred_fulltext_failures=1)
     graph = object.__new__(GraphService)
     graph._fulltext_index_ready = False
-    graph.session = lambda: _SessionContext(session)
+    graph.session = lambda **kwargs: _SessionContext(session)
 
     await graph.ensure_fulltext_index()
 

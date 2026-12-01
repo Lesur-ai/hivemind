@@ -70,13 +70,17 @@ class TestP86IdentityAndRequests:
         source = _view()
         assert "!identity.client_name" in source
         assert "permissions.includes('admin')" in source
-        assert "stateUnavailable('Identity unavailable.')" in source
-        assert "stateUnavailable('Requires admin permission')" in source
+        # #1482: one denial text per identity state, drawn by either presentation.
+        assert "if (identityKind === 'missing') return 'Identity unavailable.';" in source
+        assert ": 'Requires admin permission';" in source
+        assert "else _setResult(root, stateUnavailable(state.denial));" in source
 
         missing = source.index("if (identityKind === 'missing')")
         non_admin = source.index("if (identityKind === 'non-admin')")
+        gate = source.index("if (identityKind !== 'admin') {")
         initial_load = source.rindex("_load(root);")
-        assert missing < non_admin < initial_load
+        assert missing < non_admin < gate < initial_load
+        assert source.index("return;", gate) < initial_load
 
     def test_one_tool_call_site_uses_the_fixed_full_ring_limit(self):
         source = _view()
@@ -127,7 +131,7 @@ class TestP86LifecycleAndDataRetention:
         assert "state.phase = 'error';" in source
         assert "if (state.phase !== 'loaded') return;" in source
         assert "function _clearPayload(state)" in source
-        assert source.count("_finishFailedLoad(root, state);") == 4
+        assert source.count("_finishFailedLoad(root, state, '") == 4
 
     def test_failed_and_pending_refreshes_cannot_repaint_stale_payload(self):
         node = shutil.which("node")

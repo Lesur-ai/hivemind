@@ -2,6 +2,9 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { PORTAL_ENTRY, REACT_ENTRY, smallTouchTargets } from './fixtures/portal-entry.mjs';
+import { compareDashboardDesignSystem } from './fixtures/dashboard-design-system.mjs';
+import { expectModernSelectedClear, expectModernLabelAssociation, recordToolDispatchRoute, scopedOntologyFixture } from './fixtures/portal-634.mjs';
 
 const STATIC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../src/live_mem/static');
 // Unique intercepted origin: no shared server, port, account or production token.
@@ -57,107 +60,60 @@ function acceptanceFixture() {
     return { status: 'ok', nodes, edges, node_count: 160, edge_count: 320, total_node_count: 267, total_edge_count: 420, truncated: true };
 }
 
-async function expectLabelAssociation(page) {
-    const failures = await page.locator('#sdGraphCanvas').evaluate(svg => {
-        const canvas = svg.getBoundingClientRect(), unit = canvas.width / svg.clientWidth;
-        const gap = (a, b) => Math.hypot(Math.max(a.left - b.right, b.left - a.right, 0), Math.max(a.top - b.bottom, b.top - a.bottom, 0));
-        const pointGap = (point, box) => Math.hypot(Math.max(box.left - point.x, point.x - box.right, 0), Math.max(box.top - point.y, point.y - box.bottom, 0));
-        const link = svg.querySelector('.sd-graph-label-link');
-        const tag = svg.querySelector('.sd-graph-selected-caption');
-        const style = link && getComputedStyle(link);
-        const linked = (node, shape, label) => {
-            if (!node.classList.contains('is-selected') || !link || link.dataset.node !== node.dataset.node || style.display === 'none' || style.stroke === 'none' || Number(style.opacity) === 0 || Number.parseFloat(style.strokeWidth) < 1) return false;
-            if (!tag || getComputedStyle(tag).display === 'none' || node.querySelector('.sd-graph-label').textContent !== 'Selected' || tag.dataset.node !== node.dataset.node) return false;
-            const point = end => new DOMPoint(Number(link.getAttribute(`x${end}`)), Number(link.getAttribute(`y${end}`))).matrixTransform(link.getScreenCTM());
-            return pointGap(point(1), shape) === 0 && pointGap(point(2), label) <= 10 * unit;
-        };
-        return [...svg.querySelectorAll('.sd-graph-node:not(.is-hidden)')].flatMap(node => {
-            const text = node.querySelector('.sd-graph-label');
-            if (getComputedStyle(text).display === 'none') return [];
-            const label = text.getBoundingClientRect(), shape = node.querySelector('.sd-graph-shape').getBoundingClientRect();
-            const inCanvas = shape.left >= canvas.left && shape.right <= canvas.right && shape.top >= canvas.top && shape.bottom <= canvas.bottom;
-            const distance = gap(label, shape);
-            return inCanvas && (distance <= 32 * unit || linked(node, shape, label)) ? [] : [{ owner: node.getAttribute('aria-label'), distance, inCanvas }];
-        });
-    });
-    expect(failures, 'Every visible label must stay near its own visible node or explicitly link to that selected node').toEqual([]);
-}
-
-async function expectReadableLabel(page, node) {
-    const label = node.locator('.sd-graph-label');
-    await expect(label).toBeVisible();
-    const box = await label.boundingBox(), canvas = await page.locator('#sdGraphCanvas').boundingBox();
-    expect(box.height).toBeGreaterThanOrEqual(12);
-    expect(box.x).toBeGreaterThanOrEqual(canvas.x);
-    expect(box.x + box.width).toBeLessThanOrEqual(canvas.x + canvas.width);
-    expect(box.y).toBeGreaterThanOrEqual(canvas.y);
-    expect(box.y + box.height).toBeLessThanOrEqual(canvas.y + canvas.height);
-    await expectLabelAssociation(page);
-}
-
-async function expectSelectedLabelClear(page) {
-    await expectReadableLabel(page, page.locator('.sd-graph-node.is-selected'));
-    const overlaps = await page.locator('#sdGraphCanvas').evaluate(svg => {
-        const label = svg.querySelector('.sd-graph-node.is-selected .sd-graph-label').getBoundingClientRect();
-        const chip = svg.querySelector('.sd-graph-selected-caption');
-        const bounds = svg.getBoundingClientRect(), boxes = [label];
-        if (chip && getComputedStyle(chip).display !== 'none') {
-            const rect = chip.getBoundingClientRect(); boxes.push(rect);
-            if (rect.left < bounds.left || rect.right > bounds.right || rect.top < bounds.top || rect.bottom > bounds.bottom) return ['Selected chip outside canvas'];
-            if (label.left < rect.left || label.right > rect.right || label.top < rect.top || label.bottom > rect.bottom) return ['Selected text outside its chip'];
-        }
-        return [...svg.querySelectorAll('.sd-graph-node:not(.is-hidden)')].flatMap(node => {
-            const shape = node.querySelector('.sd-graph-shape').getBoundingClientRect();
-            return boxes.some(box => Math.min(box.right, shape.right) > Math.max(box.left, shape.left) && Math.min(box.bottom, shape.bottom) > Math.max(box.top, shape.top)) ? [node.getAttribute('aria-label')] : [];
-        });
-    });
-    expect(overlaps, 'Selected label must leave every visible node shape unobscured').toEqual([]);
-}
 
 for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
     test(`634 five-node selection label clears node shapes at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height });
-        const calls = await boot(page, acceptanceFixture()), before = calls.length;
-        await page.locator('#sdGraphSearch').fill('Entity 51');
-        const node = page.getByRole('button', { name: /^Inspect Entity 51 —/ }).first();
-        await node.focus(); await page.keyboard.press('Enter');
-        await expect(page.locator('#sdGraphMode')).toHaveText('Neighborhood · 5 received nodes');
-        await expect(page.locator('.sd-graph-node:not(.is-hidden)')).toHaveCount(5);
-        await expectSelectedLabelClear(page);
-        await page.locator('#sdGraphCanvas').scrollIntoViewIfNeeded(); await capture(page, `five-node-clear-${width}`);
-        await page.locator('#sdGraphDetails').getByRole('button', { name: /^Inspect Entity 52/ }).click();
-        await page.locator('#sdGraphBack').click(); await expectSelectedLabelClear(page);
-        await page.locator('#sdGraphZoomIn').click(); await expectSelectedLabelClear(page);
-        await page.locator('#sdGraphFit').click(); await expectSelectedLabelClear(page);
-        // The neighboring document still owns its SVG pointer/touch hit target.
-        const sourceShape = page.locator('.sd-graph-node:not(.is-hidden).is-document .sd-graph-shape').first();
-        if (width === 390) await sourceShape.tap(); else await sourceShape.click();
-        await expect(page.locator('#sdGraphDetails h4')).toHaveText('systemPatterns.md');
-        await page.locator('#sdGraphBack').click(); await expectSelectedLabelClear(page);
-        await expect(page.locator('.sd-graph-node:not(.is-hidden)')).toHaveCount(5);
+        const calls = await boot(page, acceptanceFixture());
+        await page.waitForLoadState('networkidle');
+        const before = calls.length;
+        const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
+        await dialog.getByRole('searchbox', { name: 'Find a node' }).fill('Entity 51');
+        await dialog.locator('.hm-space-graph-list button').first().focus();
+        await page.keyboard.press('Enter');
+        await dialog.getByRole('button', { name: 'Show neighborhood' }).click();
+        await expect(dialog.locator('.hm-space-graph-node')).toHaveCount(5);
+        await expectModernSelectedClear(dialog, 'n51');
+        await dialog.locator('[data-graph-details]').getByRole('button', { name: /Entity 52/ }).click();
+        await dialog.getByRole('button', { name: '← Back' }).click();
+        await expectModernSelectedClear(dialog, 'n51');
+        await dialog.getByRole('button', { name: 'Zoom in' }).click();
+        await expectModernSelectedClear(dialog, 'n51');
+        await dialog.getByRole('button', { name: 'Fit graph' }).click();
+        await expectModernSelectedClear(dialog, 'n51');
+        const source = dialog.locator('.hm-space-graph-node .hm-space-graph-doc').first();
+        if (width === 390) await source.tap(); else await source.click();
+        await expect(dialog.locator('.hm-space-graph-heading')).toHaveText('systemPatterns.md');
+        await dialog.getByRole('button', { name: '← Back' }).click();
+        await expectModernSelectedClear(dialog, 'n51');
+        await expect(dialog.locator('.hm-space-graph-node')).toHaveCount(5);
         expect(calls.length).toBe(before);
-        await expect(page.locator('#sdGraphDetails img')).toHaveCount(0);
+        await expect(dialog.locator('[data-graph-details] img')).toHaveCount(0);
+        await capture(page, `five-node-clear-${width}`);
     });
 }
 
 for (const neighbors of [3, 60, 120]) {
     test(`mobile selected label remains readable with ${neighbors} neighbors`, async ({ page }) => {
         await page.setViewportSize({ width: 390, height: 844 });
-        const calls = await boot(page, neighbors === 3 ? graphFixture() : hubFixture(neighbors)), before = calls.length;
-        await page.locator('#sdGraphSearch').fill('Hivemind');
-        await page.locator('#sdGraphResults [data-node]').first().click();
-        await expect(page.locator('#sdGraphMode')).toHaveText(`Neighborhood · ${neighbors + 1} received nodes`);
-        await expectSelectedLabelClear(page);
-        expect(await page.locator('.sd-graph-node.is-selected').evaluate(node => node === node.parentElement.lastElementChild)).toBeTruthy();
-        await page.locator('#sdGraphCanvas').scrollIntoViewIfNeeded();
+        const calls = await boot(page, neighbors === 3 ? graphFixture() : hubFixture(neighbors));
+        await page.waitForLoadState('networkidle');
+        const before = calls.length;
+        const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
+        await dialog.getByRole('searchbox', { name: 'Find a node' }).fill('Hivemind');
+        await dialog.locator('.hm-space-graph-list button').first().click();
+        await dialog.getByRole('button', { name: 'Show neighborhood' }).click();
+        await expect(dialog.locator('.hm-space-graph-node')).toHaveCount(neighbors + 1);
+        await expectModernSelectedClear(dialog);
+        await dialog.locator('[data-graph-details]').getByRole('button', { name: /Project Mesh/ }).click();
+        await dialog.getByRole('button', { name: '← Back' }).click();
+        await expectModernSelectedClear(dialog);
+        await dialog.getByRole('button', { name: 'Zoom in' }).tap();
+        await dialog.getByRole('button', { name: 'Zoom out' }).tap();
+        await dialog.getByRole('button', { name: 'Fit graph' }).click();
+        await expectModernSelectedClear(dialog);
+        expect(calls.length, JSON.stringify(calls.slice(before).map(call => call.tool))).toBe(before);
         await capture(page, `hub-${neighbors}-390`);
-        await page.getByRole('button', { name: 'Inspect Project Mesh', exact: true }).last().click();
-        await page.locator('#sdGraphBack').click();
-        await expectSelectedLabelClear(page);
-        await page.locator('#sdGraphZoomIn').tap(); await page.locator('#sdGraphZoomOut').tap();
-        await page.locator('#sdGraphFit').click();
-        await expectSelectedLabelClear(page);
-        expect(calls.length).toBe(before);
     });
 }
 
@@ -165,11 +121,14 @@ for (const width of [1440, 390]) {
     test(`SVG pointer selection keeps its hit target at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height: 900 });
         const graph = graphFixture(); graph.nodes = graph.nodes.slice(0, 3); graph.edges = graph.edges.slice(0, 2);
-        const calls = await boot(page, graph), before = calls.length;
-        const node = page.getByRole('button', { name: 'Inspect Hivemind', exact: true });
+        const calls = await boot(page, graph);
+        await page.waitForLoadState('networkidle');
+        const before = calls.length;
+        const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
+        const node = dialog.getByRole('button', { name: 'Inspect Hivemind', exact: true });
         if (width === 390) await node.tap(); else await node.click();
-        await expect(page.locator('#sdGraphDetails h4')).toHaveText('Hivemind');
-        await expectReadableLabel(page, page.locator('.sd-graph-node.is-selected'));
+        await expect(dialog.locator('.hm-space-graph-heading')).toHaveText('Hivemind');
+        await expectModernSelectedClear(dialog);
         expect(calls.length).toBe(before);
     });
 
@@ -179,14 +138,15 @@ for (const width of [1440, 390]) {
 for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
     test(`best-effort salient overview labels stay associated or suppressed at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height });
-        await boot(page);
-        const salient = page.locator('.sd-graph-node[aria-label="Inspect Hivemind"]');
-        await expect(salient.locator('.sd-graph-shape')).toBeVisible();
+        await boot(page, graphFixture());
+        const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
+        const salient = dialog.getByRole('button', { name: 'Inspect Hivemind', exact: true });
+        await expect(salient.locator('.hm-space-graph-mesh')).toBeVisible();
         await expect(salient).toHaveAttribute('aria-label', 'Inspect Hivemind');
-        await expectLabelAssociation(page);
-        await expect(page.locator('.sd-graph-label-link')).toHaveCSS('display', 'none');
-        await salient.focus(); await expectLabelAssociation(page);
-        await page.locator('#sdGraphCanvas').scrollIntoViewIfNeeded(); await capture(page, `associated-overview-${width}`);
+        await expectModernLabelAssociation(dialog);
+        await expect(dialog.locator('[data-graph-label-link]')).toHaveCount(0);
+        await salient.focus(); await expectModernLabelAssociation(dialog);
+        await capture(page, `associated-overview-${width}`);
     });
 }
 
@@ -195,49 +155,49 @@ for (const width of [1440, 768, 390]) {
         test(`long hub labels retain ownership through focus pan and zoom at ${width}px with ${neighbors} neighbors`, async ({ page }) => {
             await page.setViewportSize({ width, height: width === 768 ? 1024 : width === 390 ? 844 : 900 });
             const graph = hubFixture(neighbors); graph.nodes[0].label = 'Hivemind — collective awareness and memory';
-            const calls = await boot(page, graph), before = calls.length;
-            await expectLabelAssociation(page);
-            const neighbor = page.locator('.sd-graph-node[aria-label="Inspect Project Mesh"]');
-            await neighbor.focus(); await expectLabelAssociation(page);
-            await page.locator('.sd-graph-node[aria-label="Inspect Hivemind — collective awareness and memory"] .sd-graph-shape').hover();
-            await expectLabelAssociation(page);
-            await page.locator('#sdGraphSearch').fill('Hivemind'); await page.locator('#sdGraphResults [data-node]').first().click();
-            await neighbor.focus(); await expectSelectedLabelClear(page);
-            if (width !== 1440) await expect(page.locator('.sd-graph-selected-caption')).toBeVisible();
-            await page.locator('#sdGraphCanvas').scrollIntoViewIfNeeded(); await capture(page, `associated-hub-${neighbors}-${width}`);
-            await page.locator('#sdGraphZoomIn').click(); await expectSelectedLabelClear(page);
-            // Zoom may crop the desktop ring's top neighbor. Restore it via
-            // the real Fit control before asking the operator to click it.
-            const frame = await page.locator('#sdGraphCanvas').boundingBox();
-            const projected = await neighbor.locator('.sd-graph-shape').boundingBox();
-            if (projected.y < frame.y || projected.y + projected.height > frame.y + frame.height) await page.locator('#sdGraphFit').click();
-            await neighbor.locator('.sd-graph-shape').scrollIntoViewIfNeeded();
-            const shapeBox = await neighbor.locator('.sd-graph-shape').boundingBox();
-            const hitPoint = { x: shapeBox.x + shapeBox.width / 2, y: shapeBox.y + shapeBox.height / 2 };
-            const hitFrame = await page.locator('#sdGraphCanvas').boundingBox();
-            expect(hitPoint.x).toBeGreaterThanOrEqual(hitFrame.x); expect(hitPoint.x).toBeLessThanOrEqual(hitFrame.x + hitFrame.width);
-            expect(hitPoint.y).toBeGreaterThanOrEqual(hitFrame.y); expect(hitPoint.y).toBeLessThanOrEqual(hitFrame.y + hitFrame.height);
-            // Dense ring hit circles may overlap; the selected caption's empty
-            // group rectangle must never intercept a real neighbor target.
-            const hitId = await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest('.sd-graph-node')?.dataset.node, hitPoint);
+            const calls = await boot(page, graph);
+            await page.waitForLoadState('networkidle');
+            const before = calls.length;
+            const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
+            await dialog.getByRole('searchbox', { name: 'Find a node' }).fill('Hivemind');
+            await dialog.locator('.hm-space-graph-list button').first().click();
+            await dialog.getByRole('button', { name: 'Show neighborhood' }).click();
+            await expect(dialog.locator('.hm-space-graph-node')).toHaveCount(neighbors + 1);
+            await dialog.getByRole('button', { name: 'Inspect Project Mesh', exact: true }).focus();
+            await expectModernSelectedClear(dialog);
+            await dialog.getByRole('button', { name: 'Zoom in' }).click();
+            await expectModernSelectedClear(dialog);
+            await dialog.getByRole('button', { name: 'Fit graph' }).click();
+            await expectModernSelectedClear(dialog);
+            const neighbor = dialog.getByRole('button', { name: 'Inspect Project Mesh', exact: true });
+            const shape = neighbor.locator('.hm-space-graph-mesh, .hm-space-graph-doc').first();
+            const box = await shape.boundingBox();
+            const hitPoint = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+            const hitId = await page.evaluate(({x,y}) => document.elementFromPoint(x,y)?.closest('[data-node]')?.dataset.node, hitPoint);
             expect(hitId).toBeDefined(); expect(hitId).not.toBe('n1');
             const hitNode = graph.nodes.find(node => node.id === hitId);
             if (width === 390) await page.touchscreen.tap(hitPoint.x, hitPoint.y); else await page.mouse.click(hitPoint.x, hitPoint.y);
-            await expect(page.locator('#sdGraphDetails h4')).toHaveText(hitNode.filename || hitNode.label);
-            await page.locator('#sdGraphBack').click(); await expectSelectedLabelClear(page);
-            await page.locator('#sdGraphFit').click(); await expectSelectedLabelClear(page);
-            const canvas = page.locator('#sdGraphCanvas'); await canvas.scrollIntoViewIfNeeded();
-            const box = await canvas.boundingBox();
-            const prior = await page.locator('#sdGraphViewport').getAttribute('transform');
-            await page.mouse.move(box.x + 4, box.y + box.height - 4); await page.mouse.down();
-            await page.mouse.move(box.x + 4 + box.width * .8, box.y + box.height - 24, { steps: 3 }); await page.mouse.up();
-            expect(await page.locator('#sdGraphViewport').getAttribute('transform')).not.toBe(prior);
-            const selected = page.locator('.sd-graph-node.is-selected');
-            expect((await selected.locator('.sd-graph-shape').boundingBox()).x).toBeGreaterThan(box.x + box.width);
-            await expectLabelAssociation(page);
-            await expect(selected.locator('.sd-graph-label')).toBeHidden();
-            await expect(page.locator('#sdGraphDetails h4')).toHaveText(graph.nodes[0].label);
-            await page.locator('#sdGraphFit').click(); await expectSelectedLabelClear(page);
+            await expect(dialog.locator('.hm-space-graph-heading')).toHaveText(hitNode.filename || hitNode.label);
+            await dialog.getByRole('button', { name: '← Back' }).click();
+            await expectModernSelectedClear(dialog);
+            const canvas = dialog.getByRole('group', { name: 'Graph canvas' });
+            await canvas.scrollIntoViewIfNeeded();
+            const frame = await canvas.boundingBox();
+            const emptyPoint = await canvas.evaluate(el => {
+                const r = el.getBoundingClientRect();
+                for (let y = r.top + 5; y < r.bottom - 5; y += 16) for (let x = r.left + 5; x < r.right - 5; x += 16) {
+                    const hit = document.elementFromPoint(x, y);
+                    if (hit && el.contains(hit) && !hit.closest('[data-node]')) return { x, y };
+                }
+                return null;
+            });
+            expect(emptyPoint).not.toBeNull();
+            await page.mouse.move(emptyPoint.x, emptyPoint.y); await page.mouse.down();
+            await page.mouse.move(emptyPoint.x + frame.width + 600, emptyPoint.y, { steps: 3 }); await page.mouse.up();
+            await expect(dialog.locator('[data-label-for="n1"]')).toHaveCount(0);
+            await expect(dialog.locator('.hm-space-graph-heading')).toHaveText(graph.nodes[0].label);
+            await dialog.getByRole('button', { name: 'Fit graph' }).click();
+            await expectModernSelectedClear(dialog);
             expect(calls.length).toBe(before);
         });
     }
@@ -247,31 +207,45 @@ for (const width of [1440, 768, 390]) {
     test(`selected chip reserves its full box for short and wide names at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height: width === 768 ? 1024 : width === 390 ? 844 : 900 });
         const graph = hubFixture(60); graph.nodes[0].label = 'I';
-        await boot(page, graph);
-        await page.locator('#sdGraphSearch').fill('I'); await page.locator('#sdGraphResults [data-node]').first().click();
-        for (let i = 0; i < 10; i++) await page.locator('#sdGraphZoomOut').click();
-        await expect(page.locator('.sd-graph-selected-caption')).toBeVisible();
-        await expect(page.locator('.sd-graph-node.is-selected .sd-graph-label')).toHaveText('Selected');
-        await expectSelectedLabelClear(page);
+        const calls = await boot(page, graph);
+        await page.waitForLoadState('networkidle');
+        const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
+        await dialog.getByRole('searchbox', { name: 'Find a node' }).fill('I');
+        await dialog.locator('.hm-space-graph-list button').first().click();
+        for (let i = 0; i < 10; i++) await dialog.getByRole('button', { name: 'Zoom out' }).click();
+        await expectModernSelectedClear(dialog);
+        await expect(dialog.locator('.hm-space-graph-heading')).toHaveText('I');
         graph.nodes[0].label = 'Ｈ'.repeat(40);
-        await page.locator('[data-action="sd-long-refresh"]').click();
-        await expect(page.locator('.sd-graph-node').filter({ has: page.locator(`title`, { hasText: graph.nodes[0].label }) })).toHaveCount(1);
-        await page.locator('#sdGraphSearch').fill('Ｈ'); await page.locator('#sdGraphResults [data-node]').first().click();
-        await expect(page.locator('#sdGraphDetails h4')).toHaveText(graph.nodes[0].label);
-        await expectSelectedLabelClear(page);
-        await page.locator('#sdGraphCanvas').scrollIntoViewIfNeeded(); await capture(page, `associated-wide-${width}`);
+        const before = calls.filter(c => c.tool === 'graph_status' && c.arguments.include_graph).length;
+        await page.locator('#portalRefresh').evaluate(el => el.click());
+        // One read per header graph (Memory Vault and Documents) per refresh (#2697).
+        await expect.poll(() => calls.filter(c => c.tool === 'graph_status' && c.arguments.include_graph).length).toBe(before + 2);
+        await dialog.getByRole('searchbox', { name: 'Find a node' }).fill('Ｈ');
+        await dialog.locator('.hm-space-graph-list button').first().click();
+        await expect(dialog.locator('.hm-space-graph-heading')).toHaveText(graph.nodes[0].label);
+        await expectModernSelectedClear(dialog);
+        await capture(page, `associated-wide-${width}`);
     });
 }
 
 test('mobile long selected label fits the canvas and outranks neighbor focus', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     const graph = hubFixture(60); graph.nodes[0].label = 'Hivemind — collective awareness and memory';
-    const calls = await boot(page, graph), before = calls.length;
-    await page.locator('#sdGraphSearch').fill('Hivemind'); await page.locator('#sdGraphResults [data-node]').first().click();
-    await page.locator('.sd-graph-node[aria-label="Inspect Project Mesh"]').focus();
-    await expectReadableLabel(page, page.locator('.sd-graph-node.is-selected'));
-    await expect(page.locator('#sdGraphDetails h4')).toHaveText(graph.nodes[0].label);
-    await page.locator('#sdGraphCanvas').scrollIntoViewIfNeeded(); await capture(page, 'hub-long-label-390');
+    const calls = await boot(page, graph);
+    await page.waitForLoadState('networkidle');
+    const before = calls.length;
+    const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
+    await dialog.getByRole('searchbox', { name: 'Find a node' }).fill('Hivemind');
+    await dialog.locator('.hm-space-graph-list button').first().click();
+    await dialog.getByRole('button', { name: 'Show neighborhood' }).click();
+    await dialog.getByRole('button', { name: 'Inspect Project Mesh', exact: true }).focus();
+    await expect(dialog.locator('.hm-space-graph-heading')).toHaveText(graph.nodes[0].label);
+    const selected = dialog.locator('.hm-space-graph-node.is-selected');
+    const label = dialog.locator('[data-label-for="n1"]');
+    await expect(label).toBeVisible();
+    await expectModernSelectedClear(dialog);
+    await expect(selected).toHaveAttribute('aria-pressed', 'true');
+    await capture(page, 'hub-long-label-390');
     expect(calls.length).toBe(before);
 });
 
@@ -284,95 +258,135 @@ for (const width of [1440, 768, 390]) {
             const measure = SVGTextContentElement.prototype.getComputedTextLength;
             window.graphLabelReads = 0;
             SVGTextContentElement.prototype.getComputedTextLength = function (...args) {
-                if (this.classList.contains('sd-graph-label')) window.graphLabelReads++;
+                if (this.classList.contains('hm-space-graph-label')) window.graphLabelReads++;
                 return measure.apply(this, args);
             };
         });
         await page.setViewportSize({ width, height: 900 });
         const graph = hubFixture(60); graph.nodes[0].label = 'Hivemind — collective awareness and memory';
-        const calls = await boot(page, graph), before = calls.length;
-        await page.locator('#sdGraphSearch').fill('Hivemind'); await page.locator('#sdGraphResults [data-node]').first().click();
-        await page.locator('.sd-graph-node[aria-label="Inspect Project Mesh"]').focus();
-        await expectReadableLabel(page, page.locator('.sd-graph-node.is-selected'));
+        const calls = await boot(page, graph);
+        await page.waitForLoadState('networkidle');
+        const before = calls.length;
+        const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
+        await dialog.getByRole('searchbox', { name: 'Find a node' }).fill('Hivemind');
+        await dialog.locator('.hm-space-graph-list button').first().click();
+        await dialog.getByRole('button', { name: 'Show neighborhood' }).click();
+        await dialog.getByRole('button', { name: 'Inspect Project Mesh', exact: true }).focus();
+        await expectModernSelectedClear(dialog);
         const reads = await page.evaluate(() => window.graphLabelReads);
-        // Resolve after layout/focus, with the actual bundled label font loaded.
-        await page.evaluate(async () => { await document.fonts.load('13px "JetBrains Mono"'); window.releaseGraphFonts(); });
-        await expect.poll(() => page.evaluate(() => window.graphLabelReads)).toBe(reads + 160);
-        await expectSelectedLabelClear(page);
-        await page.locator('#sdGraphZoomIn').click(); await page.locator('#sdGraphFit').click();
-        await expectSelectedLabelClear(page);
-        expect(await page.evaluate(() => window.graphLabelReads)).toBe(reads + 160);
+        await page.evaluate(async () => { await document.fonts.load('13px "Instrument Sans"'); window.releaseGraphFonts(); });
+        await expectModernSelectedClear(dialog);
+        await dialog.getByRole('button', { name: 'Zoom in' }).click();
+        await dialog.getByRole('button', { name: 'Fit graph' }).click();
+        await expectModernSelectedClear(dialog);
+        expect(await page.evaluate(() => window.graphLabelReads)).toBe(reads);
         expect(calls.length).toBe(before);
-        await page.locator('#sdGraphCanvas').scrollIntoViewIfNeeded(); await capture(page, `late-font-${width}`);
+        await capture(page, `late-font-${width}`);
     });
 }
 
-test('text widths are measured per mount, never during pan zoom or resize', async ({ page }) => {
+test('text placement does not measure during pan zoom or resize', async ({ page }) => {
     await page.addInitScript(() => {
         const original = SVGTextContentElement.prototype.getComputedTextLength;
         window.graphLabelReads = 0;
         SVGTextContentElement.prototype.getComputedTextLength = function (...args) {
-            if (this.classList.contains('sd-graph-label')) window.graphLabelReads++;
+            if (this.classList.contains('hm-space-graph-label')) window.graphLabelReads++;
             return original.apply(this, args);
         };
     });
     await page.setViewportSize({ width: 1440, height: 900 });
-    const graph = graphFixture(), calls = await boot(page, graph), before = calls.length;
+    const graph = graphFixture(), calls = await boot(page, graph);
+    await page.waitForLoadState('networkidle');
+    const before = calls.length;
+    const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
     await page.evaluate(() => document.fonts.ready);
     const reads = await page.evaluate(() => window.graphLabelReads);
-    expect(reads).toBeGreaterThanOrEqual(160); expect(reads).toBeLessThanOrEqual(320);
-    await page.locator('#sdGraphSearch').fill('Hivemind');
-    await page.locator('#sdGraphResults [data-node]').first().click();
+    await dialog.getByRole('searchbox', { name: 'Find a node' }).fill('Hivemind');
+    await dialog.locator('.hm-space-graph-list button').first().click();
     for (let i = 0; i < 3; i++) {
-        await page.locator('#sdGraphZoomIn').click(); await page.locator('#sdGraphZoomOut').click();
+        await dialog.getByRole('button', { name: 'Zoom in' }).click();
+        await dialog.getByRole('button', { name: 'Zoom out' }).click();
     }
-    const canvas = page.locator('#sdGraphCanvas'); await canvas.scrollIntoViewIfNeeded();
-    const box = await canvas.boundingBox();
-    await page.mouse.move(box.x + 8, box.y + 8); await page.mouse.wheel(0, -100);
-    await page.mouse.down(); await page.mouse.move(box.x + 60, box.y + 45, { steps: 3 }); await page.mouse.up();
-    await page.locator('#sdGraphFit').click();
-    await page.setViewportSize({ width: 390, height: 844 }); await page.locator('#sdGraphFit').click();
-    await expectReadableLabel(page, page.locator('.sd-graph-node.is-selected'));
+    const canvas = dialog.getByRole('group', { name: 'Graph canvas' });
+    await canvas.focus(); await page.keyboard.press('ArrowLeft');
+    await dialog.getByRole('button', { name: 'Fit graph' }).click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await dialog.getByRole('button', { name: 'Fit graph' }).click();
+    await expectModernSelectedClear(dialog);
     expect(await page.evaluate(() => window.graphLabelReads)).toBe(reads);
     expect(calls.length).toBe(before);
     graph.nodes[0].label = 'Refreshed Hivemind label with a longer name';
-    await page.locator('[data-action="sd-long-refresh"]').click();
-    await expect(page.locator('.sd-graph-node[aria-label="Inspect Refreshed Hivemind label with a longer name"]')).toBeAttached();
-    await page.evaluate(() => document.fonts.ready);
-    const refreshedReads = await page.evaluate(() => window.graphLabelReads);
-    expect(refreshedReads - reads).toBeGreaterThanOrEqual(160);
-    expect(refreshedReads - reads).toBeLessThanOrEqual(320);
-    await page.locator('#sdGraphSearch').fill('Refreshed Hivemind');
-    await page.locator('#sdGraphResults [data-node]').first().click();
-    await expectReadableLabel(page, page.locator('.sd-graph-node.is-selected'));
-    expect(await page.evaluate(() => window.graphLabelReads)).toBe(refreshedReads);
-    expect(calls.filter(call => call.tool === 'graph_status')).toHaveLength(2);
+    await page.locator('#portalRefresh').evaluate(el => el.click());
+    await expect(dialog.getByRole('button', { name: 'Inspect Refreshed Hivemind label with a longer name', exact: true })).toBeAttached();
+    await dialog.getByRole('searchbox', { name: 'Find a node' }).fill('Refreshed Hivemind');
+    await dialog.locator('.hm-space-graph-list button').first().click();
+    await expectModernSelectedClear(dialog);
+    expect(await page.evaluate(() => window.graphLabelReads)).toBe(reads);
+    // Entry and one refresh, each reading the header's two graphs once (#2697).
+    expect(calls.filter(call => call.tool === 'graph_status' && call.arguments.include_graph)).toHaveLength(4);
 });
 
-async function boot(page, graph = graphFixture()) {
+async function boot(page, graph = graphFixture(), { unauthorized = () => false } = {}) {
     const calls = [];
+    await recordToolDispatchRoute(page);
     await page.route('**/*', async route => {
         const pathname = new URL(route.request().url()).pathname;
         const json = value => route.fulfill({ contentType: 'application/json', body: JSON.stringify(value) });
         if (pathname === '/health') return json({ version: 'graph-627-test' });
         if (pathname === '/api/spaces') return json({ status: 'ok', spaces: [{ space_id: 'demo' }] });
         if (pathname === '/api/tool') {
-            const body = route.request().postDataJSON(); calls.push(body);
+            const body = route.request().postDataJSON();
+            // The session heartbeat has its own cadence and is outside graph interaction budgets.
+            if (body.tool === 'system_health') {
+                expect(body.arguments).toEqual({});
+                return json({ status: 'degraded', version: 'graph-627-test', freshness: 'unavailable',
+                    checked_at: null, expires_at: null, services: {} });
+            }
+            calls.push(body);
             if (body.tool === 'system_whoami') return json({ status: 'ok', client_name: 'Graph operator', auth_type: 'stored', permissions: ['read', 'write', 'manage'] });
             if (body.tool === 'space_info') return json({ status: 'ok', space_id: 'demo', description: 'Graph QA', owner: 'qa', hive_status_label: 'local_only', live: { notes_count: 0 }, bank: { files_count: 0 }, consolidation_queue: { lane_state: 'idle', latest_jobs: [], queued_job_ids: [] } });
+            if (body.tool === 'live_read') {
+                expect(route.request().headers()['x-portal-634-route']).toMatch(/^#\/spaces\/demo(?:\/overview)?$/);
+                expect(body.arguments).toEqual({ space_id: 'demo', limit: 100 });
+                return json({ status: 'ok', notes: [], total: 0 });
+            }
+            if (body.tool === 'space_summary') return json({ status: 'ok', synthesis_only: true, space_id: 'demo', synthesis: '' });
+            if (body.tool === 'space_activity_summary') return json({ status: 'ok', scope: { spaces_count: 1 }, coverage: { complete: true }, series: {} });
+            if (body.tool === 'graph_status' && unauthorized()) return route.fulfill({ status: 401, contentType: 'application/json', body: '{}' });
             if (body.tool === 'graph_status') return json({ status: 'ok', connected: true, reachable: true, binding: 'embedded', graph_view: graph });
-            if (body.tool === 'long_document_list') return json({ status: 'ok', documents: [], total: 0, limit: 50, offset: 0 });
+            if (body.tool === 'ontology_get') {
+                const result = scopedOntologyFixture(route.request().headers()['x-portal-634-route'], body.arguments,
+                    { connected: true, graph_view: graph });
+                expect(result, 'Scoped ontology read belongs to the route at dispatch').not.toBeNull();
+                return json(result);
+            }
+            // The catalogue echoes the requested page (Space V2 Documents reads 100 at a time).
+            if (body.tool === 'long_document_list') return json({ status: 'ok', documents: [], count: 0, total: 0, limit: body.arguments?.limit ?? 50, offset: body.arguments?.offset ?? 0 });
+            // Space V2 Overview (#1584) reads its MID capture inventory and failed document history.
+            if (body.tool === 'long_pending_list') return json({ status: 'ok', captures: [], count: 0, capture_count: 0, file_count: 0, limit: 25, offset: 0, partial: false, has_more: false, automation: { archive_enabled: true } });
+            if (body.tool === 'long_ingest_list') return json({ status: 'ok', jobs: [], count: 0, total: 0, offset: 0 });
             throw new Error(`Unexpected request: ${body.tool}`);
         }
-        const relative = pathname === '/admin.html' ? 'admin.html' : pathname.startsWith('/static/') ? pathname.slice(8) : '';
+        const relative = pathname === '/' ? PORTAL_ENTRY : pathname.startsWith('/static/') ? pathname.slice(8) : '';
         if (relative && !relative.includes('..') && fs.existsSync(path.join(STATIC, relative))) {
             const contentType = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.woff2': 'font/woff2' }[path.extname(relative)];
             return route.fulfill({ contentType, body: fs.readFileSync(path.join(STATIC, relative)) });
         }
         return route.fulfill({ status: 404, body: '' });
     });
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/long/graph`);
-    await expect(page.locator('.sd-graph-node')).toHaveCount(graph.nodes.length);
+    await page.goto(`${ORIGIN}/#/spaces/demo/long/graph`);
+    await expect(page.getByRole('dialog', { name: /Knowledge graph/ })).toBeVisible();
+    // Overview publishes the graph before its final startup history read.
+    // Freeze local-interaction call counts only after that read has started.
+    await expect.poll(() => calls.filter(call => call.tool === 'long_ingest_list').length).toBe(1);
+    // The Memory Vault ontology has settled when the compact line (#2698) shows its type badge, which needs the answered
+    // section (until then the line says "Loading…"). The line shows the state only when it is not "Fixed": no state
+    // Lozenge is the fixed ontology of a graph with nodes, and the empty corpus keeps its "Not applied · corpus empty" Lozenge.
+    const ontology = page.locator('[data-ontology-context="mid_archive"]');
+    await expect(ontology.locator('[data-slot="badge"]')).toHaveText('Automatic');
+    await expect(ontology.getByText(/Loading…|Refreshing…/)).toHaveCount(0);
+    if (graph.total_node_count) await expect(ontology.locator('[data-slot="lozenge"]')).toHaveCount(0);
+    else await expect(ontology.locator('[data-slot="lozenge"]')).toHaveText('Not applied · corpus empty');
     return calls;
 }
 
@@ -385,116 +399,118 @@ async function capture(page, name) {
 for (const [width, height] of [[1440, 900], [390, 844]]) {
     test(`empty projection guides explicit panel navigation ${width}x${height}`, async ({ page }) => {
         await page.setViewportSize({ width, height });
-        const calls = await boot(page, { status: 'ok', nodes: [], edges: [], total_node_count: 0, total_edge_count: 0 });
-        const empty = page.locator('.sd-graph-empty');
-        await expect(empty).toContainText('No nodes in this graph view');
-        await expect(empty).toContainText('Explore your documents or check LONG status in Overview.');
-        await expect(page.locator('#sdGraphCanvas, #sdGraphDetails')).toHaveCount(0);
-        await empty.scrollIntoViewIfNeeded();
+        const graph = { status: 'ok', nodes: [], edges: [], total_node_count: 0, total_edge_count: 0 };
+        const calls = await boot(page, graph);
+        await page.waitForLoadState('networkidle');
+        const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
+        await expect(dialog).toContainText('no linked entities');
+        await expect(dialog.locator('.hm-space-graph-canvas, [data-graph-details]')).toHaveCount(0);
         await capture(page, `empty-${width}`);
-        expect(calls.filter(c => c.tool === 'graph_status')).toHaveLength(1);
+        // The entry reads the header's two graphs once each, the routed one shared (#2697).
+        expect(calls.filter(c => c.tool === 'graph_status' && c.arguments.include_graph)).toHaveLength(2);
         expect(calls.filter(c => c.tool === 'long_document_list')).toHaveLength(0);
-        const actions = empty.locator('button');
-        const sizes = await actions.evaluateAll(buttons => buttons.map(b => b.getBoundingClientRect().height));
-        expect(sizes.every(h => h >= 44)).toBeTruthy();
+        expect(await smallTouchTargets(page, '[role="dialog"] button')).toEqual([]);
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBeTruthy();
-        await empty.getByRole('button', { name: 'Open Overview', exact: true }).focus();
+        await dialog.getByRole('button', { name: 'Open Overview', exact: true }).focus();
         await page.keyboard.press('Enter');
-        await expect(page).toHaveURL(/\/long\/overview$/);
-        await expect(page.locator('#sdLongTab-overview')).toBeFocused();
-        await page.locator('#sdLongTab-graph').click();
-        await expect(empty).toBeVisible();
-        const documents = empty.getByRole('button', { name: 'Open Documents', exact: true });
+        await expect(page.getByRole('tab', { name: 'Overview', exact: true })).toHaveAttribute('aria-selected', 'true');
+        await expect.poll(() => calls.filter(c => c.tool === 'live_read').length).toBe(1);
+        await page.goBack();
+        await expect(dialog).toBeVisible();
+        const documents = dialog.getByRole('button', { name: 'Open Documents', exact: true });
         if (width === 390) await documents.tap(); else await documents.click();
-        await expect(page).toHaveURL(/\/long\/documents$/);
-        await expect(page.locator('#sdLongTab-documents')).toBeFocused();
-        await expect.poll(() => calls.filter(c => c.tool === 'long_document_list').length).toBe(1);
-        expect(calls.every(c => ['system_whoami', 'space_info', 'graph_status', 'long_document_list'].includes(c.tool))).toBeTruthy();
+        await expect(page).toHaveURL(/\/documents$/);
+        await expect(page.getByRole('tab', { name: 'Documents', exact: true })).toHaveAttribute('aria-selected', 'true');
+        await expect(page.getByRole('searchbox', { name: 'Search documents' })).toBeVisible();
+        await expect(page.locator('#content')).not.toContainText('Could not load documents');
+        await expect.poll(() => calls.filter(c => c.tool === 'long_document_list').length).toBeGreaterThanOrEqual(1);
+        expect(calls.filter(c => c.tool === 'long_document_list').length).toBeLessThanOrEqual(2);
+        expect(calls.some(c => c.tool === 'ontology_get' && c.arguments.scope === 'document')).toBe(true);
+        expect(calls.every(c => ['system_whoami', 'space_info', 'space_summary', 'space_activity_summary', 'live_read', 'graph_status', 'ontology_get', 'long_document_list', 'long_pending_list', 'long_ingest_list'].includes(c.tool))).toBeTruthy();
     });
 
     test(`zero local matches clear stale inspector and restore search focus ${width}x${height}`, async ({ page }) => {
         await page.setViewportSize({ width, height });
-        const calls = await boot(page), before = calls.length;
-        const search = page.locator('#sdGraphSearch'), results = page.locator('#sdGraphResults');
+        const calls = await boot(page, graphFixture());
+        await page.waitForLoadState('networkidle');
+        const before = calls.length;
+        const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
+        const search = dialog.getByRole('searchbox', { name: 'Find a node' });
         await search.fill('Hivemind');
-        await results.locator('[data-node]').first().click();
-        await page.getByRole('button', { name: 'Inspect Project Mesh', exact: true }).last().click();
+        await dialog.locator('.hm-space-graph-list button').first().click();
+        await dialog.locator('[data-graph-details]').getByRole('button', { name: /Project Mesh/ }).click();
         await search.fill('No such node 627');
-        await expect(results).toContainText('No matching nodes in this graph view');
-        await expect(results).toContainText('Try another name or type, or clear the search.');
+        await expect(dialog).toContainText('No matching node');
+        await expect(dialog).toContainText('Try another name or type.');
         await expect(search).toBeFocused();
-        await expect(page.locator('.sd-graph-node.is-selected')).toHaveCount(0);
-        await expect(page.locator('.sd-graph-node.is-hidden')).toHaveCount(0);
-        await expect(page.locator('#sdGraphDetails')).not.toContainText('Project Mesh');
-        await expect(page.locator('#sdGraphDetails h4')).toHaveText('Node details');
-        await expect(page.locator('#sdGraphBack, #sdGraphSources')).toHaveCount(0);
+        await expect(dialog.locator('.hm-space-graph-node.is-selected')).toHaveCount(0);
+        await expect(dialog.locator('[data-graph-details]')).toHaveCount(0);
         await page.keyboard.press('Enter');
         await expect(search).toHaveValue('No such node 627');
-        await results.scrollIntoViewIfNeeded();
-        await capture(page, `zero-matches-${width}`);
-        const clear = results.getByRole('button', { name: 'Clear search', exact: true });
-        expect((await clear.boundingBox()).height).toBeGreaterThanOrEqual(44);
+        const clear = dialog.getByRole('button', { name: 'Clear search', exact: true });
+        expect(await smallTouchTargets(page, '[role="dialog"] [data-slot="empty-state"] button')).toEqual([]);
         await clear.focus(); await page.keyboard.press('Enter');
         await expect(search).toHaveValue(''); await expect(search).toBeFocused();
-        await expect(results).toBeEmpty();
-        await search.fill('Hivemind'); await results.locator('[data-node]').first().click();
-        await expect(page.locator('#sdGraphDetails h4')).toHaveText('Hivemind');
-        await expect(page.locator('#sdGraphBack')).toBeDisabled();
+        await expect(dialog.getByRole('heading', { name: 'Most mentioned' })).toBeVisible();
+        await search.fill('Hivemind'); await dialog.locator('.hm-space-graph-list button').first().click();
+        await expect(dialog.locator('.hm-space-graph-heading')).toHaveText('Hivemind');
+        await expect(dialog.getByRole('button', { name: '← Back' })).toBeDisabled();
         expect(calls.length).toBe(before);
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBeTruthy();
+        await capture(page, `zero-matches-${width}`);
     });
 }
 
 for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
     test(`dense graph local keyboard journey ${width}x${height}`, async ({ page }) => {
         await page.setViewportSize({ width, height });
-        const calls = await boot(page);
-        await page.locator('#sdGraphCanvas').scrollIntoViewIfNeeded();
-        await capture(page, `overview-${width}`);
-        // Capture-only runs report SKIPPED, never acceptance GREEN.
-        test.skip(!!process.env.GRAPH_627_BASELINE, 'Baseline capture only; acceptance journey not executed');
-        await expect(page.locator('.sd-graph-counts')).toHaveText('160 / 223 nodes · 320 / 420 relations');
-        await expect(page.locator('.sd-graph-legend')).toContainText('Document');
+        const calls = await boot(page, graphFixture());
+        const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
+        await expect(dialog).toContainText('160 / 223 nodes · 320 / 420 relations received');
+        await expect(dialog).toContainText('Document');
+        await dialog.getByRole('radio', { name: 'All nodes' }).or(dialog.getByRole('button', { name: 'All nodes' })).click();
+        await expect(dialog.locator('.hm-space-graph-node')).toHaveCount(160);
         const before = calls.length;
-        await page.locator('#sdGraphSearch').fill('Hivemind');
-        const result = page.locator('#sdGraphResults button').first();
-        await result.focus(); await page.keyboard.press('Enter');
-        await expect(page.locator('#sdGraphDetails h4')).toHaveText('Hivemind');
-        await expect(page.locator('#sdGraphDetails h4')).toBeFocused();
-        await expect(page.locator('.sd-graph-node.is-selected')).toHaveAttribute('aria-pressed', 'true');
-        await expect(page.locator('#sdGraphDetails')).toContainText('Outgoing relations · 1');
-        await expect(page.locator('#sdGraphDetails')).toContainText('Incoming relations · 2');
-        await expect(page.locator('#sdGraphDetails')).toContainText('USES');
-        await expect(page.locator('#sdGraphDetails')).toContainText('SUPPORTS');
-        const neighbor = page.getByRole('button', { name: 'Inspect Project Mesh', exact: true }).last();
+        const search = dialog.getByRole('searchbox', { name: 'Find a node' });
+        await search.fill('Hivemind');
+        await dialog.locator('.hm-space-graph-list button').first().focus();
+        await page.keyboard.press('Enter');
+        const heading = dialog.locator('.hm-space-graph-heading');
+        const details = dialog.locator('[data-graph-details]');
+        await expect(heading).toHaveText('Hivemind');
+        await expect(heading).toBeFocused();
+        await expect(dialog.locator('.hm-space-graph-node.is-selected')).toHaveAttribute('aria-pressed', 'true');
+        await expect(details).toContainText('Outgoing relations · 1');
+        await expect(details).toContainText('Incoming relations · 2');
+        await expect(details).toContainText('uses');
+        await expect(details).toContainText('supports');
+        const neighbor = details.getByRole('button', { name: /Project Mesh/ });
         if (width === 390) await neighbor.tap(); else await neighbor.click();
-        await expect(page.locator('#sdGraphDetails h4')).toHaveText('Project Mesh');
-        await page.locator('#sdGraphBack').click();
-        await expect(page.locator('#sdGraphDetails h4')).toHaveText('Hivemind');
-        await page.locator('#sdGraphSources button').click();
-        await expect(page.locator('#sdGraphDetails h4')).toHaveText('architecture-1.md');
-        await expect(page.locator('#sdGraphDetails')).toContainText('Document reader identity is not returned');
-        await expect(page.locator('#sdGraphDetails a')).toHaveCount(0);
-        await page.locator('#sdGraphBack').click();
+        await expect(heading).toHaveText('Project Mesh');
+        await dialog.getByRole('button', { name: '← Back' }).click();
+        await expect(heading).toHaveText('Hivemind');
+        await details.getByRole('button', { name: 'architecture-1.md Document', exact: true }).click();
+        await expect(heading).toHaveText('architecture-1.md');
+        await expect(details).toContainText('Document reader identity is not returned');
+        await expect(details.locator('a')).toHaveCount(0);
+        await dialog.getByRole('button', { name: '← Back' }).click();
         if (width === 390) {
-            await page.locator('#sdGraphZoomIn').tap();
-            await page.locator('#sdGraphZoomOut').tap();
+            await dialog.getByRole('button', { name: 'Zoom in' }).tap();
+            await dialog.getByRole('button', { name: 'Zoom out' }).tap();
         } else {
-            await page.locator('#sdGraphZoomIn').click();
-            await page.locator('#sdGraphZoomOut').click();
+            await dialog.getByRole('button', { name: 'Zoom in' }).click();
+            await dialog.getByRole('button', { name: 'Zoom out' }).click();
         }
-        await page.locator('#sdGraphFit').click();
-        await expectSelectedLabelClear(page);
-        await expect(page.locator('#sdGraphDetails')).toContainText('Relations within this snapshot');
+        await dialog.getByRole('button', { name: 'Fit graph' }).click();
+        await expect(dialog.locator('.hm-space-graph-node.is-selected')).toHaveCount(1);
+        await expect(dialog.locator('[data-graph-bounded]')).toContainText('Relations and sources describe only what is shown');
         expect(calls.length).toBe(before);
-        // Separate inspector never overlaps the canvas, including tablet/mobile.
-        const canvas = await page.locator('#sdGraphCanvas').boundingBox();
-        const inspector = await page.locator('#sdGraphDetails').boundingBox();
+        const canvas = await dialog.getByRole('group', { name: 'Graph canvas' }).boundingBox();
+        const inspector = await dialog.locator('.hm-space-graph-side').boundingBox();
         expect(inspector.x >= canvas.x + canvas.width - 1 || inspector.y >= canvas.y + canvas.height - 1).toBeTruthy();
-        const sizes = await page.locator('.sd-graph-controls button, #sdGraphDetails button').evaluateAll(buttons => buttons.map(b => ({ h: b.getBoundingClientRect().height, w: b.getBoundingClientRect().width })));
-        expect(sizes.every(s => s.h >= 44 && s.w >= 44)).toBeTruthy();
+        expect(await smallTouchTargets(page, '[role="dialog"] :is(.hm-space-graph-bar, .hm-space-graph-nav) button')).toEqual([]);
         await capture(page, `selected-${width}`);
-        await page.locator('#sdGraphDetails h4').scrollIntoViewIfNeeded();
+        await heading.scrollIntoViewIfNeeded();
         await capture(page, `inspector-${width}`);
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBeTruthy();
     });
@@ -502,25 +518,25 @@ for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
 
 test('Fit uses visible bounds after zoom/pan and labels never shrink below reading size', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
-    await boot(page);
-    await page.locator('#sdGraphZoomIn').click();
-    const canvas = page.locator('#sdGraphCanvas');
-    const box = await canvas.boundingBox();
-    await page.mouse.move(box.x + 10, box.y + 10); await page.mouse.down();
-    await page.mouse.move(box.x + 110, box.y + 90); await page.mouse.up();
-    await page.locator('#sdGraphFit').click();
-    const geometry = await canvas.evaluate(svg => {
-        const screen = svg.getBoundingClientRect();
-        return [...svg.querySelectorAll('.sd-graph-node')].filter(g => !g.classList.contains('is-hidden')).map(g => {
-            const r = g.querySelector('.sd-graph-shape').getBoundingClientRect();
+    await boot(page, graphFixture());
+    const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
+    await dialog.getByRole('radio', { name: 'All nodes' }).or(dialog.getByRole('button', { name: 'All nodes' })).click();
+    await dialog.getByRole('button', { name: 'Zoom in' }).click();
+    const canvas = dialog.getByRole('group', { name: 'Graph canvas' });
+    await canvas.focus(); await page.keyboard.press('ArrowLeft');
+    await dialog.getByRole('button', { name: 'Fit graph' }).click();
+    const geometry = await canvas.evaluate(el => {
+        const screen = el.getBoundingClientRect();
+        return [...el.querySelectorAll('.hm-space-graph-node')].map(g => {
+            const r = g.querySelector('.hm-space-graph-mesh, .hm-space-graph-doc').getBoundingClientRect();
             return r.left >= screen.left && r.right <= screen.right && r.top >= screen.top && r.bottom <= screen.bottom;
         });
     });
     expect(geometry.every(Boolean)).toBeTruthy();
-    await expectLabelAssociation(page);
-    const labels = await page.locator('.sd-graph-label').evaluateAll(labels => labels.filter(l => l.style.display !== 'none').map(l => l.getBoundingClientRect()));
+    await expectModernLabelAssociation(dialog);
+    const labels = await dialog.locator('[data-label-for]').evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect()));
     expect(labels.length).toBeGreaterThan(0); expect(labels.length).toBeLessThan(20);
-    expect(labels.every(l => l.height >= 12)).toBeTruthy();
+    expect(labels.every(rect => rect.height >= 12)).toBeTruthy();
     for (let i = 0; i < labels.length; i++) for (let j = 0; j < i; j++) {
         const a = labels[i], b = labels[j];
         expect(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top).toBeTruthy();
@@ -532,46 +548,171 @@ test('missing neighbor and hostile labels stay honest and literal', async ({ pag
     graph.edges[0].to = 'absent';
     graph.nodes[0].description = '<img src=x onerror="window.graphXss=1">';
     const calls = await boot(page, graph);
-    await page.locator('#sdGraphSearch').fill('Hivemind');
-    await page.locator('#sdGraphResults button').first().click();
-    await expect(page.locator('#sdGraphDetails')).toContainText('Neighbor not in this snapshot');
-    await expect(page.locator('#sdGraphDetails img')).toHaveCount(0);
+    await page.waitForLoadState('networkidle');
+    const before = calls.filter(c => c.tool === 'graph_status' && c.arguments.include_graph).length;
+    const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
+    await dialog.getByRole('searchbox', { name: 'Find a node' }).fill('Hivemind');
+    await dialog.locator('.hm-space-graph-list button').first().click();
+    await expect(dialog.locator('[data-graph-details]')).toContainText('Neighbor not in this snapshot');
+    await expect(dialog.locator('[data-graph-details] img')).toHaveCount(0);
     expect(await page.evaluate(() => window.graphXss)).toBeUndefined();
-    expect(calls.filter(c => c.tool === 'graph_status')).toHaveLength(1);
+    expect(calls.filter(c => c.tool === 'graph_status' && c.arguments.include_graph)).toHaveLength(before);
 });
 
 test('200% zoom and viewport resize preserve readable local selection', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
-    await boot(page);
-    // CSS zoom scales layout and controls; DPR alone is not browser zoom.
+    await boot(page, graphFixture());
     await page.evaluate(() => { document.documentElement.style.zoom = '2'; });
-    await page.locator('#sdGraphSearch').fill('Hivemind');
-    await page.locator('#sdGraphResults button').first().click();
-    await expect(page.locator('#sdGraphDetails h4')).toHaveText('Hivemind');
-    await expectSelectedLabelClear(page);
-    const canvas = await page.locator('#sdGraphCanvas').boundingBox();
+    const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
+    await dialog.getByRole('searchbox', { name: 'Find a node' }).fill('Hivemind');
+    await dialog.locator('.hm-space-graph-list button').first().click();
+    await expect(dialog.locator('.hm-space-graph-heading')).toHaveText('Hivemind');
+    await expectModernSelectedClear(dialog);
+    const canvas = await dialog.getByRole('group', { name: 'Graph canvas' }).boundingBox();
     expect(canvas.width).toBeGreaterThan(250);
-    await page.locator('#sdGraphDetails h4').scrollIntoViewIfNeeded();
+    await dialog.locator('.hm-space-graph-heading').scrollIntoViewIfNeeded();
     await capture(page, 'zoom-200');
     await page.setViewportSize({ width: 390, height: 844 });
     await page.evaluate(() => { document.documentElement.style.zoom = ''; });
-    await page.locator('#sdGraphFit').click();
-    await expect(page.locator('#sdGraphDetails h4')).toHaveText('Hivemind');
-    await expectSelectedLabelClear(page);
+    await dialog.getByRole('button', { name: 'Fit graph' }).click();
+    await expect(dialog.locator('.hm-space-graph-heading')).toHaveText('Hivemind');
+    await expectModernSelectedClear(dialog);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBeTruthy();
 });
 
 test('refresh discards synthetic IDs and detached selection handlers', async ({ page }) => {
     const graph = graphFixture();
     const calls = await boot(page, graph);
-    await page.locator('#sdGraphSearch').fill('Hivemind');
-    const stale = await page.locator('#sdGraphResults button').first().elementHandle();
+    await page.waitForLoadState('networkidle');
+    const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
+    await dialog.getByRole('searchbox', { name: 'Find a node' }).fill('Hivemind');
+    const stale = await dialog.locator('.hm-space-graph-list button').first().elementHandle();
     await stale.click();
     graph.nodes[0].label = 'Different snapshot node';
-    await page.locator('[data-action="sd-long-refresh"]').click();
-    await expect(page.locator('#sdGraphDetails h4')).toHaveText('Node details');
+    await page.locator('#portalRefresh').evaluate(el => el.click());
+    await expect(dialog.locator('[data-graph-details]')).toHaveCount(0);
     await stale.evaluate(button => button.click());
-    await expect(page.locator('#sdGraphDetails h4')).toHaveText('Node details');
-    await expect(page.locator('.sd-graph-node.is-selected')).toHaveCount(0);
-    expect(calls.filter(c => c.tool === 'graph_status')).toHaveLength(2);
+    await expect(dialog.locator('[data-graph-details]')).toHaveCount(0);
+    await expect(dialog.locator('.hm-space-graph-node.is-selected')).toHaveCount(0);
+    // Entry and one refresh, each reading the header's two graphs once (#2697).
+    expect(calls.filter(c => c.tool === 'graph_status' && c.arguments.include_graph)).toHaveLength(4);
+});
+
+// #1205 presentation contract migrated to the shared Space explorer.
+async function engineColors(page) {
+    return page.evaluate(() => {
+        const panel = document.querySelector('[data-graph-explorer]');
+        const token = name => {
+            const probe = document.createElement('div');
+            probe.style.color = `var(${name})`; panel.append(probe);
+            const value = getComputedStyle(probe).color; probe.remove(); return value;
+        };
+        const style = selector => getComputedStyle(panel.querySelector(selector));
+        return {
+            actual: { document: style('.hm-space-graph-doc').fill, edge: style('.hm-space-graph-edge:not(.is-active)').stroke,
+                activeEdge: style('.hm-space-graph-edge.is-active').stroke,
+                canvas: style('.hm-space-graph-canvas').backgroundColor, text: style('.hm-space-graph-heading').color },
+            expected: { document: token('--hm-elevation-surface-raised-default'), edge: token('--hm-color-text-subtlest'), activeEdge: token('--hm-color-chart-categorical-4'),
+                canvas: token('--hm-elevation-surface-sunken'), text: token('--hm-color-text-default') },
+            entity: style('.hm-space-graph-mesh').fill,
+        };
+    });
+}
+
+const themeCanvas = {};
+for (const theme of ['light', 'dark']) for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
+    test(`1205 React graph follows the ${theme} theme with catalogue components ${width}x${height}`, async ({ page }) => {
+        await page.emulateMedia({ colorScheme: theme });
+        await page.setViewportSize({ width, height });
+        const calls = await boot(page, graphFixture());
+        await page.waitForLoadState('networkidle');
+        const before = calls.length;
+        await expect(page.locator('html')).toHaveAttribute('data-hm-theme', theme);
+        const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
+        await expect(dialog.locator('[data-graph-explorer]')).toHaveCount(1);
+        await expect(dialog.locator('.hm-space-graph-canvas svg')).toHaveCount(1);
+        await expect(page.locator('[data-hm-graph="react"], #sdGraphCanvas')).toHaveCount(0);
+        for (const name of ['Fit graph', 'Zoom out', 'Zoom in']) await expect(dialog.getByRole('button', { name, exact: true })).toHaveAttribute('data-slot', 'button');
+        const search = dialog.getByRole('searchbox', { name: 'Find a node' });
+        await expect(search).toHaveAttribute('data-slot', 'input');
+        await search.fill('Hivemind');
+        await dialog.locator('.hm-space-graph-list button').first().click();
+        await expect(dialog.locator('.hm-space-graph-heading')).toHaveText('Hivemind');
+        await expect(dialog.locator('.hm-space-graph-heading')).toBeFocused();
+        await expect(dialog.locator('[data-graph-details] [data-slot="badge"]')).toHaveCount(2);
+        const colors = await engineColors(page);
+        expect(colors.actual).toEqual(colors.expected);
+        expect(colors.entity).toMatch(/^(rgb|#|color|oklch)/);
+        themeCanvas[`${theme}-${width}`] = colors.actual.canvas;
+        if (themeCanvas[`light-${width}`] && themeCanvas[`dark-${width}`]) expect(themeCanvas[`dark-${width}`]).not.toBe(themeCanvas[`light-${width}`]);
+        expect(await page.evaluate(() => [...document.querySelectorAll('[id]')].map(node => node.id)
+            .filter((id, index, all) => all.indexOf(id) !== index))).toEqual([]);
+        await dialog.locator('[data-slot="dialog-panel"]').evaluate(el => { el.scrollTop = 0; });
+        expect(await smallTouchTargets(page, '[role="dialog"] .hm-space-graph-bar button', { horizontal: true })).toEqual([]);
+        await dialog.locator('.hm-space-graph-nav').scrollIntoViewIfNeeded();
+        expect(await smallTouchTargets(page, '[role="dialog"] .hm-space-graph-nav button', { horizontal: true })).toEqual([]);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBeTruthy();
+        const scope = { scope: '[role="dialog"] .hm-coss', minimum: 6, screen: 'space' };
+        await compareDashboardDesignSystem(page, `graph-${width}`, null, scope);
+        if (width === 1440) {
+            await compareDashboardDesignSystem(page, 'graph-fit-hover', { kind: 'hover', target: '[data-graph-explorer] .hm-space-graph-bar button[data-slot="button"]' }, scope);
+            await compareDashboardDesignSystem(page, 'graph-search-focus', { kind: 'focus', target: 'input[aria-label="Find a node"]' }, scope);
+        }
+        await capture(page, `react-${theme}-${width}`);
+        expect(calls.length).toBe(before);
+    });
+}
+
+// PR #1356 R1-F1: each zoom control's 44px region is its own, up to its
+// inner edge (the edge next to the other zoom control).
+test('1205 React zoom taps at the inner edges act on their own control', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await boot(page, graphFixture());
+    const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
+    const outButton = dialog.getByRole('button', { name: 'Zoom out' });
+    const inButton = dialog.getByRole('button', { name: 'Zoom in' });
+    const point = () => dialog.locator('[data-node="n2"] .hm-space-graph-target').evaluate(node => ({ x: Number(node.getAttribute('cx')), y: Number(node.getAttribute('cy')) }));
+    const distance = async () => { const p = await point(); const b = await dialog.getByRole('group', { name: 'Graph canvas' }).boundingBox(); return Math.hypot(p.x - b.width / 2, p.y - b.height / 2); };
+    await outButton.scrollIntoViewIfNeeded();
+    const out = await outButton.boundingBox(), into = await inButton.boundingBox();
+    const start = await distance();
+    await page.touchscreen.tap(out.x + out.width - 2, out.y + out.height / 2);
+    await expect.poll(distance).toBeLessThan(start);
+    const after = await distance();
+    await page.touchscreen.tap(into.x + 2, into.y + into.height / 2);
+    await expect.poll(distance).toBeGreaterThan(after);
+});
+
+test('1205 React graph unmounts with its route and with its session', async ({ page }) => {
+    await page.addInitScript(() => {
+        const Native = window.ResizeObserver, live = new Set();
+        window.__graphObservers = live;
+        window.ResizeObserver = class extends Native {
+            observe(target, options) { if (target?.classList?.contains('hm-space-graph-canvas')) live.add(this); return super.observe(target, options); }
+            disconnect() { live.delete(this); return super.disconnect(); }
+        };
+    });
+    let expired = false;
+    const calls = await boot(page, graphFixture(), { unauthorized: () => expired });
+    await page.waitForLoadState('networkidle');
+    const initialReads = calls.filter(call => call.tool === 'graph_status' && call.arguments.include_graph).length;
+    const observers = () => page.evaluate(() => window.__graphObservers.size);
+    await expect.poll(observers).toBe(1);
+    const dialog = page.getByRole('dialog', { name: /Knowledge graph/ });
+    await dialog.getByRole('searchbox', { name: 'Find a node' }).fill('Hivemind');
+    await dialog.locator('.hm-space-graph-list button').first().click();
+    await page.evaluate(() => { location.hash = '#/spaces/demo/long/overview'; });
+    await expect(dialog).toHaveCount(0);
+    await expect.poll(observers).toBe(0);
+    await page.evaluate(() => { location.hash = '#/spaces/demo/long/graph'; });
+    await expect(dialog).toBeVisible();
+    await expect.poll(observers).toBe(1);
+    expect(calls.filter(call => call.tool === 'graph_status' && call.arguments.include_graph)).toHaveLength(initialReads);
+    expired = true;
+    await page.locator('#portalRefresh').evaluate(el => el.click());
+    await expect(page.locator('#loginError')).toHaveText('Session expired.');
+    await expect(dialog).toHaveCount(0);
+    await expect.poll(observers).toBe(0);
+    // The refresh read the header's two graphs once each before the session ended (#2697).
+    expect(calls.filter(call => call.tool === 'graph_status' && call.arguments.include_graph)).toHaveLength(initialReads + 2);
 });

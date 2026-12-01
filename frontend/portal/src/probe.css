@@ -1,0 +1,41 @@
+/* Isolated delivery layout; DS semantic colors and typography remain authoritative. */
+body {
+  margin: 0;
+  color: var(--hm-color-text-default);
+  background: var(--hm-elevation-surface-sunken);
+  font-family: var(--hm-font-family-sans);
+}
+.probe { max-width: 54rem; margin: auto; padding: 1.5rem; display: grid; gap: 1.5rem; }
+.probe header { display: grid; gap: 1rem; }
+.probe h1 {
+  margin: 0;
+  font-family: var(--hm-font-heading-xlarge-family);
+  font-size: var(--hm-font-heading-xlarge-size);
+  font-weight: var(--hm-font-heading-xlarge-weight);
+  letter-spacing: var(--hm-font-heading-xlarge-letter-spacing);
+  line-height: var(--hm-font-heading-xlarge-line-height);
+}
+.probe p { overflow-wrap: anywhere; }
+.probe-actions { display: flex; gap: 1rem; flex-wrap: wrap; }
+.probe-actions > button { min-height: 44px; }
+.probe label { display: block; margin-block: 1rem .5rem; }
+.probe select {
+  min-height: 44px;
+  max-width: 100%;
+  font: inherit;
+  color: var(--hm-color-text-default);
+  background: var(--hm-elevation-surface-default);
+  border: 1px solid var(--hm-color-border-default);
+}
+.probe code, .probe time {
+  font-family: var(--hm-font-code-family);
+  font-size: var(--hm-font-code-size);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The probe's explicit 44px hit-area contract includes body-mounted portals.
+   Only consumer control geometry changes; DS colors/fonts/states are retained. */
+body:has(#portal-probe) :is(button, input, select) {
+  min-width: 44px;
+  min-height: 44px;
+}

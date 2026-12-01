@@ -58,10 +58,21 @@ class TestDashboardRequestBudget:
             "system_whoami itself (§4.2 D7 / §5.2)."
         )
 
+    def test_the_only_whoami_reread_is_the_hosts_pre_mutation_confirmation(self):
+        # Home no longer launches consolidations (#2138). The host still
+        # defines the confirmation helper (§5.2), with no legacy view callers.
+        content = _read(_DASHBOARD)
+        assert content.count("confirmSessionIdentity") == 0
+        assert content.count("_homeScan") == 0
+        host = _read(_STATIC_DIR / "js" / "admin" / "legacy-host.js")
+        confirmation = _function_body(host, r"async function confirmSessionIdentity\(\)")
+        assert confirmation.count("callTool('system_whoami'") == 1
+        assert host.count("callTool('system_whoami'") == 1
+
     def test_home_does_not_read_tokens_and_uses_explicit_queue_scope(self):
         content = _read(_DASHBOARD)
         assert "callTool('admin_list_tokens'" not in content
-        assert "callTool('bank_consolidation_queues', { space_ids: ids.join(',') })" in content
+        assert "callTool('bank_consolidation_queues', { space_ids: chosen.join(',') })" in content
         assert "PortalRefresh.register({ refresh: _refreshHome" in content
 
     def test_no_polling(self):
@@ -69,33 +80,30 @@ class TestDashboardRequestBudget:
         assert "setInterval(" not in content
         assert "setTimeout(" not in content
 
-    def test_health_refresh_disables_button_while_in_flight(self):
-        content = _read(_DASHBOARD)
-        setter_body = _function_body(content, r"function _setHealthModalRefreshButton\(inFlight\)")
-        assert "btn.disabled = inFlight;" in setter_body
-        load_body = _function_body(content, r"function _applyHealth\(\)")
-        assert "_setHealthModalRefreshButton(!!_portalHealthFlight)" in load_body
+    # #2163: the two #699 witnesses of the explicit admin check (its in-flight
+    # button and its title) were retired with that check by #804. The shared
+    # health read stays single-flight, mutation-proven by
+    # test_admin_session_generation.py, and the indicator's accessible name is
+    # asserted by tests/e2e/admin_react_shell_1196.spec.mjs.
 
-    def test_health_refresh_labels_the_explicit_availability_check(self):
-        content = _read(_STATIC_DIR / "admin.html")
-        assert 'title="Checks storage and model availability"' in content
-
-    def test_health_load_and_refresh_are_epoch_guarded(self):
+    def test_health_and_refresh_are_session_guarded(self):
+        shell = _read(_STATIC_DIR / "js" / "admin-app.js")
+        health = _function_body(shell, r"function refreshHeaderHealth\(\)")
+        assert "sessionGenerationIsCurrent(generation)" in health
         content = _read(_DASHBOARD)
-        load_body = _function_body(content, r"function _applyHealth\(\)")
-        assert "AdminRouter.epoch !== _epoch" in load_body
-        rest_body = _function_body(content, r"async function _refreshHome\(\{ automatic, isCurrent \}\)")
-        assert "_home === view && _current(view.ctx) && isCurrent()" in rest_body
+        rest_body = _function_body(content, r"async function _pass\(view, gen, \{ inventory, resetPage, isCurrent \}\)")
+        assert "_home === view && _current(view.ctx) && view.generation === gen && isCurrent()" in rest_body
 
 
 class TestDashboardRecentActivity:
-    def test_activity_bounded_to_top_10_from_queues_response_only(self):
+    def test_active_work_is_bounded_and_painting_makes_no_call(self):
         content = _read(_DASHBOARD)
-        body = _function_body(content, r"function _paintQueues\(view, data\)")
-        assert "jobs.history.slice(0, 10)" in body
+        body = _function_body(content, r"function _paintActive\(view\)")
+        assert "active.jobs.slice(0, ACTIVE_CARDS_LIMIT)" in body
+        assert "const ACTIVE_CARDS_LIMIT = 6;" in content and "const ACTIVE_SPACES_LIMIT = 12;" in content
         assert "callTool(" not in body, (
-            "Recent activity must be derived client-side from the already-"
-            "fetched bank_consolidation_queues response — zero extra call."
+            "The live strip is painted from the already-fetched queue response: "
+            "zero extra call while painting."
         )
 
     def test_activity_row_links_to_space_detail(self):
@@ -117,9 +125,8 @@ class TestSpacesInventory:
         body = _function_body(content, r"async function _loadTable\(epochAtCall\)")
         assert "space_info" not in body
         assert "graph_status" not in body
-        assert body.count("callTool(") == 2, (
-            "Spaces route-entry load must be exactly one space_list call + "
-            "one bank_consolidation_queues call — no per-row N+1."
+        assert body.count("callTool(") == 1, (
+            "Spaces route-entry load must be exactly one catalog call — no enrichment N+1."
         )
 
     def test_row_navigation_is_a_plain_anchor(self):
@@ -140,10 +147,9 @@ class TestSpacesInventory:
 class TestDashboardSpaceCreateGate:
     def test_empty_dashboard_cta_requires_manage(self):
         content = _read(_DASHBOARD)
-        tile = _function_body(content, r"function _spacesTileBody\(resp, canManage\)")
-        assert "actionHtml: canManage" in tile
-        loader = _function_body(content, r"async function _refreshHome\(\{ automatic, isCurrent \}\)")
-        assert "_applySpaces(spacesResp, _hasManage(view.ctx.identity))" in loader
+        tiles = _function_body(content, r"function _paintSpaces\(view\)")
+        assert "const manage = _hasManage(view.ctx.identity);" in tiles
+        assert "actionHtml: manage ?" in tiles
 
 
 class TestSpacesInventoryRequests:
@@ -164,33 +170,31 @@ class TestSpacesInventoryRequests:
 
 
 class TestSpacesCreateForm:
-    def test_space_id_regex_mirrors_server(self):
+    def test_creation_uses_canonical_slugs_and_existing_ids_keep_the_legacy_grammar(self):
         content = _read(_SPACES)
         assert "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$" in content
-        body = _function_body(content, r"async function _submitCreateSpace\(\)")
-        assert "SPACE_ID_RE.test(spaceId)" in body
+        body = _function_body(content, r"async function _submitCreate\(state, values, writeGrant\)")
+        assert "!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(spaceId) || spaceId.length > 64" in body
+        assert "SPACE_ID_RE.test(spaceId)" not in body
+        assert "SPACE_ID_RE.test(id) && loaded.has(id)" in content
 
     def test_mono_tenant_help_text_present(self):
-        content = _read(_SPACES)
-        assert "space allowlist, not a tenant boundary" in content
+        content = (_STATIC_DIR.parent.parent.parent / "frontend/portal/src/shell/SpaceSetup.jsx").read_text(encoding="utf-8")
+        assert "Grants apply to this space and do not create a tenant boundary." in content
 
-    def test_owner_datalist_gated_on_admin_permission(self):
+    def test_create_form_reads_no_owner_datalist(self):
+        # #2810 supersedes the admin-gated owner datalist: the wizard has no owner
+        # field, so the Spaces controller never reads token names for one.
         content = _read(_SPACES)
-        body = _function_body(
-            content, r"async function _populateOwnerDatalist\(identity, epochAtOpen\)"
-        )
-        first_statement = body.strip().splitlines()[0].strip()
-        assert first_statement == "if (!_isAdmin(identity)) return;", (
-            "Owner datalist population must bail out before any tool call "
-            "for a non-admin identity — never probe forbidden data."
-        )
-        assert "admin_list_tokens" not in first_statement
+        assert "_loadOwnerNames" not in content and "ownerNames" not in content
+        assert "admin_list_tokens" not in content
 
     def test_already_exists_renders_inline_not_toast(self):
         content = _read(_SPACES)
-        body = _function_body(content, r"async function _submitCreateSpace\(\)")
+        body = _function_body(content, r"async function _sendCreate\(state, args\)")
         assert "already_exists" in body
-        assert "csSpaceIdError" in body
+        assert "state.idError = message" in body
+        assert "showToast" not in body[body.index("already_exists"):body.index("resp.status === 'partial'")]
 
 
 class TestNoMockData:
@@ -254,34 +258,36 @@ class TestPreCommitReviewFixes:
     """Overlapping loads and stale-session results must not replace current UI.
     These tests pin ordering, identity and rendering boundaries."""
 
-    def test_health_uses_the_shared_probe_without_route_entry_requests(self):
-        """Shell owns single-flight/session guards (runtime-proven separately)."""
+    def test_dashboard_has_no_health_probe_or_card(self):
+        """#699 / §18.3: service health is the shell header's GET /health;
+        the Dashboard neither calls system_health nor renders a health card."""
         content = _read(_DASHBOARD)
         assert "callTool('system_health'" not in content
-        assert "document.addEventListener('portal:services-change', _applyHealth)" in content
-        render = _function_body(content, r"function render\(contentEl, params, ctx\)")
-        assert "checkPortalServices(" not in render
+        assert "checkPortalServices(" not in content
+        assert "dashHealthCard" not in content and "portal:services-change" not in content
 
 
-    def test_guarantee_badge_uses_verbatim_value_and_tooltip(self):
-        """[MEDIUM] §5(d): `guarantee: "in_memory_best_effort"` is surfaced
-        verbatim (not paraphrased as "best-effort") with the mandated
-        tooltip, on Dashboard activity and on Spaces lane chips."""
+    def test_queue_guarantee_keeps_the_code_and_explains_durability(self):
+        """The Dashboard and Space Activity retain the code and scope its help to queue durability."""
         dash = _read(_DASHBOARD)
-        assert "lane.guarantee" in dash
-        assert "History guarantee: <code>${esc(value)}</code>" in dash
-        assert "does not survive a restart and history is trimmed" in dash
+        assert "PortalJobView.queueGuarantees(active.data?.lanes || [])" in dash
+        assert "<code>${esc(code)}</code>" in dash
         assert "'best-effort'" not in dash
-        spaces = _read(_SPACES)
-        assert "does not survive a restart and history is trimmed" in spaces
-        rows = _function_body(spaces, r"function _tableRowsHtml\(rows\)")
-        assert "BEST_EFFORT_TOOLTIP" in rows
+        model = _read(_STATIC_DIR / "js/admin/views-consolidation.js")
+        assert "guaranteeView(lane.guarantee, 'queue')" in model
+        assert "groups.get(label).codes.add(code)" in model
+        guarantee = _function_body(model, r"function guaranteeView\([^)]*\)")
+        assert "if (code === 'in_memory_best_effort') return { code," in guarantee
+        assert "does not survive a restart" in guarantee
+        activity = (_STATIC_DIR.parent.parent.parent / "frontend/portal/src/shell/space-base/Activity.jsx").read_text(encoding="utf-8")
+        assert "guaranteeView(data.queue.guarantee, 'queue')" in activity
+        assert "JSON.stringify(data.queue, null, 2)" in activity
 
     def test_activity_row_includes_job_id(self):
         """[MEDIUM] §5.2 names job_id as a consumed field of the activity
         widget; it must be present (copyable), not silently dropped."""
         content = _read(_DASHBOARD)
-        body = _function_body(content, r"function _jobRow\(job, view\)")
+        body = _function_body(content, r"function _jobCard\(job\)")
         assert "job.job_id" in body
 
     def test_missing_count_fields_render_dash_not_zero(self):
@@ -308,7 +314,7 @@ class TestPreCommitReviewFixes:
         attribute must pass through esc() at the sink, even when a URI
         encoder already neutralizes breakout characters."""
         content = _read(_DASHBOARD)
-        body = _function_body(content, r"function _jobRow\(job, view\)")
+        body = _function_body(content, r"function _jobCard\(job\)")
         assert "esc('#/spaces/' + encodeURIComponent(job.space_id))" in body
 
     def test_spaces_has_a_manual_refresh_trigger(self):
@@ -319,15 +325,18 @@ class TestPreCommitReviewFixes:
         render_body = _function_body(content, r"function render\(contentEl, params, ctx\)")
         assert 'data-action="spaces-refresh"' in render_body
 
-    def test_token_message_shown_via_server_message_slot_not_toast(self):
-        """[LOW] §5.3: space_create's conditional token_message is shown
-        verbatim in the server-message slot, not a plain toast."""
+    def test_created_space_offers_no_legacy_token_onboarding(self):
+        """#1740: legacy token administration is removed, so a created space
+        closes its dialog and no token form or token_message toast follows."""
         content = _read(_SPACES)
-        body = _function_body(content, r"async function _submitCreateSpace\(\)")
-        assert "window.openAccessOnboarding({ spaceId: resp.space_id, message: resp.token_message || '' })" in body
-        access = _read(_STATIC_DIR / "js" / "admin" / "views-access.js")
-        assert "prefill.message ? serverMessage(prefill.message) : ''" in access
-        assert "showToast('ok', resp.token_message)" not in body
+        body = _function_body(content, r"async function _sendCreate\(state, args\)")
+        created = body[body.index("resp.status === 'created'"):body.index("resp.status === 'already_exists'")]
+        assert "await _applyCreateSettings(state);" in created
+        assert "else _completeCreate();" in created
+        complete = _function_body(content, r"function _completeCreate\(\)")
+        assert "_create = null;" in complete and "AdminRouter.refresh();" in complete
+        assert "openAccessOnboarding" not in content
+        assert "token_message" not in body
 
 
 class TestPreCommitReviewRound2Fixes:
@@ -338,9 +347,9 @@ class TestPreCommitReviewRound2Fixes:
         """The real shared controller provides exclusivity; the consumer guards paint."""
         content = _read(_DASHBOARD)
         assert "PortalRefresh.register({ refresh: _refreshHome" in content
-        body = _function_body(content, r"async function _refreshHome\(\{ automatic, isCurrent \}\)")
-        assert "_home === view && _current(view.ctx) && isCurrent()" in body
-        assert body.count("if (!current()) return;") >= 3
+        body = _function_body(content, r"async function _pass\(view, gen, \{ inventory, resetPage, isCurrent \}\)")
+        assert "_home === view && _current(view.ctx) && view.generation === gen && isCurrent()" in body
+        assert body.count("if (!current()) return") >= 3
 
     def test_spaces_table_load_has_a_sequence_guard(self):
         """[MEDIUM] Same race as above for _loadTable, plus the Refresh
@@ -364,7 +373,7 @@ class TestPreCommitReviewRound2Fixes:
         truncation rule (§2.4.7) requires truncateMiddle(value, 10, 6) with
         the full value in a title tooltip."""
         content = _read(_DASHBOARD)
-        body = _function_body(content, r"function _jobRow\(job, view\)")
+        body = _function_body(content, r"function _jobCard\(job\)")
         assert 'title="${esc(job.job_id)}"' in body
         assert "truncateMiddle(job.job_id, 10, 6)" in body
 
@@ -375,14 +384,13 @@ class TestPrLevelReviewFixes:
 
 
     def test_f2_stale_create_space_does_not_close_a_newer_modal(self):
-        """[MEDIUM] The epoch-mismatch path returned true, and the shared
-        confirm handler calls closeModal() on any truthy result — which, with
-        one global modal, closes whatever modal is now open. Must return
-        false (drop silently) on epoch mismatch."""
+        """[MEDIUM] An answer that arrives after the operator left the page is
+        dropped silently (#1876: the dialog is part of its page and a newer
+        dialog has another id, so nothing can close or fill it)."""
         content = _read(_SPACES)
-        body = _function_body(content, r"async function _submitCreateSpace\(\)")
-        assert "if (AdminRouter.epoch !== epochAtSubmit) return false;" in body
-        assert "if (AdminRouter.epoch !== epochAtSubmit) return true;" not in body
+        body = _function_body(content, r"async function _sendCreate\(state, args\)")
+        assert "if (_create !== state || AdminRouter.epoch !== state.epoch) return;" in body
+        assert "showToast" not in body[: body.index("if (_create !== state")]
 
 
     def test_identity_expiry_remains_in_sidebar_without_duplicate_card(self):
@@ -398,34 +406,36 @@ class TestPrLevelReviewFixes:
     def test_dashboard_lightweight_inventory_has_no_count_aggregates(self):
         """#633 owner contract supersedes #140 heavy Dashboard aggregates."""
         content = _read(_DASHBOARD)
-        body = _function_body(content, r"function _spacesTileBody\(resp, canManage\)")
-        assert 'Accessible spaces' in body
-        assert 'live_notes_count' not in body and 'bank_files_count' not in body
-        assert "callTool('space_list', { include_counts: false })" in content
-        assert 'Lifetime totals' in content
+        # #699 removed the "Accessible spaces" tile with the Instance overview.
+        assert 'Accessible spaces' not in content and 'Instance overview' not in content
+        # #2138 removed the separate batch eligibility inventory from Home.
+        inventory = ''.join(_function_body(content, signature) for signature in (
+            r"function _applySpaces\(resp\)", r"function _paintSpaces\(view\)",
+            r"async function _pass\(view, gen, \{ inventory, resetPage, isCurrent \}\)",
+        ))
+        assert 'live_notes_count' not in inventory and 'bank_files_count' not in inventory
+        assert content.count("callTool('space_list'") == content.count("callTool('space_list', { include_counts: false })") == 1
+        assert 'Lifetime totals' in inventory
 
     def test_f7_space_id_error_wired_via_aria_describedby(self):
-        """[LOW] The Space ID input's validation error must be programmatically
-        associated with the field (aria-describedby) and announced (role=alert)."""
-        content = _read(_SPACES)
-        assert 'aria-describedby="csSpaceIdHint csSpaceIdError"' in content
-        assert 'id="csSpaceIdHint"' in content
-        assert 'id="csSpaceIdError" role="alert"' in content
+        """[LOW] The Space ID validation error is the DS Field's own error, so it
+        is associated with the input and announced by the design system."""
+        content = (_STATIC_DIR.parent.parent.parent / "frontend/portal/src/shell/SpacesView.jsx").read_text(encoding="utf-8")
+        assert '<Field label="Space ID" required error={create.idError || validation || undefined}' in content
 
-    def test_f7_health_card_has_no_nested_interactive_controls(self):
-        """[LOW] The health card was a <button> whose error state rendered
-        stateError's Retry <button> inside it (invalid nested interactive
-        controls). The card is now a <div>; only the success state carries a
-        single full-bleed <button>, and the error state's Retry stands alone."""
+    def test_f7_dashboard_keeps_no_nested_interactive_health_card(self):
+        """[LOW] The former health card nested a Retry button inside a button.
+        #699 moved service health to the shell header; since #804 the header
+        indicator is the one button that opens the read-only preview, so the
+        status it wraps holds no control of its own."""
         content = _read(_DASHBOARD)
-        # The card container is a div, not a button.
-        assert '<div class="metric-card" id="dashHealthCard">' in content
-        assert 'class="metric-card" id="dashHealthCard" data-action=' not in content
-        # Success body is a single button; error body has no wrapping button.
-        success = _function_body(content, r"function _healthCardBody\(health\)")
-        assert 'class="dash-card-btn" data-action="dash-open-health"' in success
-        error = _function_body(content, r"function _healthCardError\(resp\)")
-        assert "<button" not in error  # only stateError's own Retry, rendered by the shell helper
+        assert 'dash-card-btn' not in content and 'dash-open-health' not in content
+        shell = _read(_STATIC_DIR.parent.parent.parent / "frontend" / "portal" / "src" / "shell" / "PortalShell.jsx")
+        status = re.search(r"\nfunction Health\(\{ health \}\) \{\n(.*?)\n\}\n", shell, re.DOTALL)
+        assert status, "the header health status component is missing"
+        assert "<Health health={state.health} />" in shell
+        for control in ("<Button", "<button", "onClick", "data-action"):
+            assert control not in status.group(1), control
 
 
 class TestForbiddenVocabulary:

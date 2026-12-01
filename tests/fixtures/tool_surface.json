@@ -1,8 +1,8 @@
 {
   "_comment": "Frozen MCP tool surface for the single public facade. Editing this file is a DELIBERATE surface change: any public tool added, renamed, removed, or relevelled MUST update this fixture and the test header MUST justify the change. See tests/test_mcp_tool_surface.py and docs/TOOL_MAPPING.md (ADR-0002, ADR-0005).",
   "_permission_level_format": "Each entry is either a scalar level (single unconditional gate) or an object {'default': <level>, 'conditional': {<key>: <level>}} where <key> is a canonical form of an ast.If test that the handler uses to gate a check_*_permission / check_access call on a parameter. Canonical keys: '<param>=True' / '<param>=False' for Name/UnaryOp(Not) tests, '<param>!=<other>' / '<param>==<other>' for Compare tests. See _canonical_condition_key in tests/test_mcp_tool_surface.py.",
-  "total": 73,
-  "historical_count": 60,
+  "total": 97,
+  "historical_count": 84,
   "alias_count": 13,
   "tier_alias_counts": {
     "short": 3,
@@ -46,6 +46,7 @@
     ]
   },
   "historical": [
+    "admin_configuration",
     "admin_audit_recent",
     "admin_bulk_update_tokens",
     "admin_create_token",
@@ -76,9 +77,14 @@
     "graph_push",
     "graph_status",
     "inference_self_test",
+    "journal_query",
+    "short_trash_list",
+    "short_trash_read",
+    "short_trash_restore",
     "live_note",
     "live_read",
     "live_search",
+    "long_archive_reindex",
     "long_document_get",
     "long_document_list",
     "long_ingest",
@@ -86,18 +92,36 @@
     "long_ingest_cancel",
     "long_ingest_list",
     "long_ingest_status",
+    "long_ontology_set",
+    "long_pending_list",
     "long_query",
     "long_reindex",
     "mid_archive_retry",
     "ontology_get",
     "ontology_list",
     "ontology_validate",
+    "publication_apply",
+    "publication_cancel",
+    "publication_draft",
+    "publication_get",
+    "publication_list",
+    "publication_policy_get",
+    "publication_policy_set",
+    "publication_review",
+    "publication_revise",
+    "publication_submit",
+    "space_activity_operations",
+    "space_activity_summary",
+    "space_hourly_sources",
+    "space_hourly_summaries",
+    "space_auto_consolidation",
     "space_create",
     "space_delete",
     "space_export",
     "space_info",
     "space_invite_token",
     "space_list",
+    "space_personal",
     "space_rules",
     "space_summary",
     "space_update",
@@ -120,6 +144,7 @@
     "backup_create": {
       "default": "public",
       "conditional": {
+        "complete=True": "write",
         "space_id=False": "admin",
         "space_id=True": "write"
       }
@@ -129,7 +154,7 @@
     "backup_list": {
       "default": "read",
       "conditional": {
-        "space_id=True": "read"
+        "space_id and (not is_native(token_info)) and (not restoring)": "read"
       }
     },
     "backup_restore": "manage",
@@ -168,25 +193,61 @@
     "live_note": "write",
     "live_read": "read",
     "live_search": "read",
+    "long_archive_reindex": "manage",
     "long_document_get": "read",
     "long_document_list": "read",
     "long_ingest": "manage",
     "long_ingest_async": "manage",
     "long_ingest_cancel": "write",
     "long_ingest_list": "read",
+    "long_ontology_set": "manage",
+    "long_pending_list": "read",
     "long_ingest_status": "read",
     "long_query": "read",
     "long_reindex": "manage",
     "mid_archive_retry": "manage",
-    "ontology_get": "read",
-    "ontology_list": "read",
-    "ontology_validate": "read",
+    "ontology_get": {
+      "default": "public",
+      "conditional": {
+        "space_id=False": "manage",
+        "space_id=True": "read"
+      }
+    },
+    "ontology_list": {
+      "default": "public",
+      "conditional": {
+        "space_id=False": "manage",
+        "space_id=True": "read"
+      }
+    },
+    "ontology_validate": {
+      "default": "public",
+      "conditional": {
+        "space_id=False": "manage",
+        "space_id=True": "read"
+      }
+    },
+    "publication_apply": "read",
+    "publication_cancel": "read",
+    "publication_draft": "read",
+    "publication_get": "read",
+    "publication_list": "read",
+    "publication_policy_get": "read",
+    "publication_policy_set": "read",
+    "publication_review": "read",
+    "publication_revise": "read",
+    "publication_submit": "read",
+    "space_activity_operations": "read",
+    "space_activity_summary": "read",
+    "space_hourly_sources": "read",
+    "space_hourly_summaries": "read",
     "space_create": "manage",
     "space_delete": "manage",
     "space_export": "read",
     "space_info": "read",
     "space_invite_token": "manage",
     "space_list": "read",
+    "space_personal": "read",
     "space_rules": "read",
     "space_summary": "read",
     "space_update": "write",
@@ -194,10 +255,21 @@
     "system_about": "public",
     "system_health": "public",
     "system_whoami": "read",
-    "token_create": "manage"
+    "token_create": "manage",
+    "journal_query": "read",
+    "short_trash_list": "read",
+    "short_trash_read": "read",
+    "short_trash_restore": {
+      "default": "write",
+      "conditional": {
+        "note_agent!=caller": "manage"
+      }
+    },
+    "space_auto_consolidation": "manage",
+    "admin_configuration": "admin"
   },
   "live_note_contract": {
-    "_comment": "Token=Agent contract for live_note (v0.8.1): the agent identity is always taken from the auth token's client_name, never a parameter. Cat\u00e9gorie set is frozen for the consolidator's category-key index.",
+    "_comment": "Token=Agent contract for live_note (v0.8.1): the agent identity is always taken from the auth token's client_name, never a parameter. Catégorie set is frozen for the consolidator's category-key index.",
     "categories": [
       "observation",
       "decision",

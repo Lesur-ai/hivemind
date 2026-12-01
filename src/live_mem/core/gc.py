@@ -44,7 +44,7 @@ _LIVE_NOTE_FILENAME_RE = re.compile(
     r"^(?P<timestamp>\d{8}T\d{6})_"
     r"(?P<agent>[A-Za-z0-9_-]+)_"
     r"(?P<category>observation|decision|todo|insight|question|progress|issue)_"
-    r"(?P<uuid>[0-9a-fA-F]{8})\.md$"
+    r"(?P<uuid>[0-9a-fA-F]{8}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.md$"
 )
 
 
@@ -280,6 +280,12 @@ class GCService:
                 canonical_notes += 1
 
                 if ts < cutoff_str:
+                    from .auth_authorship import read_author
+                    raw = await storage.get(key)
+                    if read_author(raw) is not None:
+                        raise RuntimeError('native_authorship_adapter_required')
+                    if len(filename.rsplit('_', 1)[-1]) != 11:
+                        continue  # Unknown full-UUID notes retain the legacy exclusion.
                     old_notes.append(
                         {
                             "key": key,
@@ -492,11 +498,10 @@ class GCService:
                         await self._resolve_direct_local_sinks(
                             {"spaces": {sid: space_data}}, op="consolidate"
                         )
-                        r = await consolidator.consolidate(
-                            sid,
-                            agent=agent_name,
-                            enforce_cooldown=False,
-                            note_keys=selected_keys,
+                        from .analytics.activity import observe_gc_consolidation
+                        r = await observe_gc_consolidation(
+                            consolidator, sid, agent=agent_name,
+                            enforce_cooldown=False, note_keys=selected_keys,
                         )
                     except Exception as e:
                         had_incomplete_agent = True

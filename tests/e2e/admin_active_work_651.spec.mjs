@@ -2,6 +2,13 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { analyticsFor } from './fixtures/dashboard-698.mjs';
+import { PORTAL_ENTRY, REACT_ENTRY, smallTouchTargets } from './fixtures/portal-entry.mjs';
+
+// #1520 preserves this complete legacy-renderer oracle on the legacy entry.
+// React composition equivalents: SV-BASE/ACTIVITY/SHORT/MID/LONG/SETTINGS and SWITCH.
+test.skip(REACT_ENTRY, 'Legacy Space renderer; selected React route uses the accepted Space V2 module suites');
+import { ACTIVITY_JOB, ACTIVITY_SECTION, ACTIVITY_STATUS, PROGRESS, TIMESTAMP, headSeverity, severity } from './fixtures/space-hooks.mjs';
 
 // #651: Space "Active work" and the archive scope of LONG ingestion jobs, on the
 // real admin bundle with a controlled API. Every request is intercepted.
@@ -11,7 +18,7 @@ const ORIGIN = 'http://127.0.0.1:18651';
 const PROOF = process.env.HIVEMIND_QA651_CAPTURE_DIR || path.join(ROOT, 'proof-artifacts/portal-qa-651');
 const HOSTILE = '<img src=x onerror="window.__xss=1">';
 // Read tools only; the embedded Consolidation view opened from a row reads its own lanes and job.
-const READ_TOOLS = new Set(['system_whoami', 'space_info', 'live_read', 'graph_status', 'long_ingest_list', 'long_ingest_status', 'bank_consolidation_queues', 'bank_consolidation_status']);
+const READ_TOOLS = new Set(['system_whoami', 'space_info', 'live_read', 'bank_list', 'bank_read', 'graph_status', 'long_ingest_list', 'long_ingest_status', 'bank_consolidation_queues', 'bank_consolidation_status']);
 const CAPTURE = 'demo/2026-10-06T07-12-00-0123456789abcdef0123456789abcdef';
 const VIEWPORTS = [[1440, 900], [768, 1024], [390, 844]];
 
@@ -52,7 +59,7 @@ const scenarios = {
     outage: () => ({ lane: lane(null, [], [FINISHED]), graph: graph({ pending: 2, oldest_at: '2026-10-06T07:12:39Z' }, { reachable: false, error: 'Connection refused' }), documents: [DOC_RUNNING], archive: [ARCHIVE_RUNNING] }),
     finished: () => ({ lane: lane(null, [], [FINISHED]), graph: graph({ pending: 0 }), documents: [DOC_DONE], archive: [ARCHIVE_RUNNING] }),
     pendingNoJob: () => ({ lane: lane(null, [], []), graph: graph({ pending: 1, oldest_at: '2026-10-06T07:12:39Z' }), documents: [], archive: [] }),
-    projectionUnavailable: () => ({ lane: lane(null, [], []), graph: graph({ pending: 0, error: 'projection_unavailable' }), documents: [], archive: NOT_CONFIGURED }),
+    projectionUnavailable: () => ({ lane: lane(null, [], []), graph: graph({ readable: false, pending: 0, error: 'projection_unavailable' }), documents: [], archive: NOT_CONFIGURED }),
     archiveFailedJob: () => ({ lane: lane(null, [], []), graph: graph({ pending: 1, oldest_at: '2026-10-06T07:12:39Z' }), documents: [], archive: [{ ...ARCHIVE_RUNNING, status: 'failed', current_step: 'failed', error: 'Embedding provider refused the batch', updated_at: '2026-10-06T08:05:00Z' }] }),
     archiveFailure: () => ({ lane: lane(null, [], []), graph: graph({ pending: 1 }), documents: [], archive: { status: 'error', reason: 'archive_unavailable', message: 'The archive destination could not be verified.' } }),
 };
@@ -74,6 +81,8 @@ async function setup(page, name, { hash = '#/spaces/demo/activity', permissions 
             if (call.tool === 'space_list') return json({ status: 'ok', total: 1, spaces: [{ space_id: 'demo', last_consolidation: FINISHED.finished_at, consolidation_count: 4, total_notes_processed: 8 }] });
             if (call.tool === 'space_info') return json(state.spaceError || { status: 'ok', space_id: 'demo', description: 'Active work QA', owner: 'qa', created_at: '2026-09-01T00:00:00Z', hive_status_label: 'local_only', live: { notes_count: 3, total_size: 900 }, bank: { files_count: 6, total_size: 51000, files: [] }, consolidation_count: 4, consolidation_queue: state.lane });
             if (call.tool === 'bank_consolidation_queues') return json({ status: 'ok', lanes: [state.lane], denied_spaces: [] });
+            // #698: the Dashboard learns which spaces have active work from the analytics reads.
+            if (call.tool === 'space_activity_summary' || call.tool === 'space_activity_operations') return json(analyticsFor(call, [state.lane]));
             if (call.tool === 'bank_consolidation_status') return json([state.lane.running_job, state.lane.manual_compaction, ...state.lane.queued_jobs, ...state.lane.latest_jobs].find(job => job?.job_id === args.job_id) || { status: 'not_found', job_id: args.job_id });
             if (call.tool === 'graph_status') return json(state.graph);
             if (call.tool === 'long_ingest_list') {
@@ -88,7 +97,7 @@ async function setup(page, name, { hash = '#/spaces/demo/activity', permissions 
             if (call.tool === 'long_ingest_status') return json(state.documents.find(job => job.job_id === args.job_id) || { status: 'not_found', job_id: args.job_id });
             return json({ status: 'error', message: `Unexpected fixture tool: ${call.tool}` });
         }
-        const relative = pathname === '/admin.html' || pathname === '/' ? 'admin.html' : pathname.startsWith('/static/') ? pathname.slice(8) : '';
+        const relative = pathname === '/' || pathname === '/' ? PORTAL_ENTRY : pathname.startsWith('/static/') ? pathname.slice(8) : '';
         const file = path.join(STATIC, relative);
         if (relative && file.startsWith(STATIC) && fs.existsSync(file) && fs.statSync(file).isFile()) {
             const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml', '.woff2': 'font/woff2' };
@@ -98,25 +107,25 @@ async function setup(page, name, { hash = '#/spaces/demo/activity', permissions 
         }
         return route.fulfill({ status: 404, body: '' });
     });
-    await page.goto(`${ORIGIN}/admin.html${hash}`);
+    await page.goto(`${ORIGIN}/${hash}`);
     return state;
 }
 
 const row = (page, key) => page.locator(`#sdActivityList [data-activity="${key}"]`);
-const status = (page, key) => row(page, key).locator('.sd-activity-head .status-dot-label');
+const status = (page, key) => row(page, key).locator(ACTIVITY_STATUS);
 const settled = async page => {
     await expect(page.locator('#sdActivityFreshness')).toContainText('Updated');
     await expect.poll(() => page.evaluate(() => PortalRefresh.state().busy)).toBe(false);
 };
 
-async function capture(page, name, selector = '.sd-activity') {
+async function capture(page, name, selector = ACTIVITY_SECTION) {
     fs.mkdirSync(PROOF, { recursive: true });
     const target = page.locator(selector);
     await target.evaluate(el => { el.style.scrollMarginTop = `${document.getElementById('portalTopbar').getBoundingClientRect().height + 12}px`; el.scrollIntoView({ block: 'start' }); });
     await page.screenshot({ path: path.join(PROOF, `${name}-viewport.png`) });
     // The console scrolls inside its content region: capture each Active work
     // row separately so narrow viewports keep a complete visual record.
-    const rows = selector === '.sd-activity' ? await page.locator('#sdActivityList > li').all() : [target];
+    const rows = selector === ACTIVITY_SECTION ? await page.locator('#sdActivityList > li').all() : [target];
     for (const [index, item] of rows.entries()) await item.screenshot({ path: path.join(PROOF, `${name}-${index + 1}.png`) });
 }
 
@@ -137,39 +146,40 @@ for (const [width, height] of VIEWPORTS) {
         await expect(page.getByRole('tab', { name: 'Active work', exact: true })).toHaveAttribute('aria-selected', 'true');
 
         const consolidation = row(page, 'consolidation');
-        await expect(consolidation.locator('.sd-activity-head .status-dot-label')).toHaveText('Running');
+        await expect(consolidation.locator(ACTIVITY_STATUS)).toHaveText('Running');
         for (const text of ['Phase: Compacting MID files', '12/12 notes', '6/6 batches', 'All agents', '1 more queued']) await expect(consolidation).toContainText(text);
         const compaction = row(page, 'compaction');
-        await expect(compaction.locator('.sd-activity-head .status-dot-label')).toHaveText('In progress');
+        await expect(compaction.locator(ACTIVITY_STATUS)).toHaveText('In progress');
         await expect(compaction).toContainText('No percentage is reported');
         await expect(compaction).not.toContainText('%');
 
         const documents = row(page, 'documents');
-        await expect(documents.locator('.sd-activity-head .status-dot-label')).toHaveText('Running');
+        await expect(documents.locator(ACTIVITY_STATUS)).toHaveText('Running');
         await expect(documents).toContainText('1 running · 1 queued');
         await expect(documents).toContainText('roadmap.pdf');
         await expect(documents).toContainText('Extracting entities and relations');
-        await expect(documents).toContainText('45% reported');
+        await expect(documents).toContainText('Progress: 45%');
         await expect(documents).toContainText('glossary.md');
         const archive = row(page, 'archive');
-        await expect(archive.locator('.sd-activity-head .status-dot-label')).toHaveText('Running');
+        await expect(archive.locator(ACTIVITY_STATUS)).toHaveText('Running');
         await expect(archive).toContainText('1 capture pending indexing');
         await expect(archive).toContainText('activeContext.md');
         await expect(archive).toContainText('Creating embeddings');
-        await expect(archive).toContainText('70% reported');
+        await expect(archive).toContainText('Progress: 70%');
         // Never mixed: each memory only lists its own jobs.
         for (const name of ['activeContext.md']) await expect(documents).not.toContainText(name);
         for (const name of ['roadmap.pdf', 'glossary.md', 'charter.md']) await expect(archive).not.toContainText(name);
 
         // A queued job without reported progress gets no invented bar, percent or time.
-        const queuedItem = documents.locator('.sd-activity-job').filter({ hasText: 'glossary.md' });
-        await expect(queuedItem.locator('progress')).toHaveCount(0);
+        const queuedItem = documents.locator(ACTIVITY_JOB).filter({ hasText: 'glossary.md' });
+        await expect(queuedItem.locator(PROGRESS)).toHaveCount(0);
         await expect(queuedItem).not.toContainText('%');
         await expect(queuedItem).not.toContainText('Updated');
         await expect(queuedItem).toContainText('Position 2');
 
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-        for (const button of await page.locator('#sdActivityList button').all()) expect((await button.boundingBox()).height).toBeGreaterThanOrEqual(44);
+        // 44px pointer regions: the button itself, or a DS button's transparent region.
+        expect(await smallTouchTargets(page, '#sdActivityList button')).toEqual([]);
         await capture(page, `active-${width}`);
 
         expect(state.reads('graph_status').map(call => call.arguments)).toEqual([{ space_id: 'demo', include_graph: false }]);
@@ -189,16 +199,16 @@ test('651 an archive capture opens its existing ingestion detail in one click, r
     const state = await setup(page, 'active');
     await settled(page);
     await row(page, 'archive').getByRole('button', { name: 'Open capture indexing job activeContext.md' }).click();
-    await expect(page).toHaveURL(/#\/spaces\/demo\/long\/jobs$/);
+    await expect(page).toHaveURL(/#\/spaces\/demo\/documents\/jobs$/);
     expect(page.url()).not.toContain('ing_arc_651');
-    await expect(page.getByRole('button', { name: 'MID capture archive' })).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByRole('button', { name: 'Memory Vault' })).toHaveAttribute('aria-pressed', 'true');
     await expect(page.getByRole('button', { name: 'Space documents' })).toHaveAttribute('aria-pressed', 'false');
     const detail = page.locator('#sdIngestDetail');
     await expect(detail).toBeVisible();
     await expect(detail).toBeFocused();
     await expect(detail).toContainText('activeContext.md');
-    await expect(detail).toContainText('MID capture archive');
-    await expect(detail).toContainText('70% reported');
+    await expect(detail).toContainText('Memory Vault');
+    await expect(detail).toContainText('Progress: 70%');
     await expect(page.locator('#sdIngestList')).toContainText('activeContext.md');
     for (const name of ['roadmap.pdf', 'glossary.md', 'charter.md']) await expect(page.locator('#sdIngestList')).not.toContainText(name);
     await expect(page.locator('[data-action="sd-ingest-cancel"]')).toHaveCount(0);
@@ -256,10 +266,10 @@ test('651 a document ingestion and a consolidation open their existing detail', 
     const state = await setup(page, 'active');
     await settled(page);
     await row(page, 'documents').getByRole('button', { name: 'Open document ingestion job roadmap.pdf' }).click();
-    await expect(page).toHaveURL(/#\/spaces\/demo\/long\/jobs$/);
+    await expect(page).toHaveURL(/#\/spaces\/demo\/documents\/jobs$/);
     await expect(page.getByRole('button', { name: 'Space documents' })).toHaveAttribute('aria-pressed', 'true');
     await expect(page.locator('#sdIngestDetail')).toContainText('roadmap.pdf');
-    await expect(page.locator('#sdIngestDetail')).not.toContainText('MID capture archive');
+    await expect(page.locator('#sdIngestDetail')).not.toContainText('Memory Vault');
     await expect.poll(() => state.reads('long_ingest_list').at(-1)?.arguments).toEqual({ space_id: 'demo', limit: 50, offset: 0 });
 
     await page.getByRole('tab', { name: 'Active work', exact: true }).click();
@@ -268,8 +278,10 @@ test('651 a document ingestion and a consolidation open their existing detail', 
     await row(page, 'consolidation').getByRole('button', { name: 'Open consolidation job consol_651_running' }).focus();
     await page.keyboard.press('Enter');
     await expect(page).toHaveURL(/#\/spaces\/demo\/consolidation$/);
-    const modal = page.locator('#adminModal');
-    await expect(modal).toContainText('Consolidation job');
+    // #1198: the React document shows the job in the DS Drawer shared with the Dashboard.
+    const jobDetail = () => REACT_ENTRY ? page.getByRole('dialog', { name: 'Consolidation in demo', exact: true }) : page.locator('#adminModal');
+    const modal = jobDetail();
+    if (!REACT_ENTRY) await expect(modal).toContainText('Consolidation job');
     await expect(modal).toContainText('consol_651_running');
     await expect.poll(() => state.reads('bank_consolidation_status').map(call => call.arguments)).toEqual([{ job_id: 'consol_651_running' }]);
     expect(page.url()).not.toContain('consol_651_running');
@@ -278,7 +290,7 @@ test('651 a document ingestion and a consolidation open their existing detail', 
     await page.getByRole('tab', { name: 'Active work', exact: true }).click();
     await settled(page);
     await row(page, 'compaction').getByRole('button', { name: /compaction/ }).click();
-    await expect(page.locator('#adminModal')).toContainText('consol_651_running');
+    await expect(jobDetail()).toContainText('consol_651_running');
     expectReadOnly(state); expectScopes(state);
 });
 
@@ -287,19 +299,19 @@ test('651 first capture without archive is a normal wait, distinct from failures
     const state = await setup(page, 'firstCapture');
     await settled(page);
     const archive = row(page, 'archive');
-    await expect(archive.locator('.sd-activity-head .status-dot-label')).toHaveText('Archive not yet created');
-    await expect(archive.locator('.dot-warn')).toHaveCount(1);
+    await expect(archive.locator(ACTIVITY_STATUS)).toHaveText('Archive not yet created');
+    await expect(archive.locator(severity('warn'))).toHaveCount(1);
     await expect(archive).toContainText('1 capture pending indexing');
     await expect(archive).toContainText('normal wait, not an outage');
     await expect(status(page, 'documents')).toHaveText('Not bound yet');
     await expect(status(page, 'consolidation')).toHaveText('Idle');
-    await expect(page.locator('#sdActivityList .dot-error')).toHaveCount(0);
+    await expect(page.locator(`#sdActivityList ${severity('error')}`)).toHaveCount(0);
     expect(state.reads('long_ingest_list').map(call => call.arguments)).toEqual([{ space_id: 'demo', limit: 10, archive: true, status: 'running' }]);
     await capture(page, 'first-capture-390');
 
-    await page.goto(`${ORIGIN}/admin.html#/spaces/demo/long/jobs`);
-    await page.getByRole('button', { name: 'MID capture archive' }).click();
-    await expect(page.locator('#sdIngestList')).toContainText('No MID capture archive yet');
+    await page.goto(`${ORIGIN}/#/spaces/demo/documents/jobs`);
+    await page.getByRole('button', { name: 'Memory Vault' }).click();
+    await expect(page.locator('#sdIngestList')).toContainText('Memory Vault has not been created yet');
     await expect(page.locator('#sdIngestFreshness')).not.toContainText('No archive destination');
     expectReadOnly(state); expectScopes(state);
 });
@@ -307,7 +319,7 @@ test('651 first capture without archive is a normal wait, distinct from failures
 test('651 archive destination failure is reported as a failure', async ({ page }) => {
     const state = await setup(page, 'archiveFailure');
     await expect(status(page, 'archive')).toHaveText('Jobs unavailable');
-    await expect(row(page, 'archive').locator('.dot-error')).toHaveCount(1);
+    await expect(row(page, 'archive').locator(severity('error'))).toHaveCount(1);
     await expect(row(page, 'archive')).toContainText('The archive destination could not be verified.');
     await expect(row(page, 'archive')).not.toContainText('Archive not yet created');
     await expect(page.locator('#sdActivityFreshness')).toContainText('Some reads failed');
@@ -335,10 +347,10 @@ test('651 terminal job and idle sources stay distinct', async ({ page }) => {
     const state = await setup(page, 'finished');
     await settled(page);
     const consolidation = row(page, 'consolidation');
-    await expect(consolidation.locator('.sd-activity-head .status-dot-label')).toHaveText('Last job completed');
-    await expect(consolidation.locator('.mono-data[title]').first()).toHaveAttribute('title', /^2026-10-06T07:12:40Z/);
+    await expect(consolidation.locator(ACTIVITY_STATUS)).toHaveText('Last job completed');
+    await expect(consolidation.locator(`${TIMESTAMP}[title]`).first()).toHaveAttribute('title', /^2026-10-06T07:12:40Z/);
     await expect(status(page, 'compaction')).toHaveText('Files compacted');
-    await expect(row(page, 'compaction').locator('.mono-data[title]')).toHaveAttribute('title', /^2026-10-06T07:12:39Z/);
+    await expect(row(page, 'compaction').locator(`${TIMESTAMP}[title]`)).toHaveAttribute('title', /^2026-10-06T07:12:39Z/);
     // Nothing active: the latest documentary outcome is the terminal state.
     await expect(status(page, 'documents')).toHaveText('Last job completed');
     await expect(row(page, 'documents')).toContainText('No document ingestion is running or queued.');
@@ -358,7 +370,7 @@ test('651 pending captures without an observable job are not shown as running', 
     const state = await setup(page, 'pendingNoJob');
     await settled(page);
     const archive = row(page, 'archive');
-    await expect(archive.locator('.sd-activity-head .status-dot-label')).toHaveText('Capture pending');
+    await expect(archive.locator(ACTIVITY_STATUS)).toHaveText('Capture pending');
     await expect(archive).toContainText('No capture indexing job is running or queued.');
     await expect(archive.locator('progress')).toHaveCount(0);
     expect(state.reads('long_ingest_list').filter(call => call.arguments.archive)).toHaveLength(3);
@@ -411,7 +423,13 @@ test('651 hostile job and server values stay literal', async ({ page }) => {
     // A projection error outranks an observable job (#651 R1 F2).
     await expect(status(page, 'archive')).toHaveText('Needs attention');
     await expect(row(page, 'archive')).toContainText('1 running · 0 queued');
-    await expect(row(page, 'archive')).toContainText(`Indexing problem: ${HOSTILE}`);
+    // #1372: an unrecognized projection error is never echoed; the closed-list
+    // diagnosis falls back to the generic text and the `unknown` code.
+    await expect(row(page, 'archive')).toContainText('The last indexing failure has no detailed diagnosis. Open the archive ingestion jobs to investigate.');
+    const archiveText = await row(page, 'archive').textContent();
+    expect(archiveText.replaceAll(`arc${HOSTILE}`, '')).not.toContain(HOSTILE);
+    await row(page, 'archive').getByText('Indexing diagnostic', { exact: true }).click();
+    await expect(row(page, 'archive').getByText('unknown', { exact: true })).toBeVisible();
     await expect(page.locator('#sdActivityList img, #sdActivityList script')).toHaveCount(0);
     expect(await page.evaluate(() => window.__xss)).toBe(0);
     expectReadOnly(state);
@@ -425,7 +443,7 @@ test('651 R1 F1 a job that fails while followed is reported as failed, not idle'
     await page.getByRole('button', { name: 'Refresh active work' }).click();
     await expect(status(page, 'documents')).toHaveText('Last job failed');
     const documents = row(page, 'documents');
-    await expect(documents.locator('.sd-activity-head .dot-error')).toHaveCount(1);
+    await expect(documents.locator(headSeverity('error'))).toHaveCount(1);
     await expect(documents).toContainText('roadmap.pdf');
     await expect(documents).toContainText('LLM extraction failed');
     expect(state.reads('long_ingest_list').at(-1).arguments).toEqual({ space_id: 'demo', limit: 1 });
@@ -452,12 +470,35 @@ test('651 R1 F2 an unreadable capture backlog is a failure, never a normal wait'
     await settled(page);
     const archive = row(page, 'archive');
     await expect(status(page, 'archive')).toHaveText('Needs attention');
-    await expect(archive.locator('.sd-activity-head .dot-error')).toHaveCount(1);
+    await expect(archive.locator(headSeverity('error'))).toHaveCount(1);
     await expect(archive).toContainText('Capture backlog unknown');
-    await expect(archive).toContainText('Indexing problem: projection_unavailable');
+    await expect(archive).toContainText('Capture backlog unavailable');
     await expect(archive).toContainText('could not be read');
     await expect(archive).not.toContainText('normal wait');
     await expect(archive).not.toContainText('0 captures pending');
+    expectReadOnly(state); expectScopes(state);
+});
+
+test('#1372 Active work explains a readable preparation failure without claiming a backlog outage', async ({ page }) => {
+    if (process.env.PORTAL_QA_1202_THEME) await page.addInitScript(theme => localStorage.setItem('hivemind.portal.theme', theme), process.env.PORTAL_QA_1202_THEME);
+    const state = await setup(page, 'pendingNoJob', { mutate(state) {
+        state.graph.mid_archive_projection = { readable: true, pending: 1, error: 'projection_unavailable', blocked: 1,
+            diagnostic: { phase: 'preparation', category: 'invalid_response', reason: 'reasoning_only',
+                correlation_id: 'corr-1372', preimage_id: CAPTURE, provider_text: 'PRIVATE PROVIDER TEXT' } };
+    } });
+    await settled(page);
+    const archive = row(page, 'archive');
+    await expect(status(page, 'archive')).toHaveText('Needs attention');
+    await expect(archive).toContainText('1 capture pending indexing');
+    await expect(archive).toContainText('The model returned no usable answer');
+    await expect(archive).toContainText('Ontology preparation');
+    await expect(archive).toContainText('Indexing is paused');
+    await expect(archive).not.toContainText('could not be read');
+    await expect(archive).not.toContainText('PRIVATE PROVIDER TEXT');
+    await expect(archive.getByText('corr-1372', { exact: true })).not.toBeVisible();
+    await archive.getByText('Indexing diagnostic', { exact: true }).click();
+    await expect(archive.getByText('corr-1372', { exact: true })).toBeVisible();
+    await capture(page, '1372-preparation', '#sdActivityList [data-activity="archive"]');
     expectReadOnly(state); expectScopes(state);
 });
 
@@ -614,7 +655,8 @@ test('manual compaction inspector distinguishes a verified rollback from partial
     await expect(snapshot).toContainText('Files above threshold');
     await expect(snapshot).not.toContainText('Recovery required');
     await expect(snapshot).not.toContainText('Files compacted');
-    const warningIcon = await snapshot.locator('.state-error > svg').boundingBox();
+    // #1198: the React document states the failure in a DS Banner.
+    const warningIcon = await snapshot.locator(REACT_ENTRY ? '[data-slot="banner"] svg' : '.state-error > svg').first().boundingBox();
     expect(warningIcon.height).toBeLessThanOrEqual(24);
     await capture(page, 'manual-compaction-verified-rollback', '#consolJobSnapshot');
     await capture(page, 'manual-compaction-verified-result', '#consolJobSnapshot .table-scroll');
@@ -661,18 +703,6 @@ test('manual compaction appears in global In progress and terminal history', asy
     await page.getByRole('button', { name: 'Close', exact: true }).click();
     await page.evaluate(() => PortalRefresh.refresh());
     await expect(entry).toContainText('Completed');
-    expect(state.calls.some(call => call.tool === 'bank_compact')).toBe(false);
-});
-
-test('manual compaction appears on Dashboard with a refreshable inspector', async ({ page }) => {
-    const state = await setup(page, 'finished', { hash: '#/dashboard', mutate: manualState });
-    const entry = page.locator('#dashRunningJobs .consol-job-row').filter({ hasText: 'Manual compaction' });
-    await expect(entry).toContainText('Running');
-    await entry.getByRole('button', { name: /Details|Inspect/ }).click();
-    await expect(page.locator('#dashJobSnapshot')).toContainText('Manual compaction');
-    manualFinish(state);
-    await page.evaluate(() => PortalRefresh.refresh());
-    await expect(page.locator('#dashJobSnapshot')).toContainText('20000');
     expect(state.calls.some(call => call.tool === 'bank_compact')).toBe(false);
 });
 

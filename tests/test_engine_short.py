@@ -200,6 +200,66 @@ async def test_live_note_rejects_empty_agent_identity_without_write() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tags", [",".join(["ok"] * 65), "é" * 257], ids=["count", "length"])
+async def test_short_engine_rejects_out_of_bounds_tags_before_write(tags, monkeypatch):
+    storage = LiveFakeStorage()
+    storage.objects["space-a/_meta.json"] = "{}"
+    _set_token()
+    monkeypatch.setattr("live_mem.core.live.get_storage", lambda: storage)
+
+    result = await ShortEngine(live=LiveService()).write_note(
+        "space-a", "observation", "normal note", tags=tags
+    )
+
+    assert result["status"] == "error"
+    assert storage.objects == {"space-a/_meta.json": "{}"}
+
+
+@pytest.mark.asyncio
+async def test_short_engine_caps_utf8_size_of_the_full_note(monkeypatch):
+    from live_mem.core import live
+
+    storage = LiveFakeStorage()
+    storage.objects["space-a/_meta.json"] = "{}"
+    _set_token()
+    monkeypatch.setattr(live, "get_storage", lambda: storage)
+    monkeypatch.setattr(live, "datetime", _FrozenDatetime)
+    engine = ShortEngine(live=LiveService())
+
+    created = await engine.write_note("space-a", "observation", "été", tags="café")
+    raw = storage.objects.pop(f"space-a/live/{created['filename']}")
+    encoded_size = len(raw.encode("utf-8"))
+    assert len(raw) < encoded_size
+
+    monkeypatch.setattr(live, "MAX_NOTE_BYTES", encoded_size - 1, raising=False)
+    refused = await engine.write_note("space-a", "observation", "été", tags="café")
+    assert refused["status"] == "error"
+    assert storage.objects == {"space-a/_meta.json": "{}"}
+
+    monkeypatch.setattr(live, "MAX_NOTE_BYTES", encoded_size)
+    boundary = await engine.write_note("space-a", "observation", "été", tags="café")
+    assert boundary["status"] == "created"
+    assert boundary["size"] == encoded_size
+
+
+@pytest.mark.asyncio
+async def test_short_engine_accepts_tag_boundaries_and_preserves_tag_order(monkeypatch):
+    storage = LiveFakeStorage()
+    storage.objects["space-a/_meta.json"] = "{}"
+    _set_token()
+    monkeypatch.setattr("live_mem.core.live.get_storage", lambda: storage)
+    tags = ["é" * 256, "first", "first"] + ["ok"] * 61
+    engine = ShortEngine(live=LiveService())
+
+    result = await engine.write_note(
+        "space-a", "observation", "normal note", tags=" , " + ", ".join(tags) + ","
+    )
+
+    assert result["status"] == "created"
+    assert (await engine.read_notes("space-a"))["notes"][0]["tags"] == tags
+
+
+@pytest.mark.asyncio
 async def test_short_engine_write_note_omits_explicit_content_type() -> None:
     """The durable PUT behind write_note (live.py) is a single
     ``{space_id}/live/{filename}.md`` write with NO explicit content_type — so

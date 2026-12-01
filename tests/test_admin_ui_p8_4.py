@@ -20,10 +20,17 @@ import pytest
 
 _STATIC = Path(__file__).resolve().parents[1] / "src" / "live_mem" / "static"
 _CONSOL = _STATIC / "js" / "admin" / "views-consolidation.js"
-_APP = _STATIC / "js" / "admin-app.js"
+# #1195: the shared consolidation launcher is owned by the legacy host.
+_HOST = _STATIC / "js" / "admin" / "legacy-host.js"
 _OPER = _STATIC / "js" / "admin" / "views-operator.js"
 _CSS = _STATIC / "css" / "admin.css"
 _GC_RUNTIME = Path(__file__).resolve().parent / "js" / "admin_gc_runtime.mjs"
+# #1874: per-space maintenance (compact, repair, orphan-note GC) moved from the
+# retired operator page into Space Settings. Its pins follow the new owner; the
+# behavioral GC/compaction oracles run in tests/js/space_settings_runtime.mjs.
+_SPACE_BASE = Path(__file__).resolve().parents[1] / "frontend" / "portal" / "src" / "shell" / "space-base"
+_MAINT_JS = _SPACE_BASE / "maintenance.js"
+_MAINT_JSX = _SPACE_BASE / "Maintenance.jsx"
 
 # §8.2 forbidden non-claims vocabulary (the ADR-0018 8-token guardrail),
 # extended by this contract to every UI string.
@@ -46,7 +53,7 @@ def consol() -> str:
 
 @pytest.fixture(scope="module")
 def launcher() -> str:
-    source = _APP.read_text(encoding="utf-8")
+    source = _HOST.read_text(encoding="utf-8")
     start = source.index("function openConsolidationLauncher(")
     return source[start:source.index("\nfunction ", start + 1)]
 
@@ -54,6 +61,11 @@ def launcher() -> str:
 @pytest.fixture(scope="module")
 def oper() -> str:
     return _OPER.read_text(encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def maint() -> str:
+    return _MAINT_JS.read_text(encoding="utf-8") + "\n" + _MAINT_JSX.read_text(encoding="utf-8")
 
 
 @pytest.fixture(scope="module")
@@ -93,8 +105,8 @@ class TestRegistration:
         assert "AdminViews.register('operator'" in oper
 
 
-def test_gc_runtime_contract():
-    """Exercise the shipped view with deferred, reordered tool promises."""
+def test_operator_runtime_contract():
+    """Exercise the shipped operator view (backups, maintenance entry) with deferred promises."""
     node = shutil.which("node") or shutil.which("nodejs")
     assert node is not None, "Node.js is required for the admin GC runtime harness"
     completed = subprocess.run(
@@ -105,7 +117,7 @@ def test_gc_runtime_contract():
         check=False,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert completed.stdout.strip() == "admin GC runtime: ok"
+    assert completed.stdout.strip() == "admin operator runtime: ok"
 
 
 class TestRealToolBinding:
@@ -120,18 +132,12 @@ class TestRealToolBinding:
         ):
             assert f"'{tool}'" in consol, f"consolidation view missing {tool}"
 
-    def test_operator_tools(self, oper):
-        for tool in (
-            "backup_list",
-            "backup_create",
-            "backup_restore",
-            "backup_delete",
-            "bank_compact",
-            "bank_repair",
-            "admin_gc_notes",
-            "space_list",
-        ):
+    def test_operator_tools(self, oper, maint):
+        for tool in ("backup_list", "backup_create", "backup_restore", "backup_delete", "space_list"):
             assert f"'{tool}'" in oper, f"operator view missing {tool}"
+        for tool in ("bank_compact", "bank_repair", "admin_gc_notes"):
+            assert f"'{tool}'" in maint, f"Settings maintenance missing {tool}"
+            assert f"callTool('{tool}'" not in oper, f"retired operator maintenance still calls {tool}"
 
     def test_no_n_plus_one_or_wrong_source(self, consol, oper):
         # §5.0: list/lane views never fan out to space_info / graph_status.
@@ -202,7 +208,12 @@ class TestConsolidateScope:
     def test_fifo_queue_jobs_rendered_as_inspectable_rows(self, consol):
         # MEDIUM fix: the FIFO queue payload (queued_jobs[]) renders as position +
         # scope chips that open the job inspector — not just a bare queued_count.
-        body = _extract_fn(consol, "function collectJobs(") + _extract_fn(consol, "function jobRow(")
+        # #1198: display-ready row fields (incl. queue_position) moved into rowView.
+        body = (
+            _extract_fn(consol, "function collectJobs(")
+            + _extract_fn(consol, "function rowView(")
+            + _extract_fn(consol, "function jobRow(")
+        )
         assert "queued_jobs" in body
         assert "consol-job" in body
         assert "queue_position" in body
@@ -224,23 +235,20 @@ class TestConsolidateScope:
 
 
 class TestTypedConfirmation:
-    def test_uses_destructive_modal_for_backup_restore_and_delete(self, oper):
-        # Backup restore/delete and GC delete all use the typed-confirmation
-        # modal; GC consolidate deliberately uses the neutral modal.
-        assert oper.count("showDestructiveModal(") >= 3
-        assert "showModal('Consolidate orphan notes'" in oper
+    def test_uses_destructive_modal_for_backup_restore_and_delete(self, oper, maint):
+        # Backup restore/delete use the typed-confirmation modal. GC delete is a
+        # danger button behind a typed challenge; consolidation is not destructive.
+        assert oper.count("showDestructiveModal(") >= 2
+        assert '<Button variant="danger" disabled={working || typed !== gcChallenge(proof)' in maint
+        assert '<Button variant="primary" disabled={working || !proof || !snapshot.actions.maintenanceGcConsolidate?.enabled}' in maint
 
     def test_backup_id_challenge(self, oper):
         assert "typedConfirmation: backupId" in oper
 
-    def test_gc_exact_count_challenge_and_warning(self, oper):
-        body = _extract_fn(oper, "function confirmGcDelete(")
-        assert "`delete ${captured.count} notes`" in body
-        assert (
-            "`Deletes ${captured.count} orphan notes WITHOUT consolidating them. "
-            "Their content is lost.`"
-        ) in body
-        assert "typedConfirmation: challenge" in body
+    def test_gc_exact_count_challenge_and_warning(self, maint):
+        assert "export const gcChallenge = proof => `delete ${proof.count} notes`;" in maint
+        assert "without consolidation`}>Their content is lost." in maint
+        assert "if (confirmation !== gcChallenge(proof))" in maint
 
     def test_empty_target_guard(self, oper):
         # Never open a typed-confirm with an empty challenge (§7.4.1 nit).
@@ -278,190 +286,116 @@ class TestRestoreFailClosed:
 
 
 class TestPurgeCrossLink:
-    def test_no_purge_control(self, oper):
-        assert "admin_purge_tokens" not in oper, "operator view renders the purge control"
+    # #1874: the token console is retired (#1740). No purge control and no link
+    # to the removed #/access route; Settings explains the unavailability instead.
+    def test_no_purge_control(self, oper, maint):
+        assert "admin_purge_tokens" not in oper + maint, "a purge control is rendered"
 
-    def test_links_to_access(self, oper):
-        assert "#/access" in oper
+    def test_no_link_to_retired_access_route(self, oper, maint):
+        settings = (_SPACE_BASE / "Settings.jsx").read_text(encoding="utf-8")
+        for src in (oper, maint, settings):
+            assert "#/access" not in src and "#/identity/tokens" not in src
+        assert "Token administration, revocation and purge are no longer available in the Portal." in settings
 
 
 # ─────────────────────────── GC space-scoped only (§4.8 M5) ───────────────────────────
 
 
 class TestGcConstraints:
-    def test_gc_never_global(self, oper):
-        # Every GC call uses a positively captured target — never an empty/global
-        # literal. The delete call uses captured.spaceId from that captured target.
-        calls = []
-        for m in re.finditer(r"callTool\('admin_gc_notes'", oper):
-            calls.append(oper[m.end() : m.end() + 260])
-        assert len(calls) == 3
-        for window in calls:
-            assert "space_id: ''" not in window
-            assert "space_id: sid" in window or "space_id: captured.spaceId" in window
+    def test_gc_never_global(self, maint):
+        # Every GC call goes through the mount's scoped call(), which adds this
+        # space's id and refuses another; no space_id literal can widen it.
+        calls = re.findall(r"call\('admin_gc_notes', ([^)]*)\)", maint)
+        assert len(calls) == 2  # check, and the shared mutation lane
+        for args in calls:
+            assert "space_id" not in args
 
     def test_only_backup_all_uses_empty_space(self, oper):
         # The single legitimate empty space_id is the admin all-spaces backup.
         assert oper.count("space_id: ''") == 1
         assert "backup_create" in oper
 
-    def test_gc_requires_space_selection(self, oper):
-        assert "Select a space first" in oper
+    def test_gc_is_admin_gated(self, maint):
+        assert "export const canCollectGarbage = identity =>" in maint
+        # The server refuses every signed-in browser session (#1891 round 1): explain, never offer.
+        assert "export const gcUnavailableToSession = identity => identity?.auth_mode === 'browser';" in maint
+        assert "!!identity && !gcUnavailableToSession(identity)" in maint and "permitted(identity, 'admin');" in maint
+        assert "{gc && canCollectGarbage(session()) ? <OldNotes" in maint
+        assert ": gc && gcUnavailableToSession(session()) ? <div className=\"hm-space-settings-row\" data-gc-row=\"unavailable\">" in maint
+        for action in ("maintenanceGcScan", "maintenanceGcConsolidate", "maintenanceGcDelete"):
+            assert f"{action}: action(" in maint and "canCollectGarbage)" in maint
 
-    def test_gc_is_admin_gated(self, oper):
-        assert "isAdmin()" in oper
-        gc_panel = _extract_fn(oper, "function gcPanel(")
-        assert "isAdmin()" in gc_panel
+    def test_gc_exposes_all_three_explicit_modes(self, maint):
+        # The check binds the chosen action; both mutations send the reviewed token.
+        assert "{ max_age_days: maxAgeDays, confirm: false, delete_only: mode === 'delete' }" in maint
+        assert "{ max_age_days: proof.maxAgeDays, confirm: true, delete_only: false,\n        expected_eligible_set_token: proof.token }" in maint
+        assert "{ max_age_days: proof.maxAgeDays, confirm: true, delete_only: true,\n        expected_eligible_set_token: proof.token }" in maint
+        assert "unavailable pending" not in maint.lower()
 
-    def test_gc_exposes_all_three_explicit_modes(self, oper):
-        for action in ("op-gc-dry", "op-gc-consolidate", "op-gc-delete"):
-            assert action in oper
-        assert 'class="form-hint op-gc-delete-hint"' in oper
-        dry = _extract_fn(oper, "function runGcDry(")
-        consolidate = _extract_fn(oper, "function confirmGcConsolidate(")
-        delete = _extract_fn(oper, "function confirmGcDelete(")
-        assert "confirm: false" in dry
-        assert "confirm: true" in consolidate and "delete_only: false" in consolidate
-        assert "confirm: true" in delete and "delete_only: true" in delete
-        assert "expected_eligible_set_token: captured.token" in delete
-        assert "unavailable pending" not in oper.lower()
+    def test_gc_proof_cache_has_exact_identity_fields(self, maint):
+        start = maint.index("? Object.freeze({ spaceId: identity.spaceId")
+        cache = maint[start:maint.index("}) : null;", start)]
+        keys = {part.split(":")[0].strip() for part in cache.replace("? Object.freeze({", "").split(",") if part.strip()}
+        assert keys == {"spaceId", "view", "sessionGeneration", "epoch", "maxAgeDays", "mode", "count", "token"}
+        for field in ("spaceId: identity.spaceId", "view: identity.view", "sessionGeneration: identity.sessionGeneration",
+                      "epoch: identity.epoch", "maxAgeDays,", "mode,", "count: total,", "token"):
+            assert field in cache, field
+        assert "typeof token === 'string' && token.length > 0" in maint
 
-    def test_gc_proof_cache_has_exact_identity_fields(self, oper):
-        dry = _extract_fn(oper, "function runGcDry(")
-        cache = re.search(r"state\.gcDry\s*=\s*Object\.freeze\(\{(.*?)\}\);", dry, re.DOTALL)
-        assert cache, "successful dry run does not freeze an exact delete proof"
-        fields = set(
-            re.findall(
-                r"^\s*([A-Za-z][A-Za-z0-9]*)\s*(?:,|:)",
-                cache.group(1),
-                re.MULTILINE,
-            )
-        )
-        assert fields == {"spaceId", "maxAgeDays", "count", "token", "sessionGeneration"}
-        assert "eligible_set_token" in dry
-        assert "typeof token === 'string'" in dry
-
-    def test_gc_proof_is_invalidated_at_every_authority_boundary(self, oper):
-        render = _extract_fn(oper, "function render(")
-        dry = _extract_fn(oper, "function runGcDry(")
-        begin = _extract_fn(oper, "function beginGcMutation(")
-        picker = _extract_fn(oper, "function paintMaintPicker(")
-        panels = _extract_fn(oper, "function paintMaintPanels(")
-        assert "state.gcDry = null" in render  # session-generation transition
-        assert dry.index("invalidateGcProof()") < dry.index("if (!sid)")
-        assert "invalidateGcProof()" in begin  # mutation start
-        assert "invalidateGcProof()" in picker  # target change
-        assert "invalidateGcProof()" in panels  # max-age input
-        assert "invalidateGcProof()" in _extract_fn(oper, "function paintGcDry(")
-
-    def test_gc_proof_is_bound_to_session_target_and_age(self, oper):
-        proof = _extract_fn(oper, "function gcProofForCurrentTarget(")
-        assert "proof.spaceId !== sid" in proof
-        assert "proof.maxAgeDays !== maxAgeDays" in proof
-        assert "proof.sessionGeneration !== state.sessionGeneration" in proof
-        assert "currentSessionGeneration()" in proof
-        assert "sessionGenerationIsCurrent(proof.sessionGeneration)" in proof
-        continuation = _extract_fn(oper, "function gcContinuationCurrent(")
-        assert "state.sessionGeneration === captured.sessionGeneration" in continuation
-        assert "currentSessionGeneration() === captured.sessionGeneration" in continuation
-        assert "sessionGenerationIsCurrent(captured.sessionGeneration)" in continuation
-        assert "maintSpace() === captured.spaceId" in continuation
-        assert "gcMaxAge() === captured.maxAgeDays" in continuation
-
-    def test_gc_threshold_is_exact_nonnegative_integer_or_refused(self, oper):
-        parser = _extract_fn(oper, "function gcMaxAge(")
-        assert r"/^\d+$/.test(raw)" in parser
+    def test_gc_threshold_is_exact_nonnegative_integer_or_refused(self, maint):
+        parser = _extract_fn(maint, "export function gcAge(")
+        assert r"if (!/^\d+$/.test(text)) return null;" in parser
         assert "Number.isSafeInteger(value)" in parser
         assert "parseInt" not in parser
-        for fn in (
-            "function runGcDry(",
-            "function confirmGcConsolidate(",
-            "function confirmGcDelete(",
-        ):
-            assert "gcMaxAge()" in _extract_fn(oper, fn)
 
-    def test_session_change_resets_view_cache_and_all_async_lanes(self, oper):
-        render = _extract_fn(oper, "function render(")
-        for field in ("state.spaces = null", "state.compactDry = null", "state.repairDry = null", "state.gcDry = null", "state.gcMutation = null"):
-            assert field in render
-        assert "Object.keys(_maintReq).forEach" in render
-        assert "_modalOp += 1" in render
-
-    def test_gc_messages_are_never_parsed_and_always_use_server_slot(self, oper):
+    def test_gc_messages_are_never_parsed_and_always_use_server_slot(self, maint):
         for bad in (".message.includes(", ".message.indexOf(", ".message.match("):
-            assert bad not in oper
-        for fn in (
-            "function gcFailureBlock(",
-            "function paintGcDry(",
-            "function gcConsolidationDetails(",
-            "function gcMutationResult(",
-        ):
-            assert "serverMessage(" in _extract_fn(oper, fn)
+            assert bad not in maint
+        assert maint.count("<ServerMessage>") >= 4
 
-    def test_gc_typed_partial_and_conflict_are_not_success(self, oper):
-        result = _extract_fn(oper, "function gcMutationResult(")
+    def test_gc_typed_partial_and_conflict_are_not_success(self, maint):
+        result = _extract_fn(maint, "export function gcReceipt(")
         assert "status === 'partial' && reason === 'partial_delete'" in result
         assert "status === 'partial' && reason === 'partial_consolidation'" in result
         assert "status === 'conflict'" in result
-        assert "No automatic retry was attempted" in result
-        assert "status === 'deleted'" in result
+        assert "Nothing was retried." in result
+        assert "remove && status === 'deleted'" in result
         assert "failure_reason" in result
+        assert "It is not resent automatically." in result
 
 
 class TestCompactionDiagnostics:
-    def test_compact_result_uses_utf8_bytes_and_never_fabricates_null_post_size(
-        self, oper
-    ):
-        result = _extract_fn(oper, "function compactFailureMarkup(")
-        success = _extract_fn(oper, "function compactSuccessMarkup(")
-        assert "UTF-8 bytes" in _extract_fn(oper, "function compactByteText(")
-        assert "Number.isFinite(data.total_size_after)" in success
-        assert "Final size could not be verified" in success
-        assert "numOr(data.total_size_after)" not in success
-        # The non-success branch follows the same null-is-unknown rule.
-        assert "Number.isFinite(finalSize)" in result
-        assert "Final size could not be verified" in result
+    def test_compact_result_never_fabricates_null_post_size(self, maint):
+        assert "export const knownBytes = value => typeof value === 'number' && Number.isFinite(value) && value >= 0" in maint
+        assert "'Final size could not be verified.'" in maint
+        assert "typeof result.total_size_after !== 'number' ? <p>Final size could not be verified.</p>" in maint
 
-    def test_compact_partial_and_error_preserve_typed_safe_diagnostics(self, oper):
-        result = _extract_fn(oper, "function compactFailureMarkup(")
-        assert "data.recovery_required === true || data.apply_may_have_mutated === true" in result
-        for field in (
-            "failure_reason",
-            "failed_phase",
-            "rollback_outcome",
-            "preimage_id",
-            "failures",
-            "remediation",
-            "source_sha256",
-            "result_sha256",
-        ):
-            assert field in result + _extract_fn(oper, "function compactEvidence(")
-        assert "const message = data && data.message ? serverMessage(data.message) : '';" in result
-        assert "No automatic retry was attempted." in result
+    def test_compact_partial_and_error_preserve_typed_safe_diagnostics(self, maint):
+        failure = _extract_fn(maint, "export function compactionFailure(")
+        assert "result?.recovery_required === true || result?.apply_may_have_mutated === true" in failure
+        for field in ("failure_reason", "failed_phase", "rollback_outcome", "failures", "remediation", "files_applied_before_failure"):
+            assert field in failure
+        for field in ("preimage_id", "source_sha256", "result_sha256"):
+            assert field in maint
+        assert "Recovery is required. No automatic retry was attempted." in maint
 
-    def test_compact_target_diagnostic_is_closed_and_content_free(self, oper):
-        detail = _extract_fn(oper, "function safeCompactionTargetDetail(")
-        rows = _extract_fn(oper, "function safeCompactionFailureRows(")
-        paint = _extract_fn(oper, "function compactFailureMarkup(")
-        for field in (
-            "operation_index",
-            "target_resolution",
-            "target_match_count",
-            "target_heading_sha256",
-        ):
+    def test_compact_target_diagnostic_is_closed_and_content_free(self, maint):
+        detail = _extract_fn(maint, "export function safeTargetDetail(")
+        for field in ("operation_index", "target_resolution", "target_match_count", "target_heading_sha256"):
             assert field in detail
-        assert "failure.heading" not in detail
-        assert "failure.reason" not in detail
-        assert "safeCompactionTargetDetail(f)" in rows
-        assert "safeCompactionFailureRows(failures)" in paint
-        assert "Target resolution" in paint
+        assert "failure.heading" not in detail and ".heading" not in detail
+        assert "target: safeTargetDetail(file)" in maint
 
     def test_job_inspector_reports_the_bank_size_advisory_and_no_compaction_envelope(self, consol, oper):
         """The pre-consolidation advisory appears on succeeded AND failed jobs."""
         render = _extract_fn(consol, "function renderBankSizeAdvisory(")
+        items = _extract_fn(consol, "function advisoryItems(")
         job = _extract_fn(consol, "function renderJob(")
-        assert "result.bank_size_advisory" in render
-        assert "Number.isSafeInteger(item.utf8_bytes)" in render and "Number.isSafeInteger(item.max_size)" in render
+        # Both owners consume the same validated rows after the React extraction.
+        assert "result.bank_size_advisory" in items
+        assert "Number.isSafeInteger(item.utf8_bytes)" in items and "Number.isSafeInteger(item.max_size)" in items
+        assert "advisoryItems(result).map(" in render
+        assert "advisory: advisoryItems(job.result)" in _extract_fn(consol, "function jobView(")
         assert "esc(item.filename)" in render and "esc(String(item.utf8_bytes))" in render
         assert "automatic compaction result" in render
         assert job.count("renderBankSizeAdvisory(job.result)") == 2
@@ -471,62 +405,33 @@ class TestCompactionDiagnostics:
         assert "compaction_advisory" not in oper and "gcAdvisoryAgents" not in oper
         assert "bank_consolidation_status" in consol
 
-    def test_verified_apply_evidence_survives_the_mandatory_rescan(self, oper):
-        run = _extract_fn(oper, "function runCompact(")
-        paint = _extract_fn(oper, "function paintCompact(")
-        success = _extract_fn(oper, "function compactSuccessMarkup(")
-        assert "state.compactApplyEvidence = data" in run
-        assert "runCompact(true, sid, true)" in run
-        assert "compactApplyEvidenceMarkup(state.compactApplyEvidence)" in run
-        assert "evidence + stateError({ title: 'Compact failed' })" in run
-        assert "applyEvidence +" in paint and "compactSuccessMarkup(data)" in paint
-        assert "Compaction applied" in oper
-        assert "Result SHA-256" in _extract_fn(oper, "function compactEvidence(")
-
-    def test_target_change_invalidates_every_maintenance_lane(self, oper):
-        picker = _extract_fn(oper, "function paintMaintPicker(")
-        assert "state.compactApplyEvidence = null" in picker
-        assert "Object.keys(_maintReq).forEach" in picker
-
-
 # ─────────────────────────── dry-run defaults (§4.8 M3/M4) ───────────────────────────
 
 
 class TestDryRunDefaults:
-    def test_compact_repair_two_step(self, oper):
-        for action in (
-            "op-compact-dry",
-            "op-compact-apply",
-            "op-repair-dry",
-            "op-repair-apply",
-        ):
-            assert action in oper, f"missing maintenance action {action}"
+    def test_compact_repair_two_step(self, maint):
+        for action in ("settingsCheckSize", "maintenanceCompact", "maintenanceRepairScan", "maintenanceRepair"):
+            assert f"{action}: action(" in maint, f"missing maintenance action {action}"
 
-    def test_dry_is_the_default_action(self, oper):
-        # runCompact(true)/runRepair(true) are the dry paths; apply (false) is a
-        # separate, explicit action — never a default write.
-        assert "runCompact(true)" in oper
-        assert "runRepair(true)" in oper
-        # the apply (write) path is reached only through a confirm action
-        assert "confirmCompactApply" in oper
-        assert "confirmRepairApply" in oper
+    def test_dry_is_the_default_action(self, maint):
+        # Opening a row always runs its dry check; the write is a separate button
+        # offered only from that check's successful result in the same dialog.
+        assert "open('compact', 'settingsCheckSize')" in maint and "settingsCheckSize: action(ctx => ctx.call('bank_compact', { dry_run: true }))" in maint
+        assert "open('repair', 'maintenanceRepairScan')" in maint and "maintenanceRepairScan: action(ctx => ctx.call('bank_repair', { dry_run: true }))" in maint
+        assert "{size && result.files_over_limit > 0 ? <Button variant=\"primary\" disabled={busy} onClick={() => { void apply('maintenanceCompact'); }}>" in maint
+        assert "{repairs && result.repairs.length + result.duplicates.length > 0 ? <Button" in maint
 
-    def test_apply_bound_to_a_prior_dry_run_target(self, oper):
-        # Apply requires a successful dry run for the current space and targets
-        # that CAPTURED space, not the mutable picker.
-        for fn, flag in (("function confirmCompactApply(", "state.compactDry"),
-                         ("function confirmRepairApply(", "state.repairDry")):
-            body = _extract_fn(oper, fn)
-            assert flag in body, f"{fn} does not gate on a prior dry run"
-            assert "captured" in body, f"{fn} does not bind Apply to the captured target"
+    def test_apply_bound_to_the_mounted_space(self, maint):
+        # Every maintenance call goes through the mount's scoped call() and is
+        # refused once that space, session or route is no longer current.
+        assert "if (!allowed(session()) || !ctx.isCurrent()) return { status: 'refused', code: 'access_denied' };" in maint
 
-    def test_no_pre_checked_confirm_control(self, oper):
-        # §7.4.1 / M5: confirm is never defaulted by a pre-checked control. The
-        # design uses explicit action buttons, not checkboxes — so no checkbox
-        # input exists to be pre-checked (precise, not a bare 'checked' substring).
-        assert 'type="checkbox"' not in oper
-        assert "confirm: false" in oper  # GC dry-run path
-        assert "confirm: true" in oper   # backup restore / delete typed confirm
+    def test_no_pre_checked_confirm_control(self, oper, maint):
+        # §7.4.1 / M5: confirm is never defaulted by a pre-checked control.
+        assert 'type="checkbox"' not in oper + maint
+        assert "Checkbox" not in maint
+        assert "confirm: false" in maint  # GC check
+        assert "confirm: true" in oper    # backup restore / delete typed confirm
 
 
 # ─────────────────────────── escaping & static modal titles (§7.3.3) ───────────────────────────
@@ -535,7 +440,11 @@ class TestDryRunDefaults:
 class TestEscapingDiscipline:
     def test_dataset_derived_job_id_is_escaped(self, consol):
         # data-job-id carries a dataset value reused in HTML -> must be esc()'d.
-        assert 'data-job-id="${esc(jid)}"' in consol
+        # #1198: the id flows through rowView, coerced to a string from job.job_id.
+        assert 'data-job-id="${esc(row.job_id)}"' in _extract_fn(consol, "function jobRow(")
+        row_view = _extract_fn(consol, "function rowView(")
+        assert "const jid = String(job.job_id || '');" in row_view
+        assert "job_id: jid," in row_view
 
     def test_job_modal_title_is_static_not_raw_dataset(self, consol):
         # R3 class: the modal title must be a constant, never a raw dataset value.
@@ -556,11 +465,10 @@ class TestRoundThreeFixes:
         body = _extract_fn(consol, "function showAllStaleSummary(")
         assert "serverMessage(r.message)" in body
 
-    def test_gc_dry_run_renders_message_for_every_shape(self, oper):
-        # The dry-run message is rendered always, not only on the empty branch.
-        body = _extract_fn(oper, "function paintGcDry(")
-        assert "serverMessage(data.message)" in body
-        assert "summary + msg + detail" in body
+    def test_gc_dry_run_renders_message_for_every_shape(self, maint):
+        # The check's message is rendered always, not only on the empty branch.
+        scan = maint[maint.index("function GcScan("):maint.index("/** Old SHORT notes")]
+        assert scan.count("<ServerMessage>{typeof data.message === 'string' ? data.message : ''}</ServerMessage>") == 2
 
     def test_backup_not_found_is_neutral_not_error(self, oper):
         # §5(a)/§5.8.1: typed not_found is a neutral state, never red "failed".
@@ -569,11 +477,13 @@ class TestRoundThreeFixes:
         d = _extract_fn(oper, "function confirmDeleteBackup(")
         assert "status === 'not_found'" in d
 
-    def test_absent_metrics_use_dash_not_fabricated_zero(self, oper):
+    def test_absent_metrics_use_dash_not_fabricated_zero(self, oper, maint):
         # numOr renders a real number (incl. 0) but "—" for an ABSENT field.
         assert "function numOr(" in oper
-        for metric in ("data.files_total ?? '—'", "numOr(data.spaces_backed_up)", "numOr(data.files_scanned)"):
+        for metric in ("numOr(data.spaces_backed_up)",):
             assert metric in oper, f"missing {metric} — a required metric may fabricate 0"
+        assert "const n = value => typeof value === 'number' ? String(value) : '—';" in maint
+        assert "n(result.files_scanned)" in maint
 
     def test_same_route_modal_instance_token_present(self, consol, oper):
         # A slow/out-of-order continuation must not close/overwrite
@@ -582,14 +492,10 @@ class TestRoundThreeFixes:
             assert "beginModalOp()" in src
             assert "modalOpCurrent(op)" in src
 
-    def test_maintenance_dry_runs_have_target_guard(self, oper):
-        # A dry run resolving after the picker moved must not repaint under
-        # the new target — compact, repair, AND GC.
-        for fn in ("function runCompact(", "function runRepair("):
-            body = _extract_fn(oper, fn)
-            assert "maintSpace() !== sid" in body, f"{fn} lacks the dry-run target guard"
-        gc_guard = _extract_fn(oper, "function gcContinuationCurrent(")
-        assert "maintSpace() === captured.spaceId" in gc_guard
+    def test_maintenance_dry_runs_have_target_guard(self, maint):
+        # A check resolving after a newer check, an age edit, a mutation or a
+        # change of space/session must not repaint or arm anything.
+        assert "if (seq !== scans || mutation || !ctx.isCurrent()) {" in maint
 
     def test_session_ownership_guards_and_batch_abort(self, consol, oper):
         # Logout/401 wipes the shell but doesn't bump the epoch, so
@@ -607,36 +513,12 @@ class TestRoundThreeFixes:
         assert "rate_limited" in body and "truncated" in body
         assert "scan.status !== 'ok'" in body
 
-    def test_apply_uses_separate_generation_lane(self, oper):
-        # A manual dry run must not invalidate a pending
-        # Apply mutation — Apply has its own request-generation lane.
-        assert "compactApply" in oper and "repairApply" in oper
-        assert "gcConsolidate" in oper and "gcDelete" in oper
-
-    def test_maintenance_ops_have_per_request_generation(self, oper):
-        # Same-space, different-input reordering (e.g. GC max-age 7 then 0)
-        # needs a per-op request token, not just a target guard.
-        assert "_maintReq" in oper
-        # a lane per op (reads + separate apply lanes); compact/repair use the
-        # per-lane bracket access, GC uses its own.
-        for lane in (
-            "compact:",
-            "compactApply:",
-            "repair:",
-            "repairApply:",
-            "gc:",
-            "gcConsolidate:",
-            "gcDelete:",
-        ):
-            assert lane in oper, f"missing _maintReq lane {lane}"
-        assert "++_maintReq[lane]" in oper
-        assert "++_maintReq.gc" in oper
-
-    def test_compact_repair_apply_re_dry_runs_captured_target(self, oper):
-        # §5.8.2 (line ~1425): apply → after-action re-dry-run for the captured
-        # target, and the result stays bound to the visible target.
-        assert "runCompact(true, sid, true)" in _extract_fn(oper, "function runCompact(")
-        assert "runRepair(true, sid)" in _extract_fn(oper, "function runRepair(")
+    def test_gc_mutation_has_its_own_lane(self, maint):
+        # A check never invalidates a pending mutation; a mutation cancels any
+        # pending check and owns the single lane until it settles.
+        assert "if (mutation) return blocked('Another cleanup is still running.');" in maint
+        assert "const owner = mutation = Object.freeze({ action });\n    scans += 1;" in maint
+        assert "if (mutation === owner) mutation = null;" in maint
 
     def test_stale_scan_drops_out_of_order_responses(self, consol):
         # Two scans on the same route must not let the
@@ -670,14 +552,11 @@ class TestRoundSevenFixes:
         assert "scanStale()" in body
         assert "state.staleData = null" in body
 
-    def test_dry_run_revokes_prior_apply_authorization(self, oper):
-        # A NEW dry run must clear the prior Apply
-        # authorization immediately (re-granted only on this dry run's success),
-        # so a stale/failed newer preview can never leave Apply enabled.
-        c = _extract_fn(oper, "function runCompact(")
-        assert "if (dryRun) state.compactDry = null" in c
-        r = _extract_fn(oper, "function runRepair(")
-        assert "if (dryRun) state.repairDry = null" in r
+    def test_dry_run_revokes_prior_apply_authorization(self, maint):
+        # A NEW check must clear the prior Apply authorization immediately, so
+        # a stale/failed newer preview can never leave Apply enabled.
+        assert "function open(kind, action) { setDialog(kind); setSelected(null); setApplied(false); setResult(null); void run(action); }" in maint
+        assert "      // Starting any check revokes the prior proof before validation or I/O.\n      set({ proof: null });" in maint
 
     def test_stale_cache_marker_is_unique_hash_and_fails_closed(self, consol):
         # The owner marker must be the UNIQUE token_hash only — never the
@@ -708,8 +587,8 @@ class TestRoundSevenFixes:
 
 
 class TestForbiddenVocabulary:
-    def test_js_files_clean(self, consol, oper):
-        for src, name in ((consol.lower(), "consolidation"), (oper.lower(), "operator")):
+    def test_js_files_clean(self, consol, oper, maint):
+        for src, name in ((consol.lower(), "consolidation"), (oper.lower(), "operator"), (maint.lower(), "maintenance")):
             for tok in _FORBIDDEN_TOKENS:
                 assert tok not in src, f"{name} view contains forbidden token {tok!r}"
 

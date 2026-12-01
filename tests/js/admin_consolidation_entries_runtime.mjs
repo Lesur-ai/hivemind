@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 
 const [spacesPath, dashboardPath] = process.argv.slice(2);
+const PAYLOADS = JSON.parse(fs.readFileSync(new URL('../e2e/fixtures/dashboard-698-payloads.json', import.meta.url), 'utf8'));
+const clone = value => JSON.parse(JSON.stringify(value));
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 const element = () => {
@@ -17,17 +19,31 @@ const element = () => {
     };
 };
 const inventory = { status: 'ok', spaces: [
-    { space_id: 'alpha', description: 'A', last_consolidation: '2026-09-30T08:00:00Z', consolidation_count: 2, total_notes_processed: 12 },
+    { space_id: 'alpha', description: 'A', last_consolidation: '2026-09-30T08:00:00Z', consolidation_count: 2, total_notes_processed: 12,
+      consolidation: { space_id: 'alpha', lane_state: 'running', queued_count: 0, running_job: { job_id: 'private-job', status: 'running' } } },
     { space_id: 'beta', description: 'B', last_consolidation: '2026-09-29T08:00:00Z', consolidation_count: 1, total_notes_processed: 4 },
 ] };
 const queues = { status: 'ok', lanes: [{ space_id: 'alpha', lane_state: 'running', queued_count: 0, running_job: { job_id: 'private-job', status: 'running' } }] };
+// Dashboard route entry (#698): inventory, summary, first page; alpha has one running consolidation.
+const summary = () => {
+    const answer = clone(PAYLOADS.summary_admin_7d);
+    answer.families.consolidation.active = { blocked: 0, queued: 0, running: 1 };
+    answer.families.compaction.active = { blocked: 0, queued: 0, running: 0 };
+    return answer;
+};
+const operations = args => {
+    const answer = clone(PAYLOADS.operations_admin_7d_page1);
+    if (String(args.outcomes || '').includes('running')) answer.rows = [{ ...answer.rows[0], space_id: 'alpha', op_id: 'private-job', family: 'consolidation', state: 'running' }];
+    return answer;
+};
+const dashboardResponse = (name, args) => name === 'space_list' ? inventory : name === 'space_activity_summary' ? summary() : name === 'space_activity_operations' ? operations(args) : queues;
 
 function harness(view, permissions = ['write']) {
     const actions = {}, views = {}, elements = {}, calls = [], launches = [], routes = [], bindings = {}, documentListeners = {}, windowListeners = {};
-    const elementIds = ['spacesToolbar', 'spacesTableWrap', 'spacesFreshness', 'spacesQueueWarnings', 'spacesRefreshBtn', 'spacesSearch', 'dashSpacesTile', 'dashLanesPanel', 'dashActivityPanel', 'dashStartConsolidationBtn', 'dashRunningJobs', 'dashRecentJobs', 'dashLanesFreshness', 'dashInventoryFreshness', 'dashRecentSpaces', 'dashSpacesEmpty', 'dashLatestSignal', 'dashCardScope', 'dashNoteSpace', 'dashAddNotes', 'dashNotesPanel', 'dashNoteMessage', 'dashQueueWarnings', 'dashActivityEmpty', 'dashRecentEmpty'];
+    const elementIds = ['spacesToolbar', 'spacesTableWrap', 'spacesFreshness', 'spacesQueueWarnings', 'spacesRefreshBtn', 'spacesSearch', 'dashStartConsolidationBtn', 'dashFilters', 'dashScope', 'dashCoverage', 'dashNotice', 'dashActive', 'dashKpis', 'dashTimeline', 'dashResults', 'dashRanking', 'dashDurations', 'dashCompaction', 'dashLong', 'dashMatrix', 'dashBacklog', 'dashService', 'dashOperations', 'dashInventoryFreshness', 'dashRecentSpaces', 'dashSpacesEmpty', 'dashCardScope'];
     elementIds.forEach(id => { elements[id] = element(); });
     let generation = 1;
-    let respond = name => name === 'space_list' ? inventory : queues;
+    let respond = view === 'dashboard' ? dashboardResponse : name => name === 'space_list' ? inventory : queues;
     const identity = { permissions, client_name: 'Alice' };
     const context = {
         window: { innerHeight: 900, addEventListener(name, fn) { (windowListeners[name] ||= []).push(fn); } },
@@ -35,7 +51,7 @@ function harness(view, permissions = ['write']) {
         copyable: esc, statusDot: (_, value) => esc(value), pageHeader: (title, body) => `<header>${title}${body}</header>`, panel: value => value,
         dataTable: (headers, rows) => `<table>${headers.join('|')}${rows}</table>`,
         serverMessage: esc, stateLoading: esc, stateError: value => esc(value.title), stateEmpty: value => esc(value.title), stateUnavailable: esc,
-        showModal() {}, showToast() {}, renderAutoCompaction: () => '', _portalHealthFlight: null, _dashHealth: null,
+        showModal() {}, showToast() {}, renderAutoCompaction: () => '',
         _ctx: () => ({ identity, epoch: context.AdminRouter.epoch, sessionGeneration: generation }),
         currentSessionGeneration: () => generation, sessionGenerationIsCurrent: value => value === generation,
         AdminRouter: { epoch: 1, go: route => routes.push(route), refresh() {} },
@@ -46,12 +62,15 @@ function harness(view, permissions = ['write']) {
         CustomEvent: function(type) { this.type = type; },
         localStorage: { getItem: () => null, setItem() {} },
         openConsolidationLauncher: options => launches.push(options),
-        callTool: async (name, args) => { calls.push({ name, args }); return respond(name, args); },
+        callTool: async (name, args) => { calls.push({ name, args: clone(args) }); return respond(name, args); },
     };
     vm.createContext(context);
     if (view === 'dashboard') {
         vm.runInContext(fs.readFileSync(new URL('../../src/live_mem/static/js/admin/portal-refresh.js', import.meta.url), 'utf8') + '\nPortalRefresh.beginSession();', context);
         vm.runInContext(fs.readFileSync(new URL('../../src/live_mem/static/js/admin/views-consolidation.js', import.meta.url), 'utf8'), context);
+        for (const file of ['dashboard-model.js', 'dashboard-charts.js', 'dashboard-panels.js']) {
+            vm.runInContext(fs.readFileSync(new URL(`../../src/live_mem/static/js/admin/${file}`, import.meta.url), 'utf8'), context);
+        }
     }
     vm.runInContext(fs.readFileSync(view === 'spaces' ? spacesPath : dashboardPath, 'utf8'), context);
     const content = element();
@@ -69,7 +88,10 @@ for (const view of ['spaces', 'dashboard']) {
     const h = harness(view);
     h.render(); await settle();
     assert.equal(typeof h.actions[action], 'function', view + ' exposes the shared launcher');
-    assert.equal(h.calls.length, 2, view + ' reuses its two existing route-entry reads');
+    // Home (#1458, #1459): the inventory alone; the operation list and live queue moved to Operations, the summary to Analytics.
+    // The catalog supplies the permitted consolidation lane in space_list.
+    const entryReads = 1;
+    assert.equal(h.calls.length, entryReads, view + ' reads exactly its route-entry budget');
     const html = view === 'spaces' ? h.elements.spacesTableWrap.innerHTML : h.content.innerHTML;
     assert.ok(html.includes('Start a consolidation'));
     if (view === 'spaces') {
@@ -80,15 +102,16 @@ for (const view of ['spaces', 'dashboard']) {
     } else {
         assert.equal(h.elements.dashStartConsolidationBtn.disabled, false, 'loaded spaces enable the launcher');
         assert.equal(h.calls[0].args.include_counts, false, 'Dashboard uses the metadata-only inventory');
-        assert.equal(h.calls[1].args.space_ids, 'alpha,beta', 'queue scope is exactly the visible dated cards');
+        assert.deepEqual(h.calls.map(call => call.name), ['space_list'], 'Home reads no operation list, no queue and no summary');
         assert.equal(h.elements.dashRecentSpaces.children.length, 2, 'fixture actually renders recent consolidation cards');
     }
     h.actions[action]({ space: 'alpha' });
-    assert.equal(h.calls.length, 2, 'opening a launcher makes no new inventory call');
+    assert.equal(h.calls.length, entryReads, 'opening a launcher makes no new call');
     assert.equal(h.launches.length, 1);
     const launch = h.launches[0];
     assert.equal(launch.spaces.map(space => space.space_id).join(','), 'alpha,beta');
-    assert.equal(launch.lanes[0].running_job.job_id, 'private-job', 'known lane state reaches the shared confirmation');
+    if (view === 'spaces') assert.equal(launch.lanes[0].running_job.job_id, 'private-job', 'known lane state reaches the shared confirmation');
+    else assert.equal(launch.lanes.length, 0, 'the Dashboard no longer reads live lanes: the launcher starts without lane state');
     assert.equal(launch.ctx.identity.client_name, 'Alice');
     assert.equal(launch.ctx.epoch, 1);
     assert.equal(launch.ctx.sessionGeneration, 1);
@@ -139,7 +162,8 @@ for (const view of ['spaces', 'dashboard']) {
     h.nextSession();
     resolvers[0](inventory); await settle();
     assert.equal(resolvers.length, 1, 'expired inventory cannot trigger a queue read');
-    assert.equal(h.elements.dashSpacesTile.innerHTML, '', 'old-session inventory is not painted');
+    assert.equal(h.elements.dashRecentSpaces.children.length, 0, 'old-session inventory is not painted');
+    assert.equal(h.elements.dashCardScope.innerHTML, '', 'old-session scope is not painted');
     assert.equal(h.context.cache.spaces, undefined, 'old-session spaces are not cached');
     h.actions['dash-start-consolidation']({});
     assert.equal(h.launches.length, 0);

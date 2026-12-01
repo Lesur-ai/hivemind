@@ -88,6 +88,7 @@ def make_embedding_profile(**overrides) -> ResolvedEmbeddingProfile:
         "endpoint": DEFAULT_ENDPOINT,
         "api_key": "test-key",
         "configured_model": "test-embedding-model",
+        "max_input_bytes": 4096,
         "expected_dimensions": 1024,
         "source": "inference",
     }
@@ -200,6 +201,23 @@ def apply_graph_memory_baseline_env(monkeypatch) -> None:
     monkeypatch.setenv("NEO4J_PASSWORD", "test-neo4j-password")
 
 
+def declare_graph_legacy_auth(monkeypatch) -> None:
+    """#2776: opt one test into the retained 1.6 Graph authentication.
+
+    Graph no longer reads a missing Core binding as 1.6 authentication, so a
+    lifecycle test that serves a 1.6 store declares it, on both settings
+    objects a test can meet: the accessor's and the server module's import-time
+    one (they differ after a cache clear). Attributes only, restored by
+    ``monkeypatch``: an environment variable would be baked into a cached
+    ``Settings`` and outlive the test.
+    """
+    from mcp_memory import server
+    from mcp_memory.config import get_settings
+
+    for settings in {id(value): value for value in (server.settings, get_settings())}.values():
+        monkeypatch.setattr(settings, "graph_auth_mode", "legacy")
+
+
 @contextlib.contextmanager
 def gm_inference_runtime(*, proxy_url: str | None = None, **config_kwargs):
     """Install a resolved runtime as the embedded Graph Memory singleton."""
@@ -208,3 +226,23 @@ def gm_inference_runtime(*, proxy_url: str | None = None, **config_kwargs):
     runtime = make_runtime(proxy_url=proxy_url, **config_kwargs)
     with _installed_runtime(gm_runtime._holder, runtime):
         yield runtime
+
+
+def prime_graph_settings_consumers():
+    """Bind lazy consumers before a test temporarily replaces config.get_settings.
+
+    Restoring config alone cannot restore aliases first imported under the patch.
+    These imports construct no clients; S3TokenValidator's per-call lazy lookup
+    remains patchable for native-reader tests.
+    """
+    import importlib
+
+    for name in (
+        "mcp_memory.auth.token_manager", "mcp_memory.auth.middleware",
+        "mcp_memory.core.automatic_ontology", "mcp_memory.core.inference_runtime",
+        "mcp_memory.core.embedder", "mcp_memory.core.extractor",
+        "mcp_memory.core.storage", "mcp_memory.core.ingest_queue",
+        "mcp_memory.core.backup", "mcp_memory.core.graph",
+        "mcp_memory.core.chunker", "mcp_memory.core.ingest_pipeline",
+    ):
+        importlib.import_module(name)

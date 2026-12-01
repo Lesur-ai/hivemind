@@ -95,12 +95,17 @@ class ConsolidatorFakeStorage(WriteSinkFakeStorage):
     at 1315/1321) and EXCLUDES ``.keep`` sentinels (matching the real default).
     """
 
-    async def list_and_get(self, prefix: str, exclude_keep: bool = True) -> list[dict]:
+    async def list_and_get(
+        self, prefix: str, exclude_keep: bool = True, *, nested: list | None = None
+    ) -> list[dict]:
         out: list[dict] = []
         for key in sorted(self.objects):
             if not key.startswith(prefix):
                 continue
             if exclude_keep and key.endswith(".keep"):
+                continue
+            if nested is not None and "/" in key[len(prefix):]:
+                nested.append(key)
                 continue
             content = self.objects[key]
             out.append(
@@ -261,6 +266,7 @@ async def _run_legacy(consolidator: ConsolidatorService) -> ConsolidatorFakeStor
         patch("live_mem.core.consolidator.get_storage", return_value=storage),
         patch("live_mem.core.engines.get_engine_registry", return_value=registry),
         patch("live_mem.core.consolidator.datetime", _Dt),
+        patch("live_mem.core.consolidation_journal.now", return_value=_FROZEN.isoformat()),
     ):
         res = await consolidator.consolidate(_SPACE, enforce_cooldown=False)
     assert res.get("status") == "ok", f"legacy consolidate failed: {res}"
@@ -287,6 +293,7 @@ async def _run_engine(consolidator: ConsolidatorService) -> ConsolidatorFakeStor
         patch("live_mem.core.consolidator.get_storage", return_value=storage),
         patch("live_mem.core.engines.get_engine_registry", return_value=reg),
         patch("live_mem.core.consolidator.datetime", _Dt),
+        patch("live_mem.core.consolidation_journal.now", return_value=_FROZEN.isoformat()),
     ):
         engine = await reg.mid_engine(_SPACE)
         # The resolved sink is DirectLocalWriteSink (non-Hivemind); held, inert.

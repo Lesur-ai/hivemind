@@ -126,3 +126,12 @@ def test_disabled_archive_and_backlog_are_visible_before_connection(monkeypatch)
     assert 'Captures pending indexing: 3' in out
     assert '[bold]literal[/bold]' in out
     assert 'A zero backlog does not mean every current MID file is indexed.' in out
+    # #1993: allowlist exclusion is named apart from the instance-wide pause.
+    console = Console(record=True, width=200, no_color=True)
+    monkeypatch.setattr(cli_display, 'console', console)
+    cli_display.show_graph_status({'connected': False, 'mid_automation': {
+        'compaction_enabled': True, 'archive_enabled': False, 'archive_eligibility': 'not_allowlisted',
+    }, 'mid_archive_projection': {'pending': 3}})
+    out = console.export_text()
+    assert 'Automatic transfer to LONG: Not enabled for this space (MID_AUTO_ARCHIVE_SPACES)' in out
+    assert 'Disabled by configuration' not in out

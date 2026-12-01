@@ -77,33 +77,41 @@ def validate_memory_id(memory_id: str) -> str:
     return memory_id
 
 
-def validate_document_key(memory_id: str, reference: str, bucket: str) -> str:
-    """Authorize an opaque S3 key or URI within one memory's documents.
+# Shared with the operator importer; preserve this Graph import surface.
+from hivemind_storage.references import DocumentReferenceResolver, LOGICAL_DOCUMENT_PREFIX
 
-    Uploads preserve filename characters literally. Do not URL-decode keys or
-    interpret '?' and '#' as URL delimiters: that would select another object.
+
+_LEGACY_BUCKET = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$')
+
+
+def parse_legacy_s3_buckets(value: str) -> frozenset:
+    """Parse the declared legacy bucket names (comma separated); empty means none."""
+    names = [item.strip() for item in (value or "").split(",") if item.strip()]
+    if any(not _LEGACY_BUCKET.fullmatch(name) for name in names):
+        raise ValueError("Invalid legacy document bucket")
+    return frozenset(names)
+
+
+def document_resolver_from_settings(settings) -> DocumentReferenceResolver:
+    """The resolver for the active document backend (single source of truth)."""
+    if getattr(settings, "graph_storage_backend", "s3") == "sqlite":
+        return DocumentReferenceResolver(
+            legacy_s3_buckets=parse_legacy_s3_buckets(settings.graph_legacy_s3_buckets))
+    return DocumentReferenceResolver(native_bucket=settings.s3_bucket_name)
+
+
+def validate_document_key(memory_id: str, reference: str, bucket) -> str:
+    """Authorize an opaque S3 key or URI within one memory's documents."""
+    return DocumentReferenceResolver(native_bucket=bucket or None).key(memory_id, reference)
+
+
+def validate_graph_document_references(data: dict, memory_id: str, bucket) -> None:
+    """Validate every graph reference before import or backup effects.
+
+    ``bucket`` is either the S3 bucket name or the active backend's resolver.
     """
-    if type(memory_id) is not str or not VALID_MEMORY_ID.fullmatch(memory_id):
-        raise ValueError("Invalid document memory ID")
-    if type(reference) is not str or not reference:
-        raise ValueError("Invalid document reference")
-    key = reference
-    if reference.startswith("s3://"):
-        referenced_bucket, separator, key = reference[5:].partition("/")
-        if not separator or referenced_bucket != bucket:
-            raise ValueError("Document reference uses a different or invalid bucket")
-    prefix = f"{memory_id}/documents/"
-    if (
-        not key.startswith(prefix)
-        or key == prefix
-        or any(part in (".", "..") for part in key.split("/"))
-    ):
-        raise ValueError("Document reference is outside the memory document namespace")
-    return key
-
-
-def validate_graph_document_references(data: dict, memory_id: str, bucket: str) -> None:
-    """Validate every graph reference before import or backup effects."""
+    resolver = bucket if isinstance(bucket, DocumentReferenceResolver) \
+        else DocumentReferenceResolver(native_bucket=bucket or None)
     if type(memory_id) is not str or not VALID_MEMORY_ID.fullmatch(memory_id):
         raise ValueError("Invalid document memory ID")
     memory = data.get("memory") if type(data) is dict else None
@@ -120,7 +128,7 @@ def validate_graph_document_references(data: dict, memory_id: str, bucket: str) 
         uri = document.get("uri")
         # Preserve legacy metadata-only documents. They authorize no S3 read.
         if uri is not None and uri != "":
-            validate_document_key(memory_id, uri, bucket)
+            resolver.key(memory_id, uri)
 
 
 def validate_filename(filename: str) -> str:

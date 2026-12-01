@@ -11,13 +11,16 @@ L'AuthMiddleware :
     3. Sinon, valide le token via TokenService (lookup SHA-256 dans S3)
     4. Injecte les infos du token dans les contextvars
 """
+from live_mem.auth.context import read_authority
 
 import hmac
 import ipaddress
 import json
-import time
 import logging
+import re
+import time
 from typing import Optional
+from urllib.parse import parse_qs
 from .context import (
     REQUEST_TOKEN_INFO_STATE_KEY,
     current_token_info,
@@ -35,10 +38,40 @@ logger = logging.getLogger("live_mem.auth")
 audit_logger = logging.getLogger("live_mem.audit")
 
 
+def _audit_auth_rejection(scope):
+    method = scope.get("method", "?")
+    audit_entry = {
+        "event": "auth_rejected",
+        "request_id": current_request_id.get(),
+        "method": method,
+        "path": scope.get("path", ""),
+        "status": 401,
+        "client": "unauthenticated",
+        "auth_type": "none",
+        "reason": "missing_or_invalid_token",
+        # LM2-17 fix : utiliser X-Forwarded-For si présent
+        "client_ip": _client_ip_from_scope(scope),
+    }
+    audit_logger.info(json.dumps(audit_entry, ensure_ascii=False))
+    record_event(
+        event="auth_rejected",
+        client="unauthenticated",
+        auth_type="none",
+    )
+
+
 # LM2-04 fix : nom du cookie d'authentification du front web.
 # Émis par /api/login (HttpOnly, SameSite=Strict), supprimé par /api/logout.
 # Les agents MCP continuent d'utiliser le header Authorization Bearer.
 AUTH_COOKIE_NAME = "livemem_auth"
+
+
+def _epoch_cookie_value(token, epoch):
+    """Bind the legacy cookie to a deployment epoch without changing its bearer."""
+    from hashlib import sha256
+    payload = f'legacy-browser-mode:v1\0{epoch}\0{token}'.encode()
+    signature = hmac.new(get_settings().admin_bootstrap_key.encode(), payload, sha256).hexdigest()
+    return f'{epoch}.{signature}'
 
 
 def _peer_is_trusted_proxy(peer_ip: Optional[str]) -> bool:
@@ -118,8 +151,13 @@ class AuthMiddleware:
         "/favicon.ico",
         "/live",
         "/live/",
+        "/",
         "/admin",
         "/admin/",
+        # Static delivery witness only; StaticFilesMiddleware independently
+        # gates both aliases and the complete subtree with exact opt-in.
+        "/admin/portal-probe",
+        "/admin/portal-probe/",
         "/api/login",
         "/api/logout",
     }
@@ -140,6 +178,13 @@ class AuthMiddleware:
         if scope["type"] not in ("http", "websocket"):
             return await self.app(scope, receive, send)
 
+        # LOCAL-2 (#756): the ``off`` ingress admitted this request and built
+        # its caller. No credential exists to extract (the ingress refused them
+        # and stripped cookies) and only classified routes were forwarded.
+        from .context import local_caller_from_request
+        if local_caller_from_request(scope) is not None:
+            return await self.app(scope, receive, send)
+
         path = scope.get("path", "")
 
         # Project Mesh authenticates peers with its signed Ed25519 envelope,
@@ -150,11 +195,85 @@ class AuthMiddleware:
         if self._peer_namespace is not None and self._peer_namespace(scope):
             return await self.app(scope, receive, send)
 
+        from .native import namespace as native_namespace, bearer as native_bearer, respond as native_respond
+        if scope['type'] == 'http' and native_namespace(scope):
+            from ..core.auth_runtime import get_auth_runtime
+            try:
+                runtime = get_auth_runtime()
+                if runtime is None:
+                    raise ValueError
+                # Native routes authorize the bearer themselves in their store transaction.
+                info = await runtime.token_info(native_bearer(scope), legacy=False)
+            except (ValueError, RuntimeError, UnicodeError):
+                _audit_auth_rejection(scope)
+                return await native_respond(send, 401, {'error':'auth_runtime_authority'})
+            scope.setdefault('state', {})[REQUEST_TOKEN_INFO_STATE_KEY] = request_token_info_snapshot(info)
+            tok = current_token_info.set(info)
+            try:
+                return await self.app(scope, receive, send)
+            finally:
+                current_token_info.reset(tok)
+
+        from .graph_read import namespace, respond, PATH, TICKETS
+        if namespace(scope):
+            from ..core.auth_runtime import get_auth_runtime
+            runtime = get_auth_runtime()
+            header = dict(scope.get('headers', [])).get(b'authorization', b'')
+            try:
+                if runtime is None or not header.startswith(b'Bearer '):
+                    raise ValueError
+                token = header[7:].decode('utf8')
+                route = scope.get('path', '')
+                if route in (PATH, TICKETS+'session-read', TICKETS+'long-observer-authorize'):
+                    from ..core.authority_reads import bearer_admission
+                    bearer_admission(runtime, token)
+                else:
+                    await runtime.authenticate(token, internal=True)
+            except (ValueError, RuntimeError):
+                _audit_auth_rejection(scope)
+                return await respond(send,401,{'error':'auth_runtime_authority'})
+            scope['auth17_transport_bearer'] = token
+            tok = current_token_info.set({'type':'auth17-internal','client_name':'internal-long','permissions':[]})
+            try:
+                return await self.app(scope, receive, send)
+            finally:
+                current_token_info.reset(tok)
+
         # Routes publiques → pas d'auth
+        from .human import public_begin, public_callback
+        from .browser import public_browser
+        from .cli_login import public_cli
+        if public_begin(scope) or public_callback(scope) or public_browser(scope) or public_cli(scope):
+            return await self.app(scope,receive,send)
+        from .oauth import public as oauth_public
+        if oauth_public(scope):
+            return await self.app(scope, receive, send)
+        from .publication_page import public as publication_public
+        if publication_public(scope):
+            return await self.app(scope, receive, send)
         if path in self.PUBLIC_PATHS:
             return await self.app(scope, receive, send)
         if any(path.startswith(p) for p in self.PUBLIC_PREFIXES):
             return await self.app(scope, receive, send)
+
+        # #1592: the single browser session is the Portal identity on Portal API
+        # routes. An explicit Bearer keeps its meaning (agents, CLI, legacy).
+        from .portal_session import portal_route, has_bearer, portal_identity
+        if scope["type"] == "http" and portal_route(scope) and not has_bearer(scope):
+            admitted = await portal_identity(scope)
+            if admitted is not None:
+                status, value = admitted
+                if status != 200:
+                    from .browser import response as browser_response
+                    _audit_auth_rejection(scope)
+                    return await browser_response(send, status, value)
+                state = scope.setdefault("state", {})
+                state[REQUEST_TOKEN_INFO_STATE_KEY] = request_token_info_snapshot(value)
+                tok = current_token_info.set(value)
+                try:
+                    return await self.app(scope, receive, send)
+                finally:
+                    current_token_info.reset(tok)
 
         # Extraire le Bearer token
         token = self._extract_token(scope)
@@ -164,42 +283,31 @@ class AuthMiddleware:
             # Valider le token (bootstrap key puis TokenService S3)
             token_info = await self._validate_token(token)
 
+        # Managed native credentials never inherit the legacy cookie/query carriers.
+        if token_info and token_info.get('type') == 'auth17' and token_info.get('mode') == 'managed':
+            headers = [v for k, v in scope.get('headers', ()) if k == b'authorization']
+            if len(headers) != 1 or headers[0] != b'Bearer ' + token.encode():
+                token_info = None
+
         # Bloquer si pas de token valide sur route non-publique
         if token_info is None:
             body = json.dumps({"error": "Authorization header required"}).encode()
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": 401,
-                    "headers": [
-                        (b"content-type", b"application/json"),
-                        (b"content-length", str(len(body)).encode()),
-                    ],
-                }
-            )
+            headers = [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode()),
+            ]
+            if path in ("/mcp", "/mcp/"):
+                # AUTH-5a: RFC 9728 discovery pointer, only when OAuth is configured.
+                from .oauth import challenge
+                value = challenge(token is not None)
+                if value is not None:
+                    headers.append((b"www-authenticate", value))
+            await send({"type": "http.response.start", "status": 401, "headers": headers})
             await send({"type": "http.response.body", "body": body})
 
             # Audit log pour les rejets d'auth (AuditMiddleware ne voit pas
             # les 401 car Auth court-circuite avant de l'atteindre)
-            method = scope.get("method", "?")
-            audit_entry = {
-                "event": "auth_rejected",
-                "request_id": current_request_id.get(),
-                "method": method,
-                "path": path,
-                "status": 401,
-                "client": "unauthenticated",
-                "auth_type": "none",
-                "reason": "missing_or_invalid_token",
-                # LM2-17 fix : utiliser X-Forwarded-For si présent
-                "client_ip": _client_ip_from_scope(scope),
-            }
-            audit_logger.info(json.dumps(audit_entry, ensure_ascii=False))
-            record_event(
-                event="auth_rejected",
-                client="unauthenticated",
-                auth_type="none",
-            )
+            _audit_auth_rejection(scope)
             return
 
         # Mettre à jour le store global (visible par les session tasks MCP)
@@ -239,11 +347,18 @@ class AuthMiddleware:
         # localStorage qui était exfiltrable trivialement (api.js historique).
         cookie_header = headers.get(b"cookie", b"").decode()
         if cookie_header:
+            from ..core.local_mode import mode_fields
+            epoch = mode_fields()['mode_epoch']
+            epochs = [part.strip().partition('=')[2] for part in cookie_header.split(';')
+                      if part.strip().partition('=')[0] == 'livemem_mode_epoch']
             for raw in cookie_header.split(";"):
                 pair = raw.strip().split("=", 1)
                 if len(pair) == 2 and pair[0].strip() == AUTH_COOKIE_NAME:
                     val = pair[1].strip()
                     if val:
+                        if epoch and (len(epochs) != 1 or not hmac.compare_digest(
+                                epochs[0], _epoch_cookie_value(val, epoch))):
+                            return None
                         return val
 
         # Fallback: query string ?token=xxx (pour les navigateurs)
@@ -268,6 +383,14 @@ class AuthMiddleware:
             Dict {client_name, permissions, allowed_resources} ou None
         """
         settings = get_settings()
+
+        from ..core.auth_runtime import get_auth_runtime
+        runtime = get_auth_runtime()
+        if runtime is not None:
+            try:
+                return await runtime.token_info(token)
+            except RuntimeError:
+                return None
 
         # Mode 1 : Bootstrap key → admin total
         # VULN-04 fix : comparaison constant-time pour éviter les timing attacks
@@ -351,7 +474,7 @@ class StaticFilesMiddleware:
     Middleware ASGI pour servir l'interface web et l'API REST.
 
     Routes interceptées :
-    - GET /live           → Page de visualisation (live.html)
+    - GET /live           → Redirection vers l'Overview de l'espace dans le Portal
     - GET /static/*       → Fichiers statiques (CSS, JS, images)
     - GET /api/spaces     → Liste des espaces (JSON)
     - GET /api/space/{id} → Info complète d'un espace (JSON)
@@ -362,6 +485,17 @@ class StaticFilesMiddleware:
     Toutes les autres routes passent au handler suivant (MCP Streamable HTTP).
     """
 
+    # Fixed compiled Portal output, grouped by the startup choice that admits it.
+    _PORTAL_PROBE_FILES = frozenset({"probe.html", "portal.js", "portal.css"})
+    _PORTAL_SHELL_FILES = frozenset({"shell.js", "shell-react.js", "shell-ui.js", "shell-runtime.js", "shell-space.js", "shell.css"})
+    _PORTAL_SHARED_FILES = frozenset({
+        "manifest.json", "InstrumentSans.woff2", "InstrumentSans-Italic.woff2",
+        "THIRD_PARTY_NOTICES.txt",
+    })
+    _PORTAL_FILES = _PORTAL_PROBE_FILES | _PORTAL_SHELL_FILES | _PORTAL_SHARED_FILES
+    # All fixed scripts fit the ordinary 512 KiB cap, including Space's partition.
+    PORTAL_RESPONSE_LIMITS = {'/static/portal/shell.js': 512 * 1024,
+                              '/api/backups/archive': None}  # exact disk-backed streaming route
     def __init__(self, app):
         import os
 
@@ -369,40 +503,22 @@ class StaticFilesMiddleware:
         self._static_dir = os.path.join(
             os.path.dirname(os.path.dirname(__file__)), "static"
         )
+        # UI-FOUNDATION is an isolated delivery witness, never a default UI.
+        # Capture the explicit opt-in at process startup; no session/API owner.
+        self._portal_probe_enabled = os.environ.get("HIVEMIND_PORTAL_PROBE") == "1"
+        if "HIVEMIND_PORTAL_SHELL" in os.environ:
+            logger.warning("HIVEMIND_PORTAL_SHELL is retired; serving the React Portal at /")
 
-    @staticmethod
-    def _is_functional_read(path: str, method: str) -> bool:
-        """REST routes that return memory content (#1420).
-
-        They call services directly, not a registered tool, so the tool gate
-        cannot see them. Health, static pages, login/logout and the
-        maintenance control plane stay exempt on purpose.
-        """
-        return method == "GET" and (
-            path == "/api/spaces"
-            or path.startswith(("/api/space/", "/api/live/", "/api/bank/"))
-        )
+    def _portal_file_allowed(self, name: str) -> bool:
+        if name in self._PORTAL_PROBE_FILES:
+            return self._portal_probe_enabled
+        if name in self._PORTAL_SHELL_FILES:
+            return True
+        if name in self._PORTAL_SHARED_FILES:
+            return True
+        return False
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and self._is_functional_read(
-            scope.get("path", ""), scope.get("method", "GET")
-        ):
-            # An owned read ticket makes ``cutover`` refuse AND drain these.
-            from ..core.selective_maintenance import MaintenanceRefused, get_controller
-
-            try:
-                with get_controller().operation("read", "*"):
-                    await self._serve(scope, receive, send)
-            except MaintenanceRefused:
-                await self._send_json(
-                    send,
-                    {"status": "error", "error": "maintenance_admission_closed"},
-                    503,
-                )
-            return
-        await self._serve(scope, receive, send)
-
-    async def _serve(self, scope, receive, send):
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
@@ -410,19 +526,63 @@ class StaticFilesMiddleware:
         path = scope.get("path", "")
         method = scope.get("method", "GET")
 
+        if path in ("/admin/portal-probe", "/admin/portal-probe/"):
+            if self._portal_probe_enabled:
+                await self._serve_file(send, "portal/probe.html", "text/html; charset=utf-8")
+            else:
+                await self._send_static_404(send)
+            return
+
+        # Transitional compatibility path for 1.7.x. A constant destination
+        # keeps this a same-origin redirect; the browser carries any fragment
+        # from the old URL across the redirect without sending it to the server.
+        if path in ("/admin", "/admin/"):
+            await send({"type": "http.response.start", "status": 301, "headers": [
+                (b"location", b"/"),
+                (b"content-length", b"0"),
+                (b"cache-control", b"no-cache"),
+                *self._html_security_headers(),
+            ]})
+            await send({"type": "http.response.body", "body": b""})
+            return
+
+        # Cover the static HTML alias too: gating only /admin/portal-probe
+        # would leave an unqualified public feature reachable through /static.
+        if path == "/static/portal" or path.startswith("/static/portal/"):
+            name = path.removeprefix("/static/portal/")
+            if not self._portal_file_allowed(name):
+                await self._send_static_404(send)
+                return
+
         # Health check — réponse directe (pas de MCP, pas d'auth)
         if path == "/health":
             await self._handle_health(send)
             return
 
-        # Page de visualisation
+        # Old viewer bookmarks enter the authenticated Portal. Only a single,
+        # valid space identifier can be interpolated into the fixed fragment.
         if path in ("/live", "/live/"):
-            await self._serve_file(send, "live.html", "text/html; charset=utf-8")
+            try:
+                query = parse_qs(scope.get("query_string", b"").decode("ascii"), max_num_fields=32, keep_blank_values=True)
+                spaces = query.get("space", [])
+            except (ValueError, UnicodeError):
+                spaces = []
+            location = "/#/spaces"
+            if len(spaces) == 1 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", spaces[0]):
+                # #2157: the former Supervisor mode is the Space Overview.
+                location += f"/{spaces[0]}"
+            await send({"type": "http.response.start", "status": 302, "headers": [
+                (b"location", location.encode("ascii")),
+                (b"content-length", b"0"),
+                (b"cache-control", b"no-cache"),
+                *self._html_security_headers(),
+            ]})
+            await send({"type": "http.response.body", "body": b""})
             return
 
-        # Admin console
-        if path in ("/admin", "/admin/"):
-            await self._serve_file(send, "admin.html", "text/html; charset=utf-8")
+        # The React Portal is the only Hivemind shell and owns the site root.
+        if path == "/":
+            await self._serve_file(send, "admin-react.html", "text/html; charset=utf-8")
             return
 
         # Fichiers statiques (CSS, JS, images)
@@ -442,14 +602,13 @@ class StaticFilesMiddleware:
                 await self._send_static_404(send)
             return
 
+        if path == '/api/backups/archive':
+            from .backup_archive import endpoint
+            return await endpoint(self, scope, receive, send)
+
         # API REST — Tool proxy (admin console)
         if path == "/api/tool" and method == "POST":
-            await self._api_tool_call(receive, send)
-            return
-
-        # API REST — selective maintenance control plane (#1420)
-        if path == "/api/maintenance" and method == "POST":
-            await self._api_maintenance(scope, receive, send)
+            await self._api_tool_call(receive, send, scope=scope)
             return
 
         # API REST — Login (LM2-04 fix : émet un cookie HttpOnly)
@@ -500,7 +659,7 @@ class StaticFilesMiddleware:
 
     async def _handle_health(self, send):
         """
-        Endpoint /health — probes S3 and LLMaaS connectivity.
+        Endpoint /health — reads the shared dependency heartbeat, never probes.
 
         Returns 200 + {"status": "healthy"} when all dependencies are reachable,
         200 + {"status": "degraded"} when some are down,
@@ -512,64 +671,37 @@ class StaticFilesMiddleware:
         version_file = Path(__file__).parent.parent.parent.parent / "VERSION"
         version = version_file.read_text().strip() if version_file.exists() else "dev"
 
-        services = {}
+        # AUTH17 route readiness is safe to report on this already-public
+        # discovery endpoint: expose only a finite state, never configuration
+        # values, paths, identities, or credentials. The upgrade runner uses
+        # it to distinguish an intentional disabled gate from a ready Core.
+        from ..core.auth_runtime import get_auth_runtime
 
-        # ── Probe S3 (critical) ──────────────────────────────
-        # LM2-24 fix : `/health` est PUBLIC (sans auth). Une exception
-        # botocore exposait sinon l'endpoint S3 complet, le bucket, et
-        # potentiellement la clé d'accès dans la trace. On loggue côté
-        # serveur le détail, et on renvoie un message générique au client.
-        try:
-            from ..core.storage import get_storage
-
-            storage = get_storage()
-            services["s3"] = await storage.test_connection()
-        except Exception as e:
-            logger.warning(
-                "/health: S3 probe failed: %s", _redact_proxy_secrets(str(e))
-            )
-            services["s3"] = {"status": "error", "message": "S3 unreachable"}
-
-        # ── Probe inférence (rôles chat + embedding) ─────────
-        # P13-1C (ADR-0027) : sondes discovery-only via les adapters
-        # enregistrés du runtime partagé (PROXY_URL honoré, transport possédé).
-        # Zéro génération, zéro embedding — aucun token dépensé (HM-12).
-        # Les champs historiques de `services.llmaas` sont préservés à
-        # l'identique et les enfants additifs `chat`/`embedding` restent
-        # ANONYMES sur ce endpoint PUBLIC (HM-18 : aucun provider, adapter,
-        # modèle, dimension ni endpoint divulgué — le détail complet reste sur
-        # l'outil MCP authentifié system_health).
-        try:
-            from ..core.inference_runtime import build_llmaas_health_block
-
-            services["llmaas"] = await build_llmaas_health_block(authenticated=False)
-        except Exception as e:
-            # LM2-24 fix : pareil que S3 — ne pas exposer la stack provider
-            # ou l'URL d'inférence sur un endpoint public.
-            logger.warning(
-                "/health: LLMaaS probe failed: %s", _redact_proxy_secrets(str(e))
-            )
-            services["llmaas"] = {"status": "error", "message": "LLMaaS unreachable"}
-
-        # ── Global status ─────────────────────────────────────
-        statuses = [s.get("status", "error") for s in services.values()]
-        if all(s == "ok" for s in statuses):
-            overall = "healthy"
-            status_code = 200
-        elif services["s3"].get("status") != "ok":
-            overall = "unhealthy"
-            status_code = 503
+        auth_runtime = get_auth_runtime()
+        if auth_runtime is None or auth_runtime.state != "ready":
+            native_auth_routes = "unavailable"
+        elif not auth_runtime.native_route_ready:
+            native_auth_routes = "disabled"
         else:
-            overall = "degraded"
-            status_code = 200
+            native_auth_routes = "ready"
+
+        from ..core.service_health import overall_status, service_health_snapshot
+
+        snapshot = service_health_snapshot()
+        overall = overall_status(snapshot)
+        status_code = 503 if overall == "unhealthy" else 200
 
         result = {
             "status": overall,
             "service": "hivemind",
             "version": version,
             "transport": "streamable-http",
-            "services": services,
+            "native_auth_routes": native_auth_routes,
+            **snapshot,
         }
+        # LOCAL-2 (§7.5): the UI invalidates state from another mode epoch.
+        from ..core.local_mode import mode_fields
+        result.update(mode_fields())
 
         body = json.dumps(result).encode("utf-8")
         await send(
@@ -586,7 +718,7 @@ class StaticFilesMiddleware:
 
     # ─────────────────── API Handlers ───────────────────
 
-    async def _api_tool_call(self, receive, send):
+    async def _api_tool_call(self, receive, send, *, scope=None):
         """
         POST /api/tool — proxies tool calls from the admin web UI.
 
@@ -597,19 +729,21 @@ class StaticFilesMiddleware:
         Each tool enforces its own permissions internally.
 
         Security (ADM-* fixes from audit 2026-05-16):
-        - ADM-06: Requires write permission minimum
+        - ADM-06 (amended v1.7.0, #598): write permission minimum, except the
+          frozen read-only Portal allowlist for read-tier tokens
         - ADM-05: Request body limited to api_tool_max_body_bytes
         - ADM-08: Audit log includes tool name and argument keys
         - ADM-02: Exception messages use safe_error() (no leakage)
         """
         try:
-            # ADM-06 fix: require write permission minimum for admin console.
-            # Read-only tokens can use /live for viewing. The admin console
-            # is for management — individual tools enforce stricter permissions.
-            from ..auth.context import check_write_permission
-            perm_err = check_write_permission()
-            if perm_err:
-                await self._send_json(send, perm_err, 403)
+            # ADM-06, amended for v1.7.0 (#598, contract §7.1.4). An
+            # unauthenticated request is refused before its body is read; the
+            # permission tier is decided below, after the body is received.
+            from ..auth.context import get_effective_token_info, write_permission_error
+            from ..auth.portal_access import portal_read_only_tool_allowed
+
+            if get_effective_token_info() is None:
+                await self._send_json(send, write_permission_error(None), 403)
                 return
 
             # ADM-05 fix: limit request body size to prevent memory exhaustion.
@@ -644,6 +778,35 @@ class StaticFilesMiddleware:
                     send, {"status": "error", "message": "Invalid JSON body"}, 400
                 )
                 return
+            if not isinstance(payload, dict):
+                await self._send_json(
+                    send, {"status": "error", "message": "Invalid JSON body"}, 400
+                )
+                return
+
+            # One fresh identity snapshot, taken after the whole body was
+            # received and with no await before dispatch, decides the tier:
+            # a revocation, downgrade or promotion during the receive loop
+            # applies here (PR #725 R1 F1). Write, manage and admin keep the
+            # historical path; any other token is limited to the read-only
+            # Portal allowlist, and every refusal reuses one body so existing
+            # and unknown tools look alike.
+            route_token = get_effective_token_info()
+            route_err = write_permission_error(route_token)
+            from .context import is_browser, is_managed
+            tool = payload.get("tool")
+            native_space_dispatch = (is_browser(route_token) and tool in ("space_create", "space_delete")
+                                     or is_managed(route_token) and tool in ("space_create", "space_personal"))
+            if route_err and not native_space_dispatch and (
+                route_token is None
+                or not portal_read_only_tool_allowed(route_token, payload.get("tool"), payload.get("arguments"))
+            ):
+                from .context import is_browser, session_unavailable
+                if is_browser(route_token):
+                    # #1592: a function, not a right, is missing for the session.
+                    route_err = session_unavailable(str(payload.get("tool") or "tool"))
+                await self._send_json(send, route_err, 403)
+                return
 
             tool_name = (payload.get("tool") or "").strip()
             arguments = payload.get("arguments", {})
@@ -656,7 +819,11 @@ class StaticFilesMiddleware:
 
             # ADM-08 fix: audit log with tool name before execution.
             # Only argument keys are logged (not values, which may be sensitive).
-            token_info = current_token_info.get()
+            # LOCAL-2: a local caller is audited by its declared label and kind.
+            from .context import get_local_caller
+            local_caller = get_local_caller()
+            token_info = (local_caller.token_view() if local_caller is not None
+                          else current_token_info.get())
             audit_logger.info(
                 json.dumps(
                     {
@@ -682,6 +849,14 @@ class StaticFilesMiddleware:
             from ..tools import call_tool_direct
 
             result = await call_tool_direct(tool_name, arguments)
+            if (scope is not None and tool_name == 'long_document_get'
+                    and arguments.get('include_content') is True
+                    and isinstance(result, dict) and result.get('status') == 'ok'
+                    and any(isinstance(result.get(field), str)
+                            for field in ('content', 'content_base64'))):
+                # The document engine already owns the admitted content size.
+                # Preserve the compatibility JSON without a second, smaller cap.
+                scope['hivemind.full_document_response'] = True
             await self._send_json(send, result)
         except Exception as e:
             # ADM-02 fix: use safe_error() to prevent exception message leakage.
@@ -690,90 +865,6 @@ class StaticFilesMiddleware:
             logger.exception("/api/tool error")
             from ..auth.context import safe_error
             await self._send_json(send, safe_error(e, "/api/tool"), 500)
-
-    async def _api_maintenance(self, scope, receive, send):
-        """
-        POST /api/maintenance — operator control of the selective barrier.
-
-        Deliberately NOT routed through the tool registry: the control plane
-        must stay usable while mutations (or reads, at ``cutover``) are
-        closed. Admin permission only, and an explicit bearer credential: an
-        ambient console cookie is refused so a cross-site request can never
-        pause the deployment. Body: ``{"action": status|pause|resume,
-        "operation_id": UUID, "scopes": [...], "mode": ...}``.
-        """
-        from ..auth.context import check_admin_permission, safe_error
-        from ..core.selective_maintenance import MaintenanceRefused, get_controller
-
-        try:
-            bearer = any(
-                k == b"authorization" and v[:7].lower() == b"bearer "
-                for k, v in scope.get("headers", [])
-            )
-            if not bearer:
-                await self._send_json(
-                    send, {"status": "error", "message": "Bearer credential required"}, 401
-                )
-                return
-            denied = check_admin_permission()
-            if denied:
-                await self._send_json(send, denied, 403)
-                return
-            body = b""
-            more = True
-            while more:
-                message = await receive()
-                if message["type"] != "http.request":
-                    break
-                body += message.get("body", b"")
-                more = message.get("more_body", False)
-                if len(body) > 4096:
-                    await self._send_json(
-                        send, {"status": "error", "message": "Request body too large"}, 413
-                    )
-                    return
-            try:
-                payload = json.loads(body.decode("utf-8")) if body else {}
-                if not isinstance(payload, dict):
-                    raise ValueError
-            except (ValueError, UnicodeDecodeError):
-                await self._send_json(
-                    send, {"status": "error", "message": "Invalid JSON body"}, 400
-                )
-                return
-            controller = get_controller()
-            action = payload.get("action")
-            operation = payload.get("operation_id")
-            try:
-                if action == "status":
-                    result = controller.status(operation)
-                elif action == "pause":
-                    result = controller.pause(
-                        operation, payload.get("scopes"), payload.get("mode")
-                    )
-                elif action == "resume":
-                    result = controller.resume(operation)
-                else:
-                    raise MaintenanceRefused("maintenance_input")
-            except MaintenanceRefused as refusal:
-                await self._send_json(
-                    send, {"status": "error", "error": refusal.code}, 409
-                )
-                return
-            audit_logger.info(
-                json.dumps(
-                    {
-                        "event": "maintenance_control",
-                        "request_id": current_request_id.get(),
-                        "action": action,
-                        "client": (current_token_info.get() or {}).get("client_name", "?"),
-                    }
-                )
-            )
-            await self._send_json(send, {"status": "ok", **result})
-        except Exception as e:
-            logger.exception("/api/maintenance error")
-            await self._send_json(send, safe_error(e, "/api/maintenance"), 500)
 
     async def _api_login(self, scope, receive, send):
         """
@@ -792,7 +883,24 @@ class StaticFilesMiddleware:
         Returns:
             ``{"status": "ok", "client_name": ..., "permissions": ...}``
             avec ``Set-Cookie`` header. ``401`` si token invalide.
+
+        #3123: with the authority runtime (every serving authenticated
+        deployment) an agent token cannot open a Portal session: the runtime
+        admits only managed credentials, and those are accepted in an
+        ``Authorization: Bearer`` header only. The route refuses before reading
+        the body and sets no cookie. People sign in with their own account.
         """
+        from ..core.auth_runtime import get_auth_runtime
+        if get_auth_runtime() is not None:
+            audit_logger.info(json.dumps({
+                "event": "login_failed", "request_id": current_request_id.get(), "path": "/api/login",
+                "status": 403, "reason": "portal_token_sign_in_unavailable"}, ensure_ascii=False))
+            # The audit log stream records the refusal; the in-memory audit ring keeps its
+            # four approved emit sites (ADMIN_CONSOLE_DESIGN.md §6.1, #3138).
+            await self._send_json(send, {
+                "status": "error", "error": "portal_token_sign_in_unavailable",
+                "message": "Agent access tokens cannot open a Portal session. Sign in with your account."}, 403)
+            return
         try:
             # Lire le body (1 chunk suffit pour un payload {"token": "..."})
             body_chunks: list[bytes] = []
@@ -857,10 +965,14 @@ class StaticFilesMiddleware:
             # détecté via l'en-tête X-Forwarded-Proto (cas WAF Caddy en prod)
             # ou via le scheme ASGI direct. En dev HTTP pur on l'omet sinon
             # le navigateur ignore le cookie.
-            headers = dict(scope.get("headers", []))
-            forwarded_proto = headers.get(b"x-forwarded-proto", b"").decode().lower()
-            scheme = scope.get("scheme", "http").lower()
-            is_https = scheme == "https" or forwarded_proto == "https"
+            # This flag can only tighten cookie delivery; it does not attest a
+            # native identity or authorize forwarded ingress. Preserve bundled
+            # Caddy HTTP development and upstream-TLS deployment modes.
+            is_https = scope.get("scheme") == "https" or any(
+                any(part.strip().lower() == b"https" for part in value.split(b","))
+                for name, value in scope.get("headers", ())
+                if name == b"x-forwarded-proto"
+            )
 
             cookie_parts = [
                 f"{AUTH_COOKIE_NAME}={token}",
@@ -873,6 +985,9 @@ class StaticFilesMiddleware:
             # Pas de Max-Age : cookie de session (s'efface à la fermeture du navigateur).
             # L'expiration applicative est gérée par le TokenService (expires_at).
             cookie_value = "; ".join(cookie_parts)
+            from ..core.local_mode import mode_fields
+            epoch_cookie = '; '.join([
+                f"livemem_mode_epoch={_epoch_cookie_value(token, mode_fields()['mode_epoch'])}", *cookie_parts[1:]])
 
             audit_logger.info(
                 json.dumps(
@@ -908,6 +1023,7 @@ class StaticFilesMiddleware:
                         (b"content-type", b"application/json; charset=utf-8"),
                         (b"content-length", str(len(body)).encode()),
                         (b"set-cookie", cookie_value.encode()),
+                        (b"set-cookie", epoch_cookie.encode()),
                     ],
                 }
             )
@@ -940,6 +1056,7 @@ class StaticFilesMiddleware:
                     (b"content-type", b"application/json; charset=utf-8"),
                     (b"content-length", str(len(body)).encode()),
                     (b"set-cookie", expired_cookie.encode()),
+                    (b"set-cookie", b"livemem_mode_epoch=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"),
                 ],
             }
         )
@@ -965,12 +1082,16 @@ class StaticFilesMiddleware:
                 )
                 return
 
-            if "admin" in token_info.get("permissions", []):
-                allowed_ids = None  # admin → tous les espaces
-            else:
-                allowed_ids = token_info.get("allowed_resources", []) or []
+            from .context import listable_space_ids
+
+            # admin v2 → tous les espaces ; legacy v3 → liste courante filtrée.
+            allowed_ids = (await read_authority(listable_space_ids, token_info))
 
             result = await get_space_service().list_spaces(allowed_space_ids=allowed_ids)
+            fresh = _get_effective_token_info()
+            if fresh is None or (await read_authority(listable_space_ids, fresh)) != allowed_ids:
+                result = {"status": "error", "code": "cursor_invalid",
+                          "message": "Space access changed; refresh the list"}
             await self._send_json(send, result)
         except Exception as e:
             logger.exception("/api/spaces error")
@@ -982,7 +1103,7 @@ class StaticFilesMiddleware:
         """Info complète d'un espace (meta + rules + stats)."""
         try:
             # VULN-02 fix : vérifier l'accès à l'espace
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 await self._send_json(send, access_err, 403)
                 return
@@ -1025,7 +1146,7 @@ class StaticFilesMiddleware:
         """Notes live avec filtres optionnels."""
         try:
             # VULN-02 fix : vérifier l'accès à l'espace
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 await self._send_json(send, access_err, 403)
                 return
@@ -1052,7 +1173,7 @@ class StaticFilesMiddleware:
         """Liste des fichiers bank."""
         try:
             # VULN-02 fix : vérifier l'accès à l'espace
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 await self._send_json(send, access_err, 403)
                 return
@@ -1112,7 +1233,7 @@ class StaticFilesMiddleware:
         """Contenu d'un fichier bank."""
         try:
             # VULN-02 fix : vérifier l'accès à l'espace
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 await self._send_json(send, access_err, 403)
                 return
@@ -1192,16 +1313,34 @@ class StaticFilesMiddleware:
         # closed instead of reading outside _static_dir (os.path.join
         # silently discards its first argument when filename is absolute).
         static_root = os.path.realpath(self._static_dir) + os.sep
-        if not os.path.realpath(filepath).startswith(static_root):
+        resolved = os.path.realpath(filepath)
+        if not resolved.startswith(static_root):
             await self._send_static_404(send)
             return
 
+        # The resolved target owns the feature boundary, independently of URL
+        # spelling or future callers: dot/empty segments, symlink aliases and
+        # case-insensitive filesystems must not bypass the default-off gate.
+        portal_root = os.path.realpath(os.path.join(self._static_dir, "portal")).casefold()
+        is_portal = resolved.casefold() == portal_root or resolved.casefold().startswith(portal_root + os.sep)
+        if is_portal and (
+            not filename.startswith("portal/")
+            or not self._portal_file_allowed(filename.removeprefix("portal/"))
+        ):
+            await self._send_static_404(send)
+            return
         if not os.path.exists(filepath):
             await self._send_static_404(send)
             return
 
         with open(filepath, "rb") as f:
             body = f.read()
+
+        if filename == "admin-react.html":
+            from ..core.local_mode import mode_fields
+            context = mode_fields()
+            attributes = f' data-hivemind-auth="{context["auth_mode"]}" data-hivemind-epoch="{context["mode_epoch"]}"'
+            body = body.replace(b'<html', b'<html' + attributes.encode('ascii'), 1)
 
         headers = [
             (b"content-type", content_type.encode()),
@@ -1279,6 +1418,7 @@ class StaticFilesMiddleware:
             "css": "text/css; charset=utf-8",
             "js": "application/javascript; charset=utf-8",
             "json": "application/json",
+            "txt": "text/plain; charset=utf-8",
             "png": "image/png",
             "svg": "image/svg+xml",
             "ico": "image/x-icon",

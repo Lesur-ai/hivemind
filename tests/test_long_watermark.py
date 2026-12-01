@@ -485,11 +485,13 @@ def test_push_reads_committed_coords_without_importing_commit_decision() -> None
                 + ", ".join(a.name for a in node.names)
             )
     # The independent inference package never imports the commit path (pinned
-    # by test_p13_inference_package.py). Exempt only this immutable ID import.
-    blob = "\n".join(
-        imp for imp in imports
-        if imp != "from hivemind_inference.registry import EMBEDDING_PROVIDER_IDS"
-    ).lower()
+    # by test_p13_inference_package.py). Exempt only the immutable ID import and
+    # the selective-maintenance context propagated to Graph (#1419).
+    exempt = {
+        "from hivemind_inference.registry import EMBEDDING_PROVIDER_IDS",
+        "from hivemind_inference.selective_maintenance import CURRENT, PARENT_HEADER",
+    }
+    blob = "\n".join(imp for imp in imports if imp not in exempt).lower()
     for bad in forbidden:
         assert bad not in blob, f"graph_bridge imports commit-path module {bad!r}"
 

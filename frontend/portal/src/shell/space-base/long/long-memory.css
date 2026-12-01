@@ -1,0 +1,91 @@
+/* LONG tier of the Memory tab (#1693): the Memory Vault, counts and honest states. */
+.hm-lmem { display: flex; flex-direction: column; gap: var(--hm-space-200); min-width: 0; }
+.hm-lmem-body { padding-inline: var(--hm-space-gutter); display: flex; flex-direction: column; gap: var(--hm-space-200); min-width: 0; }
+.hm-lmem-loading { display: inline-flex; align-items: center; gap: var(--hm-space-100); color: var(--hm-color-text-subtle); }
+.hm-long-ontology { padding: var(--hm-space-200) var(--hm-space-gutter); }
+.hm-space-document-catalogue > .hm-long-ontology { padding-block:var(--hm-space-150); border-block-end:1px solid var(--hm-color-border-default); }
+
+/* Status beside LONG content (#1871): documentary status above the catalogue, capture summary in the Vault.
+   Layout around public DS components only; colours are DS tokens. */
+.hm-lstat { display: flex; flex-direction: column; gap: var(--hm-space-150); min-width: 0; color: var(--hm-color-text-default); }
+.hm-lstat :is(h3, h4, p, dl, ul) { margin: 0; }
+.hm-space-document-catalogue > .hm-lstat { padding: var(--hm-space-200) var(--hm-space-gutter); border-block-end: 1px solid var(--hm-color-border-default); }
+.hm-lstat-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-100) var(--hm-space-200); min-width: 0; }
+/* The Documents destination's single Activity entry and the on-demand diagnostics end the status line (#1946). */
+.hm-lstat-tools { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-150) var(--hm-space-300); }
+[data-slot="dialog-popup"]:has([data-lstat="documents-diagnostics"]) button { position: relative; }
+[data-slot="dialog-popup"]:has([data-lstat="documents-diagnostics"]) button::after {
+  content: ""; position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%);
+  width: 100%; height: 100%; min-width: 44px; min-height: 44px;
+}
+.hm-lstat-state { display: inline-flex; align-items: center; gap: var(--hm-space-100); color: var(--hm-color-text-subtle); }
+.hm-lstat-muted, .hm-lstat-note { color: var(--hm-color-text-subtle); }
+.hm-lstat-note { font-size: var(--hm-font-body-small-size); }
+/* #2031: the Diagnostics headings sit inside the Documents diagnostics dialog. They follow the DS sub-heading
+   pattern (Banner title): heading-medium family and weight at the body size of their context. */
+.hm-lstat-heading { font-family: var(--hm-font-heading-medium-family); font-weight: var(--hm-font-heading-medium-weight); font-size: inherit; line-height: inherit; }
+.hm-lstat-server { display: block; overflow-wrap: anywhere; }
+.hm-lstat-mono { font-family: var(--hm-font-code-family, monospace); font-size: var(--hm-font-body-small-size); overflow-wrap: anywhere; }
+.hm-lstat-diagnostics { display: flex; flex-direction: column; gap: var(--hm-space-200); padding-block: var(--hm-space-100); min-width: 0; }
+.hm-lstat-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--hm-space-150) var(--hm-space-300); }
+.hm-lstat-facts > div, .hm-lstat-grid > div { display: flex; flex-direction: column; gap: var(--hm-space-025); min-width: 0; }
+.hm-lstat-facts dt, .hm-lstat-grid dt { color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); }
+.hm-lstat-facts dd, .hm-lstat-grid dd { margin: 0; overflow-wrap: anywhere; }
+.hm-lstat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--hm-space-150) var(--hm-space-300); }
+.hm-lstat-types { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--hm-space-050) var(--hm-space-300); }
+.hm-lstat-types li { display: flex; justify-content: space-between; gap: var(--hm-space-100); }
+.hm-lstat-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-250) var(--hm-space-300); }
+.hm-lstat-send { display: flex; flex-direction: column; align-items: flex-start; gap: var(--hm-space-150); }
+.hm-lstat-dialog p { margin: 0; }
+.hm-archive-list [data-slot="table"] { table-layout: fixed; }
+.hm-archive-list [data-slot="table-head"]:first-child { width: 58%; }
+.hm-archive-list [data-slot="table-cell"] { height: 44px; overflow-wrap: anywhere; }
+
+/* LONG reading layout (Product Designer, 2026-11-17): Overview-style rules, no cards. Full-width lines between
+   bands, one vertical rule between the archive list and the open archive. The shelf itself is shared (../shelf.css). */
+.hm-lmem:has(> .hm-archive-shelf) { gap: 0; }
+.hm-lmem:has(> .hm-archive-shelf) > .hm-lmem-body { padding-block: var(--hm-space-200); }
+.hm-lmem-body:empty { display: none; }
+/* The tab bar's rule closes the top of the shelf; banners above it get their own. */
+.hm-lmem-body:not(:empty) + .hm-archive-shelf { border-top: 1px solid var(--hm-color-border-default); }
+.hm-lmem > .hm-long-ontology { padding-block: var(--hm-space-150); border-block-end: 1px solid var(--hm-color-border-default); }
+.hm-archive-shelf-list .hm-archive-list { gap: 0; }
+.hm-archive-shelf-list .hm-archive-list > :not([data-slot="table-container"], [data-slot="table"]) { margin: var(--hm-space-150) var(--hm-space-gutter); }
+.hm-archive-group { display: flex; align-items: baseline; gap: var(--hm-space-050); color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); font-weight: var(--hm-font-weight-medium); }
+.hm-archive-group .hm-archive-captured { color: var(--hm-color-text-default); }
+.hm-archive-group-count { margin-inline-start: auto; font-weight: var(--hm-font-weight-regular); }
+.hm-archive-captured { display: inline-flex; gap: var(--hm-space-100); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.hm-archive-time { color: var(--hm-color-text-subtle); }
+/* The open archive reads in full, never in a capped box; the list stays in view while the page scrolls through it. */
+.hm-archive-shelf-reader :is(.hm-ldocs-markdown, pre) { max-height: none; overflow: visible; }
+.hm-archive-shelf-title {
+  margin: 0; overflow-wrap: anywhere;
+  font: var(--hm-font-heading-medium-weight) var(--hm-font-heading-medium-size)/var(--hm-font-heading-medium-line-height) var(--hm-font-heading-medium-family);
+}
+.hm-archive-shelf-empty { margin: 0; color: var(--hm-color-text-subtle); }
+.hm-archive-shelf .hm-archive-list [data-slot="table-row"] { cursor: pointer; }
+.hm-lmem-sections { display: flex; flex-direction: column; min-width: 0; }
+.hm-lmem-sections > * { padding: var(--hm-space-200) var(--hm-space-gutter); }
+.hm-lmem-sections > * + * { border-top: 1px solid var(--hm-color-border-default); }
+.hm-lmem-sections > :empty { display: none; }
+
+/* Compact reader head in the archive shelf: the title with its status on the right, then the capture date and index
+   facts with "Technical details" at the end of that line; the details unfold full width below. Two-column head grid,
+   whose items the design system's detached Collapsible joins (its DetachedInGrid arrangement). */
+.hm-ldocs-reader-head.is-compact { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--hm-space-075) var(--hm-space-150); }
+.hm-ldocs-reader-head.is-compact > h3 {
+  margin: 0; min-width: 0; overflow-wrap: anywhere;
+  font: var(--hm-font-heading-medium-weight) var(--hm-font-heading-medium-size)/var(--hm-font-heading-medium-line-height) var(--hm-font-heading-medium-family);
+}
+.hm-ldocs-reader-head.is-compact > .hm-ldocs-status { justify-self: end; }
+.hm-ldocs-reader-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-075); margin: 0; color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); }
+.hm-ldocs-reader-meta .hm-archive-captured { color: var(--hm-color-text-default); }
+
+/* LONG top stripe: the ontology line. */
+.hm-lmem-stripe { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-100) var(--hm-space-250); }
+.hm-lmem-stripe > [data-ontology-context] { flex: 1 1 0; min-width: 0; }
+/* One line on wide screens. */
+@media (min-width: 901px) {
+  .hm-lmem-stripe :is(.hm-ontology-line, .hm-ontology-line-body) { flex-wrap: nowrap; min-width: 0; }
+  .hm-lmem-stripe :is(.hm-ontology-line-title, .hm-ontology-line-actions) { flex-shrink: 0; white-space: nowrap; }
+}

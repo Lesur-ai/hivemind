@@ -11,6 +11,7 @@ tool additions do not silently land in one surface only.
 import asyncio
 import inspect
 import io
+import json
 import sys
 from pathlib import Path
 
@@ -26,6 +27,49 @@ if str(SCRIPTS) not in sys.path:
 from cli.commands import cli  # noqa: E402
 from cli import commands, display, shell  # noqa: E402
 import test_recette as recipe_runner  # noqa: E402
+
+
+def test_cli_explicit_empty_token_suppresses_ambient_credentials(monkeypatch):
+    headers = []
+    monkeypatch.setattr(commands, '_run_tool',
+                        lambda ctx, *args, **kwargs: headers.append(commands._client(ctx).headers))
+    runner = CliRunner()
+    env = {'MCP_TOKEN': 'synthetic-cli-token'}
+    assert runner.invoke(cli, ['--token', '', 'whoami'], env=env).exit_code == 0
+    assert runner.invoke(cli, ['whoami'], env=env).exit_code == 0
+    assert headers == [{}, {'Authorization': 'Bearer synthetic-cli-token'}]
+
+
+@pytest.mark.parametrize('raw,value', [('75', 75), ('0', 0), ('default', 'default')])
+def test_auto_consolidation_click_and_shell_use_same_scoped_control(monkeypatch, raw, value):
+    calls = []
+    monkeypatch.setattr(commands, '_run_tool', lambda ctx, tool, args, renderer, json_flag=False: calls.append((tool, args)))
+    result = CliRunner().invoke(cli, ['space', 'auto-consolidation', 'demo', '--threshold', raw])
+    assert result.exit_code == 0, result.output
+    assert calls == [('space_auto_consolidation', {'space_id': 'demo', 'threshold': value})]
+    class Client:
+        async def call_tool(self, tool, args):
+            calls.append((tool, args))
+            return {'status': 'ok'}
+    asyncio.run(shell.dispatch(Client(), f'space auto-consolidation demo --threshold {raw}', False))
+    assert calls == [calls[0], calls[0]]
+    calls.clear()
+    for bad in ('-1', 'invalid'):
+        result = CliRunner().invoke(cli, ['space', 'auto-consolidation', 'demo', '--threshold', bad])
+        assert result.exit_code == 2
+        asyncio.run(shell.dispatch(Client(), f'space auto-consolidation demo --threshold {bad}', False))
+    assert calls == []
+
+
+def test_journal_list_and_show_reuse_single_authorized_tool(monkeypatch):
+    calls = []
+    monkeypatch.setattr(commands, '_run_tool', lambda ctx, tool, args, renderer, json_flag=False: calls.append((tool,args,json_flag)))
+    runner = CliRunner()
+    result = runner.invoke(cli, ['journal','list','demo','--file','facts.md','--section','## Status','--from','2026-10-01','--limit','3'])
+    assert result.exit_code == 0, result.output
+    assert calls[-1] == ('journal_query', dict(space_id='demo', text='', file='facts.md', section='## Status', **{'from':'2026-10-01','to':''}, limit=3), True)
+    result = runner.invoke(cli, ['journal','show','demo','a'*64])
+    assert result.exit_code == 0 and calls[-1] == ('journal_query',dict(space_id='demo',text='a'*64,limit=1),True)
 
 
 def test_mcp_cli_entrypoint_delegates_to_click_cli():
@@ -403,7 +447,7 @@ def test_click_exposes_stale_spaces_with_admin_console_contract():
     assert "--consolidate" in result.output
     assert "--all-agents" in result.output
     assert "--json" in result.output
-    assert "bank_consolidate" in result.output
+    assert "mid_consolidate" in result.output
 
 
 def test_click_consolidate_defaults_to_own_and_serializes_explicit_global(
@@ -425,8 +469,8 @@ def test_click_consolidate_defaults_to_own_and_serializes_explicit_global(
     assert own.exit_code == 0, own.output
     assert all_agents.exit_code == 0, all_agents.output
     assert captured == [
-        ("bank_consolidate", {"space_id": "proj"}, False),
-        ("bank_consolidate", {"space_id": "proj", "agent": ""}, True),
+        ("mid_consolidate", {"space_id": "proj"}, False),
+        ("mid_consolidate", {"space_id": "proj", "agent": ""}, True),
     ]
 
 
@@ -592,20 +636,34 @@ async def test_recipe_hard_deadline_also_bounds_a_stuck_status_call():
                 return {"status": "running", "job_id": "consol_stuck"}
             await asyncio.Event().wait()
 
+    # #1076: the recipe clock is injected so the deadline is deterministic.
+    # With the real clock, a slow host could consume the whole 50 ms budget
+    # between bank_consolidate and the first status call, and the recipe
+    # would time out before exercising the bound on the stuck call. Here the
+    # clock only advances on the recipe's own sleep, so the status call is
+    # always issued with a positive remaining budget, and the hard deadline is
+    # proven to bound it through asyncio.wait_for.
+    clock = _RecipeClock()
     client = StuckStatusClient()
     outcome = await recipe_runner._consolidate_and_wait(
         client,
         "project-a",
         timeout_seconds=0.05,
         poll_interval_seconds=0.001,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
     )
 
     assert outcome["status"] == "timeout"
     assert outcome["job_id"] == "consol_stuck"
+    assert outcome["last_status"] == "running"
     assert [name for name, _ in client.calls] == [
         "bank_consolidate",
         "bank_consolidation_status",
     ]
+    # The deadline, not the poll loop, ended the wait: exactly one poll
+    # interval elapsed on the recipe clock before the status call was bounded.
+    assert clock.now == pytest.approx(0.001)
 
 
 def test_recipe_three_e2e_paths_use_terminal_wait_helper():
@@ -898,7 +956,7 @@ def test_shell_dispatcher_exposes_admin_console_bank_supervision_tools():
     assert 'sub == "consolidation-queues"' in source
     assert '"bank_stale_spaces"' in source
     assert '"bank_consolidation_queues"' in source
-    assert '"bank_consolidate"' in source
+    assert '"mid_consolidate"' in source
     assert 'in ("ok", "running", "queued")' in source
 
     helper_source = inspect.getsource(commands._run_tool)
@@ -972,9 +1030,88 @@ async def test_shell_consolidate_defaults_to_own_and_serializes_explicit_global(
     await shell.dispatch(client, "bank consolidate proj --all-agents", True)
 
     assert client.calls == [
-        ("bank_consolidate", {"space_id": "proj"}),
-        ("bank_consolidate", {"space_id": "proj", "agent": ""}),
+        ("mid_consolidate", {"space_id": "proj"}),
+        ("mid_consolidate", {"space_id": "proj", "agent": ""}),
     ]
+
+
+async def test_consolidation_cli_paths_use_canonical_tool_over_real_sdk(monkeypatch):
+    """Hidden legacy aliases must not be needed by any CLI consolidation path."""
+    import httpx2
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+    from mcp.server.mcpserver import MCPServer
+    from cli.client import MCPClient
+    from tests.test_mcp2_transport import _running_http
+
+    mcp = MCPServer("canonical-consolidation-cli")
+    calls = []
+
+    @mcp.tool()
+    async def mid_consolidate(space_id: str, agent: str | None = None) -> dict:
+        args = {"space_id": space_id}
+        if agent is not None:
+            args["agent"] = agent
+        calls.append(("mid_consolidate", args))
+        return {"status": "queued" if agent is None else "running",
+                "space_id": space_id, "job_id": "consol_sdk"}
+
+    @mcp.tool()
+    async def bank_stale_spaces(
+        min_notes: int = 50, min_age_days: int = 7, space_ids: str = "",
+    ) -> dict:
+        calls.append(("bank_stale_spaces", {
+            "min_notes": min_notes, "min_age_days": min_age_days,
+            "space_ids": space_ids,
+        }))
+        return {"status": "ok", "spaces": [{"space_id": "proj"}]}
+
+    shell_replies = []
+    monkeypatch.setattr(shell, "show_json", shell_replies.append)
+    async with _running_http(mcp.streamable_http_app()) as url:
+        async with httpx2.AsyncClient() as http, streamable_http_client(
+            f"{url}/mcp", http_client=http,
+        ) as (read, write), ClientSession(read, write) as session:
+            await session.initialize()
+            discovered = {tool.name for tool in (await session.list_tools()).tools}
+        assert discovered == {"mid_consolidate", "bank_stale_spaces"}
+        client = MCPClient(url, timeout=5)
+        for stale in (False, True):
+            command = (["bank", "stale-spaces", "--consolidate",
+                        "--min-notes", "3", "--min-age-days", "2", "--space-ids", "proj"]
+                       if stale else ["bank", "consolidate", "proj"])
+            for all_agents in (False, True):
+                args = command + (["--all-agents"] if all_agents else [])
+                expected_calls = []
+                if stale:
+                    expected_calls.append(("bank_stale_spaces", {
+                        "min_notes": 3, "min_age_days": 2, "space_ids": "proj",
+                    }))
+                expected_calls.append(("mid_consolidate", {
+                    "space_id": "proj", **({"agent": ""} if all_agents else {}),
+                }))
+                expected_ack = {"status": "running" if all_agents else "queued",
+                                "space_id": "proj", "job_id": "consol_sdk"}
+                calls.clear()
+                result = await asyncio.to_thread(
+                    CliRunner().invoke, cli,
+                    ["--url", url, "--token", "cli-sdk-fixture", *args, "--json"],
+                )
+                assert result.exit_code == 0, result.output
+                assert calls == expected_calls
+                replies = []
+                remaining = result.output.strip()
+                while remaining:
+                    reply, end = json.JSONDecoder().raw_decode(remaining)
+                    replies.append(reply)
+                    remaining = remaining[end:].strip()
+                assert replies[-1] == expected_ack
+
+                calls.clear()
+                shell_replies.clear()
+                await shell.dispatch(client, " ".join(args), True)
+                assert calls == expected_calls
+                assert shell_replies[-1] == expected_ack
 
 
 def test_gc_click_help_exposes_exact_set_precondition():

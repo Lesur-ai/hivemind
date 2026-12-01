@@ -4,7 +4,8 @@
 The operator console consumes ``/api/admin/mesh/*`` — **never** an MCP ``mesh_*``
 tool (none is registered). This ASGI middleware sits behind ``AuthMiddleware``
 (so it is never public) and enforces, for every request: an authenticated
-``admin`` session, same-origin (Origin/Referer) proof for mutations, a
+deployment-operator browser session (or explicit legacy ``admin``), same-origin
+(Origin/Referer) proof for mutations, a
 purpose-specific ``confirm`` flag, bounded input, and safe errors. Responses and
 errors carry only identifiers/digests — never invitation secrets (except the
 create response, which returns the one-time secret exactly once), private keys,
@@ -14,20 +15,23 @@ snapshots, or note contents.
 from __future__ import annotations
 
 import base64
+from hashlib import sha256
+from contextlib import nullcontext
 import json
 import re
 from typing import Any, Optional
 
-from ..auth.context import check_admin_permission, safe_error
+from ..auth.context import safe_error
+from .browser_authority import authority, resource_authority, preview_authority
+from hivemind_inference.maintenance import MaintenanceError
 from ..core.hivemind import hive_status
 from .pairing_service import MeshPairingService, MeshPairingServiceError
 from .pairing_state import MeshPairingState
 
-from ..core.selective_maintenance import MaintenanceRefused, get_controller
-
 _PREFIX = "/api/admin/mesh/"
 _MAX_BODY_BYTES = 262_144
 _SPACE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+_PAIR_ID_RE = re.compile(r"^pair_[0-9a-f]{32}$")
 
 
 class MeshAdminMiddleware:
@@ -46,24 +50,6 @@ class MeshAdminMiddleware:
         self._process_lock = process_lock
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
-        if scope.get("type") == "http" and str(scope.get("path", "")).startswith(_PREFIX):
-            # #1420: admin Mesh requests are owned work for the selective
-            # barrier: mutations close at ``background``, reads at ``cutover``.
-            # Refusal is explicit and retryable.
-            kind = "read" if scope.get("method") in ("GET", "HEAD") else "mutation"
-            try:
-                with get_controller().operation(kind, "*"):
-                    await self._serve(scope, receive, send)
-            except MaintenanceRefused:
-                await self._json(
-                    send,
-                    {"status": "error", "error": "maintenance_admission_closed"},
-                    status=503,
-                )
-            return
-        await self._serve(scope, receive, send)
-
-    async def _serve(self, scope: dict, receive: Any, send: Any) -> None:
         if scope.get("type") != "http" or not str(scope.get("path", "")).startswith(_PREFIX):
             await self._app(scope, receive, send)
             return
@@ -72,12 +58,13 @@ class MeshAdminMiddleware:
         if self._process_lock is not None and getattr(self._process_lock, "acquired", False) is not True:
             await self._json(send, {"status": "error", "message": "mesh not available on this process"}, status=503)
             return
-        error = check_admin_permission()
+        action = str(scope.get("path", ""))[len(_PREFIX):]
+        error, native_operator = authority()
         if error is not None:
+            self._audit(action, native_operator, 'refused')
             await self._json(send, error, status=403)
             return
         method = scope.get("method")
-        action = str(scope.get("path", ""))[len(_PREFIX):]
         headers = {k.lower(): v for k, v in scope.get("headers", [])}
         try:
             if method == "GET" and action == "availability":
@@ -88,7 +75,18 @@ class MeshAdminMiddleware:
                 await self._json(send, {"status": "ok"})
                 return
             if method == "GET" and action == "status":
-                await self._json(send, await self._status())
+                result = await self._status()
+                error, _ = authority()
+                if error is not None:
+                    await self._json(send, error, status=403)
+                    return
+                result['pairings'] = [row for row in result['pairings']
+                    if resource_authority(row['space_id'], ('read',))[0] is None]
+                result['source_readiness'] = [row for row in result['source_readiness']
+                    if resource_authority(row['space_id'], ('read',))[0] is None]
+                result['eligible_spaces'] = [space for space in result['eligible_spaces']
+                    if resource_authority(space, ('read','manage'))[0] is None]
+                await self._json(send, result)
                 return
             if method == "GET" and action.startswith("source-readiness/"):
                 space_id = action[len("source-readiness/"):]
@@ -99,13 +97,35 @@ class MeshAdminMiddleware:
                         status=400,
                     )
                     return
+                error, _ = resource_authority(space_id, ('read',))
+                if error is not None:
+                    await self._json(send, error, status=403)
+                    return
                 source = await self._service.inspect_source_eligibility(space_id)
                 await self._json(send, {"status": "ok", "source": source})
+                return
+            if method == "GET" and action.startswith("approval/"):
+                # Read-only approval observation for the Join dialog (#604):
+                # the console watches this, never the mutating enroll action.
+                pair_id = action[len("approval/"):]
+                if not _PAIR_ID_RE.fullmatch(pair_id):
+                    await self._json(send, {"status": "error", "message": "invalid pair id"}, status=400)
+                    return
+                error, _, _ = await self._action_authority('approval', {'pair_id':pair_id})
+                if error is not None:
+                    await self._json(send, error, status=403)
+                    return
+                observed = await self._service.observe_target_approval(pair_id)
+                await self._json(send, {"status": "ok", **observed})
                 return
             if method == "GET" and action.startswith("members/"):
                 space_id = action[len("members/"):]
                 if not _SPACE_ID_RE.fullmatch(space_id):
                     await self._json(send, {"status": "error", "message": "invalid space id"}, status=400)
+                    return
+                error, _ = resource_authority(space_id, ('read',))
+                if error is not None:
+                    await self._json(send, error, status=403)
                     return
                 await self._json(send, await self._members(space_id))
                 return
@@ -120,13 +140,99 @@ class MeshAdminMiddleware:
             if not isinstance(data, dict):
                 await self._json(send, {"status": "error", "message": "invalid body"}, status=400)
                 return
+            # The body may have waited across logout, grant reduction or expiry.
+            # Recheck immediately before handing work to the durable Mesh owner.
+            error, native_operator = authority()
+            if error is not None:
+                self._audit(action, native_operator, 'refused', data)
+                await self._json(send, error, status=403)
+                return
+            if native_operator is not None and action in {'evict', 'force-evict-member', 'recover-orphaned-reservation'}:
+                # Recovery attribution is authenticated, never a browser claim.
+                data = {**data, 'operator': native_operator}
+            if action == "invitation-preview":
+                # Read-only: POST only keeps the invitation out of URLs/logs.
+                # Same-origin still applies; there is nothing to confirm.
+                invitation, source_endpoint = _preview_fields(data)
+                preview = await self._service.preview_invitation(
+                    base64.urlsafe_b64decode(invitation.encode("ascii")),
+                    source_endpoint=source_endpoint,
+                )
+                error, native_operator = preview_authority(preview)
+                if error is not None:
+                    self._audit(action, native_operator, 'refused', data)
+                    await self._json(send, error, status=403)
+                    return
+                await self._json(send, {"status": "ok", **preview})
+                return
             if data.get("confirm") is not True:
                 await self._json(send, {"status": "error", "message": "explicit confirmation required"}, status=400)
                 return
-            result = await self._dispatch(action, data)
+            from ..auth.context import get_effective_token_info, is_browser
+            info = get_effective_token_info()
+            if is_browser(info):
+                # #1665: before any space or pair lookup, for every mutation.
+                from ..core.auth_stepup import StepUpRequired, refusal, require_identity
+                try:
+                    require_identity(info)
+                except StepUpRequired:
+                    self._audit(action, native_operator, 'refused', data)
+                    await self._json(send, refusal(), status=403)
+                    return
+            from hivemind_inference.selective_maintenance import operation
+            async with operation('core', data.get('space_id') or '*', 'mutation'):
+                # Maintenance and retained-pair lookup can wait. The action
+                # evaluator rechecks current identity/resource after both.
+                error, native_operator = authority()
+                if error is not None:
+                    self._audit(action, native_operator, 'refused', data)
+                    await self._json(send, error, status=403)
+                    return
+                error, native_operator, identifiers = await self._action_authority(action, data)
+                if error is not None:
+                    self._audit(action, native_operator, 'refused', identifiers)
+                    await self._json(send, error, status=403)
+                    return
+                self._audit(action, native_operator, 'admitted', identifiers)
+                try:
+                    from .authority_store import Lifecycle, PENDING, reconcile, recover_pending, runtime_store, lifecycle_lock
+                    _validate_mutation(action, data)
+                    runtime = runtime_store()
+                    async with lifecycle_lock(self._service, identifiers['space_id']) if runtime is not None else nullcontext():
+                        if runtime is not None:
+                            # A refused pair command may retain a binding prefix.
+                            # Positive signed-owner proof can settle it now instead
+                            # of blocking unrelated pairs until the daily job.
+                            await recover_pending(runtime, self._service, space_id=identifiers['space_id'], pair_only=True,
+                                keep_owner=identifiers.get('owner'), keep_request=sha256(body).hexdigest())
+                        lifecycle = Lifecycle(self._service, scope, action, identifiers, body)
+                        token = PENDING.set(lifecycle)
+                        try:
+                            if (action not in {'prepare-source', 'invitation', 'accept', 'recover-orphaned-reservation'}
+                                    and not identifiers.get('terminal_target')):
+                                lifecycle.begin(identifiers.get('owner'))
+                            result = await self._dispatch(action, data)
+                            # Successful idempotent/read-only returns have no new
+                            # durable write but still settle their local admission.
+                            lifecycle.begin()
+                            if lifecycle.admission is not None:
+                                await reconcile(self._service, lifecycle.admission.space_id, lifecycle.admission, result)
+                        finally:
+                            PENDING.reset(token)
+                except MeshPairingServiceError:
+                    self._audit(action, native_operator, 'refused', identifiers)
+                    raise
+                except BaseException:
+                    self._audit(action, native_operator, 'unconfirmed', identifiers)
+                    raise
+                self._audit(action, native_operator, 'completed', identifiers)
             await self._json(send, {"status": "ok", **result})
+        except MaintenanceError:
+            await self._json(send, {"status": "error", "code": "maintenance_paused"}, status=503)
         except MeshPairingServiceError as exc:
-            if exc.code == "source_state_changed":
+            if exc.code in {'access_denied', 'step_up_required'}:
+                status = 403
+            elif exc.code in {'source_state_changed', 'mesh_effect_pending'}:
                 status = 409
             elif exc.code in {
                 "mesh_status_inventory_unavailable",
@@ -144,6 +250,62 @@ class MeshAdminMiddleware:
             await self._json(send, {"status": "error", "message": "invalid request"}, status=400)
         except Exception as exc:  # pragma: no cover - defensive
             await self._json(send, safe_error(exc, "mesh_admin"), status=500)
+
+    @staticmethod
+    def _audit(action: str, operator: Optional[str], outcome: str, identifiers: Optional[dict] = None) -> None:
+        if operator is None:
+            return  # legacy attribution remains with the existing owners
+        import logging
+        from ..middleware import current_request_id
+        # Closed action vocabulary: never log arbitrary path/body/secret values.
+        if action not in {'invitation-preview', 'prepare-source', 'invitation', 'accept', 'approve', 'enroll',
+                          'resync', 'recover-orphaned-reservation', 'abandon', 'resume',
+                          'cancel', 'evict', 'force-evict-member'}:
+            action = 'unknown'
+        identifiers = identifiers or {}
+        bounded = {key:value for key, regex in (('space_id', _SPACE_ID_RE), ('pair_id', _PAIR_ID_RE))
+                   if isinstance(value := identifiers.get(key), str) and regex.fullmatch(value)}
+        logging.getLogger('live_mem.audit').info(json.dumps(dict(
+            event='mesh_operator_action', action=action, operator=operator,
+            request_id=current_request_id.get(), outcome=outcome, **bounded)))
+
+    async def _action_authority(self, action: str, data: dict):
+        error, operator = authority()
+        if error is not None or operator is None:
+            return error, operator, data  # explicit legacy compatibility
+        pair_id = data.get('pair_id')
+        identifiers = {}
+        if action in {'prepare-source', 'invitation'}:
+            space_id, required = data.get('space_id'), ('read', 'manage')
+        elif action == 'accept':
+            space_id, required = data.get('target_space_id'), ('write', 'manage')
+        elif action in {'approve','enroll','resume','resync','abandon','cancel','evict',
+                        'force-evict-member','recover-orphaned-reservation','approval'}:
+            session = await self._service.store.get_session(pair_id) if isinstance(pair_id, str) and _PAIR_ID_RE.fullmatch(pair_id) else None
+            space_id = session.space_id if session is not None else (
+                data.get('space_id') if action == 'recover-orphaned-reservation' else None)
+            identifiers['pair_id'] = pair_id
+            if session is not None:
+                identifiers['terminal_target'] = session.role == 'target' and session.state in ('cancelled', 'refused', 'expired')
+                identifiers['owner'] = dict(kind='pair', role=session.role, pair_id=pair_id, digest=session.invitation_digest)
+                if session.role == 'target':
+                    identifiers['owner']['scopes_digest'] = self._service._target_requested_scopes_digest(session)
+            if action == 'approval':
+                required = ('read',)
+            elif action in {'cancel','evict','force-evict-member'}:
+                required = ('manage',)
+            elif action == 'approve' or action == 'resume' and session is not None and session.role == 'source':
+                required = ('read','manage')
+            else:
+                required = ('write','manage')
+        else:
+            return None, operator, {}  # unknown dispatch still refuses
+        identifiers['space_id'] = space_id
+        identifiers['required_actions'] = required
+        # This synchronous evaluator runs AFTER the awaited lookup. Caller space
+        # aliases never select a pair action's authority. No grant/ceiling cache.
+        error, operator = resource_authority(space_id, required)
+        return error, operator, identifiers
 
     async def _dispatch(self, action: str, data: dict) -> dict:
         if action == "prepare-source":
@@ -403,6 +565,27 @@ def _req_str(data: dict, key: str) -> str:
     return value
 
 
+def _validate_mutation(action: str, data: dict) -> None:
+    """Reject malformed input before retaining a store admission."""
+    if action == 'prepare-source':
+        _prepare_source_fields(data)
+    elif action == 'accept':
+        invitation, *_ = _accept_fields(data)
+        base64.urlsafe_b64decode(invitation.encode('ascii'))
+    elif action == 'invitation':
+        _req_str(data, 'space_id')
+        _scopes(data)
+    elif action in {'approve', 'enroll', 'resync', 'abandon', 'resume', 'cancel',
+                    'evict', 'force-evict-member', 'recover-orphaned-reservation'}:
+        _req_str(data, 'pair_id')
+        if action in {'evict', 'force-evict-member', 'recover-orphaned-reservation'}:
+            _req_str(data, 'operator')
+        if action == 'recover-orphaned-reservation':
+            _req_str(data, 'space_id')
+    else:
+        raise MeshPairingServiceError('unknown_action', 'unknown admin mesh action')
+
+
 def _prepare_source_fields(data: dict) -> tuple[str, str]:
     """Validate the closed, purpose-specific prepare-source request shape."""
 
@@ -425,6 +608,16 @@ def _prepare_source_fields(data: dict) -> tuple[str, str]:
             "quiescence_required", "writers-quiesced confirmation is required"
         )
     return _req_str(data, "space_id"), _req_str(data, "expected_state_token")
+
+
+def _preview_fields(data: dict) -> tuple[str, str]:
+    """Closed preview shape: the one-time secret is refused, never forwarded."""
+
+    if set(data) != {"invitation", "source_endpoint"}:
+        raise MeshPairingServiceError(
+            "invalid_field", "invalid invitation preview request"
+        )
+    return _req_str(data, "invitation"), _req_str(data, "source_endpoint")
 
 
 def _accept_fields(data: dict) -> tuple[str, str, str, str, tuple[str, ...]]:

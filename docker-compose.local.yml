@@ -1,0 +1,129 @@
+# docker-compose.local.yml — loopback-only profile for HIVEMIND_AUTH=off (LOCAL-1–3, #755–757)
+#
+# Usage (both files, in this order; never set HIVEMIND_AUTH=off with the base
+# file alone, which publishes the WAF on every host address):
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
+#
+# The only host publication is the WAF on 127.0.0.1:${HIVEMIND_LOCAL_PORT}.
+# Compose appends `ports` lists across files, so the WAF publication is
+# REPLACED with `!override`. Docker Compose >= 2.30.1 is required for the Graph
+# binding volume subpath. Validate the resolved profile with scripts/check_local_compose.py.
+#
+# Fresh SQLite storage initializes once and cannot change authentication mode
+# in place. The existing external-S3 transition remains a separate operation.
+# Personal and Mesh spaces stay sealed. See docs/LOCAL_MODE.md.
+# The IPv6 loopback is not published.
+
+services:
+  waf:
+    ports: !override
+      - "127.0.0.1:${HIVEMIND_LOCAL_PORT:-8080}:8080"
+    # #2883: no WAF rate-limit zone in local mode. Compose merges volumes by
+    # target, so this replaces the base enforcing selector; everything else the
+    # WAF does is unchanged. check_local_compose.py verifies the resolved mount.
+    volumes:
+      - ./waf/rate-limits.local.caddy:/etc/caddy/rate-limits.caddy:ro
+    environment:
+      - SITE_ADDRESS=:8080
+      - HIVEMIND_MESH_ENABLED=false
+
+  hivemind:
+    volumes: !override
+      - hivemind_core_data:/data/core
+      - hivemind_operational:/data/operational
+      - hivemind_maintenance:/data/maintenance
+      - ./operator-reports:/data/operator:ro
+    depends_on: !override
+      graph-memory:
+        # Graph readiness can call Core, so Core must start before Graph is ready.
+        condition: service_started
+    environment:
+      - LONG_EMBEDDED_TOKEN_FILE=/data/core/secrets/long_embedded_token
+      - HIVEMIND_AUTH=off
+      - HIVEMIND_LOCAL_INGRESS=container-loopback-publish
+      - HIVEMIND_LOCAL_PORT=${HIVEMIND_LOCAL_PORT:-8080}
+      - HIVEMIND_MESH_ENABLED=false
+      - HIVEMIND_MAINTENANCE_CONFIG=${HIVEMIND_MAINTENANCE_CONFIG:-}
+
+  hivemind-worker:
+    volumes: !override
+      - hivemind_core_data:/data/core
+      - hivemind_operational:/data/operational
+      - hivemind_maintenance:/data/maintenance
+    environment:
+      - LONG_EMBEDDED_TOKEN_FILE=/data/core/secrets/long_embedded_token
+      - HIVEMIND_AUTH=off
+      - HIVEMIND_LOCAL_INGRESS=container-loopback-publish
+      - HIVEMIND_LOCAL_PORT=${HIVEMIND_LOCAL_PORT:-8080}
+      - HIVEMIND_MESH_ENABLED=false
+      - HIVEMIND_MAINTENANCE_CONFIG=${HIVEMIND_MAINTENANCE_CONFIG:-}
+
+  # As in the authority overlay, fresh install writes the transport credential
+  # on the Core volume. Existing deployments adopt it before starting.
+  hivemind-secrets-init:
+    profiles: ["legacy-secret-volume"]
+
+  graph-memory:
+    user: hivemind-local
+    volumes:
+      - hivemind_graph_data:/data/graph
+      - hivemind_maintenance:/data/maintenance
+      # Only the installer-written binding, never Core's databases or secrets.
+      - type: volume
+        source: hivemind_core_data
+        target: /run/hivemind-graph
+        read_only: true
+        volume:
+          subpath: graph
+          nocopy: true
+    environment:
+      - ADMIN_BOOTSTRAP_KEY=
+      - HIVEMIND_AUTH_ENV_FILE=/run/hivemind-graph/graph.env
+      - HIVEMIND_MAINTENANCE_CONFIG=${HIVEMIND_MAINTENANCE_CONFIG:-}
+
+  # Explicit first creation only. Neither initializer can access the other
+  # store, the network, or the runtime's secret/operational volumes.
+  hivemind-sqlite-init:
+    image: hivemind:latest
+    build:
+      context: .
+    profiles: ["sqlite-init"]
+    entrypoint: ["python", "-m", "hivemind_storage.initialize", "core"]
+    command: []
+    network_mode: none
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    environment:
+      - SQLITE_DEPLOYMENT_ID=${SQLITE_DEPLOYMENT_ID:-}
+    volumes:
+      - hivemind_core_data:/data/core
+    restart: "no"
+    healthcheck:
+      disable: true
+
+  graph-sqlite-init:
+    image: hivemind-graph-memory:latest
+    build:
+      context: .
+      dockerfile: services/graph-memory/Dockerfile
+    profiles: ["sqlite-init"]
+    user: hivemind-local
+    entrypoint: ["python", "-m", "hivemind_storage.initialize", "graph"]
+    command: []
+    network_mode: none
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    environment:
+      - GRAPH_SQLITE_DEPLOYMENT_ID=${GRAPH_SQLITE_DEPLOYMENT_ID:-}
+    volumes:
+      - hivemind_graph_data:/data/graph
+    restart: "no"
+    healthcheck:
+      disable: true
+
+volumes:
+  hivemind_core_data:
+  hivemind_graph_data:
+  hivemind_maintenance:

@@ -14,6 +14,7 @@ import pytest
 def graph_env(monkeypatch):
     for name, value in {
         "S3_ENDPOINT_URL": "http://127.0.0.1:9000",
+        "S3_BUCKET_NAME": "test-bucket",
         "S3_ACCESS_KEY_ID": "test", "S3_SECRET_ACCESS_KEY": "test",
         "NEO4J_PASSWORD": "test",
     }.items():
@@ -28,6 +29,7 @@ def document(index=0):
 
 @pytest.fixture
 def queue_context(monkeypatch):
+    from mcp_memory import server
     from mcp_memory.core import ingest_queue as module
     from mcp_memory.core import graph as graph_module
     graph = SimpleNamespace(
@@ -38,6 +40,7 @@ def queue_context(monkeypatch):
             document_count=0, entity_count=0, relation_count=0)),
     )
     monkeypatch.setattr(graph_module, "get_graph_service", lambda: graph)
+    monkeypatch.setattr(server, "_graph_service", graph)  # get_graph() caches across tests
     from mcp_memory.core import automatic_ontology
     monkeypatch.setattr(automatic_ontology, "get_graph_service", lambda: graph)
     async def resolve(memory_id, source_path, sha256, replace_existing):
@@ -232,7 +235,7 @@ async def test_recreated_memory_rejects_old_batch_before_pipeline(queue_context,
 
 
 @pytest.mark.asyncio
-async def test_auto_server_validates_last_document_before_admitting_any(monkeypatch):
+async def test_auto_server_validates_last_document_before_admitting_any(queue_context, monkeypatch):
     from mcp_memory import server
     from mcp_memory.core import ingest_queue
     monkeypatch.setattr(server, "check_memory_access", lambda memory_id: None)
@@ -337,7 +340,7 @@ async def test_failed_admission_removes_only_batch_owned_jobs(queue_context, mon
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["refused", "unavailable", "corrupted", "admitted"])
-async def test_server_distinguishes_refusal_infrastructure_and_admitted_jobs(monkeypatch, failure):
+async def test_server_distinguishes_refusal_infrastructure_and_admitted_jobs(queue_context, monkeypatch, failure):
     from mcp_memory import server
     from mcp_memory.core import ingest_queue
     from mcp_memory.core.maintenance import MaintenanceCoordinatorCorrupted
@@ -403,3 +406,44 @@ def test_frozen_ingestion_never_salvages_bad_frame_or_unknown_label(raw):
     service = object.__new__(ExtractorService)
     with pytest.raises(ValueError, match='^Invalid extraction for frozen ontology$'):
         service._parse_extraction(raw, known_entity_types={'Person'}, known_relation_types={'KNOWS'}, strict=True)
+
+
+@pytest.mark.asyncio
+async def test_close_owns_batch_release_before_worker_dispatch(queue_context, monkeypatch):
+    from contextlib import asynccontextmanager
+    from mcp_memory.core.maintenance import get_maintenance_coordinator
+    _, queue, _ = queue_context
+    coordinator = get_maintenance_coordinator()
+    original = coordinator.maintenance
+    exiting, release, started, finish = (asyncio.Event() for _ in range(4))
+    @asynccontextmanager
+    async def held_release(*args, **kwargs):
+        async with original(*args, **kwargs):
+            yield
+        exiting.set()
+        await release.wait()
+    async def worker(memory_id):
+        started.set()
+        await finish.wait()
+        queue._workers.pop(memory_id, None)
+    monkeypatch.setattr(coordinator, 'maintenance', held_release)
+    monkeypatch.setattr(queue, '_worker', worker)
+    producer = asyncio.create_task(queue.submit_automatic_batch(
+        memory_id='test', documents=[document()], batch_id='batch_close',
+        replace_existing=False, requested_by='tester'))
+    closing = None
+    try:
+        await asyncio.wait_for(exiting.wait(), 5)
+        closing = asyncio.create_task(queue.close())
+        await asyncio.sleep(.01)
+        assert queue._sealed and not closing.done() and not queue._workers
+        release.set()
+        assert len(await producer) == 1
+        await asyncio.wait_for(started.wait(), 5)
+        assert not closing.done()
+        finish.set()
+        await closing
+        assert not queue._registrations and not queue._workers
+    finally:
+        release.set(); finish.set()
+        await asyncio.gather(producer, *([] if closing is None else [closing]), return_exceptions=True)

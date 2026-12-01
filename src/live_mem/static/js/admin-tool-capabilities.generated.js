@@ -7,510 +7,775 @@ const HIVEMIND_TOOL_CAPABILITIES = Object.freeze({
     "audience": "agent_core",
     "minimum_permission": "public",
     "operation": "read",
-    "space_scope_argument": null
+    "space_scope_argument": null,
+    "portal_read_only": false
   },
   "system_health": {
     "canonical": "system_health",
     "audience": "agent_core",
     "minimum_permission": "public",
     "operation": "read",
-    "space_scope_argument": null
+    "space_scope_argument": null,
+    "portal_read_only": false
   },
   "system_whoami": {
     "canonical": "system_whoami",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": null
+    "space_scope_argument": null,
+    "portal_read_only": true
   },
   "space_list": {
     "canonical": "space_list",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": null
+    "space_scope_argument": null,
+    "portal_read_only": true
   },
   "space_info": {
     "canonical": "space_info",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": true
   },
   "space_rules": {
     "canonical": "space_rules",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": true
   },
   "space_summary": {
     "canonical": "space_summary",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": true
   },
   "short_read": {
     "canonical": "short_read",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "live_read": {
     "canonical": "short_read",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": true
   },
   "short_search": {
     "canonical": "short_search",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "live_search": {
     "canonical": "short_search",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "mid_list": {
     "canonical": "mid_list",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "bank_list": {
     "canonical": "mid_list",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": true
   },
   "mid_read": {
     "canonical": "mid_read",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "bank_read": {
     "canonical": "mid_read",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": true
   },
   "mid_read_all": {
     "canonical": "mid_read_all",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "bank_read_all": {
     "canonical": "mid_read_all",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
+  },
+  "journal_query": {
+    "canonical": "journal_query",
+    "audience": "agent_core",
+    "minimum_permission": "read",
+    "operation": "read",
+    "space_scope_argument": "space_id",
+    "portal_read_only": true
+  },
+  "short_trash_list": {
+    "canonical": "short_trash_list",
+    "audience": "agent_core",
+    "minimum_permission": "read",
+    "operation": "read",
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
+  },
+  "short_trash_read": {
+    "canonical": "short_trash_read",
+    "audience": "agent_core",
+    "minimum_permission": "read",
+    "operation": "read",
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "bank_consolidation_queues": {
     "canonical": "bank_consolidation_queues",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_ids"
+    "space_scope_argument": "space_ids",
+    "portal_read_only": true
   },
   "bank_consolidation_status": {
     "canonical": "bank_consolidation_status",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": null
+    "space_scope_argument": null,
+    "portal_read_only": false
   },
   "bank_stale_spaces": {
     "canonical": "bank_stale_spaces",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_ids"
+    "space_scope_argument": "space_ids",
+    "portal_read_only": false
   },
   "long_query": {
     "canonical": "long_query",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": true
   },
   "long_status": {
     "canonical": "long_status",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "graph_status": {
     "canonical": "long_status",
     "audience": "agent_core",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": true
   },
   "short_note": {
     "canonical": "short_note",
     "audience": "agent_core",
     "minimum_permission": "write",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "live_note": {
     "canonical": "short_note",
     "audience": "agent_core",
     "minimum_permission": "write",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "long_push": {
     "canonical": "long_push",
     "audience": "agent_core",
     "minimum_permission": "write",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "graph_push": {
     "canonical": "long_push",
     "audience": "agent_core",
     "minimum_permission": "write",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "mid_consolidate": {
     "canonical": "mid_consolidate",
     "audience": "agent_core",
     "minimum_permission": "write",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "bank_consolidate": {
     "canonical": "mid_consolidate",
     "audience": "agent_core",
     "minimum_permission": "write",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
+  },
+  "short_trash_restore": {
+    "canonical": "short_trash_restore",
+    "audience": "agent_core",
+    "minimum_permission": "write",
+    "operation": "mutation",
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "long_ingest": {
     "canonical": "long_ingest",
     "audience": "agent_core",
-    "minimum_permission": "manage",
+    "minimum_permission": "write",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "space_create": {
     "canonical": "space_create",
     "audience": "agent_core",
     "minimum_permission": "manage",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "token_create": {
     "canonical": "token_create",
     "audience": "agent_core",
     "minimum_permission": "manage",
     "operation": "mutation",
-    "space_scope_argument": null
+    "space_scope_argument": null,
+    "portal_read_only": false
   },
   "space_invite_token": {
     "canonical": "space_invite_token",
     "audience": "agent_core",
     "minimum_permission": "manage",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
+  },
+  "space_personal": {
+    "canonical": "space_personal",
+    "audience": "operator",
+    "minimum_permission": "read",
+    "operation": "mutation",
+    "space_scope_argument": null,
+    "portal_read_only": false
+  },
+  "publication_draft": {
+    "canonical": "publication_draft",
+    "audience": "operator",
+    "minimum_permission": "write",
+    "operation": "mutation",
+    "space_scope_argument": null,
+    "portal_read_only": false
+  },
+  "publication_revise": {
+    "canonical": "publication_revise",
+    "audience": "operator",
+    "minimum_permission": "write",
+    "operation": "mutation",
+    "space_scope_argument": null,
+    "portal_read_only": false
+  },
+  "publication_submit": {
+    "canonical": "publication_submit",
+    "audience": "operator",
+    "minimum_permission": "write",
+    "operation": "mutation",
+    "space_scope_argument": null,
+    "portal_read_only": false
+  },
+  "publication_cancel": {
+    "canonical": "publication_cancel",
+    "audience": "operator",
+    "minimum_permission": "write",
+    "operation": "mutation",
+    "space_scope_argument": null,
+    "portal_read_only": false
+  },
+  "publication_apply": {
+    "canonical": "publication_apply",
+    "audience": "operator",
+    "minimum_permission": "write",
+    "operation": "mutation",
+    "space_scope_argument": null,
+    "portal_read_only": false
+  },
+  "publication_get": {
+    "canonical": "publication_get",
+    "audience": "operator",
+    "minimum_permission": "read",
+    "operation": "read",
+    "space_scope_argument": null,
+    "portal_read_only": false
+  },
+  "publication_list": {
+    "canonical": "publication_list",
+    "audience": "operator",
+    "minimum_permission": "read",
+    "operation": "read",
+    "space_scope_argument": null,
+    "portal_read_only": false
+  },
+  "publication_review": {
+    "canonical": "publication_review",
+    "audience": "operator",
+    "minimum_permission": "manage",
+    "operation": "mutation",
+    "space_scope_argument": null,
+    "portal_read_only": false
+  },
+  "publication_policy_get": {
+    "canonical": "publication_policy_get",
+    "audience": "operator",
+    "minimum_permission": "read",
+    "operation": "read",
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
+  },
+  "publication_policy_set": {
+    "canonical": "publication_policy_set",
+    "audience": "operator",
+    "minimum_permission": "manage",
+    "operation": "mutation",
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "space_update": {
     "canonical": "space_update",
     "audience": "operator",
     "minimum_permission": "write",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "space_update_rules": {
     "canonical": "space_update_rules",
     "audience": "operator",
     "minimum_permission": "manage",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
+  },
+  "space_auto_consolidation": {
+    "canonical": "space_auto_consolidation",
+    "audience": "operator",
+    "minimum_permission": "manage",
+    "operation": "mutation",
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "space_export": {
     "canonical": "space_export",
     "audience": "operator",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "space_delete": {
     "canonical": "space_delete",
     "audience": "operator",
     "minimum_permission": "manage",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "mid_write": {
     "canonical": "mid_write",
     "audience": "operator",
     "minimum_permission": "manage",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "bank_write": {
     "canonical": "mid_write",
     "audience": "operator",
     "minimum_permission": "manage",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "mid_delete": {
     "canonical": "mid_delete",
     "audience": "operator",
     "minimum_permission": "manage",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "bank_delete": {
     "canonical": "mid_delete",
     "audience": "operator",
     "minimum_permission": "manage",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "bank_repair": {
     "canonical": "bank_repair",
     "audience": "operator",
     "minimum_permission": "manage",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "mid_archive_retry": {
     "canonical": "mid_archive_retry",
     "audience": "operator",
     "minimum_permission": "manage",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "bank_compact": {
     "canonical": "bank_compact",
     "audience": "operator",
     "minimum_permission": "manage",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "long_connect": {
     "canonical": "long_connect",
     "audience": "operator",
     "minimum_permission": "write",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "graph_connect": {
     "canonical": "long_connect",
     "audience": "operator",
     "minimum_permission": "write",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "long_disconnect": {
     "canonical": "long_disconnect",
     "audience": "operator",
     "minimum_permission": "write",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "graph_disconnect": {
     "canonical": "long_disconnect",
     "audience": "operator",
     "minimum_permission": "write",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "long_reindex": {
     "canonical": "long_reindex",
     "audience": "operator",
     "minimum_permission": "manage",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
+  },
+  "long_archive_reindex": {
+    "canonical": "long_archive_reindex",
+    "audience": "operator",
+    "minimum_permission": "manage",
+    "operation": "mutation",
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "ontology_list": {
     "canonical": "ontology_list",
     "audience": "operator",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": true
+  },
+  "long_ontology_set": {
+    "canonical": "long_ontology_set",
+    "audience": "operator",
+    "minimum_permission": "manage",
+    "operation": "mutation",
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "ontology_get": {
     "canonical": "ontology_get",
     "audience": "operator",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": true
   },
   "ontology_validate": {
     "canonical": "ontology_validate",
     "audience": "operator",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "long_ingest_async": {
     "canonical": "long_ingest_async",
     "audience": "operator",
     "minimum_permission": "manage",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "long_ingest_status": {
     "canonical": "long_ingest_status",
     "audience": "operator",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": true
   },
   "long_ingest_list": {
     "canonical": "long_ingest_list",
     "audience": "operator",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": true
+  },
+  "long_pending_list": {
+    "canonical": "long_pending_list",
+    "audience": "operator",
+    "minimum_permission": "read",
+    "operation": "read",
+    "space_scope_argument": "space_id",
+    "portal_read_only": true
   },
   "long_ingest_cancel": {
     "canonical": "long_ingest_cancel",
     "audience": "operator",
     "minimum_permission": "write",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "long_document_list": {
     "canonical": "long_document_list",
     "audience": "operator",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": true
   },
   "long_document_get": {
     "canonical": "long_document_get",
     "audience": "operator",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": true
   },
   "inference_self_test": {
     "canonical": "inference_self_test",
     "audience": "operator",
     "minimum_permission": "manage",
     "operation": "mutation",
-    "space_scope_argument": null
+    "space_scope_argument": null,
+    "portal_read_only": false
   },
   "backup_create": {
     "canonical": "backup_create",
     "audience": "operator",
     "minimum_permission": "write",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "backup_list": {
     "canonical": "backup_list",
     "audience": "operator",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
   },
   "backup_restore": {
     "canonical": "backup_restore",
     "audience": "operator",
     "minimum_permission": "manage",
     "operation": "mutation",
-    "space_scope_argument": null
+    "space_scope_argument": null,
+    "portal_read_only": false
   },
   "backup_download": {
     "canonical": "backup_download",
     "audience": "operator",
     "minimum_permission": "read",
     "operation": "read",
-    "space_scope_argument": null
+    "space_scope_argument": null,
+    "portal_read_only": false
   },
   "backup_delete": {
     "canonical": "backup_delete",
     "audience": "operator",
     "minimum_permission": "manage",
     "operation": "mutation",
-    "space_scope_argument": null
+    "space_scope_argument": null,
+    "portal_read_only": false
+  },
+  "admin_configuration": {
+    "canonical": "admin_configuration",
+    "audience": "operator",
+    "minimum_permission": "admin",
+    "operation": "read",
+    "space_scope_argument": null,
+    "portal_read_only": false
   },
   "admin_audit_recent": {
     "canonical": "admin_audit_recent",
     "audience": "operator",
     "minimum_permission": "admin",
     "operation": "read",
-    "space_scope_argument": null
+    "space_scope_argument": null,
+    "portal_read_only": false
   },
   "admin_create_token": {
     "canonical": "admin_create_token",
     "audience": "operator",
     "minimum_permission": "admin",
     "operation": "mutation",
-    "space_scope_argument": null
+    "space_scope_argument": null,
+    "portal_read_only": false
   },
   "admin_list_tokens": {
     "canonical": "admin_list_tokens",
     "audience": "operator",
     "minimum_permission": "admin",
     "operation": "read",
-    "space_scope_argument": null
+    "space_scope_argument": null,
+    "portal_read_only": false
   },
   "admin_revoke_token": {
     "canonical": "admin_revoke_token",
     "audience": "operator",
     "minimum_permission": "admin",
     "operation": "mutation",
-    "space_scope_argument": null
+    "space_scope_argument": null,
+    "portal_read_only": false
   },
   "admin_delete_token": {
     "canonical": "admin_delete_token",
     "audience": "operator",
     "minimum_permission": "admin",
     "operation": "mutation",
-    "space_scope_argument": null
+    "space_scope_argument": null,
+    "portal_read_only": false
   },
   "admin_purge_tokens": {
     "canonical": "admin_purge_tokens",
     "audience": "operator",
     "minimum_permission": "admin",
     "operation": "mutation",
-    "space_scope_argument": null
+    "space_scope_argument": null,
+    "portal_read_only": false
   },
   "admin_update_token": {
     "canonical": "admin_update_token",
     "audience": "operator",
     "minimum_permission": "admin",
     "operation": "mutation",
-    "space_scope_argument": null
+    "space_scope_argument": null,
+    "portal_read_only": false
   },
   "admin_bulk_update_tokens": {
     "canonical": "admin_bulk_update_tokens",
     "audience": "operator",
     "minimum_permission": "admin",
     "operation": "mutation",
-    "space_scope_argument": null
+    "space_scope_argument": null,
+    "portal_read_only": false
   },
   "admin_gc_notes": {
     "canonical": "admin_gc_notes",
     "audience": "operator",
     "minimum_permission": "admin",
     "operation": "mutation",
-    "space_scope_argument": "space_id"
+    "space_scope_argument": "space_id",
+    "portal_read_only": false
+  },
+  "space_activity_summary": {
+    "canonical": "space_activity_summary",
+    "audience": "operator",
+    "minimum_permission": "read",
+    "operation": "read",
+    "space_scope_argument": "space_ids",
+    "portal_read_only": true
+  },
+  "space_activity_operations": {
+    "canonical": "space_activity_operations",
+    "audience": "operator",
+    "minimum_permission": "read",
+    "operation": "read",
+    "space_scope_argument": "space_ids",
+    "portal_read_only": true
+  },
+  "space_hourly_summaries": {
+    "canonical": "space_hourly_summaries",
+    "audience": "operator",
+    "minimum_permission": "read",
+    "operation": "read",
+    "space_scope_argument": "space_ids",
+    "portal_read_only": true
+  },
+  "space_hourly_sources": {
+    "canonical": "space_hourly_sources",
+    "audience": "operator",
+    "minimum_permission": "read",
+    "operation": "read",
+    "space_scope_argument": "space_id",
+    "portal_read_only": true
   }
 });

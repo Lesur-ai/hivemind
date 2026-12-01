@@ -116,7 +116,12 @@ async def test_actual_task_cancellation_terminates_the_record():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("raises", [False, True])
-async def test_terminal_transition_cannot_wait_on_a_contended_state_lock(raises):
+async def test_terminal_transition_cannot_wait_on_a_contended_state_lock(raises, monkeypatch):
+    # A process-wide automation service left by an earlier test in the same
+    # worker adds an unrelated suspension (the auxiliary ``finish``) after
+    # the terminal write, so ``task.done()`` would depend on test order (#1585).
+    from live_mem.core import mid_automation
+    monkeypatch.setattr(mid_automation, "_auto_consolidation_service", None)
     queue = ConsolidationQueueService()
     started, release = asyncio.Event(), asyncio.Event()
     report = {"status": "ok", "files_total": 1, "files_over_limit": 1}
@@ -136,12 +141,16 @@ async def test_terminal_transition_cannot_wait_on_a_contended_state_lock(raises)
         release.set()
         await asyncio.sleep(0)
         terminal_without_wait = task.done()
+        # The record itself is terminal while the lock is still held.
+        recorded, = queue._jobs.values()
+        terminal_status = recorded.status
         if not terminal_without_wait:
             task.cancel()  # exercise the old finalization cancellation window
         outcome, = await asyncio.gather(task, return_exceptions=True)
     finally:
         queue._state_lock.release()
     assert terminal_without_wait
+    assert terminal_status == ("failed" if raises else "succeeded")
     assert outcome is (failure if raises else report)
     job = (await queue.get_space_summary("project"))["manual_compaction"]
     assert job["status"] == ("failed" if raises else "succeeded")

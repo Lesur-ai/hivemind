@@ -140,6 +140,7 @@ from .secret import (
     hash_invitation_secret,
     verify_invitation_secret,
 )
+from .transport import MeshProtocolRefusal, MeshTransportError
 from .wire import (
     MeshHttpOperation,
     MeshRequestEnvelope,
@@ -5952,6 +5953,37 @@ class MeshPairingService:
                             space_id, expected_state_token=expected_state_token
                         )
 
+    async def _refuse_short_write_receipts(self, space_id: str) -> None:
+        """#1348: a space holding SHORT write receipts is not prepared for Project Mesh.
+
+        The receipts are bound to the local SHORT notes of one DirectLocal incarnation and
+        have no Mesh protocol, so preparation refuses before any state change rather than
+        carry them silently. Expired records are collected first (the lifecycle lock is
+        already held here); the refusal stands only while some remain.
+        """
+
+        from ..core.auth_runtime import get_auth_runtime
+        from ..core.short_event import MAX_EVENTS_PER_SPACE
+        from ..core.short_receipts import holds_receipts
+
+        service = getattr(get_auth_runtime(), "short_receipts", None)
+        if service is not None:
+            try:
+                # One operator-initiated pass over the whole bounded namespace.
+                await service.reclaim_locked(
+                    space_id,
+                    limit=MAX_EVENTS_PER_SPACE,
+                    examine=MAX_EVENTS_PER_SPACE,
+                )
+            except Exception:
+                pass  # Best effort: the presence check below decides.
+        if await holds_receipts(self._storage_factory(), f"{space_id}/"):
+            raise MeshPairingServiceError(
+                "source_has_short_write_receipts",
+                "the space holds SHORT write receipts that Project Mesh cannot carry; "
+                "retry after their retention has elapsed",
+            )
+
     async def _prepare_source_locked(
         self, space_id: str, *, expected_state_token: str
     ) -> dict[str, Any]:
@@ -5970,6 +6002,10 @@ class MeshPairingService:
                     "source state changed; refresh before preparing",
                 )
             if current["state"] == "ready":
+                from .authority_store import before_effect
+                retained = await self.store.get_source_preparation(space_id)
+                if retained is not None:
+                    before_effect(self, dict(kind='prepare', intent=retained.as_dict()))
                 return {"result": "already_ready", "source": current}
             if current["state"] not in {
                 "local_only_can_prepare",
@@ -5990,6 +6026,7 @@ class MeshPairingService:
 
             intent = await self.store.get_source_preparation(space_id)
             if intent is None:
+                await self._refuse_short_write_receipts(space_id)
                 now_ms = self._clock_ms()
                 started_at_iso = datetime.fromtimestamp(
                     now_ms / 1000, tz=timezone.utc
@@ -6011,6 +6048,8 @@ class MeshPairingService:
                     completed_at_ms=0,
                     expected_state_token=expected_state_token,
                 )
+                from .authority_store import retained_prepare
+                intent = retained_prepare(self, space_id) or intent
                 expected = self._source_genesis_models(intent)
                 try:
                     projected_snapshot = (
@@ -6041,8 +6080,12 @@ class MeshPairingService:
                         "source snapshot could not be projected safely",
                     ) from exc
                 self._assert_source_bootstrap_capacity(projected_snapshot)
+                from .authority_store import before_effect
+                before_effect(self, dict(kind='prepare', intent=intent.as_dict()))
                 await self.store.put_source_preparation(intent)
 
+        from .authority_store import before_effect
+        before_effect(self, dict(kind='prepare', intent=intent.as_dict()))
         exact, phase, expected = await self._preparation_progress(space_id, intent)
         if not exact:
             raise MeshPairingServiceError(
@@ -6259,6 +6302,8 @@ class MeshPairingService:
             updated_at_ms=now,
             expires_at_ms=now + MESH_INVITATION_TTL_MILLISECONDS,
         )
+        from .authority_store import before_effect
+        before_effect(self, dict(kind='pair', role='source', pair_id=pair_id, digest=signed.digest()))
         await self.store.put_blob(pair_id, "invitation", signed.canonical_bytes())
         await self.store.put_session(session)
         return {
@@ -6272,6 +6317,125 @@ class MeshPairingService:
     # ==================================================================
     # TARGET — Action 2: accept invitation (reserve + claim)
     # ==================================================================
+
+    async def preview_invitation(
+        self, invitation_bytes: bytes, *, source_endpoint: str
+    ) -> dict:
+        """Validate an invitation for display and project the local target.
+
+        Read-only (#604): it never contacts the source, never sees the
+        one-time secret and writes nothing. It applies accept's invitation
+        checks in the same order, then reports whether the signed space id can
+        be created or reused here. The target projection is advisory; Accept
+        re-decides blankness and reservation under its own locks.
+        """
+
+        try:
+            signed_invitation = SignedMeshArtifact.from_bytes(invitation_bytes)
+            signed_invitation.verify()
+        except MeshArtifactError as exc:
+            raise MeshPairingServiceError("bad_invitation", "invitation is invalid") from exc
+        invitation = signed_invitation.artifact
+        if type(invitation) is not MeshInvitation:
+            raise MeshPairingServiceError("bad_invitation", "not a Mesh invitation")
+        if self._clock_ms() >= invitation.expires_at_ms:
+            raise MeshPairingServiceError("expired", "invitation has expired")
+        if decode_membership_public_key(invitation.source_public_key) == decode_membership_public_key(
+            self._config.public_key
+        ):
+            raise MeshPairingServiceError("self_pairing", "cannot pair a space with itself")
+        canonical_source_endpoint = self._canonical_peer_endpoint(source_endpoint)
+        return {
+            "preview": {
+                "pair_id": invitation.pair_id,
+                "space_id": invitation.space_id,
+                "source_fingerprint": invitation.source_fingerprint,
+                "source_endpoint": canonical_source_endpoint,
+                "membership_epoch": invitation.membership_epoch,
+                "issued_at_ms": invitation.issued_at_ms,
+                "expires_at_ms": invitation.expires_at_ms,
+            },
+            "target": await self._preview_target(
+                invitation.space_id,
+                invitation.pair_id,
+                expected_intent={
+                    "pair_id": invitation.pair_id,
+                    "space_id": invitation.space_id,
+                    "invitation_digest": signed_invitation.digest(),
+                    "source_fingerprint": invitation.source_fingerprint,
+                    "target_fingerprint": self._config.fingerprint,
+                },
+            ),
+        }
+
+    async def _preview_target(
+        self, space_id: str, pair_id: str, *, expected_intent: dict
+    ) -> dict:
+        target: dict[str, Any] = {
+            "space_id": space_id,
+            "exists": None,
+            "blank": None,
+            "reserved": None,
+            "pairing_state": None,
+            "reason_code": "target_unavailable",
+            "can_accept_existing": False,
+            "can_create_and_accept": False,
+            "can_retry_accept": False,
+            "requested_scopes": None,
+        }
+        try:
+            session = await self.store.get_session(pair_id)
+            intent = await self.store.get_target_acceptance_intent(pair_id)
+            reserved_by = await self.store.get_reservation_direct(space_id)
+            exists = await self._storage_factory().exists(f"{space_id}/_meta.json")
+            try:
+                await self._bootstrap()._assert_blank_target(space_id)
+                blank = True
+            except BootstrapError:
+                blank = False
+        except Exception:
+            # Unknown local state is never projected as creatable/acceptable.
+            return target
+        target.update(
+            exists=bool(exists),
+            blank=blank,
+            reserved=reserved_by is not None,
+            pairing_state=session.state if session is not None else None,
+        )
+        # An interrupted Accept of THIS signed invitation (claim never
+        # delivered, or a crash before the local session) is the exact prefix
+        # accept_invitation() completes idempotently; the source also accepts
+        # an identical claim again. Offer only that retry, with the scopes the
+        # immutable intent froze, never a new acceptance.
+        retryable = (
+            intent is not None
+            and {k: v for k, v in intent.items() if k != "requested_scopes"} == expected_intent
+            and reserved_by == pair_id
+            and (
+                session is None
+                or (
+                    session.role == MeshPairingRole.TARGET.value
+                    and session.state == MeshPairingState.CLAIMED.value
+                )
+            )
+        )
+        if retryable:
+            target["reason_code"] = "retry_claimed_accept"
+            target["can_retry_accept"] = True
+            target["requested_scopes"] = list(intent["requested_scopes"])
+        elif session is not None:
+            target["reason_code"] = "pairing_exists"
+        elif reserved_by is not None:
+            target["reason_code"] = "space_reserved"
+        elif not blank:
+            target["reason_code"] = "populated_target"
+        elif exists:
+            target["reason_code"] = "use_existing_blank_space"
+            target["can_accept_existing"] = True
+        else:
+            target["reason_code"] = "create_blank_space"
+            target["can_create_and_accept"] = True
+        return target
 
     async def accept_invitation(
         self,
@@ -6524,6 +6688,9 @@ class MeshPairingService:
                         raise MeshPairingServiceError(
                             "pair_conflict", "partial pairing reservation is not owned"
                         )
+                    from .authority_store import before_effect
+                    before_effect(self, dict(kind='pair', role='target', pair_id=pair_id, digest=signed_invitation.digest(),
+                        scopes_digest=self._target_requested_scopes_digest(session)))
                     await self.store.put_target_acceptance_intent(
                         pair_id, acceptance_intent
                     )
@@ -6592,20 +6759,11 @@ class MeshPairingService:
                     raise MeshPairingServiceError(
                         "pair_conflict", "pairing id is already bound to another invitation"
                     )
-                # Canonicalize compatible pre-#417 HTTPS endpoints as an
-                # idempotent operational migration.  Invalid/unsafe legacy
-                # endpoints remain a fail-closed conflict and require the
-                # explicit endpoint-repair path; they are never reused raw.
-                if (
-                    existing.source_endpoint != stored_source_endpoint
-                    or existing.target_endpoint != stored_target_endpoint
-                ):
-                    existing = existing.with_fields(
-                        now_ms=self._clock_ms(),
-                        source_endpoint=stored_source_endpoint,
-                        target_endpoint=stored_target_endpoint,
-                    )
-                    await self.store.put_session(existing)
+                if existing.state in ('cancelled', 'refused', 'expired'):
+                    # Only the fully validated retained target can make an
+                    # already-unbound retry non-binding in the lifecycle.
+                    from .authority_store import classify_terminal_target
+                    classify_terminal_target(self)
                 async with self.store.space_lock(target_space_id):
                     reservation = await self.store.get_reservation(target_space_id)
                     if not existing.is_terminal():
@@ -6614,12 +6772,31 @@ class MeshPairingService:
                                 "pair_conflict",
                                 "pairing reservation is no longer owned",
                             )
+                    # A migration is an effect too: a non-terminal session
+                    # must still own the reservation before it is admitted.
+                    if (
+                        existing.source_endpoint != stored_source_endpoint
+                        or existing.target_endpoint != stored_target_endpoint
+                    ):
+                        from .authority_store import before_effect
+                        before_effect(self, dict(kind='pair', role='target', pair_id=pair_id, digest=signed_invitation.digest(),
+                            scopes_digest=self._target_requested_scopes_digest(existing)))
+                        existing = existing.with_fields(
+                            now_ms=self._clock_ms(),
+                            source_endpoint=stored_source_endpoint,
+                            target_endpoint=stored_target_endpoint,
+                        )
+                        await self.store.put_session(existing)
+                    if not existing.is_terminal():
                         # The intent is a pre-reservation provenance record,
                         # not an upgrade marker for old terminal history.  A
                         # compatible retry may add it only while the current
                         # non-terminal target session still owns its fence;
                         # otherwise a legacy ACTIVE session would be silently
                         # reclassified as a #417 receipt-loss tail.
+                        from .authority_store import before_effect
+                        before_effect(self, dict(kind='pair', role='target', pair_id=pair_id, digest=signed_invitation.digest(),
+                        scopes_digest=self._target_requested_scopes_digest(existing)))
                         await self.store.put_target_acceptance_intent(
                             pair_id, acceptance_intent
                         )
@@ -6693,6 +6870,9 @@ class MeshPairingService:
                     # reserve then still leaves a durable pair-id -> space
                     # authority, so an attacker cannot reuse the caller-set
                     # pair id to reserve a second target space.
+                    from .authority_store import before_effect
+                    before_effect(self, dict(kind='pair', role='target', pair_id=pair_id, digest=signed_invitation.digest(),
+                        scopes_digest=self._target_requested_scopes_digest(session)))
                     await self.store.put_target_acceptance_intent(
                         pair_id, acceptance_intent
                     )
@@ -6885,6 +7065,14 @@ class MeshPairingService:
                     raise MeshPairingServiceError(
                         "populated_target", "orphaned reservation target is no longer blank"
                     ) from exc
+                from .authority_store import before_effect
+                owner = next((candidate for candidate in (target_fence, target_current_tail, target_floor)
+                              if candidate is not None), None)
+                evidence = (dict(kind='pair', role='target', pair_id=pair_id,
+                    digest=owner.authority.invitation_digest, scopes_digest=owner.authority.requested_scopes_digest)
+                    if owner is not None else dict(kind='orphan', pair_id=pair_id,
+                        digest=hashlib.sha256(canonical_dumps(dict(space_id=space_id, pair_id=pair_id))).hexdigest()))
+                before_effect(self, evidence)
                 if held_fence or held_current_tail or floor_only_prefix:
                     await self._release_target_pairing_fence_for_orphan(
                         space_id=space_id, pair_id=pair_id
@@ -6896,6 +7084,77 @@ class MeshPairingService:
             "space_id": space_id,
             "state": "orphaned_reservation_released",
         }
+
+    async def observe_target_approval(self, pair_id: str) -> dict:
+        """Report whether the source approved a claimed target, read-only (#604).
+
+        Used by the admin console's bounded approval watch so it never polls
+        the mutating enrollment action. It takes no lock and persists nothing:
+        an ``approved`` answer rests on the same verifier enrollment uses, and
+        enrollment re-fetches and re-verifies under its own pair lock anyway.
+        """
+
+        session = await self.store.get_session(pair_id)
+        if session is None or session.role != MeshPairingRole.TARGET.value:
+            raise MeshPairingServiceError("unknown_pair", "unknown target pairing")
+        result = {"pair_id": pair_id, "state": session.state, "approval": "not_applicable"}
+        if session.state != MeshPairingState.CLAIMED.value:
+            return result
+        try:
+            status_resp = await self._client(session.source_endpoint).status(
+                space_id=session.space_id,
+                epoch=session.base_epoch,
+                target_fingerprint=session.source_fingerprint,
+                pair_id=pair_id,
+            )
+        except MeshProtocolRefusal:
+            return {**result, "approval": "pending"}
+        except (MeshTransportError, MeshDestinationError):
+            return {**result, "approval": "unreachable"}
+        if status_resp.status_code != 200:
+            # Before approval the source authorizes no status for this target,
+            # so "not approved yet" and an unsigned refusal look the same.
+            return {**result, "approval": "pending"}
+        status_body = self._verify_source_response(
+            status_resp,
+            source_fingerprint=session.source_fingerprint,
+            correlation_id=pair_id,
+        )
+        try:
+            status = canonical_loads(status_body)
+        except Exception as exc:
+            raise MeshPairingServiceError("bad_response", "peer response is not verifiable") from exc
+        if not isinstance(status, dict):
+            raise MeshPairingServiceError("bad_response", "peer response is not verifiable")
+        encoded_disposition = status.get("terminal_disposition_b64")
+        if encoded_disposition is not None:
+            try:
+                disposition = SignedSourceTerminalDispositionReceipt.from_bytes(
+                    _unb64(encoded_disposition)
+                )
+            except Exception as exc:
+                raise MeshPairingServiceError(
+                    "source_unverified", "source terminal disposition is invalid"
+                ) from exc
+            if not await self._target_terminal_disposition_matches_session(
+                disposition, session
+            ):
+                raise MeshPairingServiceError(
+                    "source_unverified",
+                    "source terminal disposition does not match this target",
+                )
+            return {**result, "approval": "cancelled"}
+        if "approval_b64" not in status or "bootstrap_envelope_b64" not in status:
+            return {**result, "approval": "pending"}
+        try:
+            await self._verified_approval_from_status(session, status)
+        except MeshPairingServiceError:
+            raise
+        except Exception as exc:
+            raise MeshPairingServiceError(
+                "bad_binding", "approval is not bound to this target"
+            ) from exc
+        return {**result, "approval": "approved"}
 
     async def run_target_enrollment(self, pair_id: str) -> dict:
         """Drive the target through status -> bootstrap import -> final ACK, then
@@ -7433,6 +7692,27 @@ class MeshPairingService:
             raise MeshPairingServiceError(
                 "source_not_ready", "source is not currently safe for target resync"
             )
+        signed_approval, signed_env = await self._verified_approval_from_status(
+            session, status
+        )
+        # Retain the complete signed chain root before the imported state may be
+        # used.  Later activation tails authenticate the original source against
+        # these bytes, never against a mutable target session field.
+        await self.store.put_blob(
+            session.pair_id, "validated_approval", signed_approval.canonical_bytes()
+        )
+        return signed_env
+
+    async def _verified_approval_from_status(
+        self, session: MeshPairingSession, status: dict
+    ) -> tuple[SignedMeshArtifact, SignedMeshBootstrapEnvelope]:
+        """Verify a source status payload's approval chain without writing.
+
+        Shared by enrollment and the read-only admin approval observation so a
+        displayed ``approved`` can never rest on a weaker predicate than the
+        one enrollment enforces before import.
+        """
+
         signed_approval = SignedMeshArtifact.from_bytes(_unb64(status["approval_b64"]))
         signed_env = SignedMeshBootstrapEnvelope.from_bytes(_unb64(status["bootstrap_envelope_b64"]))
         signed_env.verify()
@@ -7469,13 +7749,7 @@ class MeshPairingService:
             or env.membership_epoch != approval.membership_epoch + 1
         ):
             raise MeshPairingServiceError("bad_binding", "bootstrap envelope is not bound to this pairing")
-        # Retain the complete signed chain root before the imported state may be
-        # used.  Later activation tails authenticate the original source against
-        # these bytes, never against a mutable target session field.
-        await self.store.put_blob(
-            session.pair_id, "validated_approval", signed_approval.canonical_bytes()
-        )
-        return signed_env
+        return signed_approval, signed_env
 
     async def _fetch_verified_bootstrap_payload(
         self,
@@ -9498,6 +9772,9 @@ class MeshPairingService:
                             raise MeshPairingServiceError(
                                 "not_cancellable", "legacy target cancellation is not blank"
                             ) from exc
+                    from .authority_store import before_effect
+                    before_effect(self, dict(kind='pair', role='target', pair_id=pair_id,
+                        digest=fresh.invitation_digest, scopes_digest=self._target_requested_scopes_digest(fresh)))
                     await self.store.release(fresh.space_id, pair_id)
             return {"pair_id": pair_id, "state": MeshPairingState.CANCELLED.value}
         if session.role == MeshPairingRole.TARGET.value:

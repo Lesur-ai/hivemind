@@ -20,6 +20,7 @@ Arborescence S3 :
 Voir S3_DATA_MODEL.md pour les détails.
 """
 
+import asyncio
 import base64
 import io
 import json as _json
@@ -29,6 +30,8 @@ import tarfile
 import uuid
 from datetime import datetime, timezone
 
+from . import analytics
+from .core_catalog import catalog_mutation
 from .storage import get_storage, inventory_object_size
 from .locks import get_lock_manager
 from .models import mask_meta_secrets
@@ -80,6 +83,70 @@ _COMPACTION_BACKUP_TIMESTAMP = re.compile(
 )
 
 
+# Fresh seconds an ordinary backup waits for before failing closed when its
+# timestamp prefix is already occupied (#603).
+_PUBLIC_BACKUP_ID_ATTEMPTS = 3
+_sleep = asyncio.sleep  # test seam: a deterministic clock replaces it
+
+
+async def restore_authorization():
+    """Capture the request-aware authorizer, excluding every credential secret."""
+    from ..auth.context import get_effective_token_info, get_local_caller
+    from .models import BackupRestoreActor
+    from hivemind_inference.space_archive import require
+    info = dict(get_effective_token_info() or {})
+    local = get_local_caller()
+    if local is not None:
+        actor = BackupRestoreActor(kind='local_declared', name=local.declared_agent,
+                                   reference=local.local_actor_id)
+    elif info.get('type') == 'bootstrap' or info.get('mode') == 'bootstrap':
+        actor = BackupRestoreActor(kind='bootstrap', name='admin', reference='bootstrap-key')
+    elif info.get('type') == 'auth17' and info.get('mode') == 'browser':
+        from .auth_runtime import get_auth_runtime
+        from hivemind_authority.loader import offload_read
+        from .auth_policy import store_browser_identity
+        runtime = get_auth_runtime()
+        def author(q):
+            identity = store_browser_identity(q, info, runtime.clock())
+            return q.get('users', (identity.principal_id,))
+        user = await offload_read(runtime.authority, runtime.authority.read, None, author)
+        actor = BackupRestoreActor(kind='credential', reference='session:'+info['session_id'],
+                                   user_id=user['user_id'], name=user['email'], owner_email=user['email'])
+    elif info.get('type') == 'token':
+        from .tokens import get_token_service
+        require(type(info.get('token_hash')) is str, 'backup_authorizer_unavailable')
+        actor = BackupRestoreActor(**await get_token_service().restore_authorizer(info['token_hash']))
+    else:
+        require(not info, 'backup_authorizer_unavailable')
+        actor = BackupRestoreActor(kind='unattributed')  # internal callers without request auth
+    return dict(authorized_at=datetime.now(timezone.utc).isoformat(),
+                authorized_by=actor.model_dump(mode='json'))
+
+
+def can_view_restore_authorizer(space_id):
+    from ..auth.context import check_access, check_manage_permission
+    try:
+        from ..auth.context import is_browser, get_effective_token_info
+        if is_browser(get_effective_token_info()):
+            from ..auth.backup_authority import refusal
+            return refusal(space_id, 'manage', store_mode=True) is None
+        return check_access(space_id) is None and check_manage_permission() is None
+    except Exception:
+        return False
+
+
+def backup_restore_origin(backup_ref, authorization, *, captured_at=None):
+    from .models import BackupRestoreOrigin
+    return BackupRestoreOrigin(backup_ref=backup_ref, captured_at=captured_at,
+        **authorization).model_dump(mode='json')
+
+
+def restored_metadata(meta, origin):
+    """The archive supplies content, never the new local lifecycle or authorizer."""
+    return {**meta, 'catalog_incarnation': uuid.uuid4().hex,
+            'catalog_restore_origin': origin}
+
+
 class BackupService:
     """
     Service de sauvegarde et restauration d'espaces mémoire.
@@ -92,6 +159,7 @@ class BackupService:
         *,
         operation_id: str | None = None,
         storage=None,
+        finalize=None,
     ) -> dict:
         """
         Crée un snapshot complet de l'espace sur S3.
@@ -106,6 +174,8 @@ class BackupService:
                 calls retain the deletable timestamp-only form.
             storage: Internal injected storage view; defaults to the normal
                 process storage service for public backup operations.
+            finalize: Optional internal callback after an ordinary backup
+                succeeds, while its per-space lock is still held.
 
         Returns:
             {"status": "created", "backup_id": "...", ...}
@@ -122,6 +192,58 @@ class BackupService:
                 "message": f"Space '{space_id}' not found",
             }
 
+        if operation_id is not None and (
+            type(operation_id) is not str
+            or len(operation_id) != 32
+            or any(character not in "0123456789abcdef" for character in operation_id)
+        ):
+            raise ValueError("operation_id must be 32 lowercase hexadecimal characters")
+
+        # Ordinary backups keep the historical ``space/timestamp`` form, so
+        # two of them in the same second would share one prefix and the later
+        # copy would overwrite the earlier snapshot (#603). Serialise them per
+        # space and move to a fresh second when the prefix is already taken.
+        # The lock is process-local: separate server processes sharing one
+        # bucket are not serialised. Suffixed preimages are already unique.
+        if operation_id is not None:
+            return await self._create_snapshot(
+                storage, space_id, description, operation_id,
+            )
+
+        async def ordinary_snapshot():
+            result = await self._create_snapshot(storage, space_id, description, None)
+            if finalize is not None and result.get('status') == 'created':
+                await finalize(result)
+            return result
+
+        async with get_lock_manager().public_backup(space_id):
+            # A storage copy keeps running after its caller is cancelled, so
+            # the lock must outlive the caller: the snapshot runs to the end
+            # in its own task and the lock is released only once it settles,
+            # even under repeated cancellation. The caller's cancellation is
+            # then re-raised; the completed snapshot stays a whole backup.
+            snapshot = asyncio.ensure_future(ordinary_snapshot())
+            cancelled = False
+            while True:
+                try:
+                    result = await asyncio.shield(snapshot)
+                    break
+                except asyncio.CancelledError:
+                    if not snapshot.done():
+                        cancelled = True
+                        continue
+                    if snapshot.cancelled():
+                        raise
+                    cancelled = True
+                    result = snapshot.result()
+                    break
+            if cancelled:
+                raise asyncio.CancelledError
+            return result
+
+    async def _create_snapshot(
+        self, storage, space_id: str, description: str, operation_id: str | None,
+    ) -> dict:
         # Générer le timestamp pour le backup. The historical public form
         # remains ``space/timestamp``. A caller that must retain a distinct
         # same-second preimage can append one opaque operation id without
@@ -129,13 +251,23 @@ class BackupService:
         now = datetime.now(timezone.utc)
         ts = now.strftime("%Y-%m-%dT%H-%M-%S")
         if operation_id is not None:
-            if (
-                type(operation_id) is not str
-                or len(operation_id) != 32
-                or any(character not in "0123456789abcdef" for character in operation_id)
-            ):
-                raise ValueError("operation_id must be 32 lowercase hexadecimal characters")
             ts = f"{ts}-{operation_id}"
+        else:
+            attempts = 0
+            while await storage.list_objects(f"_backups/{space_id}/{ts}/"):
+                attempts += 1
+                if attempts > _PUBLIC_BACKUP_ID_ATTEMPTS:
+                    return {
+                        "status": "error",
+                        "error": "backup_id_unavailable",
+                        "message": (
+                            "No free backup identifier for this space; "
+                            "nothing was copied. Retry in a few seconds."
+                        ),
+                    }
+                await _sleep(1 - now.microsecond / 1_000_000 + 0.01)
+                now = datetime.now(timezone.utc)
+                ts = now.strftime("%Y-%m-%dT%H-%M-%S")
         backup_prefix = f"_backups/{space_id}/{ts}/"
         backup_id = f"{space_id}/{ts}"
 
@@ -320,9 +452,11 @@ class BackupService:
 
         return {"status": "ok", "backups": backups, "total": len(backups)}
 
-    async def restore(self, backup_id: str, unsafe_recovery: bool = False) -> dict:
+    @catalog_mutation(parameter='backup_id', backup=True, lifecycle=True)
+    async def restore(self, backup_id: str, unsafe_recovery: bool = False, *, storage=None, space=None) -> dict:
         """Restore while serialized with create/delete/source preparation."""
 
+        authorization = await restore_authorization()
         parts = backup_id.split("/", 1)
         if len(parts) != 2:
             return {
@@ -335,11 +469,11 @@ class BackupService:
             return namespace_error
         async with get_lock_manager().space_lifecycle(space_id):
             return await self._restore_locked(
-                backup_id, unsafe_recovery=unsafe_recovery
+                backup_id, unsafe_recovery=unsafe_recovery, authorization=authorization, storage=storage, space=space
             )
 
     async def _restore_locked(
-        self, backup_id: str, unsafe_recovery: bool = False
+        self, backup_id: str, unsafe_recovery: bool = False, *, authorization=None, storage=None, space=None
     ) -> dict:
         """
         Restaure un espace depuis un backup.
@@ -390,7 +524,7 @@ class BackupService:
             {"status": "ok", "files_restored": N, ...}
             ou {"status": "error", ...} si refusée (garde Hivemind / hérité).
         """
-        storage = get_storage()
+        storage = storage if storage is not None else get_storage()
 
         # Parser le backup_id
         parts = backup_id.split("/", 1)
@@ -418,6 +552,46 @@ class BackupService:
         # the full proof before target classification or any restore mutation.
         for obj in backup_objects:
             inventory_object_size(obj)
+
+        # Validate before generation writes or unsafe forward-forcing.
+        try:
+            if not any(obj['Key'] == f'{backup_prefix}_meta.json' for obj in backup_objects):
+                raise ValueError('backup_metadata_invalid')
+            backup_meta = await storage.get_json(f'{backup_prefix}_meta.json')
+            from .models import SpaceMeta
+            if type(backup_meta) is not dict or backup_meta.get('space_id') != space_id:
+                raise ValueError('backup_metadata_invalid')
+            SpaceMeta.model_validate(backup_meta)
+        except (ValueError, TypeError):
+            return dict(status='error', code='backup_metadata_invalid',
+                        message='Restore refused: missing or invalid backup metadata cannot persist restoration attribution; nothing was restored.')
+        if space is not None:
+            from .backup_incarnation import matches_recovery
+            from hivemind_inference.space_archive import require
+            current = await storage.get_json(f'{space_id}/_meta.json')
+            require(matches_recovery(backup_meta, space, timestamp, current), 'backup_authority_refused')
+
+        # #1348: a backup of a space that held SHORT write receipts is complete but is not a
+        # consistent cut of receipts and notes. Restoring it could present a stale
+        # ``committed`` or reopen an old event, so every branch below (including the explicit
+        # Hivemind recovery) refuses before any effect instead of silently omitting the
+        # critical namespace. ADR-0033.
+        from .short_event import NAMESPACE_DIR, blocks_restore
+
+        receipts_root = f"{backup_prefix}{NAMESPACE_DIR}/"
+        if any(
+            obj["Key"].startswith(receipts_root) and blocks_restore(obj["Key"][len(receipts_root):])
+            for obj in backup_objects
+        ):
+            return {
+                "status": "error",
+                "reason": "short_write_receipts_restore_unsupported",
+                "message": (
+                    f"Restore refused: backup '{backup_id}' contains SHORT write receipts, "
+                    "which cannot be restored as a consistent cut in this release. "
+                    "See docs/AUTH17_SHORT_EVENT_RECEIPTS.md."
+                ),
+            }
 
         # ── Garde Hivemind refus-par-défaut (P2-5 / #37 ; ADR-0014 Accepted) ──
         # Détection READ-ONLY (ADR-0008) AVANT le check hérité _meta.json. La
@@ -473,6 +647,8 @@ class BackupService:
                 backup_prefix=backup_prefix,
                 backup_objects=backup_objects,
                 hive_status_label=label,
+                authorization=authorization,
+                backup_meta=backup_meta,
             )
 
         # Pour local_only / not_a_space, on retombe sur le chemin HÉRITÉ inchangé.
@@ -497,18 +673,63 @@ class BackupService:
                 "message": f"Space '{space_id}' already exists. Delete it first.",
             }
 
+        # LOCAL-2 (§5): under ``off`` a restore never writes Mesh state; the
+        # destinations below already stay under the space prefix (no
+        # ``_system/``), and object copies preserve provenance bytes.
+        from .local_mode import local_mode_active
+        if local_mode_active() and any(
+                obj["Key"][len(backup_prefix):].startswith("_hivemind/") for obj in backup_objects):
+            return {
+                "status": "error",
+                "code": "not_applicable_in_local_mode",
+                "message": "Restore refused: this backup carries Project Mesh state, "
+                           "which local mode never restores. Nothing was restored.",
+            }
+
+        # Prepare all local metadata before the first restore effect.
+        authorization = authorization or await restore_authorization()
+        origin = backup_restore_origin(backup_id, authorization)
+        restored_meta = restored_metadata(backup_meta, origin)
+
+        # #694 (§6.6): a restored absent space may carry an old created_at, so
+        # its first write is a new, read-back analytics generation; otherwise
+        # deleted history could be served again. Refuse before any mutation.
+        async def backup_created_at():
+            return backup_meta.get('created_at')
+
+        if not await analytics.require_new_generation(space_id, backup_created_at):
+            return {
+                "status": "error",
+                "code": analytics.UNAVAILABLE_CODE,
+                "message": (
+                    f"Restore refused: the analytics generation of '{space_id}' "
+                    "could not be recorded (analytics_generation_unavailable). "
+                    "Nothing was restored; retry once storage is healthy."
+                ),
+            }
+
+        # The restored incarnation is new even when metadata/created_at are
+        # byte-identical to an earlier space. Publish its marker last.
         # Copier tous les fichiers du backup vers l'espace
-        for obj in backup_objects:
-            source_key = obj["Key"]
-            relative = source_key[len(backup_prefix) :]
-            dest_key = f"{space_id}/{relative}"
-            await storage.copy_object(source_key, dest_key)
+        try:
+            for obj in backup_objects:
+                source_key = obj["Key"]
+                relative = source_key[len(backup_prefix) :]
+                if relative in ('_meta.json', '_catalog_transition.json'):
+                    continue
+                dest_key = f"{space_id}/{relative}"
+                await storage.copy_object(source_key, dest_key)
+            await storage.put_json(f'{space_id}/_meta.json', restored_meta)
+        finally:
+            # #697: the restored space joins analytics reads at the next read.
+            analytics.space_changed(space_id)
 
         return {
             "status": "ok",
             "backup_id": backup_id,
             "space_id": space_id,
             "files_restored": len(backup_objects),
+            "catalog_restore_origin": origin,
         }
 
     # =====================================================================
@@ -523,6 +744,8 @@ class BackupService:
         backup_prefix: str,
         backup_objects: list,
         hive_status_label: str,
+        backup_meta: dict,
+        authorization=None,
     ) -> dict:
         """
         Chemin ``unsafe_recovery=True`` sur un label Hivemind (ADR-0014).
@@ -547,6 +770,8 @@ class BackupService:
         recovery audité).
         """
         storage = get_storage()
+        authorization = authorization or await restore_authorization()
+        origin = backup_restore_origin(backup_id, authorization)
         store = HivemindStateStore(storage, space_id)
 
         # ---- 1. Lire l'état live (pointeur, membership, term, tombstones, +
@@ -1149,7 +1374,7 @@ class BackupService:
             relative = source_key[len(backup_prefix) :]
             # Exclure les contenus Hivemind du backup (on a forcé en avant ; le
             # backup contient potentiellement une coordination plus ancienne).
-            if relative.startswith("_hivemind/"):
+            if relative == '_catalog_transition.json' or relative.startswith("_hivemind/"):
                 continue
             # Exclure bank/* (déjà matérialisé par apply_commit).
             if relative.startswith("bank/"):
@@ -1177,7 +1402,15 @@ class BackupService:
                         live_resurrection_skipped_from_backup += 1
                         continue
             dest_key = f"{space_id}/{relative}"
-            await storage.copy_object(source_key, dest_key)
+            if relative == '_meta.json':
+                meta = restored_metadata(backup_meta, origin)
+                await storage.put_json(dest_key, meta)
+                # #2243: a restored incarnation never shows the agents the
+                # overwritten one remembered (process memory, never raises).
+                from .space_agents import forget
+                forget(space_id)
+            else:
+                await storage.copy_object(source_key, dest_key)
             files_extra += 1
 
         return {
@@ -1187,6 +1420,7 @@ class BackupService:
             "files_restored": len(backup_objects),
             "files_extra_copied": files_extra,
             "unsafe_recovery": True,
+            "catalog_restore_origin": origin,
             "hive_status_label_pre": hive_status_label,
             "old": old_state,
             "new": new_state,
@@ -1374,7 +1608,7 @@ class BackupService:
             n += 1
         return n
 
-    async def download(self, backup_id: str) -> dict:
+    async def download(self, backup_id: str, *, storage=None, space=None) -> dict:
         """
         Télécharge un backup en archive tar.gz (base64).
 
@@ -1389,7 +1623,7 @@ class BackupService:
         Returns:
             {"status": "ok", "archive_base64": "...", ...}
         """
-        storage = get_storage()
+        storage = storage if storage is not None else get_storage()
 
         parts = backup_id.split("/", 1)
         if len(parts) != 2:
@@ -1411,6 +1645,16 @@ class BackupService:
         # Créer l'archive tar.gz
         buf = io.BytesIO()
         meta_key = f"{backup_prefix}_meta.json"
+        if space is not None:
+            from .backup_incarnation import matches_metadata
+            from hivemind_inference.space_archive import require
+            try:
+                raw = next((item["content"] for item in all_objects if item["key"] == meta_key), None)
+                meta = _json.loads(raw)
+            except (ValueError, TypeError):
+                meta = None
+            current = await storage.get_json(f'{space_id}/_meta.json')
+            require(current is not None and matches_metadata(meta, space, current), 'backup_authority_refused')
         with tarfile.open(fileobj=buf, mode="w:gz") as tar:
             for obj in all_objects:
                 arcname = obj["key"][len(backup_prefix) :]
@@ -1429,7 +1673,7 @@ class BackupService:
                         # → on remplace par un meta vide protecteur.
                         content = "{}"
 
-                data = content.encode("utf-8")
+                data = content if isinstance(content, bytes) else content.encode("utf-8")
                 info = tarfile.TarInfo(name=arcname)
                 info.size = len(data)
                 tar.addfile(info, io.BytesIO(data))
@@ -1444,7 +1688,7 @@ class BackupService:
             "files_count": len(all_objects),
         }
 
-    async def delete(self, backup_id: str) -> dict:
+    async def delete(self, backup_id: str, *, storage=None, space=None) -> dict:
         """
         Supprime un backup ordinaire ; conserve les préimages de compaction.
 
@@ -1469,7 +1713,7 @@ class BackupService:
                 "message": "Deletion refused: compaction preimages are retained.",
             }
 
-        storage = get_storage()
+        storage = storage if storage is not None else get_storage()
         backup_prefix = f"_backups/{space_id}/{timestamp}/"
 
         objects = await storage.list_objects(backup_prefix)
@@ -1479,8 +1723,23 @@ class BackupService:
                 "message": f"Backup '{backup_id}' not found",
             }
 
+        if space is not None:
+            from .backup_incarnation import matches_metadata
+            from hivemind_inference.space_archive import require
+            current = await storage.get_json(f'{space_id}/_meta.json')
+            captured = await storage.get_json(backup_prefix + '_meta.json')
+            require(current is not None and matches_metadata(captured, space, current), 'backup_authority_refused')
         keys = [o["Key"] for o in objects]
         deleted = await storage.delete_many(keys)
+        if deleted != len(keys):
+            # The storage adapter returns a count even if some deletes failed.
+            return {
+                "status": "error",
+                "code": "backup_delete_incomplete",
+                "message": f"Deleted {deleted} of {len(keys)} backup objects. Refresh before retrying.",
+                "backup_id": backup_id,
+                "files_deleted": deleted,
+            }
 
         return {
             "status": "deleted",

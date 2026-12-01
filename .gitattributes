@@ -1,8 +1,16 @@
 # Vendored third-party runtime — preserve upstream bytes verbatim.
 #
 # The embedded Graph Memory runtime under services/graph-memory/ is vendored
-# from cloud-temple/graph-memory @ ae9afb0b (Apache-2.0; see THIRD_PARTY_NOTICES.md).
+# at ae9afb0b (Apache-2.0; historical source in THIRD_PARTY_NOTICES.md).
 # Disable whitespace error checks (so `git diff --check` / `git apply` do not flag
 # upstream trailing whitespace as a Hivemind defect) and mark the tree as vendored
 # so GitHub language stats treat it as imported source rather than first-party code.
 services/graph-memory/** -whitespace linguist-vendored
+
+# Generated Portal notices embed upstream license texts byte-for-byte (the drift guard
+# rebuilds them exactly), so trailing whitespace in those texts is not a Hivemind defect.
+src/live_mem/static/portal/THIRD_PARTY_NOTICES.txt -whitespace
+
+# Full upstream license files retain their original whitespace and line endings.
+src/live_mem/static/fonts/OFL-*.txt -whitespace
+src/live_mem/static/vendor/marked.LICENSE -whitespace

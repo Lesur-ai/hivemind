@@ -24,6 +24,9 @@ def test_long_panels_runtime():
 
 
 @pytest.mark.parametrize('old,new', [
+    ('Object.hasOwn(labels, result.status)', 'true'),
+    ('state.archive || (confirmation && state.confirmation !== confirmation)', '(confirmation && state.confirmation !== confirmation)'),
+    ('confirmation && state.confirmation !== confirmation', 'false'),
     ('if (state.error || !ingestPage(state.list, true)) return;', 'if (state.error) return;'),
     ('data.count === 0 && data.offset > 0 && data.offset >= data.total', 'data.count === 0 && data.offset >= data.total'),
     ('result?.job_id === feedback.job_id &&', 'true &&'),
@@ -73,13 +76,11 @@ def test_long_panels_runtime():
     ('state.revision++; state.readRevision = state.revision;', 'state.readRevision = state.revision;'),
     ("view.longFailure ? renderLongConnection(view, view.longFailure) : stateLoading('Loading long memory…')",
      "view.longFailure ? unavailableOrError({ message: view.longError }, 'sd-long-refresh') : stateLoading('Loading long memory…')"),
-    ("!view.longData ? (view.longFailure ? renderLongConnection(view, view.longFailure) : stateLoading('Loading long status…')) :",
-     "!view.longData ? 'Configured ontology is not reported.' :"),
 ])
 def test_long_panel_guards_are_mutation_proven(tmp_path, old, new):
     source = VIEW.read_text()
     if old in ("!Number.isSafeInteger(offset)", "offset < 0", "!Number.isSafeInteger(count)", "count < 0", "!Number.isSafeInteger(offset + count)"):
-        start = source.index("    function longPagination(")
+        start = source.index("    function longPaginationText(")
         end = source.index("    function paintDocuments(", start)
         target = source[start:end]
     elif "current()" in old:
@@ -102,9 +103,8 @@ def test_long_panel_guards_are_mutation_proven(tmp_path, old, new):
     ('function graphStatsSection', 'reachable !== true || !isRecord', 'false || !isRecord', 'R1 F3 no metrics outside contract'),
     ('function graphStatsSection', 'reachable !== true || !isRecord', 'reachable !== true || false', 'R1 F3 no metrics outside contract'),
     ('async function loadLong', "(!view.longData || view.longData.status !== 'ok')", 'true', 'R1 F4 keep successful LONG snapshot'),
-    ('function paintLong', "view.longData.status !== 'ok' ? renderLongConnection(view, view.longData) :", "false ? '' :", 'ontology retains read_only'),
-    ('function safeLongEndpoint', "endpoint.searchParams.set(key, '[redacted]')", 'endpoint.searchParams.set(key, endpoint.searchParams.get(key))', 'R1 F6 query credential redaction'),
-    ('function safeLongEndpoint', ".replace(/\\?[^#]*/, '?[redacted]')", '.replace(/\\?[^#]*/, match => match)', 'R1 F6 malformed URL query redaction'),
+    ('function redactedLongEndpoint', "endpoint.searchParams.set(key, '[redacted]')", 'endpoint.searchParams.set(key, endpoint.searchParams.get(key))', 'R1 F6 query credential redaction'),
+    ('function redactedLongEndpoint', ".replace(/\\?[^#]*/, '?[redacted]')", '.replace(/\\?[^#]*/, match => match)', 'R1 F6 malformed URL query redaction'),
     ('function graphStatsSection', '${safe(name)}', '${name}', 'R1 escaping of entity types'),
     ('function renderLongHealth', 'safe(data.config.ontology)', 'data.config.ontology', 'R1 escaping of configured ontology'),
     ('function renderLongHealth', ': safe(value)', ': String(value)', 'R1 escaping of memory ID'),

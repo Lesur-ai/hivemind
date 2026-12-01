@@ -35,6 +35,8 @@ Vérifie :
    - Cloisonnement strict par expected_memory_id.
 """
 
+import asyncio
+import json
 import pytest
 from unittest.mock import AsyncMock, patch, MagicMock
 
@@ -45,6 +47,31 @@ from live_mem.core.engines import get_engine_registry
 from live_mem.core.graph_bridge import GraphBridgeService, get_graph_bridge
 from live_mem.core.models import GraphMemoryConfig
 from live_mem.config import Settings
+
+
+@pytest.mark.parametrize('limit', [25, 50, 51, True])
+async def test_public_pending_file_read_is_bounded_and_never_reads_sources(mcp_server, auth_read_token, limit):
+    from tests.test_mid_archive_projection import setup_case, SPACE
+    from live_mem.tools import call_tool_direct
+    storage, docs, key, long, now, worker = await setup_case()
+    before = storage.snapshot()
+    storage.get = AsyncMock(wraps=storage.get)
+    context = current_token_info.set({**current_token_info.get(), 'allowed_resources': [SPACE]})
+    try:
+        with patch('live_mem.core.storage.get_storage', return_value=storage) as selected, \
+             patch.object(get_engine_registry(), 'long_engine', return_value=long):
+            response = await call_tool_direct('long_pending_list', {'space_id': SPACE, 'limit': limit})
+            if type(limit) is bool or limit > 50:
+                assert response['status'] == 'error'
+                selected.assert_not_called()
+            else:
+                assert response['status'] == 'ok' and response['file_count'] == 1
+                assert response['captures'][0]['files'][0]['bank_path'] == 'nested/progress.md'
+                assert 'Historical MID' not in repr(response)
+        assert storage.snapshot() == before
+        assert all(not call.args[0].startswith('_backups/') for call in storage.get.await_args_list)
+    finally:
+        current_token_info.reset(context)
 
 
 @pytest.mark.parametrize("archive", [False, True])
@@ -89,6 +116,7 @@ async def test_public_archive_job_status_checks_access_before_dispatch(mcp_serve
 @pytest.fixture(autouse=True)
 def mock_gm_env(monkeypatch):
     monkeypatch.setenv("S3_ENDPOINT_URL", "http://127.0.0.1:9000")
+    monkeypatch.setenv("S3_BUCKET_NAME", "test-bucket")
     monkeypatch.setenv("S3_ACCESS_KEY_ID", "mock-s3-key")
     monkeypatch.setenv("S3_SECRET_ACCESS_KEY", "mock-s3-secret")
     monkeypatch.setenv("NEO4J_PASSWORD", "mock-neo4j-pass")
@@ -178,6 +206,7 @@ def test_async_ingest_mcp_description_requires_backend_document_fields(mcp_serve
     ("long_ingest_async", {"space_id": "test-space", "documents": [{"source_path": "doc.md", "content": "text"}]}),
     ("long_ingest_status", {"space_id": "test-space", "job_id": "job-123"}),
     ("long_ingest_list", {"space_id": "test-space"}),
+    ("long_pending_list", {"space_id": "test-space"}),
     ("long_ingest_cancel", {"space_id": "test-space", "job_id": "job-123"}),
 ])
 @pytest.mark.asyncio
@@ -206,6 +235,7 @@ async def test_async_ingest_unauthenticated_rejected(mcp_server, tool_name, args
     ("long_ingest_async", {"space_id": "forbidden-space", "documents": [{"source_path": "doc.md", "content": "text"}]}),
     ("long_ingest_status", {"space_id": "forbidden-space", "job_id": "job-123"}),
     ("long_ingest_list", {"space_id": "forbidden-space"}),
+    ("long_pending_list", {"space_id": "forbidden-space"}),
     ("long_ingest_cancel", {"space_id": "forbidden-space", "job_id": "job-123"}),
 ])
 @pytest.mark.asyncio
@@ -272,8 +302,10 @@ async def test_long_ingest_async_volatile_guard(mcp_server, auth_manage_token):
 @pytest.mark.asyncio
 async def test_graph_bridge_rejects_malformed_replace_existing(invalid_opt):
     """Vérifie que les options malformées ou les coercions ambiguës sur replace_existing sont rejetées fail-closed."""
+    from tests.fakes.fake_storage import GraphLongFakeStorage
     bridge = GraphBridgeService()
-    with patch.object(bridge, "_load_gm_config", new_callable=AsyncMock) as mock_load, \
+    with patch("live_mem.core.graph_bridge.get_storage", return_value=GraphLongFakeStorage()), \
+         patch.object(bridge, "_load_gm_config", new_callable=AsyncMock) as mock_load, \
          patch.object(bridge, "_guard_url", return_value=None):
         mock_load.return_value = (GraphMemoryConfig(url="http://127.0.0.1:8765/mcp", token="tok", memory_id="m1"), None)
         res = await bridge.ingest_async("test-space", documents=[{"filename": "a.md"}], options=invalid_opt)
@@ -290,12 +322,16 @@ async def test_graph_bridge_rejects_malformed_replace_existing(invalid_opt):
     (50, "0"),
 ])
 @pytest.mark.asyncio
-async def test_long_ingest_list_rejects_out_of_bounds_pagination(mcp_server, auth_read_token, limit, offset):
+@pytest.mark.parametrize('tool_name', ['long_ingest_list', 'long_pending_list'])
+async def test_long_ingest_list_rejects_out_of_bounds_pagination(mcp_server, auth_read_token, limit, offset, tool_name):
     """Vérifie que long_ingest_list rejette fail-closed toute pagination hors bornes ou mal typée."""
-    tool_fn = mcp_server._tool_manager._tools["long_ingest_list"].fn
+    tool_fn = mcp_server._tool_manager._tools[tool_name].fn
     res = await tool_fn(space_id="test-space", limit=limit, offset=offset)
     assert res["status"] == "error"
-    assert "limit must be an integer between 1 and 100" in res["message"] or "offset must be a non-negative integer" in res["message"]
+    if tool_name == 'long_pending_list':
+        assert res['message'] == 'limit must be 1-50 and offset a non-negative integer'
+    else:
+        assert "limit must be an integer between 1 and 100" in res["message"] or "offset must be a non-negative integer" in res["message"]
 
 
 @pytest.mark.asyncio
@@ -325,7 +361,7 @@ def unbound_ingest_bridge(monkeypatch):
     from tests.test_write_sink import WriteSinkFakeStorage
 
     storage = WriteSinkFakeStorage()
-    storage.objects["test-space/_meta.json"] = '{"space_id":"test-space","created_at":"original"}'
+    storage.objects["test-space/_meta.json"] = '{"space_id":"test-space","created_at":"2026-09-16T08:00:00+00:00"}'
     settings = Settings(long_embedded_url="http://graph-memory:8002")
     monkeypatch.setattr(bridge_module, "get_storage", lambda: storage)
     monkeypatch.setattr(bridge_module, "get_settings", lambda: settings)
@@ -362,6 +398,46 @@ def unbound_ingest_bridge(monkeypatch):
     return SimpleNamespace(storage=storage, client=client, bridge=bridge)
 
 
+async def test_unbound_document_list_reports_uninspected_catalogue(unbound_ingest_bridge):
+    case = unbound_ingest_bridge
+    before = dict(case.storage.objects)
+    result = await case.bridge.list_documents('test-space', origin='document', limit=10)
+    assert result['status'] == 'not_configured'
+    assert result['code'] == 'long_not_bound'
+    assert result['space_id'] == 'test-space'
+    assert 'graph_connect' not in result['message']
+    assert not {'documents', 'count', 'total_count'} & result.keys()
+    assert case.storage.objects == before
+    case.client.call_tool.assert_not_awaited()
+
+
+@pytest.mark.parametrize('fault', ['missing_space', 'reserved_space', 'missing_runtime', 'invalid_setup', 'empty_binding', 'broken_reference'])
+async def test_document_list_never_labels_invalid_state_as_waiting(unbound_ingest_bridge, monkeypatch, fault):
+    from live_mem.core import graph_bridge as bridge_module
+    case = unbound_ingest_bridge
+    sid = 'test-space'
+    if fault == 'missing_space':
+        sid = 'absent'
+    elif fault == 'reserved_space':
+        sid = 'mid_' + 'a' * 40
+        case.storage.objects[f'{sid}/_meta.json'] = case.storage.objects['test-space/_meta.json']
+    elif fault == 'missing_runtime':
+        monkeypatch.setattr(bridge_module.get_settings(), 'long_embedded_url', '')
+    elif fault == 'broken_reference':
+        monkeypatch.setattr(case.bridge, '_reference_metadata_error', AsyncMock(return_value={'status': 'error', 'message': 'broken reference'}))
+    else:
+        meta = json.loads(case.storage.objects['test-space/_meta.json'])
+        meta['ontology_setup' if fault == 'invalid_setup' else 'graph_memory'] = {'mode': 'invalid'} if fault == 'invalid_setup' else {}
+        case.storage.objects['test-space/_meta.json'] = json.dumps(meta)
+    before = dict(case.storage.objects)
+    result = await case.bridge.list_documents(sid)
+    assert result['status'] in ('error', 'not_found')
+    assert result.get('code') != 'long_not_bound'
+    assert not {'documents', 'count', 'total_count'} & result.keys()
+    assert case.storage.objects == before
+    case.client.call_tool.assert_not_awaited()
+
+
 async def test_unbound_archive_job_list_is_normal_waiting_state(unbound_ingest_bridge):
     case = unbound_ingest_bridge
     before = dict(case.storage.objects)
@@ -375,7 +451,7 @@ async def test_unbound_archive_job_list_is_normal_waiting_state(unbound_ingest_b
 async def test_unbound_archive_job_list_preserves_reserved_space_guard(unbound_ingest_bridge):
     case = unbound_ingest_bridge
     space_id = "mid_" + "a" * 40
-    case.storage.objects[f"{space_id}/_meta.json"] = '{"space_id":"%s","created_at":"original"}' % space_id
+    case.storage.objects[f"{space_id}/_meta.json"] = '{"space_id":"%s","created_at":"2026-09-16T08:00:00+00:00"}' % space_id
     before = dict(case.storage.objects)
     result = await case.bridge.ingest_list(space_id, archive=True)
     assert result["recovery_required"] is True
@@ -409,7 +485,7 @@ async def test_first_async_ingest_persists_binding_before_projection_and_reads_s
         if name == "memory_create":
             await case.storage.put_json(
                 "test-space/_meta.json", {
-                    "space_id": "test-space", "created_at": "original", "description": "fresh",
+                    "space_id": "test-space", "created_at": "2026-09-16T08:00:00+00:00", "description": "fresh",
                 }
             )
         if name == "memory_ingest_batch_async":
@@ -493,7 +569,7 @@ async def test_first_async_ingest_refuses_unverified_or_changed_binding(
 async def test_async_ingest_does_not_rewrite_existing_binding(unbound_ingest_bridge, monkeypatch):
     case = unbound_ingest_bridge
     await case.storage.put_json("test-space/_meta.json", {
-        "space_id": "test-space", "created_at": "original",
+        "space_id": "test-space", "created_at": "2026-09-16T08:00:00+00:00",
         "graph_memory": {
             "url": "https://example.test/mcp", "token": "operator", "memory_id": "chosen-memory",
         },
@@ -621,8 +697,10 @@ async def test_graph_bridge_calls_real_gm_tool_names():
     """Vérifie que GraphBridge appelle les vrais noms d'outils Graph Memory avec leurs arguments exacts."""
     mock_settings = Settings(long_embedded_enabled=False)
     gm_config = GraphMemoryConfig(url="http://127.0.0.1:8765/mcp", token="secret", memory_id="mem-123")
+    from tests.fakes.fake_storage import GraphLongFakeStorage
 
     with patch("live_mem.core.graph_bridge.get_settings", return_value=mock_settings), \
+         patch("live_mem.core.graph_bridge.get_storage", return_value=GraphLongFakeStorage()), \
          patch("live_mem.core.graph_bridge.GraphMemoryClient") as mock_client_cls:
 
         mock_instance = MagicMock()
@@ -676,8 +754,10 @@ async def test_graph_bridge_async_ingest_ssrf_protection():
     """Vérifie que _guard_url bloque les URL interdites sur les outils d'ingestion asynchrone."""
     mock_settings = Settings(long_embedded_enabled=False)
     blocked_config = GraphMemoryConfig(url="http://169.254.169.254/mcp", token="secret")
+    from tests.fakes.fake_storage import GraphLongFakeStorage
 
     with patch("live_mem.core.graph_bridge.get_settings", return_value=mock_settings), \
+         patch("live_mem.core.graph_bridge.get_storage", return_value=GraphLongFakeStorage()), \
          patch("live_mem.core.graph_bridge.GraphMemoryClient") as mock_client_cls:
         bridge = GraphBridgeService(client_factory=mock_client_cls)
         with patch.object(bridge, "_load_gm_config", new_callable=AsyncMock) as mock_load:
@@ -756,6 +836,12 @@ async def test_gm_server_ingest_job_status_and_cancel_memory_scoping():
 # 6. Remplacement transactionnel (Safe Replace / Candidate Staging / Atomic Promotion)
 # =============================================================================
 
+def _legacy_memory():
+    """Memory without a creation-time ontology setup (legacy path)."""
+    return MagicMock(ontology="general", ontology_setup_mode=None,
+                     ontology_setup_id=None, ontology_setup_yaml=None)
+
+
 @pytest.fixture
 def occurrence_extraction_on(monkeypatch):
     """These pipeline doubles were written for the T03 occurrence path (#999)."""
@@ -773,8 +859,7 @@ async def test_run_ingest_pipeline_safe_replace_candidate_staging_and_atomic_pro
 
     execution_order = []
 
-    mock_memory = MagicMock()
-    mock_memory.ontology = "general"
+    mock_memory = _legacy_memory()
 
     mock_graph = MagicMock()
     mock_graph.get_memory = AsyncMock(return_value=mock_memory)
@@ -856,7 +941,7 @@ async def test_run_ingest_pipeline_safe_replace_candidate_staging_and_atomic_pro
         )
 
         assert res["status"] == "ok"
-        assert res["document_id"] is not None
+        assert mock_storage.upload_document.call_args.kwargs["document_id"] == res["document_id"]
         assert res["purge_status"] == "purged"
         handoff = mock_graph.add_entities_and_relations.call_args.kwargs["extraction"]
         assert handoff.temporal_schema_version == 1
@@ -909,8 +994,7 @@ async def test_run_ingest_pipeline_safe_replace_purge_warning_is_observable():
     from mcp_memory.core.ingest_pipeline import run_ingest_pipeline
     from mcp_memory.core.models import ExtractedEntity, ExtractedRelation, ExtractionResult
 
-    mock_memory = MagicMock()
-    mock_memory.ontology = "general"
+    mock_memory = _legacy_memory()
 
     mock_graph = MagicMock()
     mock_graph.get_memory = AsyncMock(return_value=mock_memory)
@@ -956,7 +1040,7 @@ async def test_run_ingest_pipeline_safe_replace_purge_warning_is_observable():
         assert "S3 DeleteObject timeout" in res["purge_errors"]
 
 
-@pytest.mark.parametrize("fault_stage", ["llm", "embedding", "graph_write", "vector_store"])
+@pytest.mark.parametrize("fault_stage", ["llm", "embedding", "embedding_provider", "graph_write", "vector_store"])
 @pytest.mark.asyncio
 async def test_run_ingest_pipeline_safe_replace_fault_injections_preserve_old_document(fault_stage):
     """Vérifie qu'un échec à n'importe quel stade (LLM, embedding, graph, vector) nettoie le candidat sans toucher à l'ancien doc."""
@@ -965,8 +1049,7 @@ async def test_run_ingest_pipeline_safe_replace_fault_injections_preserve_old_do
 
     deleted_docs = []
 
-    mock_memory = MagicMock()
-    mock_memory.ontology = "general"
+    mock_memory = _legacy_memory()
 
     mock_graph = MagicMock()
     mock_graph.get_memory = AsyncMock(return_value=mock_memory)
@@ -981,6 +1064,7 @@ async def test_run_ingest_pipeline_safe_replace_fault_injections_preserve_old_do
     mock_storage = MagicMock()
     mock_storage.upload_document = AsyncMock(return_value={"uri": "s3://bucket/cand.md", "size_bytes": 100})
     mock_storage.delete_document = AsyncMock(return_value=True)
+    mock_storage.put_extracted_text = AsyncMock()
 
     mock_extractor = MagicMock()
     if fault_stage == "llm":
@@ -996,12 +1080,18 @@ async def test_run_ingest_pipeline_safe_replace_fault_injections_preserve_old_do
         )
 
     mock_chunker = MagicMock()
-    mock_chunk = MagicMock()
-    mock_chunk.text = "chunk text"
+    from mcp_memory.core.models import Chunk
+    mock_chunk = Chunk(text="some text", index=0, source_spans=[{"start": 0, "end": 9}])
     mock_chunker.chunk_document = MagicMock(return_value=[mock_chunk])
 
     mock_embedder = MagicMock()
-    if fault_stage == "embedding":
+    if fault_stage == "embedding_provider":
+        from hivemind_inference import InferenceError
+        failure = InferenceError(category="unavailable", role="embedding",
+            provider_id="openai-compatible", adapter_id="openai-compatible",
+            retryable=False, correlation_id="embedding-502")
+        mock_embedder.embed_texts_result = AsyncMock(side_effect=failure)
+    elif fault_stage == "embedding":
         mock_embedder.embed_texts_result = AsyncMock(side_effect=RuntimeError("Embedding Rate Limit"))
     else:
         from hivemind_inference import EmbeddingResult
@@ -1037,12 +1127,29 @@ async def test_run_ingest_pipeline_safe_replace_fault_injections_preserve_old_do
             memory_id="test-mem",
             content=b"candidate bytes",
             filename="doc.md",
-            doc_hash="sha-cand",
+            doc_hash="a" * 64,
             source_path="docs/doc.md",
             replace_doc_id="old-doc-456",
         )
 
         assert res["status"] == "error"
+        if fault_stage == "embedding_provider":
+            mock_embedder.embed_texts_result.assert_awaited_once()
+            assert res["code"] == "inference_unavailable"
+            assert res["inference_error"] == failure.safe_payload()
+        if fault_stage == "llm":
+            mock_extractor.extract_with_ontology_chunked.assert_awaited_once()
+            mock_storage.delete_document.assert_awaited_once_with("test-mem", "s3://bucket/cand.md")
+            assert deleted_docs == []
+        else:
+            if fault_stage in ("embedding", "embedding_provider"):
+                mock_embedder.embed_texts_result.assert_awaited_once()
+            elif fault_stage == "graph_write":
+                mock_graph.add_entities_and_relations.assert_awaited_once()
+            else:
+                mock_vector.store_chunks.assert_awaited_once()
+            candidate = mock_storage.put_extracted_text.call_args.args[1]
+            assert deleted_docs == [candidate]
         # L'ancien document ne doit JAMAIS avoir été supprimé ou promu
         assert "old-doc-456" not in deleted_docs
         mock_graph.promote_candidate_document.assert_not_called()
@@ -1057,8 +1164,7 @@ async def test_run_ingest_pipeline_post_promotion_error_preserves_new_active_doc
 
     rolled_back_docs = []
 
-    mock_memory = MagicMock()
-    mock_memory.ontology = "general"
+    mock_memory = _legacy_memory()
 
     mock_graph = MagicMock()
     mock_graph.get_memory = AsyncMock(return_value=mock_memory)
@@ -1155,8 +1261,7 @@ async def test_run_ingest_pipeline_ambiguous_promotion_reconciliation():
 
     rolled_back_docs = []
 
-    mock_memory = MagicMock()
-    mock_memory.ontology = "general"
+    mock_memory = _legacy_memory()
 
     mock_graph = MagicMock()
     mock_graph.get_memory = AsyncMock(return_value=mock_memory)
@@ -1221,8 +1326,7 @@ async def test_run_ingest_pipeline_cancellation_before_promote_cleans_candidate(
     rolled_back_docs = []
     deleted_docs = []
 
-    mock_memory = MagicMock()
-    mock_memory.ontology = "general"
+    mock_memory = _legacy_memory()
 
     mock_graph = MagicMock()
     mock_graph.get_memory = AsyncMock(return_value=mock_memory)
@@ -1327,8 +1431,7 @@ async def test_run_ingest_pipeline_with_ontology_override():
     from mcp_memory.core.ingest_pipeline import run_ingest_pipeline
     from mcp_memory.core.models import ExtractedEntity, ExtractionResult
 
-    mock_memory = MagicMock()
-    mock_memory.ontology = "general"
+    mock_memory = _legacy_memory()
 
     mock_graph = MagicMock()
     mock_graph.get_memory = AsyncMock(return_value=mock_memory)
@@ -1386,3 +1489,466 @@ async def test_run_ingest_pipeline_with_ontology_override():
         assert res["status"] == "ok"
         mock_extractor.extract_with_ontology_chunked.assert_called_once()
         assert mock_extractor.extract_with_ontology_chunked.call_args[0][1] == "cloud"
+
+
+# ── #1281: a bridged managed caller's flip runs only under a Core commit ticket ──
+
+class _FakeTicket:
+    """Records the barrier calls the pipeline makes around its final flip."""
+
+    def __init__(self, deny=False):
+        self.deny, self.calls = deny, []
+
+    async def open(self):
+        from mcp_memory.auth.native_reader import TicketDenied
+        self.calls.append("open")
+        if self.deny:
+            raise TicketDenied()
+        return self
+
+    async def settled(self, outcome):
+        self.calls.append(("settled", outcome))
+
+    async def fenced(self, outcome=None):
+        self.calls.append("fenced")
+
+
+def _pipeline_mocks(promote=True):
+    from mcp_memory.core.models import ExtractedEntity, ExtractionResult
+    from hivemind_inference import EmbeddingResult
+    memory = _legacy_memory()
+    graph = MagicMock()
+    graph.get_memory = AsyncMock(return_value=memory)
+    graph.add_document = AsyncMock()
+    graph.add_entities_and_relations = AsyncMock(return_value={})
+    graph.promote_candidate_document = AsyncMock(return_value=promote)
+    graph.update_document_ingestion = AsyncMock()
+    graph.get_document_by_source_path = AsyncMock(return_value=None)
+    storage = MagicMock()
+    storage.upload_document = AsyncMock(return_value={"uri": "s3://bucket/cand.md", "size_bytes": 100})
+    storage.delete_document = AsyncMock(return_value=True)
+    extractor = MagicMock()
+    extractor.extract_with_ontology_chunked = AsyncMock(return_value=ExtractionResult(
+        entities=[ExtractedEntity(name="E1", type="Concept", description="D1")], relations=[], summary="S", key_topics=[]))
+    chunk = MagicMock()
+    chunk.text = "chunk text"
+    chunker = MagicMock()
+    chunker.chunk_document = MagicMock(return_value=[chunk])
+    embedder = MagicMock()
+    embedder.embed_texts_result = AsyncMock(return_value=EmbeddingResult(
+        vectors=((0.1,) * 1536,), configured_model="mock", model_evidence="configured_only", effective_dimensions=1536))
+    vector = MagicMock()
+    vector.store_chunks = AsyncMock(return_value=1)
+    return graph, storage, extractor, chunker, embedder, vector
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("occurrence_extraction_on")
+@pytest.mark.parametrize("case", ["replace", "new", "denied", "promote_failed", "cancelled_after_open", "purge_ambiguous",
+                                  "promote_failed_rollback_ambiguous"])
+async def test_run_ingest_pipeline_flip_runs_only_under_an_allowed_ticket(case):
+    from mcp_memory.core.ingest_pipeline import run_ingest_pipeline
+    graph, storage, extractor, chunker, embedder, vector = _pipeline_mocks(promote=not case.startswith("promote_failed"))
+    deleted = []
+
+    async def delete_everywhere(memory_id, doc_id, **kwargs):
+        deleted.append(doc_id)
+        if case == "promote_failed_rollback_ambiguous":
+            return {"neo4j_deleted": False, "qdrant_chunks_deleted": 0, "s3_deleted": False, "errors": ["qdrant timeout"]}
+        if case == "purge_ambiguous" and doc_id == "old-doc":
+            return {"neo4j_deleted": True, "qdrant_chunks_deleted": 1, "s3_deleted": False, "errors": ["s3 timeout"]}
+        return {"neo4j_deleted": True, "qdrant_chunks_deleted": 1, "s3_deleted": True, "errors": []}
+
+    ticket = _FakeTicket(deny=case == "denied")
+    cancel = {"now": False}
+    if case == "cancelled_after_open":
+        opened = ticket.open
+        async def open_then_cancelled():
+            result = await opened()
+            cancel["now"] = True  # the job is cancelled while the ticket was being granted
+            return result
+        ticket.open = open_then_cancelled
+    with patch("mcp_memory.core.ingest_pipeline._graph", return_value=graph), \
+         patch("mcp_memory.core.ingest_pipeline._storage", return_value=storage), \
+         patch("mcp_memory.core.ingest_pipeline._extractor", return_value=extractor), \
+         patch("mcp_memory.core.ingest_pipeline._chunker", return_value=chunker), \
+         patch("mcp_memory.core.ingest_pipeline._embedder", return_value=embedder), \
+         patch("mcp_memory.core.ingest_pipeline._vector_store", return_value=vector), \
+         patch("mcp_memory.server._extract_text", return_value="some text"), \
+         patch("mcp_memory.core.ingest_pipeline.delete_document_everywhere", side_effect=delete_everywhere):
+        res = await run_ingest_pipeline(memory_id="test-mem", content=b"bytes", filename="doc.md", doc_hash="sha",
+                                        source_path="docs/doc.md", replace_doc_id=None if case == "new" else "old-doc",
+                                        commit_ticket=ticket, cancel_check=lambda: cancel["now"])
+    succeeded = [c for c in graph.update_document_ingestion.await_args_list if c.kwargs.get("ingestion_status") == "succeeded"]
+    if case == "promote_failed_rollback_ambiguous":
+        # Failed promotion whose candidate rollback is ambiguous: never fenced, pending.
+        assert res["status"] == "error" and not succeeded and ticket.calls == ["open"]
+        return
+    if case == "purge_ambiguous":
+        # The replace is current, but its superseded version's purge is ambiguous: pending.
+        assert res["status"] == "ok" and res["purge_status"] == "cleanup_pending" and ticket.calls == ["open"]
+        return
+    if case == "cancelled_after_open":
+        # Cancelled after the ticket opened, before the flip: rolled back and fenced.
+        assert res["status"] == "cancelled" and not succeeded and ticket.calls == ["open", "fenced"]
+        graph.promote_candidate_document.assert_not_called()
+        return
+    if case in ("replace", "new"):
+        assert res["status"] == "ok"
+        assert ticket.calls[0] == "open" and ticket.calls[1][0] == "settled" and len(ticket.calls) == 2
+        assert ticket.calls[1][1] == {"memory_id": "test-mem", "document_id": res["document_id"],
+                                      "replaced_document_id": None if case == "new" else "old-doc"}
+    else:
+        # Denied before the flip, or a definitely failed promotion: nothing becomes
+        # current, the candidate is rolled back and the old document survives.
+        assert res["status"] == "error" and not succeeded and "old-doc" not in deleted and deleted
+        if case == "denied":
+            assert ticket.calls == ["open"] and res["code"] == "auth17_ticket_denied"
+            graph.promote_candidate_document.assert_not_called()
+        else:
+            assert ticket.calls == ["open", "fenced"]
+
+
+@pytest.mark.asyncio
+async def test_ingest_worker_commits_each_job_under_its_own_caller_without_request_context(monkeypatch):
+    from mcp_memory.core import ingest_queue as queue_module
+    from mcp_memory.auth.context import current_auth
+    seen = []
+
+    async def pipeline(**kwargs):
+        ticket = kwargs["commit_ticket"]
+        from mcp_memory.auth.session_writer import owner
+        seen.append((current_auth.get(), None if ticket is None else (owner(ticket.caller), ticket.actions)))
+        return {"status": "ok", "document_id": "doc-" + kwargs["doc_hash"][:4]}
+
+    async def resolve(memory_id, source_path, sha256, replace_existing):
+        return {"action": "ingest"}
+
+    monkeypatch.setattr(queue_module, "run_ingest_pipeline", pipeline)
+    monkeypatch.setattr(queue_module, "resolve_ingestion", resolve)
+    queue = queue_module.IngestQueueService()
+    caller = {"agent_id": "a" * 8, "credential_id": "c", "association_revision": 0, "space_id": "s",
+              "memory_id": "test-mem", "level": "write", "ingest": True}
+    token = current_auth.set({"type": "auth17-bridge", "caller": caller})
+    try:
+        first = await queue.submit(memory_id="test-mem", content=b"one", filename="a.md", sha256="1111" + "0" * 60,
+                                   source_path="a.md", replace_existing=False, commit_caller=caller)
+    finally:
+        current_auth.reset(token)
+    second = await queue.submit(memory_id="test-mem", content=b"two", filename="b.md", sha256="2222" + "0" * 60,
+                                source_path="b.md", replace_existing=False)
+    for _ in range(200):
+        if len(seen) == 2:
+            break
+        await asyncio.sleep(0.01)
+    assert {first["status"], second["status"]} <= {"queued", "running"}
+    # The worker never inherits the first submitter's request identity, and only the
+    # bridged job carries its caller's ticket.
+    assert seen == [(None, ("a" * 8, ("read", "write"))), (None, None)]
+    manage_caller = dict(caller, level="manage", agent_id="m" * 8)
+    third = await queue.submit(memory_id="test-mem", content=b"three", filename="c.md", sha256="3333" + "0" * 60,
+                               source_path="c.md", replace_existing=False, commit_caller=manage_caller)
+    for _ in range(200):
+        if len(seen) == 3:
+            break
+        await asyncio.sleep(0.01)
+    # Volatile/manage admission keeps the manage level at commit time.
+    assert third["status"] in ("queued", "running") and seen[2] == (None, ("m" * 8, ("manage", "read", "write")))
+    assert await queue.job_owner(first["job_id"]) == ""
+    for submitted, doc in ((first, 'doc-1111'), (third, 'doc-3333')):
+        uncertain = await queue.get_job(submitted['job_id'])
+        assert uncertain['status'] == 'held' and uncertain['document_id'] == doc
+        assert uncertain['error'] == 'auth17_ticket_unavailable'
+    assert (await queue.get_job(second['job_id']))['status'] == 'succeeded'
+    # #1613: the identical worker retains a human binding without an ambient
+    # session or any agent/credential fields. Its original three oracles above
+    # continue to qualify the agent and unbound paths.
+    browser = dict(session_id="session", user_id="person", binding_id="binding", space_id="s",
+                   memory_id="test-mem", operation="long_ingest_async", level="write")
+    fourth = await queue.submit(memory_id="test-mem", content=b"four", filename="d.md", sha256="4444" + "0" * 60,
+                                source_path="d.md", replace_existing=False, commit_caller=browser,
+                                requested_by="user:person")
+    for _ in range(200):
+        if len(seen) == 4:
+            break
+        await asyncio.sleep(0.01)
+    assert fourth["status"] in ("queued", "running")
+    assert seen[3] == (None, ("user:person", ("read", "write")))
+    assert await queue.job_owner(fourth["job_id"]) == "user:person"
+    # The synthetic pipeline returned an active document without a Core report.
+    # Completion must remain uncertain, with its document ID retained.
+    unconfirmed = await queue.get_job(fourth["job_id"])
+    assert unconfirmed['status'] == 'held' and unconfirmed['document_id'] == 'doc-4444'
+    assert unconfirmed['error'] == 'auth17_ticket_unavailable'
+
+    # The same existing worker also retains a capture binding and its uncertain effect.
+    capture = dict(kind='mid_capture', space_id='s', preimage_id='s/capture', capture_sha256='e' * 64,
+                   memory_id='test-mem', level='write')
+    fifth = await queue.submit(memory_id='test-mem', content=b'five', filename='e.md', sha256='5555' + '0' * 60,
+                               source_path='e.md', replace_existing=False, commit_caller=capture,
+                               requested_by='capture:' + 'e' * 64)
+    for _ in range(200):
+        if len(seen) == 5:
+            break
+        await asyncio.sleep(0.01)
+    assert seen[4] == (None, ('capture:' + 'e' * 64, ('read', 'write')))
+    unconfirmed = await queue.get_job(fifth['job_id'])
+    assert unconfirmed['status'] == 'held' and unconfirmed['document_id'] == 'doc-5555'
+    assert unconfirmed['error'] == 'auth17_ticket_unavailable'
+
+
+@pytest.mark.asyncio
+async def test_browser_job_ownership_filters_before_pagination_and_coalescing(monkeypatch):
+    """#1613 gap: the agent bridge test has no cross-person queue/list oracle."""
+    from mcp_memory import server
+    from mcp_memory.auth.context import current_auth
+    from mcp_memory.core import ingest_queue as module
+    from mcp_memory.auth.native_reader import session_caller, NativeReadRefusal
+    import json
+    from uuid import uuid4
+
+    monkeypatch.setattr(module, "resolve_ingestion", AsyncMock(return_value={"action": "ingest"}))
+    queue = module.IngestQueueService()
+    monkeypatch.setattr(queue, "_ensure_worker_locked", lambda memory: None)
+    monkeypatch.setattr(module, "get_ingest_queue", lambda: queue)
+    arguments = dict(memory_id="test-mem", content=b"one", filename="a.md", sha256="1" * 64,
+                     source_path="a.md", replace_existing=False)
+    first = await queue.submit(**arguments, requested_by="user:person-one")
+    same = await queue.submit(**arguments, requested_by="user:person-one")
+    other = await queue.submit(**arguments, requested_by="user:person-two")
+    assert same["job_id"] == first["job_id"] and same["coalesced"] is True
+    assert other["job_id"] != first["job_id"]
+    assert await queue.job_owner(first["job_id"]) == "user:person-one"
+    auth = dict(type="auth17-session-bridge", memory_ids=["test-mem"], permissions=["read"],
+                caller=dict(session_id="s", user_id="person-one"), job_access="own")
+    token = current_auth.set(auth)
+    try:
+        page = await server.ingest_job_list("test-mem", limit=1)
+        assert page["total"] == 1 and [job["job_id"] for job in page["jobs"]] == [first["job_id"]]
+        assert (await server.ingest_job_status(first["job_id"]))["status"] == "running"
+        assert await server.ingest_job_status(other["job_id"]) == {"status": "not_found", "message": "Job not found"}
+        assert (await server.ingest_job_status(first["job_id"], expected_memory_id="foreign"))["status"] == "error"
+        # Manager status comes only from Core's fresh proof, never a browser argument.
+        current_auth.set(dict(auth, job_access="manage"))
+        assert (await server.ingest_job_list("test-mem"))["total"] == 2
+    finally:
+        current_auth.reset(token)
+    caller = dict(session_id=str(uuid4()), user_id=str(uuid4()),
+                  binding_id=str(uuid4()), space_id="s", memory_id="test-mem")
+    assert session_caller(json.dumps(caller).encode()) == caller
+    write = dict(caller, operation="long_ingest_async", level="write")
+    assert session_caller(json.dumps(write).encode()) == write
+    for malformed in (dict(write, operation="short_note"), dict(write, level="read"),
+                      dict(write, operation="long_reindex"), dict(write, ingest=True),
+                      dict(write, session_id="forged")):
+        with pytest.raises(NativeReadRefusal):
+            session_caller(json.dumps(malformed).encode())
+
+
+def _bridge_auth(level="write", ingest=False, agent="a" * 8):
+    caller = {"agent_id": agent, "credential_id": "c", "association_revision": 0, "space_id": "s",
+              "memory_id": "test-mem", "level": level, "ingest": ingest}
+    return {"type": "auth17-bridge", "client_name": agent, "memory_ids": ["test-mem"],
+            "permissions": ["read", "write"] + (["manage"] if level == "manage" else []), "caller": caller}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory,archive_allowed', [
+    ('test-mem', True), ('mid_verified', True), ('foreign', True), ('mid_verified', False)])
+async def test_reader_job_status_uses_current_proven_memories(monkeypatch, memory, archive_allowed):
+    """#1924: the job handler uses both proved namespaces, without exposing other jobs."""
+    from mcp_memory import server
+    from mcp_memory.auth.context import current_auth
+    from mcp_memory.core import ingest_queue as module
+
+    monkeypatch.setattr(module, 'resolve_ingestion', AsyncMock(return_value={'action': 'ingest'}))
+    queue = module.IngestQueueService()
+    monkeypatch.setattr(queue, '_ensure_worker_locked', lambda selected: None)
+    monkeypatch.setattr(module, 'get_ingest_queue', lambda: queue)
+    job = await queue.submit(memory_id=memory, content=b'source', filename='a.md',
+        sha256='1' * 64, source_path='a.md', replace_existing=False)
+    before = await queue.get_job(job['job_id'])
+    auth = _bridge_auth(level='read')
+    auth.update(permissions=['read'], memory_ids=['test-mem'] + (['mid_verified'] if archive_allowed else []))
+    token = current_auth.set(auth)
+    try:
+        result = await server.ingest_job_status(job['job_id'], expected_memory_id=memory)
+        if memory in auth['memory_ids']:
+            assert result == before and result['status'] == 'running'
+            assert result['job_id'] == job['job_id'] and result['memory_id'] == memory
+            wrong = await server.ingest_job_status(job['job_id'], expected_memory_id='wrong-target')
+            assert wrong['status'] == 'error' and 'does not belong to memory' in wrong['message']
+        else:
+            assert result == {'status': 'not_found', 'message': 'Job not found'}
+        assert await queue.get_job(job['job_id']) == before
+    finally:
+        current_auth.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('actor', ['agent', 'session'])
+async def test_bridged_graph_handlers_enforce_ingestion_binding_cancel_ownership_and_reindex_level(monkeypatch, actor):
+    from mcp_memory import server
+    from mcp_memory.auth.context import current_auth
+    from mcp_memory.core import ingest_queue as queue_module
+    from mcp_memory.core import reindex as reindex_module
+    cancelled, reindexed = [], []
+    report_confirmed = True
+    def auth(level='write', ingest=False, agent='a' * 8):
+        value = _bridge_auth(level, ingest, agent)
+        if actor == 'session':
+            value.update(type='auth17-session-bridge', job_access='manage' if level == 'manage' else 'own')
+            value['caller'] = dict(session_id='session', user_id=agent, binding_id='binding',
+                space_id='s', memory_id='test-mem', level=level,
+                operation='long_reindex' if level == 'manage' else 'long_ingest_cancel')
+        return value
+
+    class Queue:
+        async def get_job(self, job_id):
+            return {"status": "queued", "job_id": job_id, "memory_id": "test-mem"}
+        async def job_owner(self, job_id):
+            return ('user:' if actor == 'session' else '') + "o" * 8
+        async def cancel(self, job_id):
+            cancelled.append(job_id)
+            return {"status": "cancelled", "job_id": job_id}
+        async def submit(self, **kwargs):
+            raise AssertionError("no admission without a valid ingestion binding and document")
+
+    class Service:
+        async def reindex(self, memory_id, **kwargs):
+            reindexed.append(kwargs["commit_ticket"].actions)
+            kwargs['commit_ticket'].confirmed = report_confirmed
+            return {"status": "ok", "activated": True, "phase": "verified"}
+
+    monkeypatch.setattr(queue_module, "get_ingest_queue", lambda: Queue())
+    monkeypatch.setattr(reindex_module, "get_reindex_service", lambda: Service())
+    async def as_caller(auth, call):
+        token = current_auth.set(auth)
+        try:
+            return await call()
+        finally:
+            current_auth.reset(token)
+    docs = [{"content_base64": "aGk=", "filename": "a.md", "source_path": "a.md", "sha256": "0" * 64}]
+    if actor == 'agent':
+        result = await as_caller(auth(), lambda: server.memory_ingest_batch_async("test-mem", docs))
+        assert result == {"status": "error", "message": "auth17_bridge_refused"}
+    # A writer cannot cancel another agent's job (same answer as an unknown job); its own or manage can.
+    assert (await as_caller(auth(), lambda: server.ingest_job_cancel("job-1")))["status"] == "not_found"
+    assert (await as_caller(auth(agent="o" * 8), lambda: server.ingest_job_cancel("job-2")))["status"] == "cancelled"
+    assert (await as_caller(auth("manage"), lambda: server.ingest_job_cancel("job-3")))["status"] == "cancelled"
+    assert cancelled == ["job-2", "job-3"]
+    assert (await as_caller(auth(), lambda: server.memory_reindex("test-mem")))["status"] == "error"
+    assert (await as_caller(auth("manage"), lambda: server.memory_reindex("test-mem")))["status"] == "ok"
+    assert reindexed == [("manage", "read", "write")]
+    if actor == 'session':
+        report_confirmed = False
+        uncertain = await as_caller(auth('manage'), lambda: server.memory_reindex('test-mem'))
+        assert uncertain['status'] == 'error' and uncertain['code'] == 'auth17_ticket_unavailable'
+        assert uncertain['completion_uncertain'] is True and uncertain['activated'] is True
+    if actor == 'agent':
+        from mcp_memory.auth import native_reader
+        opened = []
+        def forbidden_commit(caller):
+            opened.append(caller)
+            raise AssertionError('invalid shell must never open a ticket')
+        monkeypatch.setattr(native_reader, 'caller_commit', forbidden_commit)
+        wrong = await as_caller(auth(ingest=True), lambda: server.memory_create(
+            'test-mem', 'Wrong shell name', 'general', "Embedded long memory for Hivemind space 's'",
+            ontology_setup_mode='automatic'))
+        assert wrong == {'status': 'error', 'message': 'auth17_bridge_refused'}
+        assert opened == []
+        # The bound ingestion operation reaches validation; malformed source
+        # hashes still refuse before queue admission or backend writes.
+        from types import SimpleNamespace
+        monkeypatch.setattr(server, 'get_graph', lambda: SimpleNamespace(get_memory=AsyncMock(return_value=None)))
+        auto = await as_caller(auth(ingest=True), lambda: server.memory_ingest_batch_async("test-mem", docs, ontology="auto"))
+        assert auto['status'] == 'error' and auto['code'] == 'invalid_automatic_batch'
+
+
+@pytest.mark.asyncio
+async def test_legacy_graph_refuses_a_bridged_caller_instead_of_committing_without_tickets(monkeypatch):
+    """#1281: only native Graph has the ticket barrier; a legacy Graph never serves the binding."""
+    from types import SimpleNamespace
+    from mcp_memory.auth import middleware as graph_middleware
+    reached, sent = [], []
+    async def app(scope, receive, send):
+        reached.append(scope["path"])
+    settings = SimpleNamespace(admin_bootstrap_key="bootstrap-test-only", hivemind_auth_core_url=None,
+                               hivemind_auth_deployment_id=None, hivemind_auth_transport_token=None,
+                               graph_auth_mode="legacy")  # #2776: declared, never inferred
+    monkeypatch.setattr(graph_middleware, "get_settings", lambda: settings)
+    middleware = graph_middleware.AuthMiddleware(app)
+    async def receive():
+        return {"type": "http.request", "body": b""}
+    async def send(message):
+        sent.append(message)
+    scope = {"type": "http", "method": "POST", "path": "/mcp", "client": ("10.0.0.1", 1),
+             "headers": [(b"authorization", b"Bearer bootstrap-test-only"), (b"x-hivemind-auth17-caller", b"{}")]}
+    await middleware(scope, receive, send)
+    assert reached == [] and sent[0]["status"] == 403 and b"auth17_bridge_refused" in sent[1]["body"]
+
+
+async def test_managed_graph_mutation_reaches_only_an_existing_embedded_binding(unbound_ingest_bridge):
+    """#1281: no provisioning, no explicit (external) binding; the embedded memory joins the binding."""
+    import json as _json
+    from live_mem.auth.context import graph_caller, graph_caller_scope
+    from live_mem.core.memory_id import derive_memory_id
+    case = unbound_ingest_bridge
+    caller = {"agent_id": "a" * 8, "credential_id": "c", "association_revision": 0, "space_id": "test-space",
+              "level": "write", "ingest": True}
+    docs = [{"source_path": "a.md", "content_base64": "aGk=", "filename": "a.md", "sha256": "0" * 64}]
+    with graph_caller_scope(caller):
+        unbound = await case.bridge.ingest_async("test-space", documents=docs)
+    assert unbound["status"] == "error" and "not connected" in unbound["message"]
+    case.client.call_tool.assert_not_awaited()
+    meta = _json.loads(case.storage.objects["test-space/_meta.json"])
+    meta["graph_memory"] = {"url": "https://external.example/mcp", "token": "operator-test-only", "memory_id": "ext"}
+    case.storage.objects["test-space/_meta.json"] = _json.dumps(meta)
+    with graph_caller_scope(caller):
+        explicit = await case.bridge.ingest_async("test-space", documents=docs)
+    assert explicit["code"] == "auth17_remote_unqualified"
+    case.client.call_tool.assert_not_awaited()
+    seen = []
+    async def call_tool(name, arguments):
+        seen.append((name, graph_caller()))
+        return {"status": "ok", "items": [{"status": "queued"}]}
+    case.client.call_tool = AsyncMock(side_effect=call_tool)
+    memory = derive_memory_id("test-space")
+    meta["graph_memory"] = {"url": "http://graph-memory:8002", "binding": "embedded", "memory_id": memory}
+    case.storage.objects["test-space/_meta.json"] = _json.dumps(meta)
+    with graph_caller_scope(caller):
+        await case.bridge.ingest_async("test-space", documents=docs)
+        assert graph_caller() == dict(caller, memory_id=memory)
+    assert seen and all(bound == dict(caller, memory_id=memory) for _, bound in seen)
+    assert graph_caller() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome,calls", [
+    ({"neo4j_deleted": True, "qdrant_chunks_deleted": 1, "s3_deleted": True, "errors": []},
+     ["open", ("settled", {"memory_id": "test-mem", "deleted_document_id": "doc-1"})]),
+    # A backend error (a lost response may still land) is not proof of absence: pending.
+    ({"neo4j_deleted": False, "qdrant_chunks_deleted": 0, "s3_deleted": False, "errors": ["timeout"]}, ["open"]),
+    # Every backend answered and nothing existed: fenced.
+    ({"neo4j_deleted": False, "qdrant_chunks_deleted": 0, "s3_deleted": False, "errors": []}, ["open", "fenced"]),
+    # Graph commit confirmed but another backend ambiguous (S3 timeout): pending, never settled.
+    ({"neo4j_deleted": True, "qdrant_chunks_deleted": 1, "s3_deleted": False, "errors": ["s3 timeout"]}, ["open"]),
+    # Partial effect without the graph commit: unreported, the ticket stays pending.
+    ({"neo4j_deleted": False, "qdrant_chunks_deleted": 2, "s3_deleted": False, "errors": ["x"]}, ["open"]),
+    ({"neo4j_deleted": False, "qdrant_chunks_deleted": 2, "s3_deleted": False, "errors": []}, ["open"]),
+])
+async def test_bridged_document_delete_reports_only_what_it_knows(monkeypatch, outcome, calls):
+    from mcp_memory import server
+    from mcp_memory.auth import native_reader
+    from mcp_memory.auth.context import current_auth
+    ticket = _FakeTicket()
+    monkeypatch.setattr(native_reader, "bridge_commit", lambda: ticket)
+    async def delete_everywhere(memory_id, doc_id, **kwargs):
+        return dict(outcome)
+    monkeypatch.setattr("mcp_memory.core.ingest_pipeline.delete_document_everywhere", delete_everywhere)
+    token = current_auth.set(_bridge_auth())
+    try:
+        await server.document_delete("test-mem", "doc-1")
+    finally:
+        current_auth.reset(token)
+    assert ticket.calls == calls

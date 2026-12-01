@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
+from datetime import datetime, timezone
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from functools import partial
@@ -167,6 +169,7 @@ class ReindexService:
         self._text_extractor = text_extractor
         self._coordinator = coordinator
         self._idle_check = idle_check
+        self.running = {}
 
     @staticmethod
     def _base_result(operation_id: str) -> dict:
@@ -240,7 +243,7 @@ class ReindexService:
     @staticmethod
     def _is_ontology_config(
         memory_id: str,
-        ontology_uri: str,
+        ontology_key: str,
         row: dict,
     ) -> bool:
         """Recognize only one unreferenced object shape written by memory_create."""
@@ -261,7 +264,7 @@ class ReindexService:
         ):
             return False
         return (
-            row["uri"] == ontology_uri
+            row["key"] == ontology_key
             and row["key"]
             == f"{memory_id}/documents/{digest[:8]}_{filename}"
         )
@@ -333,41 +336,52 @@ class ReindexService:
         if len({row["key"] for row in objects}) != len(objects):
             raise ReindexValidationError("source_object_duplicate")
 
-        object_by_uri = {row["uri"]: row for row in objects}
+        # Match graph references to stored objects by the resolver's authorized
+        # key, not by string: a mapped legacy ``s3://`` reference and the active
+        # backend's own reference name the same object. Each side still refuses
+        # an unresolvable reference as a mismatch (never a guessed object).
+        def canonical(uri: str) -> str:
+            try:
+                return self._storage.document_key(memory_id, uri)
+            except ValueError:
+                raise ReindexValidationError("source_object_mismatch") from None
+
+        object_by_uri = {canonical(row["uri"]): row for row in objects}
         if len(object_by_uri) != len(objects):
             raise ReindexValidationError("source_object_duplicate")
-        referenced_uris = {row["uri"] for row in documents}
+        referenced_uris = {canonical(row["uri"]) for row in documents}
         if not referenced_uris.issubset(object_by_uri):
             raise ReindexValidationError("source_object_mismatch")
         unreferenced_uris = set(object_by_uri) - referenced_uris
         expected_unreferenced: set[str] = set()
         if ontology_uri is not None:
-            ontology_object = object_by_uri.get(ontology_uri)
+            ontology_key = canonical(ontology_uri)
+            ontology_object = object_by_uri.get(ontology_key)
             if (
                 ontology_object is None
-                or ontology_uri in referenced_uris
+                or ontology_key in referenced_uris
                 or not self._is_ontology_config(
                     memory_id,
-                    ontology_uri,
+                    ontology_key,
                     ontology_object,
                 )
             ):
                 raise ReindexValidationError("source_object_mismatch")
-            expected_unreferenced.add(ontology_uri)
+            expected_unreferenced.add(ontology_key)
         elif len(unreferenced_uris) == 1:
             # Automatic freeze clears the effective catalogue URI, but retains
             # memory_create's original configuration as provenance. Admit only
             # that single strict configuration shape, never arbitrary orphans.
-            config_uri = next(iter(unreferenced_uris))
-            if self._is_ontology_config(memory_id, config_uri, object_by_uri[config_uri]):
-                expected_unreferenced.add(config_uri)
+            config_key = next(iter(unreferenced_uris))
+            if self._is_ontology_config(memory_id, config_key, object_by_uri[config_key]):
+                expected_unreferenced.add(config_key)
         if unreferenced_uris != expected_unreferenced:
             raise ReindexValidationError("source_object_mismatch")
 
         validated_documents: list[_SourceDocument] = []
         content_by_key: dict[str, bytes] = {}
         for row in documents:
-            obj = object_by_uri[row["uri"]]
+            obj = object_by_uri[canonical(row["uri"])]
             metadata = obj["metadata"]
             if row["size_bytes"] != obj["size_bytes"]:
                 raise ReindexValidationError("source_size_mismatch")
@@ -564,7 +578,7 @@ class ReindexService:
             result.effective_dimensions,
         )
 
-    async def reindex(self, memory_id: str) -> dict:
+    async def reindex(self, memory_id: str, *, commit_ticket=None) -> dict:
         operation_id = uuid4().hex
         result = self._base_result(operation_id)
         phase = "admission"
@@ -588,6 +602,7 @@ class ReindexService:
                 result["active_state"] = initial_state
                 if initial_state != "reindex_required":
                     raise ReindexValidationError("initial_state_invalid")
+                self.running[memory_id] = (operation_id, datetime.now(timezone.utc).isoformat())
 
                 initial_profile = self._vectors.reindex_profile()
                 try:
@@ -596,8 +611,11 @@ class ReindexService:
                     raise ReindexValidationError("chunking_config_unavailable") from None
                 if (
                     type(initial_chunking) is not tuple
-                    or len(initial_chunking) != 2
-                    or any(type(value) is not int or value < 0 for value in initial_chunking)
+                    or len(initial_chunking) != 3
+                    or any(type(value) is not int or value < 0 for value in initial_chunking[:2])
+                    or (initial_chunking[2] is not None and (
+                        type(initial_chunking[2]) is not int or initial_chunking[2] <= 0
+                    ))
                 ):
                     raise ReindexValidationError("chunking_config_unavailable")
 
@@ -685,6 +703,14 @@ class ReindexService:
                 if final_state != state or final_target != initial_target:
                     raise ReindexValidationError("active_target_changed")
 
+                if commit_ticket is not None:
+                    # #1281: a bridged managed caller activates only under an
+                    # allowed Core ticket, checked right before the switch.
+                    from ..auth.native_reader import TicketDenied
+                    try:
+                        await commit_ticket.open()
+                    except TicketDenied:
+                        raise ReindexValidationError("auth17_ticket_denied") from None
                 try:
                     activated_count = await self._vectors.activate_reindex_shadow(
                         memory_id,
@@ -696,6 +722,8 @@ class ReindexService:
                     if activated_count != result["source_chunks"]:
                         raise ReindexPostSwitchError("post_switch_unverified")
                 except ReindexPostSwitchError as error:
+                    if commit_ticket is not None and not error.activated:
+                        await commit_ticket.fenced()
                     # Record the retry-unsafe boundary while still inside the
                     # maintenance context. Its cleanup can itself fail and
                     # replace this exception before the outer handlers see it.
@@ -708,6 +736,9 @@ class ReindexService:
                     )
                     raise
 
+                if commit_ticket is not None:
+                    await commit_ticket.settled({"memory_id": memory_id, "reindex_operation_id": operation_id,
+                                                 "activated_chunks": activated_count})
                 result.update(
                     {
                         "status": "ok",
@@ -803,8 +834,24 @@ class ReindexService:
                 )
             return result
 
+        finally:
+            running = self.running.get(memory_id)
+            if running and running[0] == operation_id:
+                self.running.pop(memory_id)
+                try:
+                    await self._graph.observe_rebuild_result(memory_id, running[1],
+                        datetime.now(timezone.utc).isoformat(), result['status'], result.get('reason'))
+                except Exception:
+                    logging.getLogger(__name__).warning('Archive rebuild result observation unavailable')
+
 
 _reindex_service: ReindexService | None = None
+
+
+def running_rebuild_since(memory_id: str) -> str | None:
+    """Observe existing work without initializing any inference service."""
+    running = _reindex_service.running.get(memory_id) if _reindex_service else None
+    return running[1] if running else None
 
 
 def get_reindex_service() -> ReindexService:

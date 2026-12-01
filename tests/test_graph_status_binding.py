@@ -164,7 +164,7 @@ async def test_legacy_embedded_sentinel_is_classified_without_url_inference() ->
 
 async def test_graph_preview_is_synthetic_whitelisted_and_secret_free() -> None:
     raw = {
-        "status": "ok",
+        "status": "ok", "format": "preview",
         "nodes": [
             {
                 "id": "Secret entity id",
@@ -219,17 +219,68 @@ async def test_graph_preview_is_synthetic_whitelisted_and_secret_free() -> None:
     document = next(node for node in preview["nodes"] if node["node_type"] == "document")
     assert document["description"] == ""
     serialized = json.dumps(preview)
+    # The Graph document identifier is exposed on purpose (#2693): the Portal
+    # already receives it from the document catalogue. Only the `doc:` raw node
+    # form stays out of the view.
+    assert document["document_id"] == "database-secret-id"
     for secret in (
         "s3://private",
         "super-secret-hash",
         "/private/repository",
-        "database-secret-id",
+        "doc:database-secret-id",
         "Secret entity id",
         "source_docs",
         '"documents"',
         "edge-secret-source-path",
     ):
         assert secret not in serialized
+
+
+async def test_graph_preview_document_nodes_carry_distinct_document_id() -> None:
+    """#2693: each document node exposes its own id; entity nodes are unchanged."""
+    raw = {
+        "status": "ok", "format": "preview",
+        "nodes": [
+            {"id": "Alpha", "label": "Alpha", "type": "Service", "description": "A",
+             "mentions": 3, "node_type": "entity"},
+            {"id": "doc:capture-one", "label": "systemPatterns.md", "type": "Document",
+             "filename": "systemPatterns.md", "node_type": "document"},
+            {"id": "doc:capture-two", "label": "systemPatterns.md", "type": "Document",
+             "filename": "systemPatterns.md", "node_type": "document"},
+        ],
+        "edges": [
+            {"from": "doc:capture-one", "to": "Alpha", "type": "MENTIONS"},
+        ],
+    }
+    result = await _status(
+        "embedded", {"status": "ok"}, memory_graph=raw, include_graph=True,
+    )
+
+    nodes = result["graph_view"]["nodes"]
+    entity = next(node for node in nodes if node["node_type"] == "entity")
+    assert "document_id" not in entity
+    documents = [node for node in nodes if node["node_type"] == "document"]
+    assert [node["filename"] for node in documents] == ["systemPatterns.md"] * 2
+    assert {node["document_id"] for node in documents} == {"capture-one", "capture-two"}
+    by_id = {node["id"]: node["document_id"] for node in documents}
+    edge = result["graph_view"]["edges"][0]
+    assert by_id[edge["from"]] == "capture-one"
+
+
+async def test_graph_preview_omits_document_id_without_doc_prefix() -> None:
+    raw = {
+        "status": "ok", "format": "preview",
+        "nodes": [
+            {"id": "capture-one", "label": "a.md", "filename": "a.md", "node_type": "document"},
+            {"id": "doc:", "label": "b.md", "filename": "b.md", "node_type": "document"},
+        ],
+        "edges": [],
+    }
+    result = await _status(
+        "embedded", {"status": "ok"}, memory_graph=raw, include_graph=True,
+    )
+    for node in result["graph_view"]["nodes"]:
+        assert "document_id" not in node
 
 
 async def test_graph_preview_is_bounded() -> None:
@@ -249,7 +300,7 @@ async def test_graph_preview_is_bounded() -> None:
     result = await _status(
         "explicit",
         {"status": "ok"},
-        memory_graph={"status": "ok", "nodes": nodes, "edges": edges},
+        memory_graph={"status": "ok", "format": "preview", "nodes": nodes, "edges": edges},
         include_graph=True,
     )
     preview = result["graph_view"]
@@ -258,3 +309,14 @@ async def test_graph_preview_is_bounded() -> None:
     assert preview["total_node_count"] == 220
     assert preview["total_edge_count"] == 500
     assert preview["truncated"] is True
+
+
+@pytest.mark.parametrize("reply", [
+    {"status": "ok", "nodes": [], "edges": []},
+    {"status": "error", "message": "unsupported preview"},
+])
+async def test_legacy_graph_refuses_preview_explicitly(reply):
+    result = await _status("embedded", {"status": "ok"}, memory_graph=reply, include_graph=True)
+    assert result["graph_view"]["status"] == "unavailable"
+    assert "bounded" in result["graph_view"]["message"].lower()
+    assert "nodes" not in result["graph_view"]

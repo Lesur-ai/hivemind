@@ -43,7 +43,8 @@ def test_admin_timestamp_helper_uses_browser_timezone_and_dst():
         [
             "node",
             str(ROOT / "tests/js/admin_timestamp_runtime.mjs"),
-            str(ROOT / "src/live_mem/static/js/admin-app.js"),
+            # #1195: the shared timestamp helpers are owned by the legacy host.
+            str(ROOT / "src/live_mem/static/js/admin/legacy-host.js"),
         ],
         env=env,
         capture_output=True,
@@ -56,17 +57,20 @@ def test_admin_timestamp_helper_uses_browser_timezone_and_dst():
 
 def test_admin_has_no_forced_utc_presentation():
     static = ROOT / "src/live_mem/static"
-    app = (static / "js/admin-app.js").read_text(encoding="utf-8")
-    access = (static / "js/admin/views-access.js").read_text(encoding="utf-8")
+    app = (static / "js/admin/legacy-host.js").read_text(encoding="utf-8") + (static / "js/admin-app.js").read_text(encoding="utf-8")
     operator = (static / "js/admin/views-operator.js").read_text(encoding="utf-8")
     css = (static / "css/admin.css").read_text(encoding="utf-8")
 
     assert "getUTC" not in app
-    assert "unit-utc" not in app + access + css
-    assert "unit-timezone" in app + access + css
+    assert "unit-utc" not in app + css
+    assert "unit-timezone" in app + css
     assert "renderTimestamp(b.timestamp)" in operator
-    assert "renderTimestamp(data.cutoff_date)" in operator
-    assert "renderTimestamp(s.oldest)" in operator
+    # #1874: orphan-note cleanup moved to Space Settings and keeps local-time presentation.
+    maintenance = (ROOT / "frontend/portal/src/shell/space-base/Maintenance.jsx").read_text(encoding="utf-8")
+    assert "window.fmtTimestamp(value).text" in maintenance
+    assert "instant(data.cutoff_date)" in maintenance
+    assert "instant(row.oldest)" in maintenance
+    assert "getUTC" not in maintenance
 
 
 def test_cli_timestamp_helper_uses_process_timezone_and_keeps_unknown_values(

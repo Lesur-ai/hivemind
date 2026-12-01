@@ -487,6 +487,18 @@ func (e *Engine) FetchKnownDocuments(ctx context.Context, spaceID string) (map[s
 			}
 			return nil, fmt.Errorf("failed to fetch document catalog for space %s: %w", spaceID, err)
 		}
+		if res["status"] == "not_configured" {
+			// The typed catalogue state still needs the positive first-ingest
+			// status proof. It never authorizes discarding a partial inventory.
+			if offset == 0 && res["code"] == "long_not_bound" && res["space_id"] == spaceID &&
+				(res["isError"] == nil || res["isError"] == false) {
+				status, statusErr := e.client.CallTool(ctx, "long_status", map[string]interface{}{"space_id": spaceID})
+				if statusErr == nil && isUnboundEmbeddedStatus(status, spaceID) {
+					return known, nil
+				}
+			}
+			return nil, fmt.Errorf("unconfirmed LONG catalogue state for space %s: %v", spaceID, res["code"])
+		}
 		if res["status"] == "error" || res["isError"] == true {
 			msg, _ := res["message"].(string)
 			msgLower := strings.ToLower(msg)

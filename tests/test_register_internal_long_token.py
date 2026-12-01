@@ -25,6 +25,18 @@ class FakeStorage:
         self.objects: dict[str, str] = {}
         self.put_json_calls = 0
 
+    async def read_exact_bytes(self, key, *, max_bytes):
+        raw = self.objects.get(key)
+        if raw is None:
+            return None
+        data = raw.encode("utf8")
+        if len(data) > max_bytes:
+            raise ValueError("bounded read")
+        return data
+
+    async def get(self, key: str):
+        return self.objects.get(key)
+
     async def get_json(self, key: str):
         raw = self.objects.get(key)
         return None if raw is None else json.loads(raw)
@@ -88,7 +100,7 @@ async def test_existing_current_token_scope_is_normalized_to_empty() -> None:
         storage.objects[TOKENS_KEY] = json.dumps(store.model_dump())
         storage.put_json_calls += 1
 
-    with patch.object(service, "_load_store", _load_current), patch.object(
+    with _patch(storage), patch.object(service, "_load_store", _load_current), patch.object(
         service, "_save_store", _save_current
     ):
         res = await service.register_internal_long_token("tok-A")

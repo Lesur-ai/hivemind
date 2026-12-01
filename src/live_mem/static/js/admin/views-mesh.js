@@ -1,5 +1,6 @@
 /**
- * Mesh view (P10-4, issue #192) — routes #/mesh and #/mesh/<space-id>.
+ * Mesh view (P10-4, issue #192; one workspace since #1875) — routes #/mesh,
+ * #/mesh/<space-id> and #/mesh/join/invitation[/<space-id>].
  *
  * Contract: DESIGN/hivemind/P10_DESIGN_PACK.md §3-§8, DESIGN/hivemind/PROJECT_MESH.md,
  * DESIGN/hivemind/P10_THREAT_MODEL.md (T5, T15), docs/adr/0024. Consumes ONLY the
@@ -21,24 +22,35 @@
  * ships as an explanatory absence, never a disabled button that would fire a
  * request (T15).
  *
+ * #1875: #/mesh and #/mesh/<space-id> are one workspace. This controller owns
+ * every read, guard, confirmation and the one-time secret; it publishes a
+ * frozen view (workspace, selected space, members, dialog) through
+ * HivemindLegacyHost.meshWorkspace and React renders it with DS components.
+ * Row controls keep their data-action hooks; dialogs forward the operator's
+ * values, which are validated again here before any request.
+ *
  * The normal successful pairing is three actions across two administrators
  * (create → paste "invitation code" + accept → approve); bootstrap transfer and
- * the final acknowledgement are internal continuations of the accept step, driven
- * by the "Complete enrollment" affordance shown only in the CLAIMED/AWAITING_ACKS
- * target states and re-entrant on failure (never a hidden retry the operator
- * cannot see or drive).
+ * the final acknowledgement are internal continuations of the accept step. The
+ * v1.7.0 Join page (#604) previews the code server-side, creates or reuses the
+ * blank target named by the signed invitation, watches approval through a
+ * read-only endpoint while open, and then enrolls once. The "Complete
+ * enrollment" affordance in the CLAIMED/AWAITING_ACKS target states remains the
+ * explicit, re-entrant path after leaving the page or a step fails (never a
+ * hidden retry the operator cannot see or drive).
  *
  * The invitation code bundles the four separate values create_invitation()
  * returns (secret, source_endpoint, invitation bytes, source_fingerprint is
  * display-only) into ONE copyable opaque string so accept stays a single paste —
  * no form ever asks the target administrator to type/edit an endpoint. It carries
  * the one-time secret and follows the exact same display-once/teardown discipline
- * as views-access.js's token secret (closure-only storage, zeroed on every exit
+ * as the former views-access.js token secret (#1740) (closure-only storage, zeroed on every exit
  * path, navigation-locked while displayed) — see _navLock* / _copySecret below.
+ * The code never enters a published view: React renders an empty node and the
+ * controller writes and clears its text through a stable ref callback.
  *
- * Escaping (mirrors admin-app.js's shell contract): every dynamic value passes
- * through esc() at its interpolation site; server messages render only via
- * serverMessage(), verbatim, never parsed as HTML.
+ * Escaping: the workspace publishes plain values and React renders them as
+ * text; the legacy Join fallback still passes every dynamic value through esc().
  */
 (function () {
     'use strict';
@@ -51,33 +63,12 @@
         'insufficient_scope', 'multi_member', 'identity_mismatch', 'unavailable', 'unsafe',
         'resync_required', 'not_a_space',
     ]);
-    const DETAIL_TABS = ['overview', 'members', 'invitations'];
 
-    // ─────────────── modal generation & staleness (mirrors views-access.js) ───────────────
+    // ─────────────── dialog generation & staleness ───────────────
+    // The workspace shows at most one controller-owned dialog. Opening,
+    // replacing or closing it advances the generation, so a late awaited
+    // continuation of an earlier dialog can never act on a newer one.
     let _modalGen = 0;
-
-    function _openModal(title, body, verb, onConfirm) {
-        _modalGen += 1;
-        const generation = _modalGen;
-        showModal(title, body, verb, onConfirm);
-        const modal = document.getElementById('adminModal');
-        if (modal) {
-            // The shell owns closeModal(), so a close does not otherwise
-            // replace this view's modal generation.  Bind explicit dismissal
-            // to the generation that rendered these controls: late awaited
-            // continuations must not write into a closed/reused overlay.
-            modal.querySelectorAll('[data-action="close-modal"]').forEach(control => {
-                control.addEventListener('click', () => {
-                    if (_modalGen === generation) _modalGen += 1;
-                });
-            });
-        }
-    }
-
-    function _openDestructive(opts) {
-        _modalGen += 1;
-        showDestructiveModal(opts);
-    }
 
     function _sessionIdentity() {
         return (typeof _ctx === 'function') ? _ctx().identity : null;
@@ -87,7 +78,18 @@
         const overlay = document.getElementById('loginOverlay');
         if (overlay && !overlay.classList.contains('hidden')) return true;
         if (sessionAtCall === undefined) return false;
-        return typeof _ctx === 'function' && _ctx().identity !== sessionAtCall;
+        if (typeof _ctx !== 'function') return false;
+        const current = _ctx().identity;
+        if (current === sessionAtCall) return false;
+        // Activity renews presentation without rotating the native session.
+        // Reference equality alone would discard the preview of that input.
+        return !(current && sessionAtCall && current.auth_mode === 'browser'
+            && sessionAtCall.auth_mode === 'browser'
+            && typeof current.user_id === 'string' && current.user_id.length > 0
+            && typeof current.session_id === 'string' && current.session_id.length > 0
+            && current.user_id === sessionAtCall.user_id
+            && current.session_id === sessionAtCall.session_id
+            && current.operator_scope === sessionAtCall.operator_scope);
     }
 
     function _isStale(epochAtCall, genAtCall, sessionAtCall) {
@@ -97,7 +99,7 @@
     }
 
     // Navigation lock for the one-time invitation-code display (mirrors
-    // views-access.js's one-time-secret nav lock): while the code is on screen,
+    // the former views-access.js one-time-secret nav lock): while the code is on screen,
     // Back/Forward and hash edits are reverted to this route so the secret is
     // never left rendered over a route the operator navigated to. Self-heals on
     // a session wipe via the captured session identity.
@@ -118,10 +120,12 @@
         if (_navLock === lock) _navLock = null;
     }
 
+    // Browser activity renews the identity object without ending the
+    // session; the lock follows the same continuity rule as _sessionEnded().
     function _navLockSessionCurrent(lock) {
         const overlay = document.getElementById('loginOverlay');
         if (overlay && !overlay.classList.contains('hidden')) return false;
-        return _sessionIdentity() === lock.session
+        return !_sessionEnded(lock.session)
             && state.sessionGeneration === lock.sessionGeneration;
     }
 
@@ -133,16 +137,6 @@
         }
         location.hash = _navLock.hash;
     });
-
-    function _setModalDismissEnabled(enabled) {
-        const modal = document.getElementById('adminModal');
-        if (!modal) return;
-        modal.querySelectorAll('[data-action="close-modal"]').forEach(control => {
-            control.disabled = !enabled;
-            if (enabled) control.removeAttribute('aria-disabled');
-            else control.setAttribute('aria-disabled', 'true');
-        });
-    }
 
     function _copySecret(holder, epochAtCopy, genAtCopy, sessionAtCopy, copiedLabel) {
         function stale() {
@@ -176,7 +170,8 @@
     // ─────────────────────────── permission helpers ───────────────────────────
 
     function isAdmin(identity) {
-        return !!(identity && Array.isArray(identity.permissions) && identity.permissions.includes('admin'));
+        return !!(identity && ((identity.auth_mode === 'browser' && identity.operator_scope === 'deployment_operator')
+            || (Array.isArray(identity.permissions) && identity.permissions.includes('admin'))));
     }
 
     // Source readiness is server-owned. These helpers validate/project the
@@ -196,10 +191,7 @@
         const detail = inventoryLimitExceeded
             ? 'The bounded source inventory limit was exceeded, so no partial source list is shown. Pairing history and recovery controls remain available.'
             : 'Source readiness could not be loaded. Pairing history and recovery controls remain available.';
-        return `<div class="sd-banner sd-banner--warn" role="status">${icon('alert')}<div>
-            <strong>Source readiness is unavailable</strong>
-            <p>${esc(detail)} Refresh to retry; source preparation and invitation creation stay hidden until the inventory is authoritative.</p>
-        </div></div>`;
+        return `${detail} Refresh to retry; source preparation and invitation creation stay hidden until the inventory is authoritative.`;
     }
 
     function sourceReadinessIsCoherent(entry) {
@@ -290,34 +282,11 @@
         return entry.state === 'local_only_can_prepare' && entry.source_initializable === true;
     }
 
-    function sourceStatePill(entry) {
+    function sourceTone(entry) {
         const value = entry && entry.state ? entry.state : 'unavailable';
-        const kind = value === 'ready' ? 'ok'
-            : (value === 'local_only_can_prepare' || value === 'preparing' || value === 'pairing_in_flight') ? 'warn'
-            : 'error';
-        return pill(kind, String(value).replace(/_/g, ' '));
-    }
-
-    function sourceActionButton(entry) {
-        if (!entry) return '';
-        if (entry.can_create_invitation === true) {
-            return `<button type="button" class="btn btn-primary btn-sm" data-action="mesh-create-invitation" data-space-id="${esc(entry.space_id)}">${icon('plus')}<span>Create invitation</span></button>`;
-        }
-        if (sourceCanPrepare(entry)) {
-            const label = entry.state === 'preparing' ? 'Resume preparation' : 'Prepare for Project Mesh';
-            const ariaLabel = `${label} for ${entry.space_id}`;
-            return `<button type="button" class="btn btn-secondary btn-sm" data-action="mesh-prepare-source" data-space-id="${esc(entry.space_id)}" aria-label="${esc(ariaLabel)}">${esc(label)}</button>`;
-        }
-        return '';
-    }
-
-    function sourceReasonHtml(entry) {
-        if (!entry) return stateUnavailable('Source readiness is unavailable. Refresh before taking action.');
-        const reason = entry.reason_code
-            ? `<span class="mono-data">${esc(String(entry.reason_code))}</span>`
-            : '<span class="text-faint">No reason code</span>';
-        const message = entry.message ? serverMessage(entry.message) : '';
-        return `<div class="body-small">${reason}${message}</div>`;
+        return value === 'ready' ? 'success'
+            : (value === 'local_only_can_prepare' || value === 'preparing' || value === 'pairing_in_flight') ? 'warning'
+            : 'danger';
     }
 
     // ─────────────────────── state → action matrix (PLAN §4) ───────────────────────
@@ -369,46 +338,138 @@
     const ACTION_META = {
         approve: {
             label: 'Approve', tier: 'plain', verb: 'Approve',
-            body: () => '<p class="body-small">Approves the pending pairing claim, admits the target as a pending member, and starts the automated bootstrap transfer.</p>',
+            body: () => 'Approves the pending pairing claim, admits the target as a pending member, and starts the automated bootstrap transfer.',
         },
         cancel: {
             label: 'Cancel', tier: 'plain', verb: 'Cancel invitation',
-            body: () => '<p class="body-small">Cancels this pairing before it mutated shared membership. No member is added or removed.</p>',
+            body: () => 'Cancels this pairing before it mutated shared membership. No member is added or removed.',
         },
         resume: {
             label: 'Resume', tier: 'plain', verb: 'Resume',
-            body: () => '<p class="body-small">Idempotently re-delivers the pending membership activation to the target. Safe to retry.</p>',
+            body: () => 'Idempotently re-delivers the pending membership activation to the target. Safe to retry.',
         },
         enroll: {
             label: 'Complete enrollment', tier: 'plain', verb: 'Continue',
-            body: () => '<p class="body-small">Fetches the signed approval and bootstrap snapshot from the source, imports it, and sends the final acknowledgement. If the other administrator has not approved yet, this reports that clearly — retry once they have.</p>',
+            body: () => 'Fetches the signed approval and bootstrap snapshot from the source, imports it, and sends the final acknowledgement. If the other administrator has not approved yet, this reports that clearly — retry once they have.',
         },
         evict: {
             label: 'Evict', tier: 'destructive', verb: 'Evict', reason: true,
             typed: p => p.space_id,
-            body: p => `<p class="body-small">Removes the admitted candidate for space <strong>${esc(p.space_id)}</strong> from shared membership and releases the reservation. Epoch-advancing and audited.</p>`,
+            body: p => `Removes the admitted candidate for space ${p.space_id} from shared membership and releases the reservation. Epoch-advancing and audited.`,
         },
         resync: {
             label: 'Resync', tier: 'destructive', verb: 'Resync',
             typed: p => p.space_id,
-            body: p => `<p class="body-small">Tears this target's copy of <strong>${esc(p.space_id)}</strong> back to blank and re-imports a fresh signed snapshot from the source. Use only after a failed or corrupted import.</p>`,
+            body: p => `Tears this target's copy of ${p.space_id} back to blank and re-imports a fresh signed snapshot from the source. Use only after a failed or corrupted import.`,
         },
         abandon: {
             label: 'Abandon', tier: 'destructive', verb: 'Abandon',
             typed: p => p.space_id,
-            body: () => '<p class="body-small">Gives up this pairing after verifying the other administrator already gave up too, and tears this target back to blank so it can be reused. Refused while the pairing could still converge.</p>',
+            body: () => 'Gives up this pairing after verifying the other administrator already gave up too, and tears this target back to blank so it can be reused. Refused while the pairing could still converge.',
         },
         'force-evict-member': {
             label: 'Force-evict member', tier: 'destructive', verb: 'Force-evict', reason: true,
             typed: p => p.space_id,
-            body: p => `<p class="body-small"><strong>Danger — only if the peer is confirmed dead.</strong> Force-removes the active member for <strong>${esc(p.space_id)}</strong> through ordinary epoch-advancing membership eviction. Removing a node that is actually alive causes a split-brain.</p>`,
+            warning: 'Danger — only if the peer is confirmed dead.',
+            body: p => `Force-removes the active member for ${p.space_id} through ordinary epoch-advancing membership eviction. Removing a node that is actually alive causes a split-brain.`,
         },
     };
 
-    function actionButton(pairing, actionKey) {
-        const meta = ACTION_META[actionKey];
-        if (!meta) return '';
-        return `<button type="button" class="btn btn-secondary btn-sm" data-action="mesh-run-action" data-pair-id="${esc(pairing.pair_id)}" data-mesh-action="${esc(actionKey)}">${esc(meta.label)}</button>`;
+    // ─────────────────────────── module state ───────────────────────────
+
+    const state = {
+        identity: {},
+        sessionGeneration: null,
+        status: null,
+        statusEpoch: null, // AdminRouter.epoch as of the last loadStatus() write — see meshAvailableNow()
+        statusGeneration: 0, // increments whenever authoritative readiness/status is replaced
+        members: {}, // spaceId -> { epoch, res } or { epoch, error } of the last meshAdminMembers() read
+        view: null, // the current workspace route: { mount, epoch, spaceId, phase }
+        dialog: null, // the one controller-owned dialog record, or null
+    };
+
+    function findPairing(pairId) {
+        const s = state.status;
+        if (!s || !Array.isArray(s.pairings)) return null;
+        return s.pairings.find(p => p.pair_id === pairId) || null;
+    }
+
+    async function loadStatus(epoch) {
+        let res;
+        try { res = await meshAdminStatus(); } catch { res = null; }
+        if (epoch !== AdminRouter.epoch) return;
+        state.status = res || null;
+        state.statusEpoch = epoch;
+        state.statusGeneration += 1;
+    }
+
+    // Click-time-only re-check (used by every dialog's confirm, never at
+    // render time — a render is always epoch-synchronized already by
+    // construction). state.status survives an ordinary route change; only
+    // loadStatus() overwrites it, asynchronously. A dialog reaching confirm
+    // while AdminRouter.epoch has already advanced past state.statusEpoch
+    // holds a stale answer to a question about a route that no longer exists.
+    // Fail closed: treat "unknown/pending" the same as "unavailable", never
+    // assume a stale healthy reading still holds.
+    function meshAvailableNow() {
+        return state.statusEpoch === AdminRouter.epoch && meshAvailable(state.status);
+    }
+
+    async function loadMembers(spaceId, epoch) {
+        let res;
+        try { res = await meshAdminMembers(spaceId); } catch { res = null; }
+        if (epoch !== AdminRouter.epoch) return;
+        // Positive match on 'ok' (not a negative match on 'error'): a
+        // 'truncated' response (§5.0) has neither members[] nor
+        // membership_epoch and must render as an honest error, never a
+        // fabricated "no members" empty state.
+        state.members[spaceId] = (res && res.status === 'ok')
+            ? { epoch, res }
+            : { epoch, error: (res && res.message) || 'Request failed' };
+    }
+
+    // ─────────────────────────── dialogs ───────────────────────────
+
+    function openDialog(record) {
+        _modalGen += 1;
+        record.generation = _modalGen;
+        if (record.dismissible === undefined) record.dismissible = true;
+        record.busy = false;
+        record.error = '';
+        state.dialog = record;
+        publish();
+    }
+
+    function closeDialog(record) {
+        if (!state.dialog || (record && state.dialog !== record)) return;
+        _modalGen += 1;
+        state.dialog = null;
+        publish();
+    }
+
+    function setDialogError(record, message) {
+        if (state.dialog !== record) return;
+        record.busy = false;
+        record.error = String(message || 'The server refused or failed this operation.');
+        publish();
+    }
+
+    // Explicit dismissal (Escape, close control, Cancel). A dialog whose
+    // request may still create a durable secret refuses dismissal.
+    function dismissDialog() {
+        const record = state.dialog;
+        if (!record || record.dismissible === false) return;
+        if (typeof record.onDismiss === 'function') record.onDismiss();
+        else closeDialog(record);
+    }
+
+    // Session end or a route leaving the workspace: zero any displayed
+    // secret and invalidate every pending continuation.
+    function destroyDialog() {
+        const record = state.dialog;
+        if (!record) return;
+        if (typeof record.destroy === 'function') record.destroy();
+        closeDialog(record);
     }
 
     function confirmMeshAction(pairId, actionKey) {
@@ -416,66 +477,71 @@
         if (!pairing) { showToast('error', 'Pairing not found — refresh and try again.'); return; }
         const meta = ACTION_META[actionKey];
         if (!meta) return;
-        let bodyHtml = meta.body(pairing);
-        if (meta.reason) {
-            bodyHtml += '<div class="form-group"><label class="form-label" for="meshReasonInput">Reason (for the audit trail, optional)</label>' +
-                '<textarea class="form-input" id="meshReasonInput" rows="2"></textarea></div>';
-        }
+        const record = {
+            kind: 'action', action: actionKey, label: meta.label, verb: meta.verb,
+            destructive: meta.tier === 'destructive', body: meta.body(pairing), warning: meta.warning || '',
+            typed: meta.typed ? String(meta.typed(pairing)) : '', reason: !!meta.reason,
+            spaceId: String(pairing.space_id || ''),
+        };
+        record.confirm = values => onActionConfirm(record, pairing, meta, values || {});
+        openDialog(record);
+    }
 
-        async function onConfirm() {
-            // Click-time re-check (defense in depth beyond the render-time
-            // gate): the modal can stay open across a background Refresh
-            // that flips Mesh unhealthy/unavailable while the operator was
-            // reading the confirmation — never fire a mutation the process-
-            // lock middleware is guaranteed to 503 (§3, T15).
-            if (!meshAvailableNow()) {
-                showModal('Action refused', panel(stateUnavailable('Mesh became unavailable while this dialog was open — refresh and try again.')));
-                return false;
-            }
-            const epochAtCall = AdminRouter.epoch, genAtCall = _modalGen, sessionAtCall = _sessionIdentity();
-            const args = { pair_id: pairing.pair_id };
-            if (meta.reason) {
-                const identity = _sessionIdentity();
-                args.operator = (identity && identity.client_name) || 'admin';
-                const reasonEl = document.getElementById('meshReasonInput');
-                args.reason = reasonEl ? reasonEl.value.trim() : '';
-            }
-            let res;
-            try { res = await meshAdminAction(actionKey, args); }
-            catch { res = { status: 'error', message: 'Request failed' }; }
-            if (_isStale(epochAtCall, genAtCall, sessionAtCall)) return false;
-            if (res && res.status === 'ok') {
-                showToast('ok', meta.label + ' succeeded');
-                AdminRouter.refresh();
-                return true;
-            }
-            showModal('Action failed', panel(serverMessage(res && res.message) || stateError({ title: 'The server refused or failed this operation.' })));
+    // Every confirm resolves true only when its effect succeeded and the
+    // dialog closed; a refusal, a stale continuation or a duplicate is false.
+    async function onActionConfirm(record, pairing, meta, values) {
+        if (state.dialog !== record || record.busy) return false;
+        // Click-time re-check (defense in depth beyond the render-time
+        // gate): the dialog can stay open across a background Refresh
+        // that flips Mesh unhealthy/unavailable while the operator was
+        // reading the confirmation — never fire a mutation the process-
+        // lock middleware is guaranteed to 503 (§3, T15).
+        if (!meshAvailableNow()) {
+            setDialogError(record, 'Mesh became unavailable while this dialog was open — refresh and try again.');
             return false;
         }
-
-        if (meta.tier === 'destructive') {
-            _openDestructive({ title: meta.label, bodyHtml, verb: meta.verb, typedConfirmation: meta.typed(pairing), onConfirm });
-        } else {
-            _openModal(meta.label, bodyHtml, meta.verb, onConfirm);
+        if (record.typed && values.typed !== record.typed) {
+            setDialogError(record, 'Type the exact space id to confirm.');
+            return false;
         }
+        const epochAtCall = AdminRouter.epoch, genAtCall = _modalGen, sessionAtCall = _sessionIdentity();
+        const args = { pair_id: pairing.pair_id };
+        if (meta.reason) {
+            const identity = _sessionIdentity();
+            args.operator = (identity && identity.client_name) || 'admin';
+            args.reason = typeof values.reason === 'string' ? values.reason.trim() : '';
+        }
+        record.busy = true;
+        record.error = '';
+        publish();
+        let res;
+        try { res = await meshAdminAction(record.action, args); }
+        catch { res = { status: 'error', message: 'Request failed' }; }
+        if (_isStale(epochAtCall, genAtCall, sessionAtCall)) return false;
+        if (res && res.status === 'ok') {
+            closeDialog(record);
+            showToast('ok', meta.label + ' succeeded');
+            AdminRouter.refresh();
+            return true;
+        }
+        setDialogError(record, res && res.message);
+        return false;
     }
 
-    // ─────────────────────────── rendering helpers ───────────────────────────
+    // ─────────────────────────── workspace model ───────────────────────────
 
-    function statePill(pairingState) {
-        const kind = pairingState === 'active' ? 'ok'
-            : (pairingState === 'blocked_recovery' || pairingState === 'refused') ? 'error'
+    function text(value) {
+        return value === null || value === undefined ? '' : String(value);
+    }
+
+    function pairingTone(pairingState) {
+        return pairingState === 'active' ? 'success'
+            : (pairingState === 'blocked_recovery' || pairingState === 'refused') ? 'danger'
             : (pairingState === 'expired' || pairingState === 'cancelled') ? 'neutral'
-            : 'warn';
-        return pill(kind, String(pairingState || '').replace(/_/g, ' '));
+            : 'warning';
     }
 
-    function renderTimestampMs(ms) {
-        if (typeof ms !== 'number') return '<span class="text-faint">—</span>';
-        return renderTimestamp(new Date(ms).toISOString());
-    }
-
-    function renderDiagnostics(pairing) {
+    function pairingDiagnostics(pairing) {
         const rows = [
             ['Pair ID', pairing.pair_id],
             ['Base epoch', pairing.base_epoch],
@@ -495,341 +561,239 @@
             rows.push(['Recorded next action', pairing.next_action || 'unavailable']);
             rows.push(['Blocked phase', pairing.phase || 'unavailable']);
         }
-        const body = rows.map(([label, value]) =>
-            `<div class="sd-kv"><span class="micro-label">${esc(label)}</span>${value ? `<span class="mono-data">${esc(String(value))}</span>` : '<span class="text-faint">—</span>'}</div>`
-        ).join('');
-        return `<details class="sd-rules mesh-diagnostics"><summary>Diagnostics</summary><div class="sd-meta-row">${body}</div></details>`;
+        return rows.map(([label, value]) => ({ label, value: value || value === 0 ? text(value) : '' }));
     }
 
-    function renderPairingRow(pairing, opts) {
-        opts = opts || {};
-        const actionsHtml = actionsFor(pairing, !!opts.available).map(a => actionButton(pairing, a)).join(' ') || '<span class="text-faint">—</span>';
-        const spaceCell = opts.hideSpace ? '' : `<td><a class="sd-link" href="#/mesh/${encodeURIComponent(pairing.space_id)}">${esc(pairing.space_id)}</a></td>`;
-        return `<tr>
-            ${spaceCell}
-            <td>${esc(pairing.role)}</td>
-            <td>${statePill(pairing.state)}</td>
-            <td>${renderTimestampMs(pairing.updated_at_ms)}</td>
-            <td class="mesh-row-actions">${actionsHtml}</td>
-        </tr>
-        <tr class="mesh-diag-row"><td colspan="${opts.hideSpace ? 4 : 5}">${renderDiagnostics(pairing)}</td></tr>`;
+    function pairingRow(pairing, available, withDiagnostics) {
+        return {
+            pairId: text(pairing.pair_id),
+            spaceId: text(pairing.space_id),
+            role: text(pairing.role),
+            state: text(pairing.state),
+            stateLabel: text(pairing.state).replace(/_/g, ' '),
+            tone: pairingTone(pairing.state),
+            updatedMs: typeof pairing.updated_at_ms === 'number' ? pairing.updated_at_ms : null,
+            actions: actionsFor(pairing, available).filter(key => ACTION_META[key]).map(key => ({
+                key, label: ACTION_META[key].label, destructive: ACTION_META[key].tier === 'destructive',
+            })),
+            diagnostics: withDiagnostics ? pairingDiagnostics(pairing) : null,
+        };
     }
 
-    // ─────────────────────────── module state ───────────────────────────
-
-    const state = {
-        identity: {},
-        sessionGeneration: null,
-        status: null,
-        statusEpoch: null, // AdminRouter.epoch as of the last loadStatus() write — see meshAvailableNow()
-        statusGeneration: 0, // increments whenever authoritative readiness/status is replaced
-        members: {}, // spaceId -> last meshAdminMembers() payload, or {error}
-        detailTab: 'overview',
-    };
-
-    function findPairing(pairId) {
-        const s = state.status;
-        if (!s || !Array.isArray(s.pairings)) return null;
-        return s.pairings.find(p => p.pair_id === pairId) || null;
+    function newestFirst(a, b) {
+        const left = typeof a.updated_at_ms === 'number' ? a.updated_at_ms : -Infinity;
+        const right = typeof b.updated_at_ms === 'number' ? b.updated_at_ms : -Infinity;
+        return right - left;
     }
 
-    async function loadStatus(epoch) {
-        let res;
-        try { res = await meshAdminStatus(); } catch { res = null; }
-        if (epoch !== AdminRouter.epoch) return;
-        state.status = res || null;
-        state.statusEpoch = epoch;
-        state.statusGeneration += 1;
+    // Unknown is never a state: unavailable readiness and a space the
+    // server did not report both stay explicit and offer no source action.
+    function readinessModel(entry, unavailable) {
+        if (unavailable) return { known: false, label: 'Unknown', tone: 'neutral', message: 'Source readiness is unavailable.' };
+        if (!entry) return { known: false, label: 'Not reported', tone: 'neutral', message: 'No authoritative source readiness was returned for this space.' };
+        // A coherent entry's reason_code always equals its state (see
+        // sourceReadinessIsCoherent), so the label states both once.
+        return { known: true, label: entry.state.replace(/_/g, ' '), tone: sourceTone(entry), message: entry.message };
     }
 
-    // Click-time-only re-check (used by the three mutation-modal onConfirm
-    // handlers, never at render time — a render is always epoch-synchronized
-    // already by construction). state.status survives an ordinary route
-    // change; only loadStatus() overwrites it, asynchronously. A modal held
-    // open across a navigation (none of the three mutation modals hold a
-    // nav lock) can therefore reach confirm while AdminRouter.epoch has
-    // already advanced past state.statusEpoch — the in-flight reload has not
-    // resolved yet, so state.status is a stale answer to a question about a
-    // route that no longer exists. Fail closed: treat "unknown/pending" the
-    // same as "unavailable", never assume a stale healthy reading still holds.
-    function meshAvailableNow() {
-        return state.statusEpoch === AdminRouter.epoch && meshAvailable(state.status);
+    function sourceAction(entry, available, readinessUnavailable) {
+        if (!available || readinessUnavailable || !sourceCanPrepare(entry)) return null;
+        return entry.state === 'preparing' ? 'Resume preparation' : 'Prepare for Project Mesh';
     }
 
-    async function loadMembers(spaceId, epoch) {
-        let res;
-        try { res = await meshAdminMembers(spaceId); } catch { res = null; }
-        if (epoch !== AdminRouter.epoch) return;
-        // Positive match on 'ok' (not a negative match on 'error'): a
-        // 'truncated' response (§5.0) has neither members[] nor
-        // membership_epoch and must render as an honest error, never a
-        // fabricated "no members" empty state.
-        state.members[spaceId] = (res && res.status === 'ok') ? res : { error: (res && res.message) || 'Request failed' };
-    }
-
-    // Target selection remains a distinct predicate. Only Accept uses the
-    // ordinary local-space list; source selection above never calls it.
-    function ensureSpaces() {
-        return callTool('space_list', {}).then(resp => {
-            if (!resp || resp.status !== 'ok' || !Array.isArray(resp.spaces)) {
-                cache.spaces = [];
-                return {
-                    status: 'error',
-                    message: (resp && resp.message) || 'Local spaces are unavailable.',
-                };
-            }
-            const spaces = resp.spaces.filter(space => space
-                && typeof space.space_id === 'string'
-                && SPACE_ID_RE.test(space.space_id));
-            cache.spaces = spaces;
-            return { ...resp, spaces };
-        }).catch(() => {
-            cache.spaces = [];
-            return { status: 'error', message: 'Local spaces are unavailable.' };
+    function spaceRows(status, pairings, available, readinessUnavailable) {
+        const rows = new Map();
+        sourceReadinessEntries(status).forEach(entry => rows.set(entry.space_id, entry));
+        pairings.forEach(pairing => {
+            if (typeof pairing.space_id === 'string' && SPACE_ID_RE.test(pairing.space_id)
+                && !rows.has(pairing.space_id)) rows.set(pairing.space_id, null);
+        });
+        return [...rows.keys()].sort((a, b) => a.localeCompare(b)).map(spaceId => {
+            const entry = rows.get(spaceId);
+            const own = pairings.filter(pairing => pairing.space_id === spaceId).sort(newestFirst);
+            const latest = own.length ? pairingRow(own[0], available, false) : null;
+            return {
+                spaceId,
+                readiness: readinessModel(entry, readinessUnavailable),
+                sourceAction: sourceAction(entry, available, readinessUnavailable),
+                latest: latest && { role: latest.role, stateLabel: latest.stateLabel, tone: latest.tone, updatedMs: latest.updatedMs },
+                pairingCount: own.length,
+                attentionCount: own.filter(pairing => actionsFor(pairing, available).length > 0).length,
+            };
         });
     }
 
-    // ─────────────────────────── overview (#/mesh) ───────────────────────────
+    function membersModel(view, spaceId, own, available, fresh) {
+        if (!fresh) return { phase: 'loading' };
+        if (!available) return { phase: 'unavailable' };
+        const entry = state.members[spaceId];
+        if (!entry || entry.epoch !== view.epoch) return { phase: 'loading' };
+        if (!entry.res) return { phase: 'error', error: text(entry.error) };
+        const res = entry.res;
+        const rows = (Array.isArray(res.members) ? res.members : []).map(member => {
+            const owner = own.find(pairing => pairing.role === 'source' && pairing.target_fingerprint
+                && pairing.target_fingerprint === member.fingerprint
+                && (pairing.state === 'active' || pairing.state === 'blocked_recovery'));
+            return {
+                displayName: text(member.display_name),
+                fingerprint: text(member.fingerprint),
+                endpoint: text(member.endpoint),
+                scopes: Array.isArray(member.scopes) ? member.scopes.map(text) : [],
+                evictPairId: owner ? text(owner.pair_id) : '',
+            };
+        });
+        return {
+            phase: 'ok',
+            membershipEpoch: res.membership_epoch === null || res.membership_epoch === undefined ? '' : text(res.membership_epoch),
+            metadataTruncated: res.pairing_metadata_truncated === true,
+            rows,
+        };
+    }
 
-    function renderOverviewShell(contentEl, epoch) {
+    function selectedModel(view, status, pairings, available, fresh, readinessUnavailable) {
+        const spaceId = view.spaceId;
+        if (!SPACE_ID_RE.test(spaceId)) return { spaceId, invalid: true };
+        const unknown = !status || readinessUnavailable;
+        const entry = unknown ? null : sourceReadinessFor(spaceId, status);
+        const own = pairings.filter(pairing => pairing.space_id === spaceId).sort(newestFirst);
+        return {
+            spaceId,
+            invalid: false,
+            readiness: readinessModel(entry, unknown),
+            canInvite: available && !readinessUnavailable && !!entry && entry.can_create_invitation === true,
+            sourceAction: sourceAction(entry, available, readinessUnavailable),
+            pairings: own.map(pairing => pairingRow(pairing, available, true)),
+            members: membersModel(view, spaceId, own, available, fresh),
+        };
+    }
+
+    function dialogModel() {
+        const record = state.dialog;
+        if (!record) return null;
+        const model = {
+            kind: record.kind, generation: record.generation, label: record.label,
+            busy: !!record.busy, error: record.error || '', dismissible: record.dismissible !== false,
+            confirm: record.confirm, dismiss: dismissDialog,
+        };
+        if (record.kind === 'action') {
+            Object.assign(model, {
+                action: record.action, verb: record.verb, destructive: record.destructive, body: record.body,
+                warning: record.warning, typed: record.typed, reason: record.reason, spaceId: record.spaceId,
+            });
+        } else if (record.kind === 'create') {
+            Object.assign(model, { sources: record.sources.slice(), selected: record.selected });
+        } else if (record.kind === 'prepare') {
+            Object.assign(model, { spaceId: record.spaceId });
+        } else if (record.kind === 'secret') {
+            Object.assign(model, { sourceFingerprint: record.sourceFingerprint, bindCode: record.bindCode, copy: record.copy });
+        }
+        return model;
+    }
+
+    function workspaceModel(view) {
+        const status = state.status;
+        const fresh = !!status && state.statusEpoch === view.epoch;
+        const available = fresh && meshAvailable(status);
+        const readinessUnavailable = !!status && sourceReadinessUnavailable(status);
+        const pairings = status && Array.isArray(status.pairings) ? status.pairings.filter(Boolean) : [];
+        return {
+            mount: view.mount,
+            phase: view.phase,
+            refreshing: view.phase === 'loading' && !!status,
+            instance: status ? {
+                displayName: text(status.display_name), fingerprint: text(status.fingerprint),
+                publicUrl: text(status.public_url), healthy: status.healthy === true,
+            } : null,
+            available,
+            readinessUnavailable,
+            readinessNotice: readinessUnavailable ? sourceReadinessUnavailableNotice(status) : '',
+            historyTruncated: !!status && status.pairings_truncated === true,
+            canCreate: available && !readinessUnavailable,
+            canJoin: available,
+            attention: pairings.filter(pairing => actionsFor(pairing, available).length > 0)
+                .sort(newestFirst).map(pairing => pairingRow(pairing, available, false)),
+            spaces: spaceRows(status, pairings, available, readinessUnavailable),
+            selected: view.spaceId === null ? null
+                : selectedModel(view, status, pairings, available, fresh, readinessUnavailable),
+            dialog: dialogModel(),
+            closeDetail,
+        };
+    }
+
+    function workspaceSurface() {
+        return typeof HivemindLegacyHost !== 'undefined' ? HivemindLegacyHost.meshWorkspace : null;
+    }
+
+    function publish() {
+        const view = state.view;
+        const surface = workspaceSurface();
+        if (!view || !surface || !surface.external()) return;
+        surface.publish(workspaceModel(view));
+    }
+
+    function closeDetail() {
+        const current = AdminRouter.current();
+        if (current.view === 'mesh-detail') AdminRouter.go('/mesh');
+    }
+
+    // A disposed route mount (navigation or refresh) ends its view. A dialog
+    // that holds the navigation lock (a Create in flight or a displayed code)
+    // survives only a re-render of the same route while that lock is current:
+    // a refresh. Any actual route exit destroys it with its secret, so a code
+    // is never shown twice; any other dialog closes, so its pending
+    // continuation becomes stale.
+    function sameRouteUnderLock(record) {
+        return !!(record.locked && record.navLock && _navLock === record.navLock
+            && _navLockSessionCurrent(record.navLock) && location.hash === record.navLock.hash);
+    }
+
+    function releaseView(view) {
+        if (state.view !== view) return;
+        state.view = null;
+        if (state.dialog && !sameRouteUnderLock(state.dialog)) destroyDialog();
+        const surface = workspaceSurface();
+        if (surface) surface.publish({ mount: null });
+    }
+
+    function renderWorkspace(contentEl, params, ctx, epoch) {
+        const surface = workspaceSurface();
+        if (!surface || !surface.external()) {
+            // The React Portal is the only served entry; without its owner
+            // there is no supported Mesh presentation to fall back to.
+            contentEl.innerHTML = `<div class="page">${pageHeader('Project Mesh')}${panel(stateUnavailable('Project Mesh needs the Portal shell. Reload the page.'))}</div>`;
+            return;
+        }
+        contentEl.innerHTML = '<div id="meshWorkspaceRoot"></div>';
+        const view = {
+            mount: document.getElementById('meshWorkspaceRoot'),
+            epoch,
+            spaceId: params && params.spaceId !== undefined ? String(params.spaceId) : null,
+            phase: 'loading',
+        };
+        state.view = view;
+        const routeMount = ctx && ctx.mount;
+        if (routeMount && routeMount.signal) {
+            routeMount.signal.addEventListener('abort', () => releaseView(view), { once: true });
+        }
         if (!isAdmin(state.identity)) {
-            contentEl.innerHTML = `<div class="page">${pageHeader('Project Mesh')}${panel(stateUnavailable('Requires admin permission.'))}</div>`;
+            view.phase = 'unauthorized';
+            publish();
             return;
         }
-        contentEl.innerHTML = `<div class="page">${pageHeader('Project Mesh')}${panel(stateLoading('Loading Mesh status…'))}</div>`;
-        loadStatus(epoch).then(() => { if (epoch === AdminRouter.epoch) paintOverview(contentEl, epoch); });
-    }
-
-    // Create/Accept are omitted (not disabled) unless Mesh is confirmed
-    // available — a control that would just POST into a 404/unreachable
-    // control plane is exactly the "action expected to fail when clicked"
-    // the design pack forbids (§3, T15). Refresh is always safe (GET-only,
-    // lets the operator retry).
-    function overviewActions(available, readinessUnavailable) {
-        const refresh = `<button type="button" class="btn btn-secondary btn-sm" data-action="mesh-refresh">${icon('refresh')}<span>Refresh</span></button>`;
-        if (!available) return refresh;
-        const create = readinessUnavailable
-            ? ''
-            : `<button type="button" class="btn btn-primary btn-sm" data-action="mesh-create-invitation">${icon('plus')}<span>Create invitation</span></button>`;
-        return refresh + create
-            + '<button type="button" class="btn btn-secondary btn-sm" data-action="mesh-accept-invitation">Accept invitation</button>';
-    }
-
-    function instanceCard(s, available) {
-        const note = !available
-            ? 'This instance reports unhealthy — mutating Mesh actions are unavailable until it recovers.'
-            : sourceReadinessUnavailable(s)
-                ? 'Pairing and recovery actions remain available; source actions are hidden until readiness can be loaded.'
-                : 'Signed in as an admin session — every Mesh action below is available.';
-        return `<div class="panel-header"><h2>This instance</h2>${statusDot(s.healthy ? 'ok' : 'error', s.healthy ? 'healthy' : 'unhealthy')}</div>
-            <div class="sd-meta-row">
-                <div class="sd-kv"><span class="micro-label">Display name</span><span class="mono-data">${esc(s.display_name || '—')}</span></div>
-                <div class="sd-kv"><span class="micro-label">Fingerprint</span>${copyable(s.fingerprint || '')}</div>
-                <div class="sd-kv"><span class="micro-label">Public URL</span><span class="mono-data">${esc(s.public_url || '—')}</span></div>
-            </div>
-            <p class="body-small">${esc(note)}</p>`;
-    }
-
-    function pairingHistoryTruncatedBanner() {
-        return `<div class="sd-banner sd-banner--warn" role="status">${icon('alert')}<div>
-            <strong>Pairing history is truncated</strong>
-            <p>Only a bounded diagnostic slice is shown. An absent session or action in this view is not authoritative.</p>
-        </div></div>`;
-    }
-
-    function pairingMetadataTruncatedBanner() {
-        return `<div class="sd-banner sd-banner--warn" role="status">${icon('alert')}<div>
-            <strong>Pairing metadata is truncated</strong>
-            <p>Membership is authoritative, but fingerprints, endpoints, scopes, and pairing-derived actions may be missing from this bounded diagnostic slice.</p>
-        </div></div>`;
-    }
-
-    function attentionSection(attention, available, historyTruncated) {
-        const header = '<div class="panel-header"><h2>Needs your attention</h2></div>';
-        if (!attention.length) {
-            const hint = historyTruncated
-                ? 'No actionable session appears in the loaded slice; omitted history may still require attention.'
-                : 'Every pairing on this instance is settled or has no pending operator action.';
-            return header + stateEmpty({ title: historyTruncated ? 'No action in the loaded slice' : 'Nothing needs attention', hint });
-        }
-        return header + dataTable(['Space', 'Role', 'State', 'Updated', 'Action'], attention.map(p => renderPairingRow(p, { available })).join(''));
-    }
-
-    function pairingsSection(pairings, available, historyTruncated) {
-        const header = '<div class="panel-header"><h2>All pairings</h2></div>';
-        if (!pairings.length) {
-            const hint = historyTruncated
-                ? 'No session appears in the loaded slice; omitted history may contain pairings.'
-                : 'Create an invitation to pair a space with another Hivemind instance.';
-            return header + stateEmpty({ title: historyTruncated ? 'No pairing in the loaded slice' : 'No pairings yet', hint });
-        }
-        return header + dataTable(['Space', 'Role', 'State', 'Updated', 'Action'], pairings.map(p => renderPairingRow(p, { available })).join(''));
-    }
-
-    function sourceReadinessSection(status, available) {
-        const header = '<div class="panel-header"><h2>Invitation sources</h2></div>';
-        if (sourceReadinessUnavailable(status)) {
-            return header + sourceReadinessUnavailableNotice(status);
-        }
-        const entries = sourceReadinessEntries(status);
-        if (!entries.length) {
-            return header + stateEmpty({ title: 'No committed spaces reported', hint: 'Refresh after creating a local space.' });
-        }
-        const rows = entries.map(entry => {
-            // Ready sources are selected through the single page-level Create
-            // flow; only preparation/resume needs an inline affordance here.
-            const action = available && sourceCanPrepare(entry) ? sourceActionButton(entry) : '';
-            return `<tr>
-                <td><a class="sd-link" href="#/mesh/${encodeURIComponent(entry.space_id)}">${esc(entry.space_id)}</a></td>
-                <td>${sourceStatePill(entry)}</td>
-                <td>${sourceReasonHtml(entry)}</td>
-                <td class="mesh-row-actions">${action || '<span class="text-faint">—</span>'}</td>
-            </tr>`;
-        }).join('');
-        return header + dataTable(['Space', 'Readiness', 'Reason', 'Action'], rows);
-    }
-
-    function paintOverview(contentEl, epoch) {
-        if (epoch !== AdminRouter.epoch) return;
-        if (!state.status) {
-            contentEl.innerHTML = `<div class="page">${pageHeader('Project Mesh', overviewActions(false))}${panel(stateUnavailable('Mesh is not available on this instance or for this session.'))}</div>`;
-            return;
-        }
-        const s = state.status;
-        const available = meshAvailable(s);
-        const pairings = s.pairings || [];
-        const attention = pairings.filter(p => actionsFor(p, available).length > 0);
-        const historyTruncated = s.pairings_truncated === true;
-        const readinessUnavailable = sourceReadinessUnavailable(s);
-        contentEl.innerHTML = `<div class="page">
-            ${pageHeader('Project Mesh', overviewActions(available, readinessUnavailable))}
-            ${panel(instanceCard(s, available))}
-            ${historyTruncated ? pairingHistoryTruncatedBanner() : ''}
-            ${panel(sourceReadinessSection(s, available))}
-            ${panel(attentionSection(attention, available, historyTruncated))}
-            ${panel(pairingsSection(pairings, available, historyTruncated))}
-        </div>`;
-    }
-
-    // ───────────────────── space detail (#/mesh/<space-id>) ─────────────────────
-
-    function renderDetail(contentEl, rawSpaceId, epoch) {
-        if (!isAdmin(state.identity)) {
-            contentEl.innerHTML = `<div class="page">${pageHeader('Mesh space')}${panel(stateUnavailable('Requires admin permission.'))}</div>`;
-            return;
-        }
-        if (!SPACE_ID_RE.test(rawSpaceId)) {
-            contentEl.innerHTML = `<div class="page">${pageHeader('Mesh space')}${panel(stateError({ title: 'Invalid space id' }))}</div>`;
-            return;
-        }
-        contentEl.innerHTML = `<div class="page">${pageHeader(rawSpaceId)}${panel(stateLoading('Loading Mesh status…'))}</div>`;
+        publish();
         // Sequenced, not parallel: if Mesh turns out to be unavailable,
         // members/<space_id> is guaranteed to fail the same way — firing it
         // anyway would be a wasted request against a control plane already
         // known to be unreachable.
         loadStatus(epoch).then(() => {
-            if (epoch !== AdminRouter.epoch) return;
-            if (!meshAvailable(state.status)) {
-                paintDetail(contentEl, rawSpaceId, epoch);
-                return;
-            }
-            loadMembers(rawSpaceId, epoch).then(() => {
-                if (epoch === AdminRouter.epoch) paintDetail(contentEl, rawSpaceId, epoch);
+            if (epoch !== AdminRouter.epoch || state.view !== view) return;
+            view.phase = state.status ? 'ready' : 'unavailable';
+            publish();
+            if (view.spaceId === null || !SPACE_ID_RE.test(view.spaceId) || !meshAvailable(state.status)) return;
+            loadMembers(view.spaceId, epoch).then(() => {
+                if (epoch === AdminRouter.epoch && state.view === view) publish();
             });
         });
-    }
-
-    function detailOverviewPanel(spaceId, pairings, members, available, historyTruncated) {
-        const epochKnown = members && !members.error && members.membership_epoch != null;
-        const memberCount = members && !members.error ? (members.members || []).length : null;
-        return `<div class="panel-header"><h2>Overview</h2></div>
-            ${historyTruncated ? pairingHistoryTruncatedBanner() : ''}
-            <div class="sd-meta-row">
-                <div class="sd-kv"><span class="micro-label">Membership epoch</span><span class="mono-data">${epochKnown ? esc(String(members.membership_epoch)) : '—'}</span></div>
-                <div class="sd-kv"><span class="micro-label">Active members</span><span class="mono-data">${memberCount === null ? '—' : esc(String(memberCount))}</span></div>
-                <div class="sd-kv"><span class="micro-label">${historyTruncated ? 'Loaded pairing sessions' : 'Pairing sessions'}</span><span class="mono-data">${esc(String(pairings.length))}</span></div>
-            </div>
-            ${pairings.length
-                ? dataTable(['Role', 'State', 'Updated', 'Action'], pairings.map(p => renderPairingRow(p, { hideSpace: true, available })).join(''))
-                : stateEmpty({ title: historyTruncated ? 'No session for this space in the loaded slice' : 'No pairing sessions for this space' })}`;
-    }
-
-    function membersPanel(members, pairings, available) {
-        const header = '<div class="panel-header"><h2>Members</h2></div>';
-        if (!members) return header + stateLoading('');
-        if (members.error) return header + stateError({ title: "Couldn't load members", message: members.error });
-        const truncation = members.pairing_metadata_truncated === true ? pairingMetadataTruncatedBanner() : '';
-        const rows = members.members || [];
-        if (!rows.length) return header + truncation + stateEmpty({ title: 'No active members' });
-        const body = rows.map(m => {
-            const owner = (pairings || []).find(p => p.role === 'source' && p.target_fingerprint
-                && p.target_fingerprint === m.fingerprint
-                && (p.state === 'active' || p.state === 'blocked_recovery'));
-            const action = (available && owner) ? actionButton(owner, 'force-evict-member') : '<span class="text-faint">—</span>';
-            return `<tr>
-                <td>${m.display_name ? `<span class="mono-data">${esc(m.display_name)}</span>` : '<span class="text-faint" title="No display name set for this peer">—</span>'}</td>
-                <td>${m.fingerprint ? copyable(m.fingerprint, truncateMiddle(m.fingerprint)) : '<span class="text-faint">—</span>'}</td>
-                <td>${m.endpoint ? `<span class="mono-data">${esc(m.endpoint)}</span>` : '<span class="text-faint">—</span>'}</td>
-                <td>${(m.scopes || []).map(sc => pill('neutral', sc)).join(' ') || '<span class="text-faint">full (unrestricted)</span>'}</td>
-                <td>${action}</td>
-            </tr>`;
-        }).join('');
-        return header + truncation + dataTable(['Display name', 'Fingerprint', 'Endpoint', 'Scopes', 'Evict'], body);
-    }
-
-    function invitationsPanel(spaceId, pairings, available, historyTruncated) {
-        const readinessUnavailable = sourceReadinessUnavailable(state.status);
-        const readiness = readinessUnavailable ? null : sourceReadinessFor(spaceId, state.status);
-        const sourceAction = available && !readinessUnavailable ? sourceActionButton(readiness) : '';
-        const acceptAction = available
-            ? `<button type="button" class="btn btn-secondary btn-sm" data-action="mesh-accept-invitation" data-space-id="${esc(spaceId)}">Accept invitation</button>`
-            : '';
-        const header = `<div class="panel-header"><h2>Invitations & policy</h2><div class="page-header-actions">${sourceAction}${acceptAction}</div></div>`;
-        const readinessPanel = readinessUnavailable
-            ? `<div class="item-card"><div class="panel-header"><h3>Invitation source readiness</h3></div>${sourceReadinessUnavailableNotice(state.status)}</div>`
-            : `<div class="item-card">
-                <div class="panel-header"><h3>Invitation source readiness</h3>${readiness ? sourceStatePill(readiness) : ''}</div>
-                ${sourceReasonHtml(readiness)}
-            </div>`;
-        const list = pairings.length
-            ? dataTable(['Role', 'State', 'Updated', 'Action'], pairings.map(p => renderPairingRow(p, { hideSpace: true, available })).join(''))
-            : stateEmpty({ title: historyTruncated ? 'No invitation or session for this space in the loaded slice' : 'No invitations or pairing sessions for this space' });
-        const policyPanel = panel(`<div class="panel-header"><h2>Signed policy export</h2></div>
-            <p class="body-small">Not available yet in this build. The Mesh protocol reserves an optional signed policy export for an external Git mirror; there is no server-side implementation to call yet.</p>`);
-        return panel(header + (historyTruncated ? pairingHistoryTruncatedBanner() : '') + readinessPanel + list) + policyPanel;
-    }
-
-    function detailTabsHtml(spaceId) {
-        return `<div class="sd-tier-tabs" role="tablist" aria-label="Mesh panels">
-            ${DETAIL_TABS.map(t => `<button type="button" class="sd-tier-tab${state.detailTab === t ? ' active' : ''}" role="tab" aria-selected="${state.detailTab === t ? 'true' : 'false'}" data-action="mesh-detail-tab" data-tab="${t}">${t === 'invitations' ? 'Invitations &amp; policy' : esc(t.charAt(0).toUpperCase() + t.slice(1))}</button>`).join('')}
-        </div>`;
-    }
-
-    function paintDetail(contentEl, spaceId, epoch) {
-        if (epoch !== AdminRouter.epoch) return;
-        const available = meshAvailable(state.status);
-        if (!available) {
-            // Same rule as the overview: a direct #/mesh/<space-id> visit
-            // (deep link/bookmark) can reach this route even though the
-            // nav item is absent, and a status response can be unhealthy
-            // (process-lock lost) without being null. Never render
-            // Create/Accept/evict-style controls that would just POST into
-            // a control plane that would 503 (§3, T15) — show the honest
-            // unavailable state instead, with a Refresh to retry
-            // (GET-only, always safe).
-            const actions = `<button type="button" class="btn btn-secondary btn-sm" data-action="mesh-refresh">${icon('refresh')}<span>Refresh</span></button>`;
-            contentEl.innerHTML = `<div class="page">${pageHeader(spaceId, actions)}${panel(stateUnavailable('Mesh is not available on this instance or for this session.'))}</div>`;
-            return;
-        }
-        const pairings = ((state.status && state.status.pairings) || []).filter(p => p.space_id === spaceId);
-        const members = state.members[spaceId];
-        const historyTruncated = state.status && state.status.pairings_truncated === true;
-        let panelsHtml;
-        if (state.detailTab === 'members') panelsHtml = panel(membersPanel(members, pairings, available));
-        else if (state.detailTab === 'invitations') panelsHtml = invitationsPanel(spaceId, pairings, available, historyTruncated);
-        else panelsHtml = panel(detailOverviewPanel(spaceId, pairings, members, available, historyTruncated));
-        const actions = `<button type="button" class="btn btn-secondary btn-sm" data-action="mesh-refresh">${icon('refresh')}<span>Refresh</span></button>`;
-        contentEl.innerHTML = `<div class="page">${pageHeader(spaceId, actions)}${detailTabsHtml(spaceId)}${panelsHtml}</div>`;
     }
 
     // ─────────────────────────── create / accept invitation ───────────────────────────
@@ -854,77 +818,47 @@
         return obj;
     }
 
-    function spaceOptionsHtml(selectedSpaceId) {
-        const spaces = cache.spaces || [];
-        return spaces.map(s => `<option value="${esc(s.space_id)}"${s.space_id === selectedSpaceId ? ' selected' : ''}>${esc(s.space_id)}</option>`).join('');
-    }
-
-    function eligibleSourceOptionsHtml(selectedSpaceId) {
-        return eligibleSourceEntries(state.status).map(entry =>
-            `<option value="${esc(entry.space_id)}"${entry.space_id === selectedSpaceId ? ' selected' : ''}>${esc(entry.space_id)}</option>`
-        ).join('');
-    }
-
-    function sourcePickerReadinessHtml() {
-        const entries = sourceReadinessEntries(state.status);
-        if (!entries.length) return stateUnavailable('No authoritative source readiness was returned. Refresh and try again.');
-        return entries.map(entry => {
-            const action = sourceCanPrepare(entry) ? sourceActionButton(entry) : '';
-            return `<div class="item-card">
-                <div class="panel-header"><strong>${esc(entry.space_id)}</strong>${sourceStatePill(entry)}</div>
-                ${sourceReasonHtml(entry)}
-                ${action ? `<div class="actions">${action}</div>` : ''}
-            </div>`;
-        }).join('');
-    }
-
     function openCreateInvitation(prefillSpaceId) {
-        if (!isAdmin(_sessionIdentity())) { showToast('error', 'This action requires admin permission.'); return; }
+        if (!isAdmin(_sessionIdentity())) { showToast('error', 'This action requires deployment operator authority.'); return; }
         if (!meshAvailableNow()) { showToast('error', 'Mesh status is stale or unavailable — refresh and try again.'); return; }
-        renderCreateInvitationForm(prefillSpaceId);
+        // Only invitation-ready sources are offered here; spaces that still
+        // need preparation stay in the workspace list with their reason.
+        const sources = eligibleSourceEntries(state.status).map(entry => entry.space_id);
+        const record = {
+            kind: 'create', label: 'Create invitation', sources,
+            selected: sources.includes(prefillSpaceId) ? prefillSpaceId : (sources[0] || ''),
+        };
+        // No ready source: the dialog only explains, with no mutation callback.
+        record.confirm = sources.length ? values => onCreateInvitationConfirm(record, values || {}) : null;
+        openDialog(record);
     }
 
-    function renderCreateInvitationForm(prefillSpaceId) {
-        const options = eligibleSourceOptionsHtml(prefillSpaceId);
-        const body =
-            '<div class="form-group"><label class="form-label" for="meshInvSpace">Ready source space</label>' +
-            (options ? `<select class="form-input" id="meshInvSpace">${options}</select>` : '<div class="form-hint">No space is currently ready to create an invitation.</div>') +
-            '</div>' +
-            (options ? '<div class="form-group"><label class="space-check"><input type="checkbox" id="meshInvCommit"> Grant commit scope (in addition to read)</label></div>' : '') +
-            (options ? '<p class="form-hint">Creates a one-time invitation valid for 1 hour. The other administrator pastes it to accept.</p>' : '') +
-            '<div class="panel-header"><h3>Source readiness</h3></div>' + sourcePickerReadinessHtml() +
-            '<div class="form-error" id="meshInvErr" hidden></div>';
-        _openModal('Create invitation', body, options ? 'Create invitation' : '', options ? onCreateInvitationConfirm : null);
-    }
-
-    async function onCreateInvitationConfirm() {
-        const errEl = document.getElementById('meshInvErr');
+    async function onCreateInvitationConfirm(record, values) {
         if (_invitationRequest) {
-            // Refuse a duplicate from the same live session/modal.  A request
+            // Refuse a duplicate from the same live session/dialog.  A request
             // abandoned by a session wipe must not permanently poison a new
             // login if its network response never arrives.
             if (_navLockSessionCurrent(_invitationRequest.navLock)) return false;
             _navLockRelease(_invitationRequest.navLock);
             _invitationRequest = null;
         }
+        if (state.dialog !== record) return false;
         if (!meshAvailableNow()) {
-            if (errEl) { errEl.textContent = 'Mesh became unavailable while this dialog was open — refresh and try again.'; errEl.hidden = false; }
+            setDialogError(record, 'Mesh became unavailable while this dialog was open — refresh and try again.');
             return false;
         }
-        const select = document.getElementById('meshInvSpace');
-        const spaceId = select ? select.value : '';
+        const spaceId = typeof values.spaceId === 'string' ? values.spaceId : '';
         if (!spaceId) {
-            if (errEl) { errEl.textContent = 'Select a space.'; errEl.hidden = false; }
+            setDialogError(record, 'Select a space.');
             return false;
         }
         const readiness = sourceReadinessFor(spaceId, state.status);
         const eligible = eligibleSourceEntries(state.status).some(entry => entry.space_id === spaceId);
         if (!readiness || readiness.can_create_invitation !== true || !eligible) {
-            if (errEl) { errEl.textContent = 'This source is no longer invitation-ready — refresh and try again.'; errEl.hidden = false; }
+            setDialogError(record, 'This source is no longer invitation-ready — refresh and try again.');
             return false;
         }
-        const commit = document.getElementById('meshInvCommit');
-        const scopes = commit && commit.checked ? ['read', 'commit'] : ['read'];
+        const scopes = values.commit === true ? ['read', 'commit'] : ['read'];
         const navLock = _navLockAcquire();
         const ctx = {
             modalGeneration: _modalGen,
@@ -933,7 +867,14 @@
             navLock,
         };
         _invitationRequest = ctx;
-        _setModalDismissEnabled(false);
+        record.selected = spaceId;
+        record.navLock = navLock;
+        record.destroy = () => _navLockRelease(navLock);
+        record.locked = true;
+        record.dismissible = false;
+        record.busy = true;
+        record.error = '';
+        publish();
         let res;
         try { res = await meshAdminAction('invitation', { space_id: spaceId, scopes }); }
         catch { res = { status: 'error', message: 'Request failed' }; }
@@ -944,7 +885,7 @@
         const stale = _modalGen !== ctx.modalGeneration
             || _navLock !== navLock
             || state.sessionGeneration !== ctx.sessionGeneration
-            || _sessionIdentity() !== ctx.sessionIdentity
+            || _sessionEnded(ctx.sessionIdentity)
             || !_navLockSessionCurrent(navLock);
         if (stale) {
             _navLockRelease(navLock);
@@ -955,14 +896,14 @@
             && typeof res.invitation === 'string' && res.invitation
             && typeof res.source_endpoint === 'string' && res.source_endpoint) {
             showInvitationCode(res, navLock);
-            return false; // the secret step owns the modal now
+            return false; // the secret step owns the dialog now
         }
         _navLockRelease(navLock);
-        _setModalDismissEnabled(true);
-        if (errEl) {
-            errEl.textContent = (res && res.message) ? String(res.message) : 'The server refused or failed this operation.';
-            errEl.hidden = false;
-        }
+        record.locked = false;
+        record.navLock = null;
+        record.destroy = null;
+        record.dismissible = true;
+        setDialogError(record, res && res.message);
         return false;
     }
 
@@ -976,15 +917,8 @@
             || !meshAvailableNow();
     }
 
-    function setPrepareError(message) {
-        const errEl = document.getElementById('meshPrepareErr');
-        if (!errEl) return;
-        errEl.textContent = String(message || 'The server refused or failed this operation.');
-        errEl.hidden = false;
-    }
-
     function openPrepareSource(spaceId) {
-        if (!isAdmin(_sessionIdentity())) { showToast('error', 'This action requires admin permission.'); return; }
+        if (!isAdmin(_sessionIdentity())) { showToast('error', 'This action requires deployment operator authority.'); return; }
         if (!meshAvailableNow()) { showToast('error', 'Mesh status is stale or unavailable — refresh and try again.'); return; }
         const readiness = sourceReadinessFor(spaceId, state.status);
         if (!sourceCanPrepare(readiness)) {
@@ -992,60 +926,47 @@
             return;
         }
 
-        const label = readiness.state === 'preparing' ? 'Resume preparation' : 'Prepare for Project Mesh';
+        const record = {
+            kind: 'prepare', spaceId,
+            label: readiness.state === 'preparing' ? 'Resume preparation' : 'Prepare for Project Mesh',
+        };
+        openDialog(record);
         const ctx = {
             spaceId,
             stateToken: readiness.state_token,
             epoch: AdminRouter.epoch,
-            modalGeneration: _modalGen + 1,
+            modalGeneration: record.generation,
             sessionGeneration: state.sessionGeneration,
             sessionIdentity: _sessionIdentity(),
             statusGeneration: state.statusGeneration,
             inFlight: false,
         };
-        const body =
-            '<p class="body-small"><strong>One-way transition in v1.4.1.</strong> This preserves the existing space content and adds Project Mesh coordination state. It cannot be reverted to local-only.</p>' +
-            '<p class="body-small">Stop every agent, consolidation, restore, repair, garbage collection, and other writer for this space before continuing. Preparation does not claim that every shared write is currently serviceable.</p>' +
-            '<div class="form-group"><label class="form-label" for="meshPrepareConfirmInput">Type <code class="typed-challenge">&quot;' + esc(spaceId) + '&quot;</code> to confirm</label>' +
-            '<input class="form-input mono" id="meshPrepareConfirmInput" autocomplete="off" data-1p-ignore data-lpignore="true"></div>' +
-            '<div class="form-group"><label class="space-check"><input type="checkbox" id="meshPrepareQuiesced"> I confirm that every same-space writer and maintenance job is quiesced.</label></div>' +
-            '<div class="form-error" id="meshPrepareErr" hidden></div>';
-
-        _openModal(label, body, label, () => onPrepareSourceConfirm(ctx));
-
-        const input = document.getElementById('meshPrepareConfirmInput');
-        const checkbox = document.getElementById('meshPrepareQuiesced');
-        const confirmBtn = document.getElementById('modalConfirmBtn');
-        if (!input || !checkbox || !confirmBtn) return;
-        const syncConfirm = () => {
-            confirmBtn.disabled = input.value !== spaceId || checkbox.checked !== true || ctx.inFlight;
-        };
-        confirmBtn.disabled = true;
-        input.addEventListener('input', syncConfirm);
-        checkbox.addEventListener('change', syncConfirm);
+        record.confirm = values => onPrepareSourceConfirm(record, ctx, values || {});
+        publish();
     }
 
-    async function onPrepareSourceConfirm(ctx) {
-        // This check is deliberately BEFORE the fetch. A stale overlay must
+    async function onPrepareSourceConfirm(record, ctx, values) {
+        // This check is deliberately BEFORE the fetch. A stale dialog must
         // cause zero mutation, not merely discard a late response.
         if (prepareContextIsStale(ctx) || ctx.inFlight) return false;
-        const input = document.getElementById('meshPrepareConfirmInput');
-        const checkbox = document.getElementById('meshPrepareQuiesced');
-        if (!input || input.value !== ctx.spaceId) {
-            setPrepareError('Type the exact space id to confirm.');
+        if (values.typed !== ctx.spaceId) {
+            setDialogError(record, 'Type the exact space id to confirm.');
             return false;
         }
-        if (!checkbox || checkbox.checked !== true) {
-            setPrepareError('Confirm that all same-space writers are quiesced.');
+        if (values.quiesced !== true) {
+            setDialogError(record, 'Confirm that all same-space writers are quiesced.');
             return false;
         }
         const current = sourceReadinessFor(ctx.spaceId, state.status);
         if (!sourceCanPrepare(current) || current.state_token !== ctx.stateToken) {
-            setPrepareError('Source readiness changed while this dialog was open — refresh and try again.');
+            setDialogError(record, 'Source readiness changed while this dialog was open — refresh and try again.');
             return false;
         }
 
         ctx.inFlight = true;
+        record.busy = true;
+        record.error = '';
+        publish();
         let res;
         try {
             res = await meshAdminAction('prepare-source', {
@@ -1061,6 +982,7 @@
         if (prepareContextIsStale(ctx)) return false;
         if (res && res.status === 'ok'
             && (res.result === 'prepared' || res.result === 'already_ready')) {
+            closeDialog(record);
             showToast('ok', res.result === 'already_ready'
                 ? 'This space is already ready for Project Mesh.'
                 : 'Space prepared for Project Mesh.');
@@ -1068,216 +990,762 @@
             return true;
         }
         if (res && res.code === 'source_state_changed') {
-            setPrepareError('Source state changed. Refresh before trying again; preparation was not retried automatically.');
+            setDialogError(record, 'Source state changed. Refresh before trying again; preparation was not retried automatically.');
             return false;
         }
-        setPrepareError((res && res.message) || 'The server refused or failed this operation.');
+        setDialogError(record, res && res.message);
         return false;
     }
 
-    // One-time invitation-code display (T5). Mirrors views-access.js's one-time
+    // One-time invitation-code display (T5). Mirrored the former views-access.js one-time
     // token pattern: the code lives ONLY in the `holder` closure, destroyed —
-    // DOM node emptied AND closure zeroed — on every exit path.
+    // DOM node emptied AND closure zeroed — on every exit path. React renders
+    // an empty node; the stable `bindCode` ref writes and clears its text.
     function showInvitationCode(res, navLock) {
         const holder = { value: encodeInvitationCode(res) };
-        const body =
-            '<p class="secret-warning">' + icon('alert') +
-            ' This code contains a one-time secret. Copy it now and send it to the other administrator through a trusted channel — it is shown once and can never be retrieved again.</p>' +
-            '<p class="micro-label">Invitation code</p>' +
-            `<div class="mono-block secret" id="meshInvCode">${esc(holder.value)}</div>` +
-            '<div class="secret-actions"><button type="button" class="btn btn-secondary btn-sm" id="meshInvCopyBtn">' + icon('copy') + '<span>Copy invitation code</span></button></div>' +
-            `<div class="token-meta"><span class="micro-label">Source fingerprint</span> ${esc(res.source_fingerprint || '')}</div>` +
-            '<p class="form-hint">Expires in 1 hour if unused.</p>';
+        let codeEl = null;
+        const record = {
+            kind: 'secret', label: 'Invitation created — save the code now',
+            sourceFingerprint: text(res.source_fingerprint), locked: true, navLock,
+        };
+        const shownAt = { epoch: AdminRouter.epoch, session: _sessionIdentity(), generation: state.sessionGeneration };
 
         function destroySecret() {
             holder.value = '';
-            const el = document.getElementById('meshInvCode');
-            if (el) el.textContent = '';
-            const btn = document.getElementById('meshInvCopyBtn');
-            if (btn) btn.disabled = true;
+            if (codeEl) codeEl.textContent = '';
+            codeEl = null;
+            record.locked = false;
             _navLockRelease(navLock);
         }
 
-        _openModal('Invitation created — save the code now', body, 'I have saved it', async () => {
+        record.bindCode = el => {
+            if (el) {
+                codeEl = el;
+                el.textContent = holder.value;
+            } else if (codeEl) {
+                codeEl.textContent = '';
+                codeEl = null;
+            }
+        };
+        record.copy = () => {
+            if (!holder.value) { showToast('warn', 'Code already cleared — create a new invitation'); return; }
+            _copySecret(holder, AdminRouter.epoch, _modalGen, _sessionIdentity(), 'Invitation code copied');
+        };
+        record.confirm = () => {
+            if (state.dialog !== record) return;
             destroySecret();
+            closeDialog(record);
             AdminRouter.refresh();
-            return true;
-        });
+        };
+        record.onDismiss = () => {
+            destroySecret();
+            closeDialog(record);
+            // The issued invitation is durable: dismissal lists it,
+            // like the acknowledgement path, on an unchanged route/session.
+            if (AdminRouter.epoch === shownAt.epoch && !_sessionEnded(shownAt.session)
+                && state.sessionGeneration === shownAt.generation) AdminRouter.refresh();
+        };
+        record.destroy = destroySecret;
+        openDialog(record);
+    }
 
-        const modalEl = document.getElementById('adminModal');
-        if (modalEl) {
-            modalEl.querySelectorAll('[data-action="close-modal"]').forEach(c => {
-                c.addEventListener('click', destroySecret);
-            });
+
+    // The legacy Join fallback's expiry cell.
+    function renderTimestampMs(ms) {
+        if (typeof ms !== 'number') return '<span class="text-faint">—</span>';
+        return renderTimestamp(new Date(ms).toISOString());
+    }
+
+    // ─────────────── Join a Mesh space (design screen 08, #604) ───────────────
+    //
+    // Contract: PLAN-604-mesh-join.md, P10_DESIGN_PACK.md §9. The pasted code is
+    // decoded locally only to extract what the read-only server preview needs;
+    // every displayed summary value and the target space id come from that
+    // preview. Approval is watched through the read-only observation endpoint
+    // (every 30 s, at most 15 minutes, only while this page is open); the
+    // mutating enroll action is POSTed at most once per flow and never retried.
+
+    const PAIR_ID_RE = /^pair_[0-9a-f]{32}$/;
+    const JOIN_CHECK_INTERVAL_MS = 30 * 1000;
+    const JOIN_WATCH_LIMIT_MS = 15 * 60 * 1000;
+    const JOIN_SPACE_DESCRIPTION = 'Joined through Project Mesh';
+    // Bootstrap import replaces _rules.md with the source rules; these only
+    // describe a created space whose enrollment has not completed yet.
+    const JOIN_PLACEHOLDER_RULES = '# Project Mesh member\n\nThis space was created to join a Project Mesh space. Its rules are replaced by the source space rules when enrollment completes.\n';
+    const JOIN_STOP_CODES = new Set(['bad_response', 'bad_binding', 'source_unverified', 'unknown_pair']);
+    const JOIN_TARGET_REASONS = {
+        create_blank_space: id => `A new blank space “${id}” will be created on this instance, then the invitation is accepted.`,
+        use_existing_blank_space: id => `The existing blank space “${id}” on this instance will be used.`,
+        populated_target: id => `The local space “${id}” already has content. Project Mesh never merges a populated space, so this invitation cannot be accepted here.`,
+        space_reserved: id => `The local space “${id}” is reserved by another pairing. Resolve it from Needs your attention first.`,
+        pairing_exists: id => `This invitation was already accepted for “${id}” on this instance. Continue from Needs your attention.`,
+        retry_claimed_accept: id => `This invitation was already accepted for “${id}” here, but the source may not have received it. Retry accept sends the same signed claim again with the scopes requested the first time.`,
+        target_unavailable: () => 'The local target state could not be read. Refresh and try again.',
+    };
+    // Enrollment is single-flight per pairing across every rendered page.
+    const _enrollInFlight = new Set();
+
+    let _joinPageGeneration = 0;
+    let _joinFormContext = null;
+    let _activeJoinWatch = null;
+    let _joinObservedSessionGeneration = null;
+
+    function isJoinRouteCurrent() {
+        const current = AdminRouter.current();
+        return current.view === 'mesh-join' && location.hash === '#' + current.raw;
+    }
+
+    function clearJoinPageState() {
+        _joinPageGeneration += 1;
+        if (_joinFormContext) {
+            _joinFormContext.dismissed = true;
+            _joinFormContext.preview = { code: null, response: null };
+            if (_joinFormContext.codeEl) _joinFormContext.codeEl.value = '';
+            _joinFormContext = null;
         }
-        const copyBtn = document.getElementById('meshInvCopyBtn');
-        if (copyBtn) {
-            copyBtn.addEventListener('click', () => {
-                if (!holder.value) { showToast('warn', 'Code already cleared — create a new invitation'); return; }
-                _copySecret(holder, AdminRouter.epoch, _modalGen, _sessionIdentity(), 'Invitation code copied');
-            });
+        if (_activeJoinWatch) {
+            _activeJoinWatch.dismissed = true;
+            stopJoinWatch(_activeJoinWatch);
+            _activeJoinWatch = null;
         }
     }
 
-    function acceptContextIsStale(ctx) {
-        return _isStale(ctx.epoch, ctx.modalGeneration, ctx.sessionIdentity)
+    // The invitation and watcher are page-scoped. Tear them down as soon as
+    // the hash leaves this route, before a timer or late response can reuse
+    // their DOM. The code never enters the URL or survives navigation.
+    window.addEventListener('hashchange', () => {
+        if (location.hash !== '#/mesh/join/invitation') clearJoinPageState();
+    });
+    document.addEventListener('portal:session-generation-change', event => {
+        _joinObservedSessionGeneration = Number.isInteger(event.detail && event.detail.generation)
+            ? event.detail.generation : null;
+        clearJoinPageState();
+    });
+
+    // The shell's global Refresh control must preserve the one-time code and
+    // the page-owned approval watch. Refresh the current read-only step in
+    // place instead of dispatching the route again.
+    document.addEventListener('portal:mesh-join-refresh', () => {
+        if (!isJoinRouteCurrent()) return;
+        const watch = _activeJoinWatch;
+        if (watch) {
+            if (!joinWatchIsStale(watch) && !watch.inFlight) void runJoinCheck(watch, false);
+            return;
+        }
+        const ctx = _joinFormContext;
+        if (!ctx || joinContextIsStale(ctx)) return;
+        const codeEl = document.getElementById('meshAccCode');
+        if (codeEl && codeEl.value.trim()) void requestJoinPreview(ctx);
+    });
+
+    function joinSessionCurrent(ctx) {
+        return !_sessionEnded(ctx.sessionIdentity)
+            && state.sessionGeneration === ctx.sessionGeneration
+            && (_joinObservedSessionGeneration === null || _joinObservedSessionGeneration === ctx.sessionGeneration);
+    }
+
+    function meshRouteAndSessionCurrent(ref) {
+        const view = AdminRouter.current().view;
+        return (view === 'mesh' || view === 'mesh-detail')
+            && !_sessionEnded(ref.sessionIdentity)
+            && state.sessionGeneration === ref.sessionGeneration;
+    }
+
+    // Once an Accept was sent, a durable pairing may exist (Accept persists it
+    // before contacting the source), so leaving the page must surface it
+    // in Needs your attention — after the request settles if still in flight.
+    function refreshAfterJoinDismissal(ctx) {
+        if (ctx.acceptSent && !ctx.refreshed
+            && meshRouteAndSessionCurrent(ctx)) {
+            ctx.refreshed = true;
+            AdminRouter.refresh();
+        }
+    }
+
+    // A mutating request that did not return success never proves that
+    // nothing happened: a server error can follow a committed side effect
+    // (e.g. a peer ACK processed before its response was lost). The console
+    // therefore never states a negative outcome; it shows the diagnostic and
+    // points to an authoritative re-read (code review or Needs your attention).
+    function joinFailureDetail(res) {
+        if (!res || res.transport_unconfirmed === true) return 'no confirmed response';
+        if (res.status === 'truncated') return 'response truncated';
+        return (res.message ? String(res.message) : 'no success reported');
+    }
+
+    // A mutating request that settles after its page lost ownership (closed
+    // or route changed) still reports its outcome to the same session.
+    function reportDetachedJoin(ref, kind, message) {
+        if (joinSessionCurrent(ref)) {
+            showToast(kind, message);
+        }
+    }
+
+    function joinContextIsStale(ctx) {
+        return _joinFormContext !== ctx
+            || ctx.pageGeneration !== _joinPageGeneration
+            || !isJoinRouteCurrent()
+            || AdminRouter.epoch !== ctx.epoch
+            || !joinSessionCurrent(ctx)
             || state.sessionGeneration !== ctx.sessionGeneration
             || state.statusGeneration !== ctx.statusGeneration
             || !meshAvailableNow();
     }
 
-    async function openAcceptInvitation(prefillSpaceId) {
-        if (!isAdmin(_sessionIdentity())) { showToast('error', 'This action requires admin permission.'); return; }
-        if (!meshAvailableNow()) { showToast('error', 'Mesh status is stale or unavailable — refresh and try again.'); return; }
-        const loadCtx = {
-            epoch: AdminRouter.epoch,
-            modalGeneration: _modalGen,
-            sessionGeneration: state.sessionGeneration,
-            sessionIdentity: _sessionIdentity(),
-            statusGeneration: state.statusGeneration,
-        };
-        if (acceptContextIsStale(loadCtx)) return;
-        const result = await ensureSpaces();
-        if (acceptContextIsStale(loadCtx)) return;
-        renderAcceptForm(prefillSpaceId, result);
+    function validJoinPreview(res) {
+        if (!res || res.status !== 'ok' || !res.preview || !res.target) return null;
+        const p = res.preview, t = res.target;
+        const bools = ['can_accept_existing', 'can_create_and_accept', 'can_retry_accept'];
+        if (typeof p.pair_id !== 'string' || !PAIR_ID_RE.test(p.pair_id)
+            || typeof p.space_id !== 'string' || !SPACE_ID_RE.test(p.space_id)
+            || t.space_id !== p.space_id
+            || typeof p.source_fingerprint !== 'string' || typeof p.source_endpoint !== 'string'
+            || !Number.isSafeInteger(p.expires_at_ms)
+            || !Number.isFinite(new Date(p.expires_at_ms).getTime())
+            || !Object.prototype.hasOwnProperty.call(JOIN_TARGET_REASONS, t.reason_code)
+            || bools.some(k => typeof t[k] !== 'boolean')
+            || bools.filter(k => t[k]).length > 1
+            || (t.can_retry_accept && (!Array.isArray(t.requested_scopes)
+                || !t.requested_scopes.includes('read')
+                || t.requested_scopes.some(sc => sc !== 'read' && sc !== 'commit')))) return null;
+        return res;
     }
 
-    function renderAcceptForm(prefillSpaceId, result) {
-        if (!result || result.status !== 'ok' || !Array.isArray(result.spaces)) {
-            _openModal(
-                'Accept invitation',
-                stateUnavailable((result && result.message) || 'Local spaces are unavailable.'),
-                '',
-                null,
-            );
-            return;
-        }
-        const options = spaceOptionsHtml(prefillSpaceId);
-        if (!options) {
-            _openModal(
-                'Accept invitation',
-                stateUnavailable('No local spaces found — create a blank target space first.'),
-                '',
-                null,
-            );
-            return;
-        }
-        const ctx = {
-            epoch: AdminRouter.epoch,
-            modalGeneration: _modalGen + 1,
-            sessionGeneration: state.sessionGeneration,
-            sessionIdentity: _sessionIdentity(),
-            statusGeneration: state.statusGeneration,
-            inFlight: false,
-        };
-        const body =
-            '<div class="form-group"><label class="form-label" for="meshAccCode">Invitation code</label>' +
-            '<textarea class="form-input mono" id="meshAccCode" rows="4" placeholder="Paste the invitation code from the other administrator"></textarea></div>' +
-            '<div class="form-group"><label class="form-label" for="meshAccSpace">Target space (must be blank)</label>' +
-            `<select class="form-input" id="meshAccSpace">${options}</select>` +
-            '</div>' +
-            '<div class="form-group"><label class="space-check"><input type="checkbox" id="meshAccCommit"> Request commit scope (in addition to read)</label></div>' +
-            '<p class="body-small">Before accepting, stop every same-space agent, direct writer, consolidation, repair, restore, garbage-collection, and maintenance job. This attestation is an operational precondition; it does not coordinate another running process.</p>' +
-            '<div class="form-group"><label class="space-check"><input type="checkbox" id="meshAccQuiesced"> I confirm that every same-space writer and maintenance job is quiesced.</label></div>' +
-            '<div class="form-error" id="meshAccErr" hidden></div>';
-        _openModal('Accept invitation', body, 'Accept', () => onAcceptConfirm(ctx));
-
-        const checkbox = document.getElementById('meshAccQuiesced');
-        const confirmBtn = document.getElementById('modalConfirmBtn');
-        if (!checkbox || !confirmBtn) return;
-        const syncConfirm = () => {
-            confirmBtn.disabled = checkbox.checked !== true || ctx.inFlight;
-        };
-        confirmBtn.disabled = true;
-        checkbox.addEventListener('change', syncConfirm);
+    function setJoinError(id, message) {
+        const errEl = document.getElementById(id);
+        if (!errEl) return;
+        errEl.textContent = String(message || 'The server refused or failed this operation.');
+        errEl.hidden = false;
     }
 
-    async function onAcceptConfirm(ctx) {
-        const errEl = document.getElementById('meshAccErr');
-        if (acceptContextIsStale(ctx) || ctx.inFlight) {
-            if (errEl) { errEl.textContent = 'Mesh became unavailable while this dialog was open — refresh and try again.'; errEl.hidden = false; }
+    function notifyJoinRefreshState() {
+        document.dispatchEvent(new CustomEvent('portal:refresh-change'));
+    }
+
+    function joinSummaryHtml(ctx) {
+        const res = ctx.preview && ctx.preview.response;
+        if (ctx.previewError) return `<div class="form-error">${esc(ctx.previewError)}</div>`;
+        if (!res) {
+            return ctx.previewPending
+                ? '<p class="form-hint">Checking the invitation with this server…</p>'
+                : '<p class="form-hint">Paste the code to review its source, space and expiry before accepting.</p>';
+        }
+        const p = res.preview, t = res.target;
+        const kv = (label, value) => `<div class="sd-kv"><span class="micro-label">${esc(label)}</span>${value}</div>`;
+        return `<div class="item-card mesh-join-summary">
+            <div class="sd-meta-row">
+                ${kv('Source instance', `<span class="mono-data mesh-join-id">${esc(p.source_fingerprint)}</span>`)}
+                ${kv('Source endpoint', `<span class="mono-data mesh-join-id">${esc(p.source_endpoint)}</span>`)}
+                ${kv('Space', `<span class="mono-data">${esc(p.space_id)}</span>`)}
+                ${kv('Expires', renderTimestampMs(p.expires_at_ms))}
+            </div>
+            <p class="body-small">${esc(JOIN_TARGET_REASONS[t.reason_code](t.space_id))}</p>
+        </div>`;
+    }
+
+    function joinActionable(ctx) {
+        const res = ctx.preview && ctx.preview.response;
+        return !!(res && (res.target.can_create_and_accept || res.target.can_accept_existing || res.target.can_retry_accept));
+    }
+
+    function syncJoinForm(ctx) {
+        const summary = document.getElementById('meshJoinSummary');
+        const external = typeof HivemindLegacyHost !== 'undefined' && HivemindLegacyHost.meshJoin.external();
+        if (summary && !external) summary.innerHTML = joinSummaryHtml(ctx);
+        const confirmBtn = document.getElementById('meshAccSubmit');
+        const quiesced = document.getElementById('meshAccQuiesced');
+        const codeEl = document.getElementById('meshAccCode');
+        if (!confirmBtn) return;
+        const res = ctx.preview && ctx.preview.response;
+        const retry = !!(res && res.target.can_retry_accept);
+        const commit = document.getElementById('meshAccCommit');
+        if (commit) {
+            // A retry must resend the scopes frozen by the first acceptance.
+            if (retry) commit.checked = res.target.requested_scopes.includes('commit');
+            commit.disabled = retry;
+        }
+        confirmBtn.textContent = res && res.target.can_create_and_accept ? 'Create space & accept'
+            : retry ? 'Retry accept' : 'Accept';
+        confirmBtn.disabled = ctx.inFlight
+            || !joinActionable(ctx)
+            || !codeEl || ctx.preview.code !== codeEl.value
+            || !quiesced || quiesced.checked !== true;
+        if (external) HivemindLegacyHost.meshJoin.sync({
+            preview: res ? { ...res.preview, reason: JOIN_TARGET_REASONS[res.target.reason_code](res.target.space_id) } : null,
+            pending: ctx.previewPending, error: ctx.previewError,
+            commitChecked: !!commit && commit.checked === true,
+            commitDisabled: !!commit && commit.disabled === true,
+            quiescedChecked: !!quiesced && quiesced.checked === true,
+            buttonLabel: confirmBtn.textContent, disabled: confirmBtn.disabled,
+        });
+        notifyJoinRefreshState();
+    }
+
+    async function requestJoinPreview(ctx) {
+        const codeEl = document.getElementById('meshAccCode');
+        if (!codeEl || joinContextIsStale(ctx)) return;
+        const code = codeEl.value;
+        ctx.preview = { code: null, response: null };
+        ctx.previewError = '';
+        if (ctx.previewPending) { ctx.previewDirty = true; syncJoinForm(ctx); return; }
+        if (!code.trim()) { syncJoinForm(ctx); return; }
+        let parsed;
+        try { parsed = decodeInvitationCode(code); }
+        catch {
+            ctx.previewError = 'That does not look like a valid invitation code.';
+            syncJoinForm(ctx);
+            return;
+        }
+        ctx.previewPending = true;
+        syncJoinForm(ctx);
+        let res;
+        try { res = await meshAdminInvitationPreview(parsed.invitation, parsed.source_endpoint); }
+        catch { res = { status: 'error', message: 'Request failed' }; }
+        ctx.previewPending = false;
+        if (joinContextIsStale(ctx)) return;
+        if (ctx.previewDirty) {
+            // A newer paste arrived while this answer was in flight: only the
+            // latest code may ever be reviewed or accepted.
+            ctx.previewDirty = false;
+            return requestJoinPreview(ctx);
+        }
+        const valid = validJoinPreview(res);
+        if (valid) ctx.preview = { code, response: valid };
+        else ctx.previewError = (res && res.status === 'error' && res.message) ? String(res.message) : 'The server could not validate this invitation.';
+        syncJoinForm(ctx);
+    }
+
+    function joinPageFrame(mainContent, returnToSpaceId) {
+        const canReturnToSpace = typeof returnToSpaceId === 'string' && SPACE_ID_RE.test(returnToSpaceId);
+        const returnHref = canReturnToSpace ? `#/mesh/${encodeURIComponent(returnToSpaceId)}` : '#/mesh';
+        const returnLabel = canReturnToSpace ? `Back to ${esc(returnToSpaceId)}` : 'Back to Project Mesh';
+        const guide = '<aside class="panel mesh-join-guide" aria-labelledby="meshJoinGuideTitle">' +
+            '<div class="panel-header"><h2 id="meshJoinGuideTitle">What happens next</h2></div>' +
+            '<ol class="mesh-join-steps"><li>You accept the signed invitation for its target space.</li>' +
+            '<li>The other administrator approves the pairing.</li>' +
+            '<li>This instance imports the snapshot and completes enrollment.</li></ol>' +
+            '<p class="body-small">The signed invitation determines the target. This page reviews the server’s current preview before you accept.</p></aside>';
+        return '<div class="page mesh-join-page">' +
+            `<nav class="sd-breadcrumb" aria-label="Breadcrumb"><a href="${esc(returnHref)}">${returnLabel}</a><span aria-hidden="true">›</span><span>Join a shared space</span></nav>` +
+            '<header class="page-header"><h1 id="meshJoinPageHeading" tabindex="-1">Join a shared space</h1></header>' +
+            `<div class="mesh-join-layout"><section class="panel mesh-join-main">${mainContent}</section>${guide}</div></div>`;
+    }
+
+    function renderJoinSurface(contentEl, mainContent, returnToSpaceId, phase, detail = {}) {
+        if (typeof HivemindLegacyHost !== 'undefined' && HivemindLegacyHost.meshJoin.external()) {
+            contentEl.innerHTML = '<div id="meshJoinReactHost"></div>';
+            HivemindLegacyHost.meshJoin.render({ mount: document.getElementById('meshJoinReactHost'),
+                phase, returnToSpaceId, ...detail });
+        } else {
+            contentEl.innerHTML = joinPageFrame(mainContent, returnToSpaceId);
+        }
+    }
+
+    function renderJoinPage(contentEl, epoch, returnToSpaceId) {
+        if (typeof returnToSpaceId !== 'string' || !SPACE_ID_RE.test(returnToSpaceId)) returnToSpaceId = '';
+        if (!isAdmin(state.identity)) {
+            renderJoinSurface(contentEl, '<div class="panel-header"><h2>Invitation</h2></div>' + stateUnavailable('Requires deployment operator authority.'), returnToSpaceId, 'unavailable', { message: 'Requires deployment operator authority.' });
+            return;
+        }
+        renderJoinSurface(contentEl, '<div class="panel-header"><h2>Invitation</h2></div>' + stateLoading('Loading Mesh status…'), returnToSpaceId, 'loading');
+        loadStatus(epoch).then(() => {
+            if (epoch !== AdminRouter.epoch || !isJoinRouteCurrent()) return;
+            const sessionCurrent = _joinObservedSessionGeneration === null
+                || _joinObservedSessionGeneration === state.sessionGeneration;
+            if (!isAdmin(state.identity) || !meshAvailableNow() || !sessionCurrent) {
+                renderJoinSurface(contentEl, '<div class="panel-header"><h2>Invitation</h2></div>' +
+                    stateUnavailable('Mesh status is stale or unavailable. Return to Project Mesh and refresh before accepting an invitation.'), returnToSpaceId, 'unavailable', { message: 'Mesh status is stale or unavailable. Return to Project Mesh and refresh before accepting an invitation.' });
+                return;
+            }
+            const pageGeneration = ++_joinPageGeneration;
+            const ctx = {
+                epoch,
+                pageGeneration,
+                sessionGeneration: state.sessionGeneration,
+                sessionIdentity: _sessionIdentity(),
+                statusGeneration: state.statusGeneration,
+                returnToSpaceId,
+                preview: { code: null, response: null },
+                previewPending: false, previewDirty: false, previewError: '',
+                inFlight: false, createdSpaceId: '',
+                acceptSent: false, acceptInFlight: false, dismissed: false, refreshed: false,
+                codeEl: null,
+            };
+            _joinFormContext = ctx;
+            const form = '<div class="panel-header"><h2>Review invitation</h2></div>' +
+                '<div class="form-group"><label class="form-label" for="meshAccCode">Invitation code</label>' +
+                '<textarea class="form-input mono" id="meshAccCode" rows="4" autocomplete="off" spellcheck="false" placeholder="Paste the invitation code from the other administrator"></textarea></div>' +
+                '<div id="meshJoinSummary" aria-live="polite"></div>' +
+                '<div class="form-group"><label class="space-check"><input type="checkbox" id="meshAccCommit"> Request commit scope (in addition to read)</label></div>' +
+                '<p class="body-small">Before accepting, stop every same-space agent, direct writer, consolidation, repair, restore, garbage-collection, and maintenance job. This attestation is an operational precondition; it does not coordinate another running process.</p>' +
+                '<div class="form-group"><label class="space-check"><input type="checkbox" id="meshAccQuiesced"> I confirm that every same-space writer and maintenance job is quiesced.</label></div>' +
+                '<div class="form-error" id="meshAccErr" role="alert" hidden></div>' +
+                '<div class="actions mesh-join-submit"><button type="button" class="btn btn-primary" id="meshAccSubmit" disabled>Accept</button></div>';
+            renderJoinSurface(contentEl, form, returnToSpaceId, 'form');
+            ctx.codeEl = document.getElementById('meshAccCode');
+            const quiesced = document.getElementById('meshAccQuiesced');
+            const submit = document.getElementById('meshAccSubmit');
+            if (!ctx.codeEl || !quiesced || !submit) return;
+            ctx.codeEl.addEventListener('input', () => { requestJoinPreview(ctx); });
+            quiesced.addEventListener('change', () => syncJoinForm(ctx));
+            const commit = document.getElementById('meshAccCommit');
+            if (commit) commit.addEventListener('change', () => syncJoinForm(ctx));
+            submit.addEventListener('click', () => onJoinConfirm(ctx));
+            syncJoinForm(ctx);
+            const heading = document.getElementById('meshJoinPageHeading');
+            if (heading) heading.focus({ preventScroll: true });
+        });
+    }
+
+    function openAcceptInvitation(spaceId) {
+        if (!isAdmin(_sessionIdentity())) { showToast('error', 'This action requires deployment operator authority.'); return; }
+        const returnPath = typeof spaceId === 'string' && SPACE_ID_RE.test(spaceId)
+            ? `/${encodeURIComponent(spaceId)}` : '';
+        AdminRouter.go('/mesh/join/invitation' + returnPath);
+    }
+
+    async function onJoinConfirm(ctx) {
+        if (joinContextIsStale(ctx) || ctx.inFlight) {
+            setJoinError('meshAccErr', 'Mesh became unavailable while this page was open — refresh and try again.');
             return false;
         }
         const codeEl = document.getElementById('meshAccCode');
-        let parsed;
-        try { parsed = decodeInvitationCode(codeEl ? codeEl.value : ''); }
-        catch {
-            if (errEl) { errEl.textContent = 'That does not look like a valid invitation code.'; errEl.hidden = false; }
-            return false;
-        }
-        const spaceSel = document.getElementById('meshAccSpace');
-        const targetSpaceId = spaceSel ? spaceSel.value : '';
-        if (!targetSpaceId) {
-            if (errEl) { errEl.textContent = 'Select a target space.'; errEl.hidden = false; }
+        const res = ctx.preview && ctx.preview.response;
+        if (!codeEl || !res || ctx.preview.code !== codeEl.value || !joinActionable(ctx)) {
+            setJoinError('meshAccErr', 'Wait for the invitation review to finish before accepting.');
             return false;
         }
         const quiesced = document.getElementById('meshAccQuiesced');
         if (!quiesced || quiesced.checked !== true) {
-            if (errEl) { errEl.textContent = 'Confirm that all same-space writers and maintenance jobs are quiesced.'; errEl.hidden = false; }
+            setJoinError('meshAccErr', 'Confirm that all same-space writers and maintenance jobs are quiesced.');
             return false;
         }
+        let parsed;
+        try { parsed = decodeInvitationCode(codeEl.value); }
+        catch { setJoinError('meshAccErr', 'That does not look like a valid invitation code.'); return false; }
+        const targetSpaceId = res.target.space_id;
+        const create = res.target.can_create_and_accept === true;
         const commit = document.getElementById('meshAccCommit');
-        const scopes = commit && commit.checked ? ['read', 'commit'] : ['read'];
+        const scopes = res.target.can_retry_accept === true
+            ? res.target.requested_scopes.slice()
+            : (commit && commit.checked ? ['read', 'commit'] : ['read']);
         ctx.inFlight = true;
-        let res;
+        syncJoinForm(ctx);
         try {
-            res = await meshAdminAction('accept', {
-                invitation: parsed.invitation, secret: parsed.secret,
-                source_endpoint: parsed.source_endpoint, target_space_id: targetSpaceId, scopes,
-                quiesced: true,
-            });
-        } catch { res = { status: 'error', message: 'Request failed' }; }
-        finally { ctx.inFlight = false; }
-        if (acceptContextIsStale(ctx)) return false;
-        if (res && res.status === 'ok') {
-            showToast('ok', 'Invitation accepted — waiting for the other administrator to approve.');
+            if (create) {
+                let created;
+                try {
+                    created = await callTool('space_create', {
+                        space_id: targetSpaceId, description: JOIN_SPACE_DESCRIPTION,
+                        rules: JOIN_PLACEHOLDER_RULES,
+                    });
+                } catch { created = null; }
+                const createdOk = !!(created && ['ok', 'created'].includes(created.status));
+                const createOutcome = createdOk
+                    ? `Space “${targetSpaceId}” was created and is still blank; the invitation was not accepted.`
+                    : `Creating space “${targetSpaceId}” did not confirm success (${joinFailureDetail(created)}), so the invitation was not accepted. The space may exist; check it before retrying.`;
+                if (ctx.dismissed || joinContextIsStale(ctx)) {
+                    // Detached while creating: never accept, but report every
+                    // outcome, including one that may have created the space.
+                    reportDetachedJoin(ctx, 'warn', createOutcome);
+                    return false;
+                }
+                if (!createdOk) {
+                    setJoinError('meshAccErr', `${createOutcome} The review below shows its current state.`);
+                    requestJoinPreview(ctx);
+                    return false;
+                }
+                ctx.createdSpaceId = targetSpaceId;
+            }
+            let accepted;
+            ctx.acceptSent = true;
+            ctx.acceptInFlight = true;
+            try {
+                accepted = await meshAdminAction('accept', {
+                    invitation: parsed.invitation, secret: parsed.secret,
+                    source_endpoint: parsed.source_endpoint, target_space_id: targetSpaceId, scopes,
+                    quiesced: true,
+                });
+            } catch { accepted = { status: 'error', transport_unconfirmed: true, message: 'No response received' }; }
+            finally { ctx.acceptInFlight = false; }
+            parsed = null;
+            const acceptedOk = !!(accepted && accepted.status === 'ok' && accepted.pair_id === res.preview.pair_id);
+            const message = `Accept did not confirm success (${joinFailureDetail(accepted)}); the pairing may have been recorded.`;
+            if (ctx.dismissed || joinContextIsStale(ctx)) {
+                reportDetachedJoin(ctx, acceptedOk ? 'ok' : 'warn', acceptedOk
+                    ? `Invitation for “${targetSpaceId}” accepted. Continue from Needs your attention.`
+                    : ctx.createdSpaceId
+                        ? `Space “${ctx.createdSpaceId}” was created and is still blank; it was not deleted. ${message} Check Needs your attention.`
+                        : `${message} Check Needs your attention for “${targetSpaceId}”.`);
+                if (ctx.dismissed) refreshAfterJoinDismissal(ctx);
+                return false;
+            }
+            if (acceptedOk) {
+                showJoinWatch(ctx, res.preview, accepted.state);
+                return false; // the approval watch owns the page now
+            }
+            setJoinError('meshAccErr', ctx.createdSpaceId
+                ? `Space “${ctx.createdSpaceId}” was created and is still blank; it was not deleted. ${message} The review below shows the next action (accept the existing blank space or retry).`
+                : `${message} The review below shows the current state and whether Retry accept is needed.`);
+            // Accept may have persisted the pairing before failing: re-review
+            // so the next action (create, reuse or retry) is authoritative.
+            requestJoinPreview(ctx);
+            return false;
+        } finally {
+            ctx.inFlight = false;
+            if (!joinContextIsStale(ctx)) syncJoinForm(ctx);
+        }
+    }
+
+    // Leaving the page shows the pairing and its recovery actions in Needs
+    // your attention — after an in-flight enrollment settles, so the list
+    // never captures a transient state.
+    function refreshAfterWatchDismissal(w) {
+        if (!w.enrollInFlight && !w.refreshed && meshRouteAndSessionCurrent(w)) {
+            w.refreshed = true;
             AdminRouter.refresh();
-            return true;
         }
-        if (errEl) {
-            errEl.textContent = (res && res.message) ? String(res.message) : 'The server refused or failed this operation.';
-            errEl.hidden = false;
+    }
+
+    function joinWatchIsStale(w) {
+        return w.done
+            || _activeJoinWatch !== w
+            || w.pageGeneration !== _joinPageGeneration
+            || !isJoinRouteCurrent()
+            || AdminRouter.epoch !== w.epoch
+            || !joinSessionCurrent(w)
+            || !document.getElementById('meshJoinWait');
+    }
+
+    function setJoinStep(id, text) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = text;
+    }
+
+    function stopJoinWatch(w, message) {
+        if (w.timer !== null) { clearTimeout(w.timer); w.timer = null; }
+        w.done = true;
+        const btn = document.getElementById('meshJoinCheckNow');
+        if (btn) btn.disabled = true;
+        if (message) setJoinStep('meshJoinStatus', message);
+        notifyJoinRefreshState();
+    }
+
+    function scheduleJoinCheck(w) {
+        if (w.timer !== null) { clearTimeout(w.timer); w.timer = null; }
+        const next = Date.now() + JOIN_CHECK_INTERVAL_MS;
+        if (next > w.deadline) {
+            w.timer = setTimeout(() => {
+                w.timer = null;
+                if (joinWatchIsStale(w)) return;
+                w.autoStopped = true;
+                if (!w.inFlight) setJoinStep('meshJoinStatus', 'Automatic checks stopped after 15 minutes. Use Check now once the other administrator has approved, or leave this page — the pairing stays in Needs your attention.');
+            }, Math.max(0, w.deadline - Date.now()));
+            return;
         }
-        return false;
+        w.timer = setTimeout(() => {
+            w.timer = null;
+            if (joinWatchIsStale(w)) return;
+            // A manual check in flight answers for this tick; keep the cadence.
+            if (w.inFlight) { scheduleJoinCheck(w); return; }
+            runJoinCheck(w, true);
+        }, JOIN_CHECK_INTERVAL_MS);
+    }
+
+    async function runJoinCheck(w, automatic) {
+        if (joinWatchIsStale(w) || w.inFlight || w.enrollStarted) return;
+        w.inFlight = true;
+        const btn = document.getElementById('meshJoinCheckNow');
+        if (btn) btn.disabled = true;
+        notifyJoinRefreshState();
+        let res;
+        try { res = await meshAdminApproval(w.pairId); }
+        catch { res = { status: 'error', message: 'Request failed' }; }
+        w.inFlight = false;
+        if (joinWatchIsStale(w)) return;
+        if (btn) btn.disabled = false;
+        notifyJoinRefreshState();
+        const when = new Date().toLocaleTimeString();
+        const keepWatching = () => { if (automatic && !w.autoStopped) scheduleJoinCheck(w); };
+        if (!res || res.status !== 'ok' || res.pair_id !== w.pairId) {
+            const message = (res && res.message) ? String(res.message) : 'Request failed';
+            if (res && JOIN_STOP_CODES.has(res.code)) {
+                setJoinStep('meshJoinApproval', 'Approval: could not be verified');
+                stopJoinWatch(w, `Automatic checks stopped: ${message}. The pairing stays in Needs your attention.`);
+                return;
+            }
+            setJoinStep('meshJoinStatus', `Last check failed at ${when}: ${message}. Checking continues while this page is open.`);
+            keepWatching();
+            return;
+        }
+        if (res.approval === 'approved') {
+            setJoinStep('meshJoinApproval', 'Approval: observed');
+            startJoinEnrollment(w);
+            return;
+        }
+        if (res.approval === 'pending' || res.approval === 'unreachable') {
+            setJoinStep('meshJoinStatus', res.approval === 'pending'
+                ? `Not approved yet (last checked ${when}).${w.autoStopped ? ' Automatic checks have stopped; use Check now.' : ''}`
+                : `The source instance could not be reached (last checked ${when}).${w.autoStopped ? ' Automatic checks have stopped; use Check now.' : ''}`);
+            keepWatching();
+            return;
+        }
+        if (res.approval === 'cancelled') {
+            setJoinStep('meshJoinApproval', 'Approval: cancelled by the other administrator');
+            stopJoinWatch(w, 'The other administrator cancelled this pairing. Use Abandon in Needs your attention to release this space.');
+            return;
+        }
+        const localState = String(res.state || '').replace(/_/g, ' ');
+        if (res.state === 'active') {
+            setJoinStep('meshJoinApproval', 'Approval: observed');
+            setJoinStep('meshJoinImport', 'Snapshot import: complete');
+            setJoinStep('meshJoinAcks', 'Acknowledgements: complete');
+            stopJoinWatch(w, 'This pairing is already active on this instance.');
+            return;
+        }
+        // Another tab or an operator action already moved this pairing on:
+        // never enroll again from here (that would be an automatic retry).
+        stopJoinWatch(w, `This pairing is now ${localState}. Continue from Needs your attention.`);
+    }
+
+    async function startJoinEnrollment(w) {
+        if (joinWatchIsStale(w) || w.enrollStarted || _enrollInFlight.has(w.pairId)) return;
+        w.enrollStarted = true;
+        _enrollInFlight.add(w.pairId);
+        if (w.timer !== null) { clearTimeout(w.timer); w.timer = null; }
+        const btn = document.getElementById('meshJoinCheckNow');
+        if (btn) btn.disabled = true;
+        notifyJoinRefreshState();
+        setJoinStep('meshJoinImport', 'Snapshot import: in progress');
+        setJoinStep('meshJoinAcks', 'Acknowledgements: waiting for the import');
+        setJoinStep('meshJoinStatus', 'Enrollment started: importing the signed snapshot, then sending the final acknowledgement. Keep this page open to follow it.');
+        let res;
+        w.enrollInFlight = true;
+        try { res = await meshAdminAction('enroll', { pair_id: w.pairId }); }
+        catch { res = { status: 'error', transport_unconfirmed: true, message: 'No response received' }; }
+        finally { _enrollInFlight.delete(w.pairId); w.enrollInFlight = false; }
+        if (w.dismissed || joinWatchIsStale(w)) {
+            const ok = !!(res && res.status === 'ok');
+            reportDetachedJoin(w, ok ? 'ok' : 'warn', ok
+                ? `Enrollment of “${w.spaceId}” returned ${String(res.state || 'unknown').replace(/_/g, ' ')}. Check Needs your attention.`
+                : `Enrollment of “${w.spaceId}” did not confirm success (${joinFailureDetail(res)}) and was not retried; it may have progressed. Check Needs your attention.`);
+            if (w.dismissed) refreshAfterWatchDismissal(w);
+            return;
+        }
+        if (res?.stepUp === true) {
+            // A typed 403 refused this attempt before enrollment. Stay on the
+            // watch, but recheck approval only after the person chooses Check now.
+            w.enrollStarted = false;
+            w.autoStopped = true;
+            if (btn) btn.disabled = false;
+            setJoinStep('meshJoinImport', 'Snapshot import: waiting for identity confirmation');
+            setJoinStep('meshJoinAcks', 'Acknowledgements: waiting for enrollment');
+            setJoinStep('meshJoinStatus', 'After confirming your identity, use Check now to continue enrollment.');
+            notifyJoinRefreshState();
+            return;
+        }
+        if (res && res.status === 'ok' && res.state === 'active' && res.source_confirmation_pending !== true && res.ack_status !== 202) {
+            setJoinStep('meshJoinImport', 'Snapshot import: complete');
+            setJoinStep('meshJoinAcks', 'Acknowledgements: complete');
+            stopJoinWatch(w, `Enrollment complete — this instance is now an active member of “${w.spaceId}”.`);
+            setJoinStep('meshJoinHint', 'Return to Project Mesh when you are ready.');
+            return;
+        }
+        if (res && res.status === 'ok') {
+            setJoinStep('meshJoinImport', 'Snapshot import: complete');
+            setJoinStep('meshJoinAcks', 'Acknowledgements: waiting for the source confirmation');
+            stopJoinWatch(w, `The snapshot was imported (state: ${String(res.state || 'unknown').replace(/_/g, ' ')}). The source has not confirmed the final acknowledgement yet; continue from Needs your attention if it does not settle.`);
+            return;
+        }
+        setJoinStep('meshJoinImport', 'Snapshot import: not confirmed');
+        setJoinStep('meshJoinAcks', 'Acknowledgements: not confirmed');
+        stopJoinWatch(w, 'Enrollment did not confirm success and was not retried automatically; it may have progressed. Return to Project Mesh to see its current state in Needs your attention, where Complete enrollment, Resync, or Abandon remain available.');
+        setJoinError('meshJoinErr', `Server diagnostic: ${joinFailureDetail(res)}`);
+    }
+
+    function showJoinWatch(ctx, preview, acceptedState) {
+        const body =
+            '<div id="meshJoinWait">' +
+            '<div class="panel-header"><h2 id="meshJoinStateHeading" tabindex="-1">Pairing approval and enrollment</h2></div>' +
+            `<p class="body-small">Joining space <strong>${esc(preview.space_id)}</strong> from the source instance <span class="mono-data mesh-join-id">${esc(preview.source_fingerprint)}</span>. Its administrator approves the pairing.</p>` +
+            '<ol class="mesh-join-steps">' +
+            '<li id="meshJoinAccepted">Invitation: accepted</li>' +
+            '<li id="meshJoinApproval">Approval: waiting</li>' +
+            '<li id="meshJoinImport">Snapshot import: not started</li>' +
+            '<li id="meshJoinAcks">Acknowledgements: not started</li>' +
+            '</ol>' +
+            '<p class="body-small" id="meshJoinStatus" role="status" aria-live="polite">Checking every 30 seconds for up to 15 minutes while this page is open.</p>' +
+            '<div class="actions"><button type="button" class="btn btn-secondary btn-sm" id="meshJoinCheckNow">Check now</button></div>' +
+            '<p class="form-hint" id="meshJoinHint">Return to Project Mesh at any time. The pairing stays in Needs your attention, where Complete enrollment remains available.</p>' +
+            '<div class="form-error" id="meshJoinErr" role="alert" hidden></div>' +
+            '</div>';
+        if (ctx.codeEl) ctx.codeEl.value = '';
+        ctx.preview = { code: null, response: null };
+        _joinFormContext = null;
+        const w = {
+            pairId: preview.pair_id, spaceId: preview.space_id,
+            epoch: ctx.epoch, pageGeneration: ctx.pageGeneration,
+            sessionGeneration: ctx.sessionGeneration, sessionIdentity: ctx.sessionIdentity,
+            deadline: Date.now() + JOIN_WATCH_LIMIT_MS,
+            timer: null, inFlight: false, enrollStarted: false, autoStopped: false, done: false,
+            enrollInFlight: false, dismissed: false, refreshed: false,
+        };
+        const contentEl = document.getElementById('content');
+        if (!contentEl) return;
+        _activeJoinWatch = w;
+        renderJoinSurface(contentEl, body, ctx.returnToSpaceId, 'watch', { spaceId: preview.space_id, fingerprint: preview.source_fingerprint });
+        const heading = document.getElementById('meshJoinStateHeading');
+        if (heading) heading.focus();
+        const btn = document.getElementById('meshJoinCheckNow');
+        if (btn) btn.addEventListener('click', () => { runJoinCheck(w, false); });
+        notifyJoinRefreshState();
+        if (acceptedState !== 'claimed') {
+            // An idempotent accept retry of an already-progressed pairing:
+            // report it, but let the observation decide (it never enrolls).
+            runJoinCheck(w, false);
+            return;
+        }
+        scheduleJoinCheck(w);
     }
 
     // ─────────────────────────── render entry ───────────────────────────
 
     function render(contentEl, params, ctx) {
+        clearJoinPageState();
         const nextSessionGeneration = (ctx && Number.isInteger(ctx.sessionGeneration)) ? ctx.sessionGeneration : null;
         if (state.sessionGeneration !== nextSessionGeneration) {
+            destroyDialog();
             state.status = null;
             state.statusEpoch = null;
             state.statusGeneration += 1;
             state.members = {};
-            state.detailTab = 'overview';
             _modalGen += 1;
         }
         state.sessionGeneration = nextSessionGeneration;
         state.identity = (ctx && ctx.identity) || {};
         const epoch = ctx ? ctx.epoch : AdminRouter.epoch;
-        if (params && params.spaceId !== undefined) {
-            renderDetail(contentEl, params.spaceId, epoch);
+        if (AdminRouter.current().view === 'mesh-join') {
+            destroyDialog();
+            state.view = null;
+            renderJoinPage(contentEl, epoch, params && params.returnToSpaceId);
         } else {
-            renderOverviewShell(contentEl, epoch);
+            renderWorkspace(contentEl, params, ctx, epoch);
         }
     }
 
+    // A new or ended session never inherits a dialog or a displayed code.
+    document.addEventListener('portal:session-generation-change', () => destroyDialog());
+
     // ─────────────────────────── action registration ───────────────────────────
 
+    // Row controls keep these hooks; dialogs use the view's callbacks.
     registerAction('mesh-refresh', () => AdminRouter.refresh());
     registerAction('mesh-run-action', d => confirmMeshAction(d.pairId, d.meshAction));
     registerAction('mesh-prepare-source', d => openPrepareSource(d.spaceId));
     registerAction('mesh-create-invitation', d => openCreateInvitation(d.spaceId));
-    registerAction('mesh-accept-invitation', d => openAcceptInvitation(d.spaceId));
-    registerAction('mesh-detail-tab', d => {
-        if (!DETAIL_TABS.includes(d.tab)) return;
-        state.detailTab = d.tab;
-        const contentEl = document.getElementById('content');
-        const current = AdminRouter.current();
-        if (contentEl && current.view === 'mesh-detail') paintDetail(contentEl, current.params.spaceId, AdminRouter.epoch);
-    });
+    registerAction('mesh-accept-invitation', d => openAcceptInvitation(d && d.spaceId));
 
     AdminViews.register('mesh', render);
     AdminViews.register('mesh-detail', render);
+    AdminViews.register('mesh-join', render);
 })();

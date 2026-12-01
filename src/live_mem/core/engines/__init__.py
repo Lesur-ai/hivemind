@@ -100,6 +100,14 @@ __all__ = [
 ]
 
 
+class ManagedCommitRefused(RuntimeError):
+    """A managed mutation may not commit on this route or space (#1259)."""
+
+    def __init__(self, space_id: str) -> None:
+        super().__init__(f"Managed AUTH17 commit refused for space '{space_id}'")
+        self.space_id = space_id
+
+
 class RegistryRefused(RuntimeError):
     """Fail-closed refusal for a non-serviceable durable-write route.
 
@@ -126,6 +134,18 @@ class RegistryRefused(RuntimeError):
             "degraded to direct-local). Resolve the node state (resync / "
             "re-import) before mutating."
         )
+
+
+def _managed_mesh_ticket(managed, space_id):
+    """#1282: ``None`` for an unmanaged caller; every managed caller is refused.
+
+    A managed Mesh commit needed a Core commit ticket from the retired ledger
+    lane, which the authority store does not serve (#1731). The refusal happens
+    before staging, so no Hivemind state is written.
+    """
+    if managed is None:
+        return None
+    raise ManagedCommitRefused(space_id)
 
 
 class EngineRegistry:
@@ -245,12 +265,35 @@ class EngineRegistry:
         storage = self._storage_dep()
         # CorruptedStateError propagates.
         route = await resolve_write_route(storage, space_id)
+        # #1259: a gated managed mutation writes only on exactly the space it
+        # was admitted for: through MID commit tickets on a direct-local route,
+        # or (#1282) through one Mesh commit ticket around its staged commit.
+        from ...auth.context import managed_commit_scope
+
+        managed = managed_commit_scope()
+        if managed is not None:
+            if managed[0] != space_id or route not in (WriteRoute.DIRECT_LOCAL, WriteRoute.STAGED):
+                raise ManagedCommitRefused(space_id)
 
         if route is WriteRoute.DIRECT_LOCAL:
             # Route state alone is insufficient after a restore/deletion: a
             # fingerprint-neutral COMPLETE preparation intent is irreversible
             # provenance and must never regain local authority.
             await assert_direct_local_allowed(space_id)
+            from ..auth_maintenance import current_maintenance
+            maintenance = current_maintenance.get()
+            if maintenance is not None:
+                # Queued maintenance carries its explicit identity. Automatic
+                # workers have no ambient browser session/managed call scope.
+                from ..auth_runtime import get_auth_runtime
+                view = await get_auth_runtime().mid.facade(maintenance, space_id, '')
+                return DirectLocalWriteSink(storage=view, space_id=space_id)
+            if managed is not None:
+                from ..auth_runtime import get_auth_runtime
+                from ...auth.context import get_effective_token_info
+
+                guard = DirectLocalWriteSink(storage=storage, space_id=space_id)
+                return get_auth_runtime().mid.write_sink(get_effective_token_info(), space_id, managed[1], guard)
             # Honour the existing patch seam in production (no injected storage):
             # let DirectLocalWriteSink resolve get_storage() lazily. In the DI
             # path, bind the SAME injected storage for deterministic routing.
@@ -337,6 +380,7 @@ class EngineRegistry:
                 local_node_id=node.node_id,
                 fencing_token=token.fencing_token,
                 membership_epoch=membership.epoch,
+                commit_ticket=_managed_mesh_ticket(managed, space_id),
             )
 
         # WriteRoute.REFUSE — non-serviceable; never returns a sink, never

@@ -28,6 +28,10 @@ class LongDouble:
         self.fail = False
         self.lose_ack = False
         self.complete_immediately = True
+        self.embedding_collection = {'state': 'ready'}
+
+    async def archive_index_status(self, space_id):
+        return {'status': 'ok', 'embedding_collection': self.embedding_collection}
 
     async def get_document(self, space_id, *, source_path):
         if self.fail:
@@ -90,6 +94,152 @@ async def setup_case():
     return storage, docs, key, long, now, projector
 
 
+@pytest.mark.parametrize('history', ['available', 'missing', 'wrong_source', 'wrong_sha', 'wrong_id', 'wrong_destination', 'unavailable'])
+async def test_pending_files_are_durable_versions_not_job_attempts(history):
+    from live_mem.core.mid_archive import pending_files, source_path
+    import time
+    storage, docs, key, long, now, worker = await setup_case()
+    record = await storage.get_json(key)
+    record['documents'].append({'bank_path': 'activeContext.md', 'sha256': 'b' * 64, 'size_bytes': 123})
+    record.update(error='projection_unavailable', failures=13, next_attempt_at=time.time() + 600)
+    record['jobs'] = {source_path(record, doc): f'job_{i}' for i, doc in enumerate(record['documents'])}
+    jobs = [{'job_id': jid, 'source_path': path, 'sha256': doc['sha256'], 'status': 'failed',
+             'error': 'PRIVATE PROVIDER TEXT', 'progress_percent': None}
+            for doc, (path, jid) in zip(record['documents'], record['jobs'].items())]
+    jobs += [{**jobs[0], 'job_id': f'older_{i}'} for i in range(11)]
+    if history == 'missing':
+        jobs = []
+    elif history == 'wrong_destination':
+        record['binding_sha256'] = 'c' * 64
+    elif history.startswith('wrong_'):
+        field = {'wrong_source': 'source_path', 'wrong_sha': 'sha256', 'wrong_id': 'job_id'}[history]
+        jobs = [{**job, field: 'foreign'} for job in jobs]
+    long.ingest_list = AsyncMock(return_value={'status': 'ok', 'jobs': jobs})
+    if history == 'unavailable':
+        long.ingest_list.side_effect = ConnectionError('PRIVATE PROVIDER TEXT')
+    await storage.put_json(key, record)
+    before = storage.snapshot()
+    result = await pending_files(storage, long, SPACE)
+    assert result['status'] == 'ok' and result['partial'] is False
+    assert (result['capture_count'], result['file_count'], result['count']) == (1, 2, 2)
+    assert len(result['captures']) == 1
+    files = result['captures'][0]['files']
+    assert {row['bank_path'] for row in files} == {'nested/progress.md', 'activeContext.md'}
+    assert all(row['state'] == 'retry_wait' for row in files)
+    assert all(row['job_history'] == ('matched' if history == 'available' else 'unavailable' if history in ('unavailable', 'wrong_destination') else 'not_in_window') for row in files)
+    assert all(row['progress_percent'] is None for row in files)
+    assert 'PRIVATE PROVIDER TEXT' not in repr(result) and 'Historical MID' not in repr(result)
+    assert storage.snapshot() == before and not long.submissions
+    if history == 'wrong_destination':
+        long.ingest_list.assert_not_awaited()
+    else:
+        long.ingest_list.assert_awaited_once_with(space_id=SPACE, archive=True, limit=100, offset=0)
+
+
+async def test_pending_files_exist_before_admission_and_disappear_only_after_ack():
+    from live_mem.core.mid_archive import pending_files
+    storage, docs, key, long, now, worker = await setup_case()
+    long.ingest_list = AsyncMock(side_effect=AssertionError('must not read Graph without a recorded job'))
+    before = storage.snapshot()
+    pending = await pending_files(storage, long, SPACE)
+    assert (pending['capture_count'], pending['file_count']) == (1, 1)
+    row = pending['captures'][0]['files'][0]
+    assert row['state'] == 'pending' and row['job_history'] == 'not_recorded'
+    assert storage.snapshot() == before
+    await worker.run_space(SPACE)
+    complete = await pending_files(storage, long, SPACE)
+    assert complete['status'] == 'ok' and complete['partial'] is False
+    assert (complete['capture_count'], complete['file_count'], complete['count']) == (0, 0, 0)
+    long.ingest_list.assert_not_awaited()
+    assert await storage.get('_backups/' + PREIMAGE + '/bank/nested/progress.md') == TEXT
+
+
+@pytest.mark.parametrize('files_per_capture', [1, 2])
+async def test_pending_file_pages_keep_same_path_in_distinct_captures(files_per_capture):
+    from live_mem.core.mid_archive import pending_files
+    storage, docs, key, long, now, worker = await setup_case()
+    if files_per_capture == 2:
+        record = await storage.get_json(key)
+        record['documents'].append({'bank_path': 'zz-last.md', 'sha256': hashlib.sha256(b'x').hexdigest(), 'size_bytes': 1})
+        docs = record['documents']
+        await storage.put('_backups/' + PREIMAGE + '/bank/zz-last.md', 'x')
+        await storage.put_json(key, record)
+    second = SPACE + '/2026-09-16T11-00-00-' + 'b' * 32
+    await storage.put('_backups/' + second + '/bank/nested/progress.md', TEXT)
+    if files_per_capture == 2:
+        await storage.put('_backups/' + second + '/bank/zz-last.md', 'x')
+    await prepare_mid_archive(storage, space_id=SPACE, preimage_id=second, documents=docs)
+    first = await pending_files(storage, long, SPACE, limit=1)
+    next_page = await pending_files(storage, long, SPACE, limit=1, offset=files_per_capture)
+    assert first['file_count'] == 2 * files_per_capture and first['capture_count'] == 2 and first['has_more']
+    assert next_page['count'] == 1 and next_page['has_more'] == (files_per_capture == 2)
+    assert first['captures'][0]['pending_file_count'] == files_per_capture
+    assert next_page['captures'][0]['pending_file_count'] == files_per_capture
+    assert first['captures'][0]['preimage_id'] == PREIMAGE
+    assert next_page['captures'][0]['preimage_id'] == second
+    assert first['captures'][0]['files'][0]['sha256'] == next_page['captures'][0]['files'][0]['sha256']
+
+
+@pytest.mark.parametrize('status,progress,state', [
+    ('queued', None, 'queued'), ('running', 35, 'running'),
+    ('succeeded', 100, 'verification_pending'), ('failed', 'PRIVATE', 'failed'),
+    ('cancelled', False, 'cancelled'),
+])
+async def test_pending_file_job_success_is_not_a_stored_ack(status, progress, state):
+    from live_mem.core.mid_archive import pending_files, source_path
+    storage, docs, key, long, now, worker = await setup_case()
+    long.complete_immediately = False
+    await worker.run_space(SPACE)
+    job = next(iter(long.jobs.values()))
+    job.update(status=status, progress_percent=progress, current_step='PRIVATE PROVIDER TEXT')
+    long.ingest_list = AsyncMock(return_value={'status': 'ok', 'jobs': [job]})
+    before = storage.snapshot()
+    response = await pending_files(storage, long, SPACE)
+    row = response['captures'][0]['files'][0]
+    assert row['state'] == state and response['file_count'] == 1
+    assert row['progress_percent'] == (progress if type(progress) is int else None)
+    assert row['current_step'] is None and 'PRIVATE' not in repr(response)
+    assert storage.snapshot() == before
+    record = await storage.get_json(key)
+    record['completed'] = [source_path(record, docs[0])]
+    await storage.put_json(key, record)
+    acknowledged = await pending_files(storage, long, SPACE)
+    assert acknowledged['file_count'] == 0 and acknowledged['captures'] == []
+
+
+@pytest.mark.parametrize('failure', ['list', 'record', 'incarnation', 'vanished', 'oversize', 'limit'])
+async def test_pending_file_partial_reads_never_claim_zero(failure):
+    from live_mem.core.mid_archive import pending_files, pending_prefix
+    from copy import deepcopy
+    storage, docs, key, long, now, worker = await setup_case()
+    original = await storage.get_json(key)
+    if failure == 'list':
+        storage.list_objects = AsyncMock(side_effect=OSError('PRIVATE STORAGE TEXT'))
+    elif failure == 'record':
+        await storage.put_json(key, {'documents': 'PRIVATE SOURCE'})
+    elif failure == 'incarnation':
+        await storage.put_json(key, {**original, 'space_created_at': 'old-incarnation'})
+    elif failure == 'vanished':
+        read = storage.get_json
+        async def vanished(path):
+            return None if path == key else await read(path)
+        storage.get_json = vanished
+    elif failure == 'oversize':
+        storage.list_objects = AsyncMock(return_value=[{'Key': key, 'Size': 300_000}])
+    else:
+        for i in range(101):
+            record = deepcopy(original)
+            record['preimage_id'] = SPACE + '/2026-09-16T12-00-00-' + f'{i:032x}'
+            await storage.put_json(pending_prefix(SPACE) + record['preimage_id'].split('/')[1] + '.json', record)
+    before = storage.snapshot()
+    result = await pending_files(storage, long, SPACE)
+    assert result['partial'] is True
+    assert result['capture_count'] is None and result['file_count'] is None
+    assert result['status'] == ('error' if failure == 'list' else 'ok')
+    assert 'PRIVATE' not in repr(result) and TEXT not in repr(result)
+    assert result['count'] <= 50 and storage.snapshot() == before
+
+
 @pytest.mark.asyncio
 async def test_capture_verified_and_secret_free_then_projection_leaves_source():
     storage, docs, key, long, now, worker = await setup_case()
@@ -115,6 +265,7 @@ async def test_outage_backoff_survives_restart_without_replaying_success():
     assert not long.submissions
     status = await projection_status(storage, SPACE)
     assert status['pending'] == 1 and status['error'] == 'projection_unavailable'
+    assert status['readable'] is True and status['diagnostic']['phase'] == 'indexing'
     assert 'secret' not in str(status)
     long.fail = False
     restarted = MidArchiveProjector(storage=storage, long_engine=long,
@@ -124,6 +275,67 @@ async def test_outage_backoff_survives_restart_without_replaying_success():
     now[0] += 4000
     await restarted.run_space(SPACE)
     assert len(long.submissions) == 1 and await storage.get(key) is None
+
+
+@pytest.mark.parametrize('phase', ['preparation', 'extraction', 'embedding'])
+async def test_failed_job_retains_safe_diagnosis_without_changing_retry(phase):
+    from tests.test_mid_archive_auto_projection import auto_case
+    from hivemind_inference.errors import InferenceError
+    storage, docs, key, long, now, worker = await (auto_case() if phase == 'preparation' else setup_case())
+    long.complete_immediately = False
+    await worker.run_space(SPACE)
+    for job in long.jobs.values():
+        job.update(status='failed', current_step='embedding' if phase == 'embedding' else 'llm_extract', error='PRIVATE PROVIDER TEXT',
+                   inference_error=InferenceError(category='unavailable' if phase == 'embedding' else 'invalid_response', role='embedding' if phase == 'embedding' else 'chat',
+                       provider_id='cloud-temple', adapter_id='openai-compatible', retryable=False,
+                       correlation_id='corr-1372', diagnostic=None if phase == 'embedding' else 'reasoning_only').safe_payload())
+        if phase == 'preparation':
+            job['automatic_ontology'] = {'preparation': {'status': 'failed',
+                'code': 'inference_invalid_response', 'category': 'invalid_response',
+                'diagnostic': 'reasoning_only', 'correlation_id': 'corr-1372'}}
+    now[0] += 30
+    await worker.run_space(SPACE)
+    record = await storage.get_json(key)
+    assert record['error'] == ('inference_unavailable' if phase == 'embedding' else 'projection_unavailable')
+    assert record['failures'] == 1 and record['next_attempt_at'] == now[0] + 30
+    status = await projection_status(storage, SPACE)
+    assert status['readable'] is True and status['blocked'] == 0
+    detail = status['diagnostic']
+    assert detail['phase'] == phase and detail['category'] == ('unavailable' if phase == 'embedding' else 'invalid_response')
+    assert detail['reason'] == (None if phase == 'embedding' else 'reasoning_only') and detail['correlation_id'] == 'corr-1372'
+    assert detail['preimage_id'] == PREIMAGE
+    assert detail['bank_path'] in {doc['bank_path'] for doc in docs}
+    assert 'PRIVATE PROVIDER TEXT' not in repr(status)
+    assert await storage.get('_backups/' + PREIMAGE + '/bank/nested/progress.md') == TEXT
+    record['diagnostic'] = {'phase': 'extraction', 'category': 'PRIVATE PROVIDER TEXT',
+        'reason': 'PRIVATE PROVIDER TEXT', 'correlation_id': 'PRIVATE PROVIDER TEXT',
+        'bank_path': 'foreign-source.md', 'job_id': '../foreign-job'}
+    await storage.put_json(key, record)
+    redacted = (await projection_status(storage, SPACE))['diagnostic']
+    assert all(redacted[field] is None for field in ('category', 'reason', 'correlation_id', 'bank_path', 'job_id'))
+    # Older or future diagnostic metadata is not authority or a broken backlog.
+    record['diagnostic'] = {'phase': 'unknown-future-stage', 'reason': 'PRIVATE PROVIDER TEXT'}
+    await storage.put_json(key, record)
+    legacy = await projection_status(storage, SPACE)
+    assert legacy['readable'] is True and legacy['pending'] == 1
+    assert legacy['diagnostic'] is None and 'PRIVATE PROVIDER TEXT' not in repr(legacy)
+
+
+@pytest.mark.parametrize('failure', ['list', 'record'])
+async def test_backlog_read_failure_never_reuses_an_ingestion_diagnosis(failure):
+    storage, docs, key, long, now, worker = await setup_case()
+    if failure == 'list':
+        storage.list_objects = AsyncMock(side_effect=OSError('PRIVATE STORAGE TEXT'))
+    else:
+        record = await storage.get_json(key)
+        record.update(error='projection_unavailable', diagnostic={'phase': 'extraction', 'reason': 'reasoning_only'})
+        await storage.put_json(key, record)
+        # A later corrupt record must replace the diagnosis selected above.
+        await storage.put_json(key + '-later', {'documents': 'corrupt'})
+    status = await projection_status(storage, SPACE)
+    assert status['readable'] is (failure != 'list')
+    assert status['error'] == ('projection_unavailable' if failure == 'list' else 'invalid_record')
+    assert status['diagnostic'] is None and 'PRIVATE STORAGE TEXT' not in repr(status)
 
 
 @pytest.mark.asyncio
@@ -208,14 +420,31 @@ async def test_prepare_readback_failure_never_returns_success():
 
 
 @pytest.mark.asyncio
-async def test_terminal_job_is_not_document_success_proof():
-    storage, docs, key, long, now, worker = await setup_case()
+@pytest.mark.parametrize('bootstrap', [False, True])
+@pytest.mark.parametrize('proof', ['absent', 'wrong_sha'])
+async def test_terminal_job_is_not_document_success_proof(bootstrap, proof):
+    from tests.test_mid_archive_auto_projection import auto_case
+    storage, docs, key, long, now, worker = await (auto_case() if bootstrap else setup_case())
     long.complete_immediately = False
     await worker.run_space(SPACE)
-    long.jobs['ing_1']['status'] = 'succeeded'
+    before = await storage.get_json(key)
+    for job in long.jobs.values():
+        job['status'] = 'succeeded'
+    if proof == 'wrong_sha':
+        path = next(iter(before['jobs']))
+        long.get_archive_document = AsyncMock(side_effect=[
+            {'status': 'not_found'},
+            {'status': 'ok', 'document': {'source_path': path, 'sha256': '0' * 64,
+                                         'ingestion_status': 'succeeded'}},
+        ])
     now[0] += 60
     await worker.run_space(SPACE)
-    assert await storage.get(key) is not None
+    record = await storage.get_json(key)
+    assert record is not None and record['error'] == 'document_unverified'
+    assert record['completed'] == [] and record['jobs'] == before['jobs']
+    assert len(long.archive_submissions if bootstrap else long.submissions) == 1
+    for doc in docs:
+        assert await storage.get('_backups/' + PREIMAGE + '/bank/' + doc['bank_path']) is not None
 
 
 @pytest.mark.asyncio
@@ -738,3 +967,29 @@ async def test_case_sensitive_destination_changes_are_refused_before_send(origin
     await worker.run_space(SPACE)
     assert not long.submissions
     assert (await storage.get_json(key))['error'] == 'identity_changed'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bootstrap', [False, True])
+async def test_document_commit_between_document_and_job_reads_is_not_an_error(bootstrap):
+    from tests.test_mid_archive_auto_projection import auto_case
+    storage, docs, key, long, now, worker = await (auto_case() if bootstrap else setup_case())
+    long.complete_immediately = False
+    await worker.run_space(SPACE)
+    original_status = long.ingest_status
+    async def finish_during_status(space_id, job_id):
+        job = long.jobs[job_id]
+        job['status'] = 'succeeded'
+        long.documents[space_id, job['source_path']] = {
+            'source_path': job['source_path'], 'sha256': job['sha256'],
+            'ingestion_status': 'succeeded'}
+        return await original_status(space_id, job_id)
+    long.ingest_status = finish_during_status
+    if bootstrap:
+        long.archive_ingest_status = finish_during_status
+    now[0] += 30
+    await worker.run_space(SPACE)
+    assert await storage.get(key) is None
+    assert len(long.archive_submissions if bootstrap else long.submissions) == 1
+    assert (await projection_status(storage, SPACE))['error'] is None
+    assert await storage.get('_backups/' + PREIMAGE + '/bank/nested/progress.md') == TEXT

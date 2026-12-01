@@ -23,13 +23,15 @@ import json
 import sys
 import tarfile
 import hashlib
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional, List, Dict, Any
 
 from ..config import get_settings
 from .egress import redact_proxy_errors_async
-from .validators import validate_graph_document_references
+from .validators import validate_filename, validate_graph_document_references
 from .chunk_annotation import ANNOTATION_KEYS, verify_against_texts, verify_origins
+from .storage import OriginalChecksumMismatch
 from .temporal import TemporalOutputError, annotation_origin_for, import_temporal_state, load_text_record
 
 
@@ -87,17 +89,24 @@ BACKUP_FORMAT_VERSION = "1.0"
 TEMPORAL_BACKUP_FORMAT_VERSION = "1.1"
 
 
-def _check_backup_format(manifest, graph_data=None) -> None:
-    """Refuse an unknown format or an undeclared/smuggled temporal extension."""
+# Archive envelope only. Stored backups and light downloads keep 1.0/1.1.
+FULL_ARCHIVE_FORMAT_VERSION = "1.2"
+
+
+def _check_backup_format(manifest, graph_data=None, *, archive=False) -> None:
+    """Refuse an unknown format or an undeclared temporal extension."""
+    versions = (BACKUP_FORMAT_VERSION, TEMPORAL_BACKUP_FORMAT_VERSION)
+    if archive:
+        versions += (FULL_ARCHIVE_FORMAT_VERSION,)
     version = manifest.get("version") if type(manifest) is dict else None
-    if version not in (BACKUP_FORMAT_VERSION, TEMPORAL_BACKUP_FORMAT_VERSION):
-        raise ValueError(
-            f"Incompatible backup version: {version} "
-            f"(expected: {BACKUP_FORMAT_VERSION} or {TEMPORAL_BACKUP_FORMAT_VERSION})"
-        )
-    temporal = version == TEMPORAL_BACKUP_FORMAT_VERSION
+    if version not in versions:
+        raise ValueError(f"Incompatible backup version: {version} (expected: {' or '.join(versions)})")
     declared = manifest.get("temporal_schema_version")
-    if temporal != (type(declared) is int and declared == 1) or (
+    temporal_declared = type(declared) is int and declared == 1
+    temporal = version == TEMPORAL_BACKUP_FORMAT_VERSION or (
+        version == FULL_ARCHIVE_FORMAT_VERSION and temporal_declared
+    )
+    if temporal != temporal_declared or (
         not temporal and "temporal_schema_version" in manifest
     ):
         raise ValueError("Backup temporal schema declaration is invalid")
@@ -213,6 +222,59 @@ def _read_archive_member(archive: tarfile.TarFile, name: str) -> bytes:
         raise ValueError("Archive member size exceeds limit")
     return content
 
+
+@dataclass(frozen=True)
+class _ArchiveOriginal:
+    filename: str
+    digest: str | None
+    size: int | None
+
+    def verify(self, content: bytes) -> None:
+        if hashlib.sha256(content).hexdigest() != self.digest:
+            raise OriginalChecksumMismatch("Archive original does not match its recorded digest")
+        if self.size is not None and len(content) != self.size:
+            raise ValueError("Archive original does not match its recorded size")
+
+
+def _archive_filename(filename: str) -> str:
+    if type(filename) is not str or validate_filename(filename) != filename:
+        raise ValueError("Invalid archive document filename")
+    return filename
+
+
+def _original_member_name(key: str) -> str:
+    # Encode the authorized, backend-neutral key into one portable tar component.
+    return f"documents/{hashlib.sha256(key.encode('utf-8')).hexdigest()}"
+
+
+def _read_document_index(manifest: dict, content: bytes | None, *, required=False):
+    checksums = manifest.get("checksums", {})
+    if type(checksums) is not dict:
+        raise ValueError("Invalid backup checksums")
+    if required or "document_keys" in checksums:
+        if content is None or hashlib.sha256(content).hexdigest() != checksums.get("document_keys"):
+            raise ValueError("Invalid document keys checksum")
+    if content is None:
+        return None
+    document_keys = json.loads(content)
+    if type(document_keys) is not list:
+        raise ValueError("Invalid document_keys.json")
+    return document_keys
+
+
+def _archive_manifest_path(archive: tarfile.TarFile) -> str:
+    paths = [
+        member.name for member in archive.getmembers()
+        if member.isfile() and not _is_archive_document(member.name)
+        and member.name.rsplit("/", 1)[-1] == "manifest.json"
+    ]
+    if not paths:
+        raise ValueError("manifest.json not found in the archive")
+    if len(paths) != 1:
+        raise ValueError("Archive must have exactly one manifest.json")
+    return paths[0]
+
+
 # Regex pour valider les composants d'un backup_id (pas de path traversal)
 import re
 _SAFE_ID_RE = re.compile(r'^[A-Za-z0-9_-]+$')
@@ -264,12 +326,12 @@ class BackupService:
         memory_id, timestamp = parts
         
         # Valider chaque composant (alphanumérique + tirets + underscores uniquement)
-        if not _SAFE_ID_RE.match(memory_id):
+        if not _SAFE_ID_RE.fullmatch(memory_id):
             raise ValueError(
                 f"Invalid memory_id in backup_id: '{memory_id}'. "
                 "Allowed characters: A-Z, a-z, 0-9, -, _"
             )
-        if not _SAFE_ID_RE.match(timestamp):
+        if not _SAFE_ID_RE.fullmatch(timestamp):
             raise ValueError(
                 f"Invalid timestamp in backup_id: '{timestamp}'. "
                 "Allowed characters: A-Z, a-z, 0-9, -, _"
@@ -297,6 +359,85 @@ class BackupService:
             except ValueError:
                 raise ValueError("Invalid document_keys.json") from None
     
+    def _archive_originals(self, memory_id, graph_data, document_keys):
+        """Bind each stored original to graph metadata before document I/O."""
+        entries = {}
+        if document_keys is not None:
+            self._validate_document_keys(memory_id, document_keys)
+            for entry in document_keys:
+                doc_id = entry.get("doc_id")
+                if type(doc_id) is not str or not doc_id or doc_id in entries:
+                    raise ValueError("Invalid document_keys.json")
+                entries[doc_id] = entry
+
+        originals = {}
+        doc_ids = set()
+        for doc in graph_data.get("documents", []):
+            doc_id = doc.get("id")
+            if type(doc_id) is not str or not doc_id or doc_id in doc_ids:
+                raise ValueError("Invalid archive document identity")
+            doc_ids.add(doc_id)
+            filename = doc.get("filename")
+            if not doc.get("uri"):
+                if filename not in (None, ""):
+                    _archive_filename(filename)
+                continue
+
+            filename = _archive_filename(filename)
+            key = self._storage.document_key(memory_id, doc["uri"])
+            digest, size = doc.get("hash"), doc.get("size_bytes")
+            if size is not None and (type(size) is not int or size < 0):
+                raise ValueError("Invalid archive document size")
+            if document_keys is not None:
+                entry = entries.pop(doc_id, None)
+                if entry is None or entry.get("key") != key or entry.get("filename") != filename:
+                    raise ValueError("Document keys do not match archive graph references")
+                recorded_size = entry.get("size_bytes")
+                if (
+                    entry.get("hash") != digest
+                    or type(recorded_size) is not int
+                    or recorded_size != (0 if size is None else size)
+                ):
+                    raise ValueError("Document keys do not match archive graph integrity metadata")
+
+            original = _ArchiveOriginal(filename, digest, size)
+            if key in originals and originals[key] != original:
+                raise ValueError("Conflicting metadata for one archive original")
+            originals[key] = original
+        if entries:
+            raise ValueError("Document keys do not match archive graph references")
+        return originals
+
+    @staticmethod
+    def _preflight_originals(tar, archive_dir, originals, *, full, indexed):
+        members = [
+            member.name for member in tar.getmembers()
+            if member.isfile() and _is_archive_document(member.name)
+        ]
+        if not full and not members:
+            return []
+        if not indexed:
+            raise ValueError("Original documents require document_keys.json")
+
+        destinations = {}
+        for key, original in originals.items():
+            relative = _original_member_name(key) if full else f"documents/{original.filename}"
+            name = f"{archive_dir}{relative}"
+            if name in destinations:
+                raise ValueError("Ambiguous archive document member")
+            destinations[name] = key
+
+        if full and set(members) != destinations.keys():
+            raise ValueError("Full archive does not contain the expected originals")
+        uploads = []
+        for name in members:
+            key = destinations.get(name)
+            if key is None:
+                raise ValueError("Unexpected archive document member")
+            originals[key].verify(_read_archive_member(tar, name))
+            uploads.append((name, key))
+        return uploads
+
     # =========================================================================
     # Backup
     # =========================================================================
@@ -338,6 +479,60 @@ class BackupService:
                 except Exception:
                     pass
         
+        backup_id, backup_prefix, manifest, files_to_upload = await self.export_backup_files(
+            memory_id, description, _log, _t0)
+        
+        # === 5. Upload sur S3 ===
+        await _log("📤 Uploading to S3...")
+        
+        for filename, content, content_type in files_to_upload:
+            key = f"{backup_prefix}/{filename}"
+            await self._storage._dispatch(self._storage._client.put_object,
+                Bucket=self._storage._bucket,
+                Key=key,
+                Body=content,
+                ContentType=content_type,
+                Metadata={
+                    "backup-id": backup_id,
+                    "memory-id": memory_id,
+                }
+            )
+            await _log(f"  📁 {filename} ({self._human_size(len(content))})")
+        
+        # === 6. Politique de rétention ===
+        deleted_backups = []
+        if self._retention > 0:
+            deleted_backups = await self._apply_retention(memory_id)
+            if deleted_backups:
+                await _log(f"🧹 Retention: deleted {len(deleted_backups)} old backup(s)")
+        
+        total_elapsed = round(_time.monotonic() - _t0, 1)
+        await _log(f"🏁 Backup completed in {total_elapsed}s: {backup_id}")
+        
+        return {
+            "status": "ok",
+            "backup_id": backup_id,
+            "memory_id": memory_id,
+            "s3_prefix": backup_prefix,
+            "created_at": manifest["created_at"],
+            "stats": manifest["stats"],
+            "elapsed_seconds": total_elapsed,
+            "retention_deleted": len(deleted_backups),
+        }
+    
+    async def export_backup_files(self, memory_id, description=None, _log=None, _t0=None):
+        """Read-only export of one memory as the backup format 1.0/1.1 files.
+
+        Shared by ``create_backup`` (which then uploads them) and the upgrade
+        exporter (#1422), which streams them without any S3 or database write.
+        Returns ``(backup_id, backup_prefix, manifest, files)``.
+        """
+        import time as _time
+        if _t0 is None:
+            _t0 = _time.monotonic()
+        if _log is None:
+            async def _log(msg):
+                return None
         # Vérifier que la mémoire existe
         memory = await self._graph.get_memory(memory_id)
         if not memory:
@@ -352,7 +547,7 @@ class BackupService:
         # === 1. Export Neo4j ===
         await _log("📊 Exporting Neo4j graph...")
         graph_data = await self._graph.export_memory_data(memory_id)
-        validate_graph_document_references(graph_data, memory_id, self._storage._bucket)
+        validate_graph_document_references(graph_data, memory_id, self._storage.references)
         graph_json = json.dumps(graph_data, ensure_ascii=False, indent=2)
         graph_hash = hashlib.sha256(graph_json.encode()).hexdigest()
         
@@ -445,52 +640,14 @@ class BackupService:
             manifest["temporal_schema_version"] = 1
             manifest["stats"]["occurrences"] = len(graph_data["occurrences"])
         manifest_json = json.dumps(manifest, ensure_ascii=False, indent=2)
-        
-        # === 5. Upload sur S3 ===
-        await _log("📤 Uploading to S3...")
-        
         files_to_upload = [
             ("manifest.json", manifest_json.encode("utf-8"), "application/json"),
             ("graph_data.json", graph_json.encode("utf-8"), "application/json"),
             ("qdrant_vectors.jsonl", qdrant_jsonl.encode("utf-8"), "application/x-ndjson"),
             ("document_keys.json", doc_keys_json.encode("utf-8"), "application/json"),
         ]
-        
-        for filename, content, content_type in files_to_upload:
-            key = f"{backup_prefix}/{filename}"
-            self._storage._write_call(self._storage._client.put_object,
-                Bucket=self._storage._bucket,
-                Key=key,
-                Body=content,
-                ContentType=content_type,
-                Metadata={
-                    "backup-id": backup_id,
-                    "memory-id": memory_id,
-                }
-            )
-            await _log(f"  📁 {filename} ({self._human_size(len(content))})")
-        
-        # === 6. Politique de rétention ===
-        deleted_backups = []
-        if self._retention > 0:
-            deleted_backups = await self._apply_retention(memory_id)
-            if deleted_backups:
-                await _log(f"🧹 Retention: deleted {len(deleted_backups)} old backup(s)")
-        
-        total_elapsed = round(_time.monotonic() - _t0, 1)
-        await _log(f"🏁 Backup completed in {total_elapsed}s: {backup_id}")
-        
-        return {
-            "status": "ok",
-            "backup_id": backup_id,
-            "memory_id": memory_id,
-            "s3_prefix": backup_prefix,
-            "created_at": manifest["created_at"],
-            "stats": manifest["stats"],
-            "elapsed_seconds": total_elapsed,
-            "retention_deleted": len(deleted_backups),
-        }
-    
+        return backup_id, backup_prefix, manifest, files_to_upload
+
     # =========================================================================
     # List backups
     # =========================================================================
@@ -519,11 +676,9 @@ class BackupService:
             if obj["key"].endswith("/manifest.json"):
                 try:
                     # Télécharger et parser le manifest
-                    response = self._storage._client.get_object(
-                        Bucket=self._storage._bucket,
-                        Key=obj["key"]
+                    content = await self._storage._dispatch(
+                        self._storage._read_object, self._storage._client, obj["key"]
                     )
-                    content = response["Body"].read()
                     manifest = json.loads(content.decode("utf-8"))
                     manifest["s3_key"] = obj["key"]
                     manifest["s3_size"] = obj["size"]
@@ -546,7 +701,7 @@ class BackupService:
         backup_id: str,
         progress_callback=None
     ) -> Dict[str, Any]:
-        """Acquire ordinary mutation admission for the exact backup memory."""
+        """Exclude document cleanup while stored references are restored."""
         memory_id, _timestamp = self._validate_backup_id(backup_id)
         from .validators import validate_memory_id
 
@@ -554,7 +709,7 @@ class BackupService:
 
         from .maintenance import get_maintenance_coordinator
 
-        async with get_maintenance_coordinator().ordinary(memory_id):
+        async with get_maintenance_coordinator().maintenance(memory_id, reuse_current=True):
             return await self._restore_backup_unlocked(
                 backup_id,
                 progress_callback=progress_callback,
@@ -627,7 +782,7 @@ class BackupService:
 
         _check_backup_format(manifest, graph_data)
         import_temporal_state(graph_data, memory_id)
-        validate_graph_document_references(graph_data, memory_id, self._storage._bucket)
+        validate_graph_document_references(graph_data, memory_id, self._storage.references)
         doc_keys = await self._download_json(f"{backup_prefix}/document_keys.json")
         self._validate_document_keys(memory_id, doc_keys)
         
@@ -775,71 +930,60 @@ class BackupService:
         
         await _log(f"Preparing archive: {backup_id}")
 
-        # Historical backups are untrusted too. Check all persisted reference
-        # copies before any document GET, including lightweight downloads.
-        reference_files = {
-            filename: (await self._download_text(f"{backup_prefix}/{filename}")).encode("utf-8")
-            for filename in ("graph_data.json", "document_keys.json")
-        }
-        graph_data = json.loads(reference_files["graph_data.json"])
-        validate_graph_document_references(graph_data, memory_id, self._storage._bucket)
-        doc_keys = json.loads(reference_files["document_keys.json"])
-        self._validate_document_keys(memory_id, doc_keys)
-        
-        # Créer l'archive tar.gz en mémoire
+        # Bind persisted metadata before any original is read, even for light exports.
+        files = {}
+        async def read_file(filename):
+            return await self._storage._dispatch(
+                self._storage._read_object, self._storage._client, f"{backup_prefix}/{filename}"
+            )
+
+        for filename in ("manifest.json", "graph_data.json", "document_keys.json"):
+            files[filename] = await read_file(filename)
+        manifest = json.loads(files["manifest.json"])
+        graph_data = json.loads(files["graph_data.json"])
+        _check_backup_format(manifest, graph_data)
+        if manifest.get("memory_id") != memory_id:
+            raise ValueError("Backup manifest memory namespace mismatch")
+        validate_graph_document_references(graph_data, memory_id, self._storage.references)
+        document_keys = _read_document_index(manifest, files["document_keys.json"], required=include_documents)
+        originals = self._archive_originals(memory_id, graph_data, document_keys)
+
+        if include_documents:
+            manifest["version"] = FULL_ARCHIVE_FORMAT_VERSION
+            files["manifest.json"] = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+
         buf = io.BytesIO()
-        
-        with tarfile.open(fileobj=buf, mode='w:gz') as tar:
-            archive_dir = f"backup-{memory_id}-{timestamp}"
-            
-            # Ajouter les fichiers JSON du backup
-            json_files = [
-                "manifest.json",
-                "graph_data.json",
-                "qdrant_vectors.jsonl",
-                "document_keys.json",
-            ]
-            
-            for filename in json_files:
-                key = f"{backup_prefix}/{filename}"
-                try:
-                    if filename in reference_files:
-                        content = reference_files[filename]
-                    else:
-                        response = self._storage._client.get_object(
-                            Bucket=self._storage._bucket,
-                            Key=key
-                        )
-                        content = response["Body"].read()
-                    
-                    # Ajouter au tar
-                    info = tarfile.TarInfo(name=f"{archive_dir}/{filename}")
-                    info.size = len(content)
-                    tar.addfile(info, io.BytesIO(content))
-                    
-                    await _log(f"  📁 {filename} ({self._human_size(len(content))})")
-                except Exception as e:
-                    await _log(f"  ⚠️ {filename} missing: {e}")
-            
-            # Optionnel : inclure les documents originaux
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            if include_documents:
+                # Keep the archive-specific root and original path below tar's 100-byte limit.
+                backup_digest = hashlib.sha256(backup_id.encode("ascii")).hexdigest()
+                archive_dir = f"backup-{backup_digest[:16]}"
+            else:
+                archive_dir = f"backup-{memory_id}-{timestamp}"
+
+            def add_member(relative, content):
+                info = tarfile.TarInfo(name=f"{archive_dir}/{relative}")
+                info.size = len(content)
+                tar.addfile(info, io.BytesIO(content))
+
+            for filename in ("manifest.json", "graph_data.json", "qdrant_vectors.jsonl", "document_keys.json"):
+                content = await read_file(filename) if filename == "qdrant_vectors.jsonl" else files.pop(filename)
+                add_member(filename, content)
+                await _log(f"  📁 {filename} ({self._human_size(len(content))})")
+            del content
+
             if include_documents:
                 await _log("📄 Adding original documents...")
-                
-                for i, doc in enumerate(doc_keys):
-                    key = doc["key"]
-                    filename_orig = doc.get("filename", f"doc_{i}")
+                for key, original in originals.items():
+                    content = await self._storage.download_document(memory_id, key)
                     try:
-                        content = await self._storage.download_document(memory_id, key)
-                        
-                        info = tarfile.TarInfo(
-                            name=f"{archive_dir}/documents/{filename_orig}"
-                        )
-                        info.size = len(content)
-                        tar.addfile(info, io.BytesIO(content))
-                        
-                        await _log(f"  📄 {filename_orig} ({self._human_size(len(content))})")
-                    except Exception as e:
-                        await _log(f"  ⚠️ {filename_orig}: {e}")
+                        original.verify(content)
+                    except OriginalChecksumMismatch:
+                        raise ValueError(
+                            "Full archive cannot include an original with a mismatched checksum"
+                        ) from None
+                    add_member(_original_member_name(key), content)
+                    await _log(f"  📄 {original.filename!r} ({self._human_size(len(content))})")
 
                 # Retained exact extracted texts (T04b), hash-verified on read.
                 # A full archive never silently omits one: re-converting the
@@ -852,9 +996,7 @@ class BackupService:
                         raise ValueError(
                             "Full archive cannot include a retained extracted text"
                         ) from None
-                    info = tarfile.TarInfo(name=f"{archive_dir}/extracted_text/{text_doc_id}.txt")
-                    info.size = len(content)
-                    tar.addfile(info, io.BytesIO(content))
+                    add_member(f"extracted_text/{text_doc_id}.txt", content)
         
         archive_bytes = buf.getvalue()
         await _log(f"✅ Archive: {self._human_size(len(archive_bytes))}")
@@ -870,19 +1012,7 @@ class BackupService:
         """Read and validate the manifest namespace before admission."""
         try:
             with _open_bounded_archive(archive_bytes) as archive:
-                manifest_name = next(
-                    (
-                        name
-                        for name in archive.getnames()
-                        if not _is_archive_document(name)
-                        and (name == "manifest.json" or name.endswith("/manifest.json"))
-                    ),
-                    None,
-                )
-                if manifest_name is None:
-                    raise ValueError(
-                        "manifest.json was not found in the archive"
-                    )
+                manifest_name = _archive_manifest_path(archive)
                 manifest = json.loads(
                     _read_archive_member(archive, manifest_name).decode("utf-8")
                 )
@@ -904,11 +1034,11 @@ class BackupService:
         archive_bytes: bytes,
         progress_callback=None
     ) -> Dict[str, Any]:
-        """Acquire ordinary mutation admission for the archive namespace."""
+        """Exclude document cleanup while archive originals are restored."""
         memory_id = self._archive_memory_id(archive_bytes)
         from .maintenance import get_maintenance_coordinator
 
-        async with get_maintenance_coordinator().ordinary(memory_id):
+        async with get_maintenance_coordinator().maintenance(memory_id, reuse_current=True):
             return await self._restore_from_archive_unlocked(
                 archive_bytes,
                 progress_callback=progress_callback,
@@ -965,39 +1095,29 @@ class BackupService:
         except Exception as e:
             raise ValueError(f"Invalid tar.gz archive: {e}")
         
-        # Trouver les fichiers dans l'archive (peut être dans un sous-dossier)
-        members = tar.getnames()
-        
+        with tar:
+            return await self._restore_archive_members(tar, _log, _t0)
+
+    async def _restore_archive_members(self, tar, _log, _t0):
+        import time as _time
+
+        manifest_path = _archive_manifest_path(tar)
+        archive_dir = manifest_path.removesuffix("manifest.json")
+        files = {member.name for member in tar.getmembers() if member.isfile()}
+
         def _find_member(filename: str) -> Optional[str]:
-            """Trouve un fichier dans l'archive (avec ou sans préfixe dossier)."""
-            for m in members:
-                if not _is_archive_document(m) and (
-                    m == filename or m.endswith(f"/{filename}")
-                ):
-                    return m
-            return None
-        
+            name = f"{archive_dir}{filename}"
+            return name if name in files else None
+
         def _read_member(member_name: str) -> bytes:
-            """Lit le contenu d'un membre de l'archive."""
             return _read_archive_member(tar, member_name)
-        
-        # === 2. Lire et vérifier le manifest ===
-        manifest_path = _find_member("manifest.json")
-        if not manifest_path:
-            tar.close()
-            raise ValueError("manifest.json not found in the archive")
-        
-        manifest = json.loads(_read_member(manifest_path).decode("utf-8"))
-        
-        try:
-            _check_backup_format(manifest)
-        except ValueError:
-            tar.close()
-            raise
+
+        manifest = json.loads(_read_member(manifest_path))
+        _check_backup_format(manifest, archive=True)
+        full = manifest["version"] == FULL_ARCHIVE_FORMAT_VERSION
         
         memory_id = manifest.get("memory_id")
         if not memory_id:
-            tar.close()
             raise ValueError("memory_id is missing from the manifest")
         
         await _log(f"✅ Manifest OK: memory '{memory_id}' "
@@ -1007,7 +1127,6 @@ class BackupService:
         # Vérifier que la mémoire n'existe pas
         existing = await self._graph.get_memory(memory_id)
         if existing:
-            tar.close()
             raise ValueError(
                 f"Memory '{memory_id}' already exists. "
                 "Delete it with memory_delete first."
@@ -1016,33 +1135,26 @@ class BackupService:
         # === 3. Lire les données du graphe ===
         graph_path = _find_member("graph_data.json")
         if not graph_path:
-            tar.close()
             raise ValueError("graph_data.json not found in the archive")
         
         graph_data = json.loads(_read_member(graph_path).decode("utf-8"))
-        validate_graph_document_references(graph_data, memory_id, self._storage._bucket)
+        validate_graph_document_references(graph_data, memory_id, self._storage.references)
         
         # Vérifier le checksum
         graph_json = json.dumps(graph_data, ensure_ascii=False, indent=2)
         actual_hash = hashlib.sha256(graph_json.encode()).hexdigest()
         expected_hash = manifest.get("checksums", {}).get("graph_data")
         if expected_hash and actual_hash != expected_hash:
-            tar.close()
             raise ValueError("Invalid graph checksum; the archive may be corrupted")
-        try:
-            # Complete temporal validation before the first document upload.
-            _check_backup_format(manifest, graph_data)
-            import_temporal_state(graph_data, memory_id)
-        except ValueError:
-            tar.close()
-            raise
+        # Complete temporal validation before the first document upload.
+        _check_backup_format(manifest, graph_data, archive=True)
+        import_temporal_state(graph_data, memory_id)
         
         await _log("✅ Graph data verified (checksum OK)")
         
         # === 4. Lire les vecteurs Qdrant ===
         qdrant_path = _find_member("qdrant_vectors.jsonl")
         if not qdrant_path:
-            tar.close()
             raise ValueError("qdrant_vectors.jsonl not found in the archive")
         
         qdrant_jsonl = _read_member(qdrant_path).decode("utf-8")
@@ -1056,162 +1168,81 @@ class BackupService:
         actual_hash = hashlib.sha256(qdrant_jsonl.encode()).hexdigest()
         expected_hash = manifest.get("checksums", {}).get("qdrant_vectors")
         if expected_hash and actual_hash != expected_hash:
-            tar.close()
             raise ValueError("Invalid vector checksum; the archive may be corrupted")
         
         await _log(f"✅ Loaded {len(qdrant_points)} vectors (checksum OK)")
         
-        # === 5. Re-uploader les documents S3 ===
-        await _log("📄 Re-uploading documents to S3...")
-        
-        # Trouver les fichiers documents/ dans l'archive
-        doc_members = [m for m in members if "/documents/" in m and not m.endswith("/")]
-        
-        # Lire aussi document_keys.json pour les métadonnées (clé S3 originale)
+        # Validate the complete original-to-destination map before any upload.
         doc_keys_path = _find_member("document_keys.json")
-        doc_keys_list = []
-        if doc_keys_path:
-            doc_keys_list = json.loads(_read_member(doc_keys_path).decode("utf-8"))
-        if type(doc_keys_list) is not list:
-            tar.close()
-            raise ValueError("Invalid document_keys.json")
-        self._validate_document_keys(memory_id, doc_keys_list)
-        
-        # Construire un mapping filename → key S3 original
-        filename_to_key = {}
-        for dk in doc_keys_list:
-            if type(dk) is not dict:
-                tar.close()
-                raise ValueError("Invalid document_keys.json")
-            fn = dk.get("filename")
-            key = dk.get("key")
-            namespace_prefix = f"{memory_id}/documents/"
-            if (
-                type(fn) is not str
-                or not fn
-                or type(key) is not str
-                or not key.startswith(namespace_prefix)
-                or key == namespace_prefix
-                or fn in filename_to_key
-            ):
-                tar.close()
-                raise ValueError("Invalid document_keys.json")
-            filename_to_key[fn] = key
-        
-        docs_uploaded = 0
-        docs_skipped = 0
+        raw_keys = _read_member(doc_keys_path) if doc_keys_path else None
+        document_keys = _read_document_index(manifest, raw_keys, required=full)
+        originals = self._archive_originals(memory_id, graph_data, document_keys)
+        uploads = self._preflight_originals(
+            tar, archive_dir, originals, full=full, indexed=document_keys is not None,
+        )
 
         # Retained texts (T04b): every member must match a graph record by
         # hash, checked before the first upload; absent members stay missing.
-        try:
-            text_records = _text_records(graph_data, memory_id)
-            text_contents = {}
-            for member in members:
-                if member.endswith("/") or _is_archive_document(member):
-                    continue
-                if member.startswith("extracted_text/") or "/extracted_text/" in member:
-                    name = member.rsplit("/extracted_text/", 1)[-1].removeprefix("extracted_text/")
-                    text_doc_id = name[:-len(".txt")] if name.endswith(".txt") else None
-                    record = text_records.get(text_doc_id)
-                    content = _read_member(member)
-                    if (record is None or text_doc_id in text_contents
-                            or hashlib.sha256(content).hexdigest() != record["sha256"]):
-                        raise ValueError("Invalid retained extracted text in the archive")
-                    try:
-                        text_contents[text_doc_id] = content.decode("utf-8")
-                    except UnicodeDecodeError:
-                        raise ValueError("Invalid retained extracted text in the archive") from None
-            _verify_origins(qdrant_points, text_records)
-            _verify_annotations(memory_id, _annotated_payloads(qdrant_points), text_contents,
-                                _document_filenames(graph_data))
-        except ValueError:
-            tar.close()
-            raise
+        text_records = _text_records(graph_data, memory_id)
+        text_contents = {}
+        for member in sorted(files):
+            if _is_archive_document(member):
+                continue
+            if member.startswith("extracted_text/") or "/extracted_text/" in member:
+                name = member.rsplit("/extracted_text/", 1)[-1].removeprefix("extracted_text/")
+                text_doc_id = name[:-len(".txt")] if name.endswith(".txt") else None
+                record = text_records.get(text_doc_id)
+                content = _read_member(member)
+                if (record is None or text_doc_id in text_contents
+                        or hashlib.sha256(content).hexdigest() != record["sha256"]):
+                    raise ValueError("Invalid retained extracted text in the archive")
+                try:
+                    text_contents[text_doc_id] = content.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise ValueError("Invalid retained extracted text in the archive") from None
+        _verify_origins(qdrant_points, text_records)
+        _verify_annotations(memory_id, _annotated_payloads(qdrant_points), text_contents,
+                            _document_filenames(graph_data))
 
         qdrant_identity = manifest.get("qdrant_identity")
 
         # Dernière garde, en lecture seule, avant le premier upload S3 (ou, pour
         # une archive légère, avant la première mutation Neo4j). Ce placement
         # fail-closed ne rend pas la restauration multi-backend transactionnelle.
-        try:
-            await self._vectors.preflight_import(
-                memory_id,
-                qdrant_identity,
-                qdrant_points,
-            )
-        except Exception:
-            tar.close()
-            raise
+        await self._vectors.preflight_import(memory_id, qdrant_identity, qdrant_points)
 
-        for doc_member in doc_members:
-            # Extraire le nom de fichier
-            doc_filename = doc_member.split("/documents/", 1)[-1]
-            if not doc_filename:
+        docs_uploaded = 0
+        for name, key in uploads:
+            filename = originals[key].filename
+            content = _read_member(name)
+            try:
+                await self._storage._dispatch(
+                    self._storage._client.put_object,
+                    Bucket=self._storage._bucket,
+                    Key=key,
+                    Body=content,
+                    ContentType=self._storage._guess_content_type(filename),
+                    Metadata={
+                        "memory-id": memory_id,
+                        "original-filename": self._storage._sanitize_metadata_value(filename),
+                        "restored-from": "archive",
+                    },
+                )
+            except Exception as exc:
+                if full:
+                    raise
+                await _log(f"  ⚠️ {filename!r}: {exc}")
                 continue
-            
-            # === SÉCURITÉ : anti path-traversal ===
-            # Rejeter les noms contenant ../ ou commençant par /
-            if ".." in doc_filename or doc_filename.startswith("/"):
-                print(f"🔒 [RestoreArchive] Filename rejected (path traversal): "
-                      f"'{doc_filename}'", file=sys.stderr)
-                docs_skipped += 1
-                continue
-            # Ne garder que le basename (pas de sous-dossiers inattendus)
-            import os.path as _osp
-            safe_filename = _osp.basename(doc_filename)
-            if safe_filename != doc_filename:
-                print(f"🔒 [RestoreArchive] Normalized filename: '{doc_filename}' → "
-                      f"'{safe_filename}'", file=sys.stderr)
-                doc_filename = safe_filename
-            
-            # Lire le contenu
-            doc_content = _read_member(doc_member)
-            
-            # Trouver la clé S3 originale
-            s3_key = filename_to_key.get(doc_filename)
-            
-            if s3_key:
-                # Upload directement avec la clé originale
-                try:
-                    content_type = self._storage._guess_content_type(doc_filename)
-                    self._storage._write_call(self._storage._client.put_object,
-                        Bucket=self._storage._bucket,
-                        Key=s3_key,
-                        Body=doc_content,
-                        ContentType=content_type,
-                        Metadata={
-                            "memory-id": memory_id,
-                            "original-filename": self._storage._sanitize_metadata_value(doc_filename),
-                            "restored-from": "archive",
-                        }
-                    )
-                    docs_uploaded += 1
-                    await _log(f"  📄 {doc_filename} ({self._human_size(len(doc_content))})")
-                except Exception as e:
-                    await _log(f"  ⚠️ {doc_filename}: {e}")
-            else:
-                # Pas de clé S3 connue, upload avec upload_document
-                try:
-                    await self._storage.upload_document(
-                        memory_id=memory_id,
-                        filename=doc_filename,
-                        content=doc_content
-                    )
-                    docs_uploaded += 1
-                    await _log(f"  📄 {doc_filename} (new S3 key)")
-                except Exception as e:
-                    await _log(f"  ⚠️ {doc_filename}: {e}")
-        
-        if not doc_members:
-            await _log("⚠️ No documents in the archive (lightweight backup)")
-        else:
+            docs_uploaded += 1
+            await _log(f"  📄 {filename!r} ({self._human_size(len(content))})")
+        if uploads:
             await _log(f"✅ Uploaded {docs_uploaded} documents to S3")
+        else:
+            await _log("ℹ️ No original documents in the archive")
         texts_uploaded = 0
         for text_doc_id, content in sorted(text_contents.items()):
             await self._storage.put_extracted_text(memory_id, text_doc_id, content)
             texts_uploaded += 1
-        
-        tar.close()
         
         # === 6. Restaurer le graphe Neo4j ===
         await _log("📊 Restoring the Neo4j graph...")
@@ -1237,7 +1268,7 @@ class BackupService:
             "graph": graph_counters,
             "qdrant_vectors_restored": vectors_imported,
             "s3_documents_uploaded": docs_uploaded,
-            "s3_documents_skipped": docs_skipped,
+            "s3_documents_skipped": len(uploads) - docs_uploaded,
             **({"s3_extracted_texts_uploaded": texts_uploaded,
                 "s3_extracted_texts_missing": len(text_records) - texts_uploaded}
                if text_records else {}),
@@ -1281,7 +1312,7 @@ class BackupService:
         # Fixed names, not manifest-provided deletion targets. Delete the
         # manifest last so a partial failure can be retried with ownership proof.
         for filename in files:
-            self._storage._write_call(self._storage._client.delete_object,
+            await self._storage._dispatch(self._storage._client.delete_object,
                 Bucket=self._storage._bucket, Key=f"{prefix}/{filename}"
             )
         result = {"deleted_count": len(files), "error_count": 0}
@@ -1348,11 +1379,10 @@ class BackupService:
     async def _download_text(self, key: str) -> str:
         """Télécharge un fichier texte depuis S3."""
         try:
-            response = self._storage._client.get_object(
-                Bucket=self._storage._bucket,
-                Key=key
+            content = await self._storage._dispatch(
+                self._storage._read_object, self._storage._client, key
             )
-            return response["Body"].read().decode("utf-8")
+            return content.decode("utf-8")
         except Exception as e:
             raise FileNotFoundError(f"S3 file not found: {key} ({e})")
     

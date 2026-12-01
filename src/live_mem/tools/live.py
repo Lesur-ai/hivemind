@@ -22,6 +22,7 @@ Catégories standard :
     progress    — Avancement ("Module auth : 80%")
     issue       — Problème, bug ("Timeout LLM > 60s")
 """
+from live_mem.auth.context import read_authority
 
 from typing import Annotated
 
@@ -87,13 +88,21 @@ def register(mcp: MCPServer) -> int:
 
         try:
             # Vérifier accès à l'espace + permission write
-            access_err = check_access(space_id)
-            if access_err:
-                return access_err
-
-            write_err = check_write_permission()
-            if write_err:
-                return write_err
+            from ..auth.context import get_effective_token_info
+            from ..core.auth_runtime import get_auth_runtime
+            info = get_effective_token_info()
+            runtime = get_auth_runtime()
+            if (info is not None and info.get('type') == 'auth17'
+                    and runtime is not None and runtime.native_route_ready):
+                identity = runtime.short.identity(info)
+                runtime.short.authorize(identity, space_id)
+            else:
+                access_err = (await read_authority(check_access, space_id))
+                if access_err:
+                    return access_err
+                write_err = check_write_permission()
+                if write_err:
+                    return write_err
 
             # P3-7 ROUTE-FIRST-THEN-DELEGATE: resolve the per-space WriteSink
             # BEFORE any durable write. The single durable mutation is the live
@@ -128,8 +137,12 @@ def register(mcp: MCPServer) -> int:
                 tags=tags,
             )
         except Exception as e:
+            from ..core.auth_policy import RuntimeRefusal
+            from ..core.control_errors import ControlError
+            from ..core.control_errors import LocalCommitError
+            if isinstance(e, (RuntimeRefusal, ControlError, LocalCommitError)):
+                return {'status': 'error', 'message': str(e)}
             from ..auth.context import safe_error
-
             return safe_error(e, "live")
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
@@ -179,7 +192,7 @@ def register(mcp: MCPServer) -> int:
         from ..core.live import get_live_service
 
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 
@@ -223,7 +236,7 @@ def register(mcp: MCPServer) -> int:
         from ..core.live import get_live_service
 
         try:
-            access_err = check_access(space_id)
+            access_err = (await read_authority(check_access, space_id))
             if access_err:
                 return access_err
 

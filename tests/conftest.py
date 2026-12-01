@@ -118,6 +118,7 @@ def _isolate_inference_holders():
     """
 
     stateful = []
+    late_imports = []
     for module_name, attribute in (
         ("live_mem.core.inference_runtime", "_holder"),
         ("mcp_memory.core.inference_runtime", "_holder"),
@@ -130,6 +131,7 @@ def _isolate_inference_holders():
         try:
             module = __import__(module_name, fromlist=[attribute])
         except Exception:  # noqa: BLE001 - an absent consumer is not a failure
+            late_imports.append((module_name, attribute))
             continue
         target = getattr(module, attribute, None)
         if target is not None:
@@ -140,6 +142,14 @@ def _isolate_inference_holders():
     finally:
         for target, snapshot in stateful:
             target.restore_for_tests(snapshot)
+        # A consumer may first become importable inside the test. Its singleton
+        # did not exist at setup, so restore the constructor's pristine state.
+        pristine = {"_holder": (None, False), "_process_window": (None,)}
+        for module_name, attribute in late_imports:
+            module = sys.modules.get(module_name)
+            target = getattr(module, attribute, None) if module is not None else None
+            if target is not None:
+                target.restore_for_tests(pristine[attribute])
 
 
 @pytest.fixture(autouse=True)
@@ -163,20 +173,75 @@ def _isolate_reservation_guard_checkers():
 
 
 @pytest.fixture(autouse=True)
-def _isolate_selective_maintenance_controller():
-    """Give every test an in-memory selective-maintenance controller (#1420).
+def _isolate_local_mode_state():
+    """The startup-admitted auth mode is process-wide (LOCAL-2 #756).
 
-    The production controller persists under a private volume path. Tests must
-    never touch it, and one test's pause must never close another's writes.
+    Production admits it once per serving process; the suite starts many apps
+    in one interpreter, so an ``off`` admission must not leak into later tests.
     """
-    from live_mem.core import selective_maintenance as sm
 
-    from mcp_memory.core import selective_maintenance as graph_sm
+    from live_mem.core import local_mode
 
-    sm.reset_controller_for_tests(sm.SelectiveController(None))
-    graph_sm.reset_controller_for_tests(graph_sm.SelectiveController(None))
+    previous = local_mode._state
     try:
         yield
     finally:
-        sm.reset_controller_for_tests(None)
-        graph_sm.reset_controller_for_tests(None)
+        local_mode._state = previous
+
+
+async def _analytics_not_started_in_tests() -> None:
+    return None
+
+
+@pytest.fixture(autouse=True)
+def _isolate_service_health(monkeypatch):
+    """Unrelated app tests must not probe the configured process dependencies.
+
+    #804 exercises the real owner separately; each test gets an empty cache.
+    """
+    from live_mem.core import service_health
+
+    monkeypatch.setattr(service_health, "_heartbeat", service_health.ServiceHealthHeartbeat())
+    monkeypatch.setattr(service_health, "start_service_health", _analytics_not_started_in_tests)
+
+
+async def _operational_binding_not_verified_in_tests(runtime, storage, *, fence) -> str:
+    return 'isolated'
+
+
+@pytest.fixture(autouse=True)
+def _isolate_operational_binding(monkeypatch):
+    """Keep OP7's startup binding gate off unrelated app tests' fake storages.
+
+    ``create_app()`` reads and creates ``_system/operational/instance.json`` on
+    the process storage; most app suites use doubles without exact I/O. The
+    lifespan hook stays registered; ``tests/test_operational_recovery.py`` and
+    the every-mode lifespan test run the real gate on both object backends.
+    """
+    from live_mem.core import operational_backup
+
+    monkeypatch.setattr(operational_backup, "verify_binding", _operational_binding_not_verified_in_tests)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_analytics_writer(monkeypatch):
+    """Keep the process-global analytics writer out of unrelated app tests.
+
+    ``create_app()`` starts the #694 writer from the ASGI lifespan, and the
+    writer resolves the process storage singleton. Suites that build apps over
+    fake backends would otherwise write analytics segments to whatever storage
+    that singleton resolves and wait up to the bounded shutdown flush. The
+    lifespan hook stays registered and pinned; ``tests/test_analytics_history.py``
+    exercises the real start/stop through ``REAL_START_ANALYTICS``.
+    """
+
+    from live_mem.core import analytics
+
+    monkeypatch.setattr(analytics, "start_analytics", _analytics_not_started_in_tests)
+    try:
+        yield
+    finally:
+        analytics._writer = None
+        analytics._task = None
+        analytics._marker_task = None
+        analytics._observer_task = None

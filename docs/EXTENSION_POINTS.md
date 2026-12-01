@@ -223,7 +223,7 @@ never patches the OSS module's source. Concretely its bootstrap
 does the equivalent of:
 
 ```python
-# In downstream bootstrap code — NEVER in this repo:
+# In downstream bootstrap code — never in this repo:
 from live_mem.auth import context as auth_context
 from portal_policy.tenant_aware import TenantAwarePolicyProvider
 

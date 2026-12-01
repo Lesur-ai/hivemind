@@ -128,6 +128,8 @@ def test_graph_dockerfile_uses_explicit_root_context_inputs():
         "services/graph-memory/VERSION",
         "services/graph-memory/src/",
         "src/hivemind_inference/",
+        "src/hivemind_identity/",
+        "src/hivemind_storage/",
     ]
 
 
@@ -197,7 +199,11 @@ def test_graph_runtime_lock_matches_every_direct_pin():
     assert not _direct_lock_mismatches(requirements, lock)
 
     # Both input-only and lock-only updates must fail, including extras/casing.
-    for name, version in (("boto3", "1.43.108"), ("uvicorn[standard]", "0.54.0"), ("PyYAML", "6.0.3")):
+    # Dependency upgrades must keep exercising the mutations on the current pins.
+    for name in ("boto3", "uvicorn[standard]", "PyYAML"):
+        match = re.search(rf"^{re.escape(name)}==([^\s;]+)", requirements, re.MULTILINE)
+        assert match, f"Missing direct pin for {name}"
+        version = match[1]
         mutated = requirements.replace(f"{name}=={version}", f"{name}==0.0.0", 1)
         assert mutated != requirements
         assert _direct_lock_mismatches(mutated, lock)
@@ -307,12 +313,12 @@ def test_graph_runtime_transitives_are_hash_locked_and_installed_fail_closed():
 
     dockerfile = (_SVC / "Dockerfile").read_text(encoding="utf-8")
     assert (
-        "FROM python:3.14.8-slim-bookworm@sha256:"
-        "44e000a07b48bef1517a2b14adc93c17af728ca98858b5e24c6e1b18de1b2ef2"
+        "FROM python:3.14.8-slim-trixie@sha256:"
+        "fbecd461fc72d21b2143c6eaba25143738079154a6d0ea3da3aec724f50eed4a"
     ) in dockerfile
-    assert "aiohttp==3.14.4" in lock
-    assert "boto3==1.43.108" in lock
-    assert "botocore==1.43.109" in lock
+    assert "aiohttp==3.14.5" in lock
+    assert "boto3==1.43.118" in lock
+    assert "botocore==1.43.118" in lock
     assert "--require-hashes -r requirements.lock" in dockerfile
     assert "pip install --no-cache-dir --upgrade pip" not in dockerfile
     assert "apt-get" not in dockerfile

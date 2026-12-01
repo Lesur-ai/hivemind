@@ -325,7 +325,6 @@ async def test_two_tcp_asgi_admins_pair_without_in_process_peer_transport(
         SPACE,
         "TCP Project Mesh source",
         "# TCP source rules",
-        owner="source-admin",
         bootstrap_admin=True,
     )
     assert created["status"] == "created"
@@ -341,8 +340,12 @@ async def test_two_tcp_asgi_admins_pair_without_in_process_peer_transport(
             target_patch.setattr(space_module, "get_storage", lambda: b_storage)
             target_patch.setattr(tokens_module, "get_storage", lambda: b_storage)
             target_patch.setattr(tokens_module, "_token_service", TokenService())
-            target_patch.setattr("live_mem.config.get_settings", lambda: SimpleNamespace(
-                default_rules_file=str(Path(__file__).resolve().parents[1] / "RULES/live-mem.standard.memory.bank.md")))
+            # The real settings with only the rules path replaced: on 1.7.0 space
+            # creation also reads the AUTH runtime and MCP settings (#1082).
+            from live_mem.config import get_settings as shipped_settings
+            standard_settings = shipped_settings().model_copy(update={
+                "default_rules_file": str(Path(__file__).resolve().parents[1] / "RULES/live-mem.standard.memory.bank.md")})
+            target_patch.setattr("live_mem.config.get_settings", lambda: standard_settings)
             created_target = await SpaceService().create(SPACE, "Standard Mesh target", bootstrap_admin=True)
             assert created_target["status"] == "created"
     else:

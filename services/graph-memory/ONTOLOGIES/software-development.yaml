@@ -107,7 +107,7 @@ entity_types:
     examples:
       - "AuthMiddleware (Bearer-token verification)"
       - "LoggingMiddleware (request logging)"
-      - "StaticFilesMiddleware (static files and REST API)"
+      - "HealthMiddleware (liveness and readiness probes)"
       - "CORSMiddleware"
 
   # ── Data Models ───────────────────────────────────────────────────────────
@@ -153,10 +153,8 @@ entity_types:
     description: Exposed REST/HTTP endpoint, route, or URL
     examples:
       - "GET /health (health check)"
-      - "GET /api/memories (memory list)"
-      - "GET /api/graph/{id} (graph data)"
-      - "POST /api/ask (question and answer)"
-      - "GET /graph (web visualization)"
+      - "GET /ready (readiness probe)"
+      - "POST /mcp (MCP request)"
 
   - name: Protocol
     description: Implemented communication protocol or standard
@@ -177,7 +175,7 @@ entity_types:
       - "Neo4j (graph database)"
       - "Qdrant (vector database)"
       - "Dell ECS S3 (object storage)"
-      - "Cloud Temple LLMaaS (LLM service)"
+      - "ExampleCloud LLMaaS (LLM service)"
       - "Uvicorn (ASGI server)"
 
   - name: Dependency
@@ -385,8 +383,7 @@ relation_types:
     description: Exposes a tool, endpoint, or interface
     examples:
       - "server.py → EXPOSES → memory_create"
-      - "StaticFilesMiddleware → EXPOSES → GET /api/memories"
-      - "server.py → EXPOSES → GET /health"
+      - "HealthMiddleware → EXPOSES → GET /health"
 
   - name: DELEGATES_TO
     description: Delegates processing to another component
@@ -647,7 +644,7 @@ examples:
   - input: |
       # extractor.py - LLM entity-extraction service
       class ExtractorService:
-          """Extract entities and relations through Cloud Temple LLMaaS."""
+          """Extract entities and relations through ExampleCloud LLMaaS."""
 
           def __init__(self):
               self.client = AsyncOpenAI(api_key=settings.LLMAAS_API_KEY)
@@ -674,14 +671,14 @@ examples:
       - {name: "extract_with_ontology() (ontology-guided extraction)", type: "Function"}
       - {name: "extract_with_ontology_chunked() (chunked extraction)", type: "Function"}
       - {name: "ExtractionResult (Pydantic extraction result)", type: "DataModel"}
-      - {name: "Cloud Temple LLMaaS gpt-oss:120b", type: "ExternalService"}
+      - {name: "ExampleCloud LLMaaS gpt-oss:120b", type: "ExternalService"}
       - {name: "Chunked Extraction (splitting → cumulative extraction → merge)", type: "Algorithm"}
       - {name: "Cumulative Context (cumulative context between chunks)", type: "DesignPattern"}
       - {name: "openai >= 1.0.0", type: "Dependency"}
     expected_relations:
       - {from: "extractor.py (LLM entity extraction)", to: "ExtractorService (LLM entity extraction)", type: "CONTAINS"}
       - {from: "ExtractorService (LLM entity extraction)", to: "extract_with_ontology() (ontology-guided extraction)", type: "CONTAINS"}
-      - {from: "ExtractorService (LLM entity extraction)", to: "Cloud Temple LLMaaS gpt-oss:120b", type: "DEPENDS_ON"}
+      - {from: "ExtractorService (LLM entity extraction)", to: "ExampleCloud LLMaaS gpt-oss:120b", type: "DEPENDS_ON"}
       - {from: "ExtractorService (LLM entity extraction)", to: "OntologyManager (ontology loading)", type: "USES"}
       - {from: "extract_with_ontology() (ontology-guided extraction)", to: "ExtractionResult (Pydantic extraction result)", type: "RETURNS"}
       - {from: "ExtractorService (LLM entity extraction)", to: "Chunked Extraction (splitting → cumulative extraction → merge)", type: "IMPLEMENTS"}

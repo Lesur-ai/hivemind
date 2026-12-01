@@ -443,10 +443,12 @@ async def resolve_destination(
     else:
         selected_resolver = resolver or SystemMeshResolver()
         try:
-            raw_answers = await asyncio.wait_for(
-                selected_resolver.resolve(destination.host, destination.port),
-                timeout=float(timeout_seconds),
-            )
+            # Await in the owning task: wait_for can consume an outer cancellation
+            # when its DNS child has just completed on Python 3.11.
+            async with asyncio.timeout(float(timeout_seconds)):
+                raw_answers = await selected_resolver.resolve(
+                    destination.host, destination.port
+                )
         except (TimeoutError, OSError, socket.gaierror, UnicodeError, ValueError):
             raise MeshDestinationError("mesh_resolution_failed") from None
 

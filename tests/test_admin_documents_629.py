@@ -75,7 +75,8 @@ def test_document_page_guards_are_mutation_proven(guard):
 def run_recovery_contract(source):
     start = source.index("    function documentStatusLabel(")
     end = source.index("    function documentWarnings(", start)
-    app = (ROOT / "src/live_mem/static/js/admin-app.js").read_text()
+    # Shared formatters are owned by the legacy host since #1195.
+    app = (ROOT / "src/live_mem/static/js/admin/legacy-host.js").read_text()
     formatter = app[app.index("function fmtSize("):app.index("function _pad2(")]
     program = "const assert = require('node:assert/strict');\n" + formatter + source[start:end] + """
 assert.equal(typeof documentFirstPageAvailable, 'function');
@@ -164,6 +165,38 @@ def test_document_recovery_dispatch_guards_are_mutation_proven(tmp_path, old, ne
     assert action.count(old) == 1
     mutant = tmp_path / VIEW.name
     mutant.write_text(source.replace(action, action.replace(old, new, 1), 1))
+    result = subprocess.run([shutil.which('node'), str(ROOT / 'tests/js/admin_long_panels_runtime.mjs'), str(mutant)],
+                            cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode != 0 and 'AssertionError' in result.stderr, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("old,new", [
+    ("if (!filters.origin) delete filters.origin;", ""),
+    (", origin: document.getElementById('sdDocumentOrigin')?.value ?? ''", ""),
+    ("Object.hasOwn(DOCUMENT_ORIGINS, origin)", "true"),
+    ("Object.hasOwn(DOCUMENT_ORIGINS, item.origin)", "false"),
+    ("result.partial && !result.documents.length && state.list?.documents?.length", "false"),
+    ("result.partial && !result.documents.length && state.list?.documents?.length", "result.partial && state.list?.documents?.length"),
+])
+def test_document_origin_contract_is_mutation_proven(tmp_path, old, new):
+    """#783: origin is a server argument and a returned field, never inferred."""
+    source = VIEW.read_text()
+    assert source.count(old) == 1
+    mutant = tmp_path / VIEW.name
+    mutant.write_text(source.replace(old, new, 1))
+    result = subprocess.run([shutil.which('node'), str(ROOT / 'tests/js/admin_long_panels_runtime.mjs'), str(mutant)],
+                            cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode != 0 and 'AssertionError' in result.stderr, result.stdout + result.stderr
+
+
+def test_document_origin_apply_resets_the_offset(tmp_path):
+    source = VIEW.read_text()
+    start = source.index("    registerAction('sd-documents-apply',")
+    end = source.index("    registerAction('sd-documents-clear',", start)
+    action = source[start:end]
+    assert action.count("view.documents.offset = 0;") == 1
+    mutant = tmp_path / VIEW.name
+    mutant.write_text(source.replace(action, action.replace("view.documents.offset = 0;", "", 1), 1))
     result = subprocess.run([shutil.which('node'), str(ROOT / 'tests/js/admin_long_panels_runtime.mjs'), str(mutant)],
                             cwd=ROOT, capture_output=True, text=True)
     assert result.returncode != 0 and 'AssertionError' in result.stderr, result.stdout + result.stderr

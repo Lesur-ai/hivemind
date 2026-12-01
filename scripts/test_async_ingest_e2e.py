@@ -98,9 +98,8 @@ def check_docker_containers() -> tuple[bool, list[str]]:
     # Vérifier Graph Memory
     if not any("graph-memory" in name or "graph_memory" in name for name in running):
         missing.append("hivemind-graph-memory (moteur ontologique)")
-    # Vérifier MinIO (obligatoire pour S3 local)
-    if not any("minio" in name and "init" not in name for name in running):
-        missing.append("minio (S3 local — profil dev requis)")
+    # Pas de serveur S3 local (#823) : Hivemind démarre seulement si son S3
+    # externe est configuré, ce que la présence du conteneur hivemind atteste.
     # Vérifier Neo4j
     if not any("neo4j" in name for name in running):
         missing.append("neo4j (base graphe)")
@@ -138,7 +137,7 @@ async def run_live_docker_demo(
     ok_docker, _ = check_docker_containers()
     if not ok_docker:
         print_error("Préflight Docker incomplet ; aucune mutation effectuée.")
-        print_info("Configuration requise", "Docker Compose jetable avec profil dev et MinIO")
+        print_info("Configuration requise", "Docker Compose jetable relié à un bucket S3 externe dédié")
         return False
 
     client = MCPClient(base_url=base_url, token=token, timeout=max_wait_seconds)

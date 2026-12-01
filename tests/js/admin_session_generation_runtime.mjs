@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import path from 'node:path';
 import vm from 'node:vm';
 
 const apiPath = process.argv[2];
 const appPath = process.argv[3];
 assert.ok(apiPath, 'admin-api.js path is required');
 assert.ok(appPath, 'admin-app.js path is required');
+// #1195: the shared host (session generation, router, modal) loads before the
+// shell and shares its script scope, exactly like the two classic scripts.
+const hostPath = process.argv[4] || path.join(path.dirname(appPath), 'admin', 'legacy-host.js');
 
 const apiSource = fs.readFileSync(apiPath, 'utf8');
-const appSource = fs.readFileSync(appPath, 'utf8') + `
+const appSource = fs.readFileSync(hostPath, 'utf8') + '\n' + fs.readFileSync(appPath, 'utf8') + `
 globalThis.__sessionHarness = {
     begin: _beginSessionGeneration,
     current: currentSessionGeneration,
@@ -23,8 +27,15 @@ globalThis.__sessionHarness = {
     matchRoute: _matchRoute,
     dispatch: () => AdminRouter._dispatch(),
     setIdentity: identity => { _currentIdentity = identity; },
-    checkServices: checkPortalServices,
-    health: () => _dashHealth,
+    refreshHealth: refreshHeaderHealth,
+    readPublicHealth: _readPublicHealth,
+    wireControls: _wirePortalControls,
+    buildSidebar,
+    setSidebarReady: _setSidebarReady,
+    readOnlyViews: READ_ONLY_VIEWS,
+    router: AdminRouter,
+    views: AdminViews,
+    observeDeployment: observeDeploymentResponse,
 };`;
 
 function deferred() {
@@ -99,13 +110,26 @@ function createHarness() {
         toastStack: element(),
         sidebarNav: element(),
         sidebarNavOperator: element(),
+        sidebarOperatorGroup: element({ hidden: false }),
         logoutBtn: element(),
-        portalCheckServices: element({ disabled: true }),
+        portalCheckServices: element({ disabled: true, hidden: true }),
         portalHealth: element(),
+        portalServicesBody: element(),
+        headerVersion: element(),
+        loginVersion: element(),
     };
 
     const document = {
-        getElementById(id) { return elements[id] || null; },
+        cookie: '',
+        getElementById(id) {
+            // The service-check body exists while the modal holds it, even
+            // hidden: closeModal() only sets display:none, like the real DOM.
+            if (id === 'portalServicesBody') {
+                return elements.adminModal.innerHTML.includes('id="portalServicesBody"')
+                    ? elements.portalServicesBody : null;
+            }
+            return elements[id] || null;
+        },
         querySelectorAll() { return []; },
         querySelector() { return null; },
         addEventListener(type, handler) { listeners[type] = handler; },
@@ -118,14 +142,24 @@ function createHarness() {
         hash: '#/dashboard',
         replace(value) { this.hash = value; },
     };
+    // pushState moves the fragment without dispatching, like the real History API.
+    const history = {
+        pushed: [], replaced: [],
+        replaceState(_state, _title, value) { this.replaced.push(value); location.hash = value; },
+        pushState(_state, _title, value) { this.pushed.push(value); location.hash = value; },
+    };
 
     const context = {
         console,
         document,
         window,
         location,
+        history,
         navigator: {},
+        PortalRefresh: {setHealthReader(reader){this.reader=reader;}, beginSession(){},endSession(){},clearRoute(){},state(){return {enabled:false};}},
         CustomEvent: class { constructor(type) { this.type = type; } },
+        HTMLElement: class {},
+        AbortSignal,
         setTimeout() { return 0; },
         clearTimeout() {},
         fetch(url, options) {
@@ -384,6 +418,168 @@ async function staleMeshSuccessCannotCrossSession() {
     assert.equal(result.message, 'Stale session');
 }
 
+// #1459: Analytics carries its scope in the fragment query; the scope is a history entry, not a navigation.
+// #2118: the global Operations page is retired, so Analytics is the only route with a query.
+function queryRoutesKeepTheirScopeInTheFragment() {
+    const h = createHarness();
+    const match = h.session.matchRoute;
+    // Every other path keeps its previous matching, a question mark included.
+    for (const hash of ['#/dashboard?x=1', '#/spaces?x=1', '#/consolidation?a=b', '#/audit?x', '#/access?x', '#/operator?x=1', '#/operator/backups?x=1',
+        '#/operator/maintenance?x=1', '#/operator/configuration?x=1', '#/spaces/demo/memory/short?x=1', '#/mesh?x=1',
+        '#/operator/operations/', '#/operator/operationsx', '#/operator/operations/x', '#/operator/Operations']) {
+        assert.equal(match(hash).view, null, `${hash} is still unknown`);
+        assert.equal(match(hash).normalize, undefined, `${hash} is not a moved route`);
+    }
+    assert.equal(match('#/spaces/demo?x=1').params.spaceId, 'demo?x=1', 'a Space id keeps absorbing a question mark, as before');
+    for (const [hash, query] of [['#/analytics', ''], ['#/analytics?', ''], ['#/analytics?window=24h&space=a%2Fb', 'window=24h&space=a%2Fb']]) {
+        const route = match(hash);
+        assert.equal(route.view, 'analytics', hash);
+        assert.deepEqual({ ...route.params }, { query }, `${hash}: the raw query reaches the view, undecoded`);
+        assert.equal(route.raw, hash.slice(1));
+    }
+    for (const hash of ['#/analytics/', '#/analyticsx', '#/analytics/x', '#/Analytics']) assert.equal(match(hash).view, null, `${hash} is still unknown`);
+    // Read-only sessions keep their read views; no Operator tool is one of them.
+    assert.deepEqual([...h.session.readOnlyViews].sort(), ['analytics', 'dashboard', 'space-detail', 'spaces']);
+    assert.equal(h.session.readOnlyViews.has('operator'), false);
+    assert.equal(h.session.readOnlyViews.has('configuration'), false);
+
+    // #2118: Operator tools open for operators only, whatever the space rights; a bookmark of a
+    // retired page never mounts a global view.
+    const dispatchAs = (identity, hash) => { h.session.setIdentity(identity); h.api.location.hash = hash; h.session.dispatch(); return h.api.location.hash; };
+    const admin = { client_name: 'Alice', permissions: ['admin'] }, reader = { client_name: 'Reader', permissions: ['read'] };
+    const manager = { client_name: 'Manager', permissions: ['read', 'write', 'manage'] }, writer = { client_name: 'Writer', permissions: ['write'] };
+    const browserOperator = { client_name: 'Ops', auth_mode: 'browser', operator_scope: 'deployment_operator', permissions: ['read'] };
+    const browserMember = { client_name: 'Member', auth_mode: 'browser', permissions: ['read', 'write', 'manage'] };
+    for (const identity of [reader, manager, writer, browserMember]) {
+        for (const hash of ['#/operator/maintenance', '#/operator/configuration']) {
+            assert.equal(dispatchAs(identity, hash), '#/dashboard', `${hash} stays closed to ${identity.client_name}`);
+        }
+        assert.equal(dispatchAs(identity, '#/operator'), '#/dashboard', `bare Operator route: ${identity.client_name} goes Home`);
+        assert.equal(dispatchAs(identity, '#/operator/backups'), '#/spaces', 'the retired Backups page opens the Spaces list');
+        assert.equal(dispatchAs(identity, '#/operator/operations?space=alpha&family=compaction'), '#/spaces/alpha/activity?family=compaction',
+            'the retired Operations page opens the named space, whose own access check applies');
+    }
+    // Read-only sessions keep their allowlist for every other global view.
+    for (const hash of ['#/consolidation', '#/audit']) assert.equal(dispatchAs(reader, hash), '#/dashboard', `${hash} stays closed to a read-only session`);
+    assert.equal(dispatchAs(admin, '#/operator'), '#/operator/configuration', 'an operator lands on Configuration');
+    assert.equal(dispatchAs(admin, '#/operator/configuration'), '#/operator/configuration');
+    assert.equal(dispatchAs(admin, '#/operator/maintenance'), '#/operator/maintenance');
+    assert.equal(dispatchAs(browserOperator, '#/operator/configuration'), '#/operator/configuration', 'a browser deployment operator keeps Configuration');
+    assert.equal(dispatchAs(admin, '#/operator/operations'), '#/spaces', 'no global fallback, even for an administrator');
+    // An unresolved identity is not redirected yet: dispatch runs again once it settles, and the server refuses meanwhile.
+    assert.equal(dispatchAs({}, '#/operator/configuration'), '#/operator/configuration', 'an unsettled session waits for its identity');
+    // #2118 R1-F2: while it waits (boot pending, or a failed boot that left an empty
+    // identity), no Operator renderer runs and nothing reads; a settled operator mounts it.
+    const h3 = createHarness();
+    const operatorRenders = [];
+    h3.session.views.register('configuration', () => operatorRenders.push('configuration'));
+    h3.session.views.register('operator', (_container, params) => operatorRenders.push(params.tab));
+    for (const hash of ['#/operator/configuration', '#/operator/maintenance']) {
+        h3.session.setIdentity({}); h3.api.location.hash = hash; h3.session.dispatch();
+        assert.equal(h3.api.location.hash, hash, `${hash}: the bookmark is kept while the identity is unresolved`);
+        assert.deepEqual(operatorRenders, [], `${hash}: no Operator renderer runs on an unresolved identity`);
+    }
+    h3.session.setIdentity({ client_name: 'Alice', permissions: ['admin'] }); h3.session.dispatch();
+    assert.deepEqual(operatorRenders, ['maintenance'], 'the dispatch after a settled operator identity mounts the held view');
+    h3.session.setIdentity({ client_name: 'Manager', permissions: ['manage'] }); h3.api.location.hash = '#/operator/maintenance'; h3.session.dispatch();
+    assert.equal(h3.api.location.hash, '#/dashboard', 'a settled non-operator is sent Home');
+    assert.deepEqual(operatorRenders, ['maintenance'], 'and mounts nothing');
+
+    // record(): a history entry for a scope change, never a dispatch, never twice.
+    const h2 = createHarness();
+    const renders = [];
+    h2.session.views.register('analytics', (_container, params) => renders.push({ ...params }));
+    h2.session.setIdentity({ client_name: 'Alice', permissions: ['admin'] });
+    h2.api.location.hash = '#/analytics'; h2.session.dispatch();
+    assert.equal(renders.length, 1);
+    const router = h2.session.router;
+    router.record('/analytics?window=24h');
+    assert.deepEqual(h2.api.history.pushed, ['#/analytics?window=24h'], 'one history entry');
+    assert.equal(h2.api.location.hash, '#/analytics?window=24h');
+    assert.equal(renders.length, 1, 'the open page is not rendered again');
+    assert.equal(router.current().view, 'analytics', 'the current route is still Analytics');
+    assert.equal(router.current().raw, '/analytics?window=24h', 'and knows its scope');
+    router.record('/analytics?window=24h');
+    assert.equal(h2.api.history.pushed.length, 1, 'recording the scope already in the address adds nothing');
+    router.record('/analytics');
+    assert.deepEqual(h2.api.history.pushed, ['#/analytics?window=24h', '#/analytics'], 'the reset is its own entry');
+    const epoch = router.epoch;
+    router.record('/analytics?family=compaction');
+    assert.equal(router.epoch, epoch, 'recording does not retire the mounted route');
+    // #1872 / F7: replacement never pushes, re-dispatches or grows duplicates.
+    const pushes = h2.api.history.pushed.length;
+    router.record('/analytics?window=7d', { replace: true });
+    assert.deepEqual(h2.api.history.replaced, ['#/analytics?window=7d'], 'replace changes the current history entry');
+    assert.equal(h2.api.history.pushed.length, pushes, 'replacement never pushes a second entry');
+    assert.equal(router.current().raw, '/analytics?window=7d');
+    assert.equal(router.epoch, epoch); assert.equal(renders.length, 1);
+    router.record('/analytics?window=7d', { replace: true });
+    assert.equal(h2.api.history.replaced.length, 1, 'an identical replacement is also a no-op');
+}
+
+// #1458: the Operator-tools group follows the settled session, entry by entry.
+function navigationFollowsTheSessionState() {
+    const navOf = h => [...h.elements.sidebarNavOperator.innerHTML.matchAll(/data-nav="([^"]+)"/g)].map(match => match[1]);
+    const primaryOf = h => [...h.elements.sidebarNav.innerHTML.matchAll(/data-nav="([^"]+)"/g)].map(match => match[1]);
+    const settle = (h, identity) => { h.session.setIdentity(identity); h.session.setSidebarReady(true); };
+    const admin = { client_name: 'Alice', permissions: ['admin'] };
+    // #2118: the group is for operators only. Space rights (manage, write, read) are not operator authority,
+    // and Operations and Backups now live in each space (Activity, Settings › Backups).
+    const states = [
+        ['settled admin', admin, ['configuration', 'maintenance']],
+        ['settled browser operator', { client_name: 'Ops', auth_mode: 'browser', operator_scope: 'deployment_operator', permissions: ['read', 'write'] }, ['configuration', 'maintenance']],
+        ['settled read-only browser operator', { client_name: 'Ops', auth_mode: 'browser', operator_scope: 'deployment_operator', permissions: ['read'] }, ['configuration']],
+        ['settled manager', { client_name: 'Manager', permissions: ['manage'] }, []],
+        ['settled write non-admin', { client_name: 'Writer', permissions: ['write'] }, []],
+        ['settled read-only', { client_name: 'Reader', permissions: ['read'] }, []],
+        ['settled browser member', { client_name: 'Member', auth_mode: 'browser', permissions: ['read', 'write', 'manage'] }, []],
+    ];
+    for (const [label, identity, expected] of states) {
+        const h = createHarness();
+        settle(h, identity);
+        assert.deepEqual(navOf(h), expected, label);
+        assert.equal(h.elements.sidebarOperatorGroup.hidden, expected.length === 0, `${label}: the group is shown only with entries`);
+        assert.doesNotMatch(h.elements.sidebarNavOperator.innerHTML, /operator\/(operations|backups)/, `${label}: no retired entry`);
+    }
+    // A read-only session keeps no other Operator entry and no other primary entry than before.
+    // #1459: Analytics is the last primary entry of every settled session.
+    const reader = createHarness(); settle(reader, { client_name: 'Reader', permissions: ['read'] });
+    assert.deepEqual(primaryOf(reader), ['dashboard', 'spaces', 'analytics']);
+    const writer = createHarness(); settle(writer, admin);
+    assert.equal(primaryOf(writer).at(-1), 'analytics');
+    // Local deployment: a local declaration is not a deployment operator, so no Operator tools (#2118).
+    const local = createHarness();
+    local.session.observeDeployment({ headers: { get: name => name === 'X-Hivemind-Mode' ? 'off' : '1' } });
+    settle(local, { client_name: 'Local', caller_kind: 'local_declared', permissions: ['admin'] });
+    assert.deepEqual(navOf(local), []);
+    assert.deepEqual(primaryOf(local), ['dashboard', 'spaces', 'consolidation', 'analytics'], 'a settled local declaration keeps Analytics (#1459)');
+    assert.equal(local.elements.sidebarOperatorGroup.hidden, true);
+    // Unsettled: no operator entry and no group, whoever the identity will turn out to be.
+    for (const identity of [admin, { client_name: 'Reader', permissions: ['read'] }, null]) {
+        const h = createHarness();
+        h.session.setIdentity(identity);
+        h.session.buildSidebar();
+        assert.deepEqual(navOf(h), [], 'unsettled');
+        assert.deepEqual(primaryOf(h), ['dashboard', 'spaces'], 'unsettled: Home and Spaces only (#1459)');
+        assert.equal(h.elements.sidebarOperatorGroup.hidden, true, 'unsettled: the group is hidden');
+    }
+    const unsettledLocal = createHarness();
+    unsettledLocal.session.observeDeployment({ headers: { get: name => name === 'X-Hivemind-Mode' ? 'off' : '1' } });
+    unsettledLocal.session.setIdentity({ client_name: 'Local', caller_kind: 'local_declared', permissions: ['admin'] });
+    unsettledLocal.session.buildSidebar();
+    assert.deepEqual(navOf(unsettledLocal), []); assert.equal(unsettledLocal.elements.sidebarOperatorGroup.hidden, true);
+    // Wiped: a settled session that is invalidated loses its entries before anything else paints.
+    for (const [label, identity] of [['admin', admin], ['browser operator', { client_name: 'Ops', auth_mode: 'browser', operator_scope: 'deployment_operator', permissions: ['read'] }]]) {
+        const h = createHarness();
+        settle(h, identity);
+        assert.ok(navOf(h).length, `${label} had entries`);
+        h.session.showLogin('Signed out');
+        assert.deepEqual(navOf(h), [], `${label} wiped`);
+        assert.deepEqual(primaryOf(h), ['dashboard', 'spaces'], `${label} wiped: Home and Spaces only`);
+        assert.equal(h.elements.sidebarOperatorGroup.hidden, true, `${label} wiped: the group is hidden`);
+    }
+}
+
 function portalRoutesUseTheRealRouter() {
     const h = createHarness();
     const match = h.session.matchRoute;
@@ -397,12 +593,26 @@ function portalRoutesUseTheRealRouter() {
     for (const tab of ['consolidation', 'rules', 'access', 'backups', 'maintenance']) {
         assert.equal(match(`#/spaces/demo/${tab}`).params.tab, tab);
     }
-    for (const panel of ['overview', 'ontology', 'documents', 'jobs', 'graph']) {
-        assert.equal(match(`#/spaces/demo/long/${panel}`).params.panel, panel);
+    // #1693: LONG keeps the long-memory panels; the catalogue and the jobs belong to the Documents tab.
+    for (const panel of ['overview', 'ontology', 'graph', 'pending']) {
+        const route = match(`#/spaces/demo/long/${panel}`);
+        assert.equal(route.params.panel, panel);
+        assert.equal(route.params.tab, 'long');
+    }
+    for (const panel of ['documents', 'jobs', 'graph', 'overview']) {
+        const route = match(panel === 'documents' ? '#/spaces/demo/documents' : `#/spaces/demo/documents/${panel}`);
+        assert.equal(route.params.panel, panel);
+        assert.equal(route.params.tab, 'documents');
+        assert.equal(route.normalize, undefined, `documents/${panel} is canonical`);
+    }
+    assert.equal(match('#/spaces/demo/documents/unknown').view, null, 'an unknown Documents panel is not a route');
+    for (const [moved, destination] of [['documents', '#/spaces/demo/documents'], ['jobs', '#/spaces/demo/documents/jobs']]) {
+        assert.equal(match(`#/spaces/demo/long/${moved}`).normalize, destination, `long/${moved} redirects to the Documents tab`);
     }
     for (const [old, canonical] of [
         ['', '/memory/short'], ['/short', '/memory/short'],
         ['/mid', '/memory/mid'], ['/long', '/long/overview'],
+        ['/long/documents', '/documents'], ['/long/jobs', '/documents/jobs'],
     ]) {
         h.api.location.hash = '#/spaces/demo' + old;
         h.session.dispatch();
@@ -413,46 +623,147 @@ function portalRoutesUseTheRealRouter() {
     for (const path of ['memory/nope', 'long/nope', 'rules/extra', 'backups/', 'memory/short?token=x']) {
         assert.equal(match('#/spaces/demo/' + path).view, null);
     }
-    for (const [path, view] of [['/consolidation/demo', 'consolidation'], ['/operator/backups', 'operator'], ['/operator/maintenance', 'operator'], ['/audit', 'audit']]) {
+    for (const [path, view] of [['/consolidation/demo', 'consolidation'], ['/operator/maintenance', 'operator'], ['/audit', 'audit']]) {
         assert.equal(match('#' + path).view, view);
+    }
+    // #2118: the global Backups and Operations pages are retired. An old bookmark opens the space
+    // the query names (its own access check applies there) or the Spaces list, never a global view.
+    for (const [old, destination] of [
+        ['/operator/backups', '#/spaces'],
+        ['/operator/operations', '#/spaces'],
+        ['/operator/operations?window=30d', '#/spaces'],
+        ['/operator/operations?space=demo', '#/spaces/demo/activity'],
+        ['/operator/operations?space=demo&family=consolidation&outcome=failed', '#/spaces/demo/activity?family=consolidation'],
+        ['/operator/operations?family=long_document&space=demo', '#/spaces/demo/activity?source=documents&family=indexing'],
+        ['/operator/operations?space=demo&family=long_archive', '#/spaces/demo/activity?family=capture'],
+        ['/operator/operations?space=demo&family=short', '#/spaces/demo/activity'],
+        ['/operator/operations?space=demo&space=other', '#/spaces'],
+        ['/operator/operations?space=..%2Fx', '#/spaces'],
+        ['/operator/operations?space=%zz', '#/spaces'],
+        ['/operator/operations?space=' + 'a'.repeat(1100), '#/spaces'],
+        ['/operator/operations?space=demo&window=' + 'b'.repeat(1100), '#/spaces'],
+    ]) {
+        const route = match('#' + old);
+        assert.equal(route.view, null, `${old} is no longer a view`);
+        assert.equal(route.normalize, destination, `${old} opens ${destination}`);
     }
 }
 
-async function portalHealthIsExplicitSingleFlightAndSessionBound() {
+const freshHealth = value => ({checked_at:new Date().toISOString(),expires_at:new Date(Date.now()+90000).toISOString(),freshness:"fresh",...value});
+
+async function headerHealthIsBoundedAutomaticAndSessionBound() {
+    // §18.3 (#699): GET /health at session start and on explicit Refresh only.
     const h = createHarness();
-    assert.equal(await h.session.checkServices(), null, 'no probe without a resolved identity');
-    assert.equal(h.fetches.length, 0);
     h.session.begin();
-    h.session.setIdentity({ client_name: 'operator' });
-    const old = h.enqueueFetch();
-    const oldProbe = h.session.checkServices();
-    assert.equal(h.session.checkServices(), oldProbe, 'all controls share one probe');
-    assert.equal(h.fetches.length, 1);
-    assert.equal(h.elements.portalCheckServices.disabled, true);
-    h.session.showLogin();
-    assert.equal(h.elements.portalCheckServices.disabled, true);
-    h.session.setIdentity({ client_name: 'next-operator' });
-    const fresh = h.enqueueFetch();
-    const freshProbe = h.session.checkServices();
-    old.resolve(response(200, { status: 'healthy', service_name: 'previous-session' }));
-    await oldProbe;
+    h.session.setIdentity({ client_name: 'reader', permissions: ['read'] });
+    const ok = h.enqueueFetch();
+    const first = h.session.refreshHealth();
+    const read = h.session.refreshHealth();
+    assert.equal(h.fetches.length, 1, 'concurrent reads share one request');
+    assert.equal(h.fetches[0].url, '/health');
     assert.equal(h.elements.portalHealth.textContent, 'Checking services…');
-    assert.equal(h.session.checkServices(), freshProbe, 'stale result cannot clear the new flight');
-    fresh.resolve(response(200, { status: 'degraded' }));
-    await freshProbe;
-    assert.equal(h.elements.portalHealth.textContent, 'Services degraded');
-    assert.equal(h.elements.portalCheckServices.disabled, false);
-    assert.equal(h.session.health().status, 'degraded');
-    const fail = h.enqueueFetch();
-    const failedProbe = h.session.checkServices();
-    fail.reject(new Error('transport failed'));
-    await failedProbe;
-    assert.equal(h.elements.portalHealth.textContent, 'Service check failed');
-    assert.equal(h.session.health().status, 'error', 'do not present an old healthy result as current');
+    ok.resolve(response(200, freshHealth({ status: 'healthy', version: '1.7.0', services: { s3: { status: 'ok' }, llmaas: { status: 'ok' } } })));
+    await Promise.all([first, read]); await flushTasks();
+    assert.match(h.elements.portalHealth.innerHTML, /Storage · Inference healthy/);
+    assert.match(h.elements.portalHealth.innerHTML, /Checked /);
+    assert.equal(h.elements.headerVersion.textContent, 'v1.7.0');
+    const down = h.enqueueFetch();
+    const downRead = h.session.refreshHealth();
+    down.resolve(response(503, freshHealth({ status: 'unhealthy', services: { s3: { status: 'error', message: 'S3 unreachable' }, llmaas: { status: 'ok' } } })));
+    await downRead;
+    assert.match(h.elements.portalHealth.innerHTML, /Services unhealthy/);
+    assert.match(h.elements.portalHealth.innerHTML, /Storage Error/);
+    assert.match(h.elements.portalHealth.innerHTML, /Inference OK/);
+    const broken = h.enqueueFetch();
+    const brokenRead = h.session.refreshHealth();
+    broken.reject(new Error('transport failed'));
+    await brokenRead;
+    assert.match(h.elements.portalHealth.innerHTML, /Health unavailable/);
+    assert.doesNotMatch(h.elements.portalHealth.innerHTML, /healthy/i, 'a failed read never keeps a previous state');
+    for (const body of [freshHealth({ status: 'fine' }), { version: '<img>' }, 'not json']) {
+        const odd = h.enqueueFetch();
+        const oddRead = h.session.refreshHealth();
+        odd.resolve(typeof body === 'string' ? { status: 200, headers: { get: () => null }, async json() { throw new SyntaxError(body); } } : response(200, body));
+        await oddRead;
+        assert.match(h.elements.portalHealth.innerHTML, /Health unavailable/);
+    }
+    assert.equal(h.elements.headerVersion.textContent, 'v1.7.0', 'an invalid version is never painted');
+    const late = h.enqueueFetch();
+    const lateRead = h.session.refreshHealth();
+    h.session.showLogin();
+    late.resolve(response(200, freshHealth({ status: 'healthy' })));
+    await lateRead;
+    assert.equal(h.elements.portalHealth.textContent, 'Services not checked', 'logout resets the banner');
+    assert.doesNotMatch(h.elements.portalHealth.innerHTML, /Storage · Inference healthy/, 'a late read cannot paint after logout');
+    assert.ok(h.fetches.every(item => item.url === '/health'), 'the header never calls system_health');
+}
+
+async function healthCacheReadsAreSingleFlight() {
+    const h=createHarness(); h.session.begin();
+    const pageLoad=h.enqueueFetch();
+    const first=h.session.readPublicHealth(), second=h.session.readPublicHealth();
+    assert.equal(first,second); assert.equal(h.fetches.length,1);
+    pageLoad.resolve(response(200,{})); await Promise.all([first,second]);
+    h.session.setIdentity({client_name:'writer',permissions:['read','write']});
+    const pending=h.enqueueFetch();
+    const a=h.session.refreshHealth(),b=h.session.refreshHealth();
+    assert.equal(a,b);assert.equal(h.fetches.length,2);
+    assert.ok(h.fetches[1].options.signal instanceof AbortSignal, 'authorized cached reads carry the same bounded AbortSignal');
+    pending.resolve(response(200,freshHealth({status:'healthy'})));await Promise.all([a,b]);
+}
+
+async function sessionStartReadsHealthOnce() {
+    const h = createHarness();
+    h.session.begin();
+    const whoami = h.enqueueFetch();
+    const health = h.enqueueFetch();
+    const mesh = h.enqueueFetch();
+    const boot = h.session.boot();
+    whoami.resolve(response(200, { status: 'ok', client_name: 'admin', permissions: ['admin'] }));
+    await flushTasks(); await flushTasks();
+    assert.deepEqual(h.fetches.map(item => item.url), ['/api/tool', '/api/tool', '/api/admin/mesh/availability'], 'session start reads the existing authorized cached health');
+    mesh.resolve(response(404, {}));
+    assert.equal(h.elements.portalCheckServices.hidden, true, 'retired manual control stays absent');
+    health.resolve(response(200, freshHealth({ status: 'degraded', services: { s3: { status: 'ok' }, llmaas: { status: 'warning' } } })));
+    await boot; await flushTasks();
+    assert.match(h.elements.portalHealth.innerHTML, /Services degraded/);
+    assert.match(h.elements.portalHealth.innerHTML, /Inference Warning/);
+}
+
+async function explicitRefreshReadsHealthAndNonAdminsHaveNoCheck() {
+    const h = createHarness();
+    const handlers = {};
+    h.elements.portalOrigin = element();
+    h.elements.portalRefresh = element({ addEventListener(type, fn) { handlers[type] = fn; } });
+    for (const id of ['portalAutoEnabled', 'portalInterval', 'portalAutoControl', 'portalIntervalControl', 'portalFreshness']) h.elements[id] = element();
+    h.session.wireControls();
+    h.session.begin();
+    const whoami = h.enqueueFetch();
+    const start = h.enqueueFetch();
+    const boot = h.session.boot();
+    whoami.resolve(response(200, { status: 'ok', client_name: 'writer', permissions: ['read', 'write'] }));
+    await flushTasks(); await flushTasks();
+    start.resolve(response(200, { status: 'healthy' }));
+    await boot; await flushTasks();
+    assert.equal(h.elements.portalCheckServices.hidden, true, 'non-admins are not offered Check services');
+    assert.equal(h.elements.portalCheckServices.disabled, true);
+    const before = h.fetches.length;
+    const refresh = h.enqueueFetch();
+    handlers.click();
+    assert.deepEqual(h.fetches.slice(before).map(item => item.url), ['/api/tool'], 'explicit Refresh reads the existing authorized cache');
+    refresh.resolve(response(200, freshHealth({ status: 'degraded', services: { s3: { status: 'ok' }, llmaas: { status: 'error' } } })));
+    await flushTasks(); await flushTasks();
+    assert.match(h.elements.portalHealth.innerHTML, /Inference Error/);
+    assert.equal(h.fetches.filter(item => (item.options?.body || '').includes('system_health')).length, 2, 'write-tier cache admission already exists');
 }
 
 portalRoutesUseTheRealRouter();
-await portalHealthIsExplicitSingleFlightAndSessionBound();
+queryRoutesKeepTheirScopeInTheFragment();
+navigationFollowsTheSessionState();
+await explicitRefreshReadsHealthAndNonAdminsHaveNoCheck();
+await headerHealthIsBoundedAutomaticAndSessionBound();
+await healthCacheReadsAreSingleFlight();
+await sessionStartReadsHealthOnce();
 await current401InvalidatesSynchronously();
 await stale401CannotWipeNewerSession();
 await staleSuccessCannotCrossSession();

@@ -75,8 +75,9 @@ def _normalise_markdown(text: str) -> str:
 # shared shell (admin-app.js), the fetch/proxy layer (admin-api.js) and every
 # per-view module. ``/live`` assets are EPIC-out-of-scope and excluded.
 _ADMIN_UI_SOURCES: tuple[str, ...] = (
-    "src/live_mem/static/admin.html",
+    "src/live_mem/static/admin-react.html",
     "src/live_mem/static/js/admin-app.js",
+    "src/live_mem/static/js/admin/legacy-host.js",
     "src/live_mem/static/js/admin-api.js",
 ) + tuple(
     str(p.relative_to(_REPO_ROOT))
@@ -179,7 +180,7 @@ def test_readme_console_section_matches_shipped_console() -> None:
     )
 
     # Positive (EN): the shipped IA labels must be present in the console section.
-    section_en = _console_section(_read("README.md"), "### Hivemind Portal (`/admin`)")
+    section_en = _console_section(_read("README.md"), "### Hivemind Portal (`/`)")
     assert section_en is not None, "README.md must describe the shipped Hivemind Portal"
     missing_en = [lbl for lbl in _SHIPPED_CONSOLE_LABELS if lbl not in section_en]
     assert not missing_en, (
@@ -189,7 +190,7 @@ def test_readme_console_section_matches_shipped_console() -> None:
 
     # Positive (FR): the French console section must carry the French IA labels —
     # T-P87-2 claims an EN+FR contract, so the FR section is validated too.
-    section_fr = _console_section(_read("README.fr.md"), "### Hivemind Portal (`/admin`)")
+    section_fr = _console_section(_read("README.fr.md"), "### Hivemind Portal (`/`)")
     assert section_fr is not None, (
         "README.fr.md must describe the shipped Hivemind Portal"
     )

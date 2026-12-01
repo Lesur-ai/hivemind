@@ -1,0 +1,1037 @@
+{
+  "documents": [
+    {
+      "source_path": "legacy.md",
+      "text": "Alice knows Bob.",
+      "sha256": "bf423c50f92f97ef29f7ffa1f5ab2cf76d839a64c0d4390f88d903659cfd9950"
+    }
+  ],
+  "checkpoint": {
+    "method": "hivemind-fact-first-d1-8-d2-4-v1",
+    "input_sha256": "3e95d5e07bd6df67f703e9e9c967d4b8b6511bc656e6c58df85cab7ab339dec5",
+    "calls": {
+      "1efbc36a805041b2a7c2a73411e3df129a67db2b095b0f792f119369f0651d45": {
+        "payload": {
+          "assertions": [
+            {
+              "subject": "Alice",
+              "predicate": "knows",
+              "object": null,
+              "polarity": "affirmed",
+              "condition": null,
+              "evidence": [
+                {
+                  "passage_id": "s-fe1425d222cf2a6f406fd106-p0001",
+                  "quote": "Alice knows Bob."
+                }
+              ]
+            }
+          ]
+        },
+        "payload_sha256": "7ea759ed244893ef94aace16c4cef6262222c4eb2b52af9988fe5433a3be9ee3"
+      }
+    },
+    "splits": [],
+    "attempts": [
+      {
+        "request_sha256": "71f78f6f0148d4a388520875e1b0627eb65d92d250bc020d6c60904cf8dfcf7d",
+        "logical_call_sha256": "1efbc36a805041b2a7c2a73411e3df129a67db2b095b0f792f119369f0651d45",
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "total_tokens": 15,
+        "cost_eur": null,
+        "status": "admitted",
+        "elapsed_seconds": 0.003574166097678244,
+        "configured_model": "synthetic",
+        "resolved_model": null,
+        "model_evidence": "configured_only",
+        "correlation_id": "15a7a74263b744a98d87281f7aeb8ca7",
+        "response_sha256": "f85fdd8dc82b66924630e5849fb953be029b532fb1562f880e42f9723e1d72c8"
+      },
+      {
+        "request_sha256": "119bafb4f94e34b1475d777560cd5a55cc8aec30610a9b8f19a28f4f27feb8e6",
+        "logical_call_sha256": "119bafb4f94e34b1475d777560cd5a55cc8aec30610a9b8f19a28f4f27feb8e6",
+        "input_tokens": null,
+        "output_tokens": null,
+        "total_tokens": null,
+        "cost_eur": null,
+        "status": "inference_auth",
+        "elapsed_seconds": 2.4250010028481483e-05,
+        "correlation_id": "legacy-904"
+      }
+    ],
+    "extraction_transport_sha256": "4221bc9d869f510655461a52716abf03b7ac162fbeae6e717ce10c7920b36096",
+    "output_framing_sha256": "d020b41e9c231e0ff92d2ab9b5a793ff0a3b79acbb3ffcb189d060ddcaa08963"
+  },
+  "catalogue_admissions": {
+    "documents": [
+      {
+        "source_path": "stratum-0/source.md",
+        "text": "Actor 0 knows a fact.",
+        "sha256": "6511b1c4bb8ed54601525e82adb0b6eddae163de3a6500546cbbaa7fc9e7066a"
+      },
+      {
+        "source_path": "stratum-1/source.md",
+        "text": "Actor 1 knows a fact.",
+        "sha256": "55051740b87ce94b23dcd42eb154dc49027c6cf2e5b75a933838083077b9476d"
+      },
+      {
+        "source_path": "stratum-2/source.md",
+        "text": "Actor 2 knows a fact.",
+        "sha256": "c67f97bb45d10464dad771bd89e85d5675b4250a7dd071de14aaf2a3c81253cf"
+      },
+      {
+        "source_path": "stratum-3/source.md",
+        "text": "Actor 3 knows a fact.",
+        "sha256": "76c594a4a67b98516107217be86d06f19c377128bb25caf6d67d769de0fdf27c"
+      },
+      {
+        "source_path": "stratum-4/source.md",
+        "text": "Actor 4 knows a fact.",
+        "sha256": "49c50e8eeccee849f7aa73ebde07d57dbfc460983a197e1f1635a5e105d54964"
+      },
+      {
+        "source_path": "stratum-5/source.md",
+        "text": "Actor 5 knows a fact.",
+        "sha256": "4f34edad04b0c791d998e4505ad4f64a3ca553536772f94ef5541fda01b9e50c"
+      },
+      {
+        "source_path": "stratum-6/source.md",
+        "text": "Actor 6 knows a fact.",
+        "sha256": "574bb1cc334ae439a03baaff2991c4d056e612b32f45b9265fd631aa152285e0"
+      },
+      {
+        "source_path": "stratum-7/source.md",
+        "text": "Actor 7 knows a fact.",
+        "sha256": "e36e279d9a7d2593553ba5310fbd1538d0242bd275f8528249c498167a9d0afb"
+      },
+      {
+        "source_path": "stratum-8/source.md",
+        "text": "Actor 8 knows a fact.",
+        "sha256": "50efbb194b8f8101963980f546639725df58e3ac5921a37319c92863ee64a6ad"
+      },
+      {
+        "source_path": "stratum-9/source.md",
+        "text": "Actor 9 knows a fact.",
+        "sha256": "4209208ea2ab097ffd6dac5ea79b1a5d862b1c90937f3aba48c0487a41d959c5"
+      },
+      {
+        "source_path": "stratum-10/source.md",
+        "text": "Actor 10 knows a fact.",
+        "sha256": "92d63cd83f4c1959611119f2c0276326cda7d47b8b78710f02cb29a7f057dd62"
+      },
+      {
+        "source_path": "stratum-11/source.md",
+        "text": "Actor 11 knows a fact.",
+        "sha256": "dcb5a0bbcdd6e06a87f0ac6e6687c91a2393d20f57d3275fed2e006ce2551dc1"
+      },
+      {
+        "source_path": "stratum-12/source.md",
+        "text": "Actor 12 knows a fact.",
+        "sha256": "41181815e62b7059b12f9ef34d349b400f8484b98c66b4070ff035d448c40e3c"
+      },
+      {
+        "source_path": "stratum-13/source.md",
+        "text": "Actor 13 knows a fact.",
+        "sha256": "f8c55a6f0c30f6e72fd0ec2b63d903132f334586993e69ab45646211f23d43dc"
+      }
+    ],
+    "checkpoint": {
+      "method": "hivemind-fact-first-d1-8-d2-4-v1",
+      "input_sha256": "cc0a0f1737a485ced02bfbaf34aeebcb497210d556cc463a19b6e85693e05314",
+      "calls": {
+        "9f78a56b1d0782dc057557bc0c98d8895ffb36c35573e670ce7b74a47af16ac8": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-2e4e349397ea13e923e5cb8d-p0001",
+                    "quote": "Actor 6 knows a fact."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "9be1b45139d6a518f8f982fec9af9c0668709dd36b763e86c6af476ba65fea30"
+        },
+        "e9daf5cf2afdbcebada74a8ed8e8abe87ce6e26f1bb8202d8e98b43225cb1395": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-66643505c62b90fdfdbcca64-p0001",
+                    "quote": "Actor 9 knows a fact."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "863ece2c48432aeac517e33450ec4d170ae75f470b9e65314a26b372fef274dc"
+        },
+        "ec8779634b666cabb72c19fbac9f7696eda54bfb859a284aa59cc47882978fda": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-99bde1d1d7afbd40e646d971-p0001",
+                    "quote": "Actor 2 knows a fact."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "b51954e1f905ed3f903fa9e6bcccb630d239fdbde4604ffc40cddff01da3f242"
+        },
+        "25a736f398567fad8783a189ad212b906e0ec01900af572f0186d5e80d86d381": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-2aa3e737ae0d4a651ff792c8-p0001",
+                    "quote": "Actor 8 knows a fact."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "a0ccd46147cf78db1be257d9ab50fd204224255f612384ffe3b7579cc4c359ee"
+        },
+        "f8f47d23d1ac1eb18f6d7e546db3787aae08a00e4653835ee620568ade14d978": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-bad4e96c85bc97d4b0042e3e-p0001",
+                    "quote": "Actor 1 knows a fact."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "bbf5a3ba47e70c9b8efb352953229999e976fe03519162a7273bccedbf1585c1"
+        },
+        "63c90d0035c2b2daf7d31549a92c563c0bc47a634e2e25f53fafc23a089f2aa6": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-358c92255327a1cdec191ff4-p0001",
+                    "quote": "Actor 0 knows a fact."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "18b96271f47ddf8407670d5e8eebf4f98879a77c000a2941c3ca304911e747b5"
+        },
+        "9ce345f6edc4ffb981e5c26fe7083c035edd1fd7b4fbdeb82f27eb621b7eb845": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-755898772e1c78f8226acd86-p0001",
+                    "quote": "Actor 11 knows a fact."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "b84189c69f432ef4f885e58b139761185c08895c78916d0a9502c69e26404a10"
+        },
+        "b6c21b6eb0808c16487449cae739c67aeca1b173e250eb46688c0ad6eb808775": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-f854611babf7ff08d49a3977-p0001",
+                    "quote": "Actor 7 knows a fact."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "6c9cbca15f130be01e3c56049469b4c2a84dfb031899335a1a4f912a726ff886"
+        },
+        "2577fe40ba85e7bc50335df86a9d6125e110c2848af08e9a5d45047177606933": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-d9189ff5b9225466f6d91f72-p0001",
+                    "quote": "Actor 12 knows a fact."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "1088b3309d1fade61ab32a6668cf37dddea2b9d4a93c88a143079e3c3b4d3a28"
+        },
+        "49ac4e0e9df17acc947fdaabf4f80698a0123ac0b19b986d2b3de71f3c290229": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-c95996527b349622a7330071-p0001",
+                    "quote": "Actor 10 knows a fact."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "a738fec85771e9193f2a0e85ec1fe0c0051c858e941390dcef12522cfd500491"
+        },
+        "06afb407046ea24f913225f8617a26600e58853d683ccc9a35bbb8e3f9716057": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-568f415fcf1a88a039ec34a8-p0001",
+                    "quote": "Actor 3 knows a fact."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "950c72fbc5536db46408aee1f5c6278677e322086676ead68261473c4c486369"
+        },
+        "bc1c5ac0efe348e4b2d54cb16de6df7672ce89acc5ebd0bae7d15c760e19a67b": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-aad5346ec7c8eab7b3edeaac-p0001",
+                    "quote": "Actor 5 knows a fact."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "2e31cc6ae824af7a017f60428edd3f0ef7f757ecd25e62c0d4950177f4dd75b2"
+        },
+        "c2a40779c28225ecca9328da6394209ee31c7b90e9618c0af5c8c68c2e482b7b": {
+          "payload": {
+            "entity_types": [
+              {
+                "name": "Initial",
+                "description": "A named actor."
+              }
+            ],
+            "relation_types": [
+              {
+                "name": "KNOWS",
+                "description": "Subject knows object."
+              }
+            ]
+          },
+          "payload_sha256": "5de28c82fb99779d82d938f20acc908daf9646717d7b0eedaf6dd9a969be8184"
+        },
+        "8fda8d6b88dd836e322463172242975f27dc59165a23bcd4b912039e2aac2f30": {
+          "payload": {
+            "entity_types": [
+              {
+                "name": "Revised",
+                "description": "A named actor."
+              }
+            ],
+            "relation_types": [
+              {
+                "name": "KNOWS",
+                "description": "Subject knows object."
+              }
+            ],
+            "mode": "complete"
+          },
+          "payload_sha256": "2d2cd202d682d827830ab7fc9bb8b60dd398e452ec73d289834172b76c230ddf"
+        }
+      },
+      "splits": [],
+      "attempts": [
+        {
+          "request_sha256": "f41a752338c671cfa1d1b8e9642b09e8f906897e365e120667955ff8e426c283",
+          "logical_call_sha256": "9f78a56b1d0782dc057557bc0c98d8895ffb36c35573e670ce7b74a47af16ac8",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.003454583929851651,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "4ad84564272c4e26be1a60b260eb1c7f",
+          "response_sha256": "04d456a805c7bcec6a7661b8ffffb802ea87037d3fbeeb2fcd2d35a0c0c2a1a1"
+        },
+        {
+          "request_sha256": "4f5518ed6547dd37c5fc6a5499e7eeb04719e9191e4ae23ce98c39c1f2574933",
+          "logical_call_sha256": "e9daf5cf2afdbcebada74a8ed8e8abe87ce6e26f1bb8202d8e98b43225cb1395",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.003169249976053834,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "28c843b33f4a4ec684f562dd227d2636",
+          "response_sha256": "5826e65a38c73d54828f32555862a8ae14d9edf1ebd3bb21297e362e4a66c70e"
+        },
+        {
+          "request_sha256": "f34c1cb1f247a50df7025dfd5c1338eed608608bc8baa506da4741bf212bd94e",
+          "logical_call_sha256": "ec8779634b666cabb72c19fbac9f7696eda54bfb859a284aa59cc47882978fda",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.0032506660791113973,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "db9d5c6d50b54363a4505d42687422a3",
+          "response_sha256": "b020ad285c1424e8077837617c379dca8f047b0686acd2ff90f76872a561563b"
+        },
+        {
+          "request_sha256": "b02be82a87f9074b7de8491e4c709da9ebaa7a4aafb589573c4d8e9b283f0506",
+          "logical_call_sha256": "25a736f398567fad8783a189ad212b906e0ec01900af572f0186d5e80d86d381",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.0031611250014975667,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "d9a1f53a4c3a4ce39f3e2a0514fad655",
+          "response_sha256": "3ee30f4fe0999857ee3aea96922e449d9ec0ced76f3e7704957637ad38e0d307"
+        },
+        {
+          "request_sha256": "4d33f021ec330299056a49016df8900bb9512cd7759074618fb83d17604922e5",
+          "logical_call_sha256": "f8f47d23d1ac1eb18f6d7e546db3787aae08a00e4653835ee620568ade14d978",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.0031518330797553062,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "f5843f2d00984f13a606fdb6fed4f1e5",
+          "response_sha256": "55f39b259752bb3934e9410a54bc8a93f0bd7e67b55bb690be951baf23926331"
+        },
+        {
+          "request_sha256": "ebf1bf177102341c4dc8f6df8f187d55d0ca397b91f07f9bab08b15c31c36840",
+          "logical_call_sha256": "63c90d0035c2b2daf7d31549a92c563c0bc47a634e2e25f53fafc23a089f2aa6",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.0033183330669999123,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "271b18b58aa44ae8ad1268812370aa8d",
+          "response_sha256": "41e5a243df147508f48b84f13a39cfb1143c0c5d6f9a51b21400f0bbef5a2934"
+        },
+        {
+          "request_sha256": "52701abf6f161c52e2ff5f6671ae5a5a6a6602ba39cb97a55eab3ebf614ff781",
+          "logical_call_sha256": "9ce345f6edc4ffb981e5c26fe7083c035edd1fd7b4fbdeb82f27eb621b7eb845",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.0032269159564748406,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "811f47e0ec9a46de8e8b675f73050769",
+          "response_sha256": "4dd8e0415c2bc605c3c374ca3192e8e46d67861896e2f3fcee8cd31628baa96a"
+        },
+        {
+          "request_sha256": "ce0e369030a7f582fcce4726fe0d37b867773eb170cb5263b448b38f85a15187",
+          "logical_call_sha256": "b6c21b6eb0808c16487449cae739c67aeca1b173e250eb46688c0ad6eb808775",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.003491374896839261,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "e64f2d283c99407aa30aee80c0aaac1f",
+          "response_sha256": "36f53266122df5699156bf322bde4b506f3f4a9b3dafde7e8d2446807bedf359"
+        },
+        {
+          "request_sha256": "6555d45825617f7a2206ed2769b9fe58466262984333f9ffedddac8ae450bdd0",
+          "logical_call_sha256": "2577fe40ba85e7bc50335df86a9d6125e110c2848af08e9a5d45047177606933",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.0036399170057848096,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "40021221db0548cba5846f35bd7f2ba5",
+          "response_sha256": "2241a213551e9d1ce8bab2cc3a6e9617dda74dccff4aa555961647f6eb635d64"
+        },
+        {
+          "request_sha256": "f4a17246d1e9574379a305af491e2e2b84a952960833b935fb78a70a61431b11",
+          "logical_call_sha256": "49ac4e0e9df17acc947fdaabf4f80698a0123ac0b19b986d2b3de71f3c290229",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.003158833016641438,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "b2cb7d41f933465eb27f8323f354c1c1",
+          "response_sha256": "2468bb57008be8008cf47ac4212693e331615eca56c54642a35ee7447973d5d4"
+        },
+        {
+          "request_sha256": "3fad8b7aea823b0121ba74bb85e6eee71ece960178a5ed856b2faa39c1484d9c",
+          "logical_call_sha256": "06afb407046ea24f913225f8617a26600e58853d683ccc9a35bbb8e3f9716057",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.0032958330120891333,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "2682ded0f5aa4498bead5a7d84ad096f",
+          "response_sha256": "4559496a8a634a75e6b555a9303aa6350adcaeedb5796f877bd1cbe74022066e"
+        },
+        {
+          "request_sha256": "30da66a09f0eff17aac5a1df6157539cb663f73cb31059f09566ff191fa088a2",
+          "logical_call_sha256": "bc1c5ac0efe348e4b2d54cb16de6df7672ce89acc5ebd0bae7d15c760e19a67b",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.0034655419876798987,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "953e6fe7e3f34060ae51ee48bb019685",
+          "response_sha256": "6bd05f7512338062b41fe78bc5ddcce98225406b3f5bafc83c18a2c6d070fd1a"
+        },
+        {
+          "request_sha256": "c2a40779c28225ecca9328da6394209ee31c7b90e9618c0af5c8c68c2e482b7b",
+          "logical_call_sha256": "c2a40779c28225ecca9328da6394209ee31c7b90e9618c0af5c8c68c2e482b7b",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.0023718749871477485,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "eb99aa55ac9e4b4fb93f2627f42f7af6",
+          "response_sha256": "80b4744b8d370f256565b1e238ba95c49393e35de7b7a8e439656eeeeac80830"
+        },
+        {
+          "request_sha256": "8fda8d6b88dd836e322463172242975f27dc59165a23bcd4b912039e2aac2f30",
+          "logical_call_sha256": "8fda8d6b88dd836e322463172242975f27dc59165a23bcd4b912039e2aac2f30",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.002125832950696349,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "40e64e43f5af4e97ac42261af2b5ef4e",
+          "response_sha256": "a5bb30867d9b373d98ad461ccc15b2266ef4dede84b2732a78c260206116776f"
+        }
+      ],
+      "extraction_transport_sha256": "4221bc9d869f510655461a52716abf03b7ac162fbeae6e717ce10c7920b36096",
+      "output_framing_sha256": "d020b41e9c231e0ff92d2ab9b5a793ff0a3b79acbb3ffcb189d060ddcaa08963"
+    }
+  },
+  "historical_boundaries": {
+    "documents": [
+      {
+        "source_path": "0.md",
+        "text": "Actor 0 knows a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact .",
+        "sha256": "6ca93b2fded248d357dd10dc1a1ca6c968ffcc10419f10a35d3bda6dcf060c63"
+      },
+      {
+        "source_path": "1.md",
+        "text": "Actor 1 knows a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact .",
+        "sha256": "6d4f3dd6628416b7571d786b0555f3d076d20405d8d1d8c7f28c826c5fd36ef9"
+      },
+      {
+        "source_path": "2.md",
+        "text": "Actor 2 knows a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact .",
+        "sha256": "f9b1884834df7d3b5702bacf7dba4b3d86e6530683485dd61c65294f516fe4db"
+      },
+      {
+        "source_path": "3.md",
+        "text": "Actor 3 knows a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact .",
+        "sha256": "c8ddc0677748bc18e13dacd0c09c878f26dab3ee4163c3929e2a98de75ff338a"
+      },
+      {
+        "source_path": "4.md",
+        "text": "Actor 4 knows a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact .",
+        "sha256": "b2e889934fa42b9e91f7365e874c0e243e2fb2540a96b891009502fd9a471856"
+      },
+      {
+        "source_path": "5.md",
+        "text": "Actor 5 knows a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact .",
+        "sha256": "337702596c525e039dbe52d6505d51714b80e9d466539474fcf458a443c59f2a"
+      },
+      {
+        "source_path": "6.md",
+        "text": "Actor 6 knows a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact .",
+        "sha256": "1f04e8fb517b0c8828e0e4a4820f2a7f95a3e96d4530022e59fe0fe9a47d0a20"
+      },
+      {
+        "source_path": "7.md",
+        "text": "Actor 7 knows a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact .",
+        "sha256": "37abbec415795bc182c7bedd51406439537e95595ccd0acd1e58362cee10c65a"
+      }
+    ],
+    "input_budget_bytes": 6800,
+    "checkpoint": {
+      "method": "hivemind-fact-first-d1-8-d2-4-v1",
+      "input_sha256": "e01f59a6d05240122f9b8f8912d5e919a8c790e45cc728c6f0a5d0a8bdbc3595",
+      "calls": {
+        "879b84e7e2099eca9845fa624d0e77f49f1cc5bbb8ad0a9c2e783922b869ab23": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-d817c62f62082cb121594cb6-p0001",
+                    "quote": "Actor 5 knows a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact ."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "5747f9dacea223cb392a79daaaf153df0b80c0701f3079f20a89e49dbd2b7932"
+        },
+        "fcc58229ed6855054352755ed5c32aefd6eb56b4d85c1d22d18eee717791f5a8": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-3d821f132d6015a22ed834a2-p0001",
+                    "quote": "Actor 1 knows a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact ."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "940c693c00fe66cb96028bde717d21bf87e2ecf5c7fd20fcffa086f9feb6dfab"
+        },
+        "fd5f296fd7d5dc6de186ca0b31aa28b97c9591cfeadb4e447a33ec5228684839": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-674bb43a9a595d41e0c66593-p0001",
+                    "quote": "Actor 7 knows a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact ."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "7845fd927b6ad68d1f0727045306791f8e3b9da734aebff636c9c785c0ec6133"
+        },
+        "e6612699a3840dafd9dd63c71dba30a3dc471de2b97ffa8bcf2c17a665697b26": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-5e8a81dbdfdf1b67ceadafe9-p0001",
+                    "quote": "Actor 6 knows a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact ."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "4fa55be00563c3b6f9949144fe984ac6e7fa42454ac5cdb56be8fe3db9814e2a"
+        },
+        "9626fe12a5135a1453e58b565b8083d4159fa101edb0597fbfff5b1b6926af2f": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-12ce6fbe4fcdd0e6e2e461e2-p0001",
+                    "quote": "Actor 3 knows a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact ."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "9d1a6abed578e760190922c8709d4670a030e67863516a6c27fc597bee6cd97f"
+        },
+        "8520522cd567e893d127f3fe87bac23f99534627a852075cbbe9896f32a6bc7a": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-f84576599936c1f1f89dd7cd-p0001",
+                    "quote": "Actor 2 knows a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact ."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "333089d647994f2b0525e2e590a9e1f40798db1ee7664f7e4500a8bbd7b5cfd9"
+        },
+        "ea2eb0bc971a3b4aeac2a0be48f18fce18e831ee4e6938c771e5ae02909c1259": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-c9768962271fab8031c942c8-p0001",
+                    "quote": "Actor 4 knows a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact ."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "f53ad2b78cb30886d1193fa54e51251047f2eea0ecc77a8e85625080eab8d354"
+        },
+        "a93a35e10e2b3b98622e9f4d568074631b6f2ab59d96cccb5eb8a7d635917ec8": {
+          "payload": {
+            "assertions": [
+              {
+                "subject": "Alice",
+                "predicate": "knows",
+                "object": null,
+                "polarity": "affirmed",
+                "condition": null,
+                "evidence": [
+                  {
+                    "passage_id": "s-5b2c46efd6525a0a56032632-p0001",
+                    "quote": "Actor 0 knows a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact a fact ."
+                  }
+                ]
+              }
+            ]
+          },
+          "payload_sha256": "d5730c8a74913135989da2e90dfd371f260905eb93fa2a76e5495b8a7a02e5fa"
+        },
+        "3855de957a98c53613a6ccbb86b6eb6c64c719b596b5baf0ca1a16fc6cf2ae06": {
+          "payload": {
+            "entity_types": [
+              {
+                "name": "Initial",
+                "description": "A named actor."
+              }
+            ],
+            "relation_types": [
+              {
+                "name": "KNOWS",
+                "description": "Subject knows object."
+              }
+            ]
+          },
+          "payload_sha256": "5de28c82fb99779d82d938f20acc908daf9646717d7b0eedaf6dd9a969be8184"
+        },
+        "e0c5fb033cd35f473a48ce8c308aba7b017f95e8e0d04b8c31357dbf5b065954": {
+          "payload": {
+            "entity_types": [
+              {
+                "name": "Revised",
+                "description": "A named actor."
+              }
+            ],
+            "relation_types": [
+              {
+                "name": "KNOWS",
+                "description": "Subject knows object."
+              }
+            ],
+            "mode": "complete"
+          },
+          "payload_sha256": "2d2cd202d682d827830ab7fc9bb8b60dd398e452ec73d289834172b76c230ddf"
+        }
+      },
+      "splits": [],
+      "attempts": [
+        {
+          "request_sha256": "29b0e01b1351a9680855b9e09442a080f5d99e553fff1c083d16e3f53eb32b94",
+          "logical_call_sha256": "879b84e7e2099eca9845fa624d0e77f49f1cc5bbb8ad0a9c2e783922b869ab23",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.003395166015252471,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "b14eb4fadb5248589b5be7baa1326d9d",
+          "response_sha256": "ee5a9db2780f8661d20829ebaa792ec9fff5cdd23313e15d44e31adca4886f30"
+        },
+        {
+          "request_sha256": "49a152ecc70aa4944baeb81c0be2e5582788d88505cc1448c2d4d08557ec6c47",
+          "logical_call_sha256": "fcc58229ed6855054352755ed5c32aefd6eb56b4d85c1d22d18eee717791f5a8",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.003200541017577052,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "808c581899ba40b9983bce73bd516025",
+          "response_sha256": "76adc9368856e2f93a6011f1fb04ddaa0ba029e0063158125c7c1ac821563bd0"
+        },
+        {
+          "request_sha256": "591b99714346cf3aaa648362022bd1c6e047ee15592720dd3874cb8d5ab78e9b",
+          "logical_call_sha256": "fd5f296fd7d5dc6de186ca0b31aa28b97c9591cfeadb4e447a33ec5228684839",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.0031225000275298953,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "5626eb07a47f4fd9a90ec9a0fd74449f",
+          "response_sha256": "750190d4d90da5421f24ebc82c736ae727be64d56365c1450f640f26e82614f6"
+        },
+        {
+          "request_sha256": "e19e89a2cf22cce9c561cacb8caa2b7ff925d6f78d9b76c6c9b9889a6804d2f9",
+          "logical_call_sha256": "e6612699a3840dafd9dd63c71dba30a3dc471de2b97ffa8bcf2c17a665697b26",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.0031588339479640126,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "ded72a7c384e43839e41a0c26b821bcb",
+          "response_sha256": "4d39a2ddab3231d72c98dea082b45f2ce9a5c696db06f243493b1fca58212968"
+        },
+        {
+          "request_sha256": "2bc3db6f0e8fe789a92de6d7d2c2981a90c564d8649e525052e4a76451af690a",
+          "logical_call_sha256": "9626fe12a5135a1453e58b565b8083d4159fa101edb0597fbfff5b1b6926af2f",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.0031414999393746257,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "4a9204cf76454113b12dcb7368244af9",
+          "response_sha256": "b3ca4f86b1f74dd1b1158631e049a5569b5da3aff67b9debdad2137e55699a68"
+        },
+        {
+          "request_sha256": "06cecba176f4795e9d1083434c29057f400f5db6feb888514c734377522dcc53",
+          "logical_call_sha256": "8520522cd567e893d127f3fe87bac23f99534627a852075cbbe9896f32a6bc7a",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.003147665993310511,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "a123e2e1c99440b589f993a84ab47e44",
+          "response_sha256": "8f9a46cc5116487b1998ada14dcaceea654a7617a85ea5d52c6c524f791f3025"
+        },
+        {
+          "request_sha256": "bbd055def3c19f34e598fad0104b42665d7da83b1abc2952b7085b477057a996",
+          "logical_call_sha256": "ea2eb0bc971a3b4aeac2a0be48f18fce18e831ee4e6938c771e5ae02909c1259",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.0033273750450462103,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "435eb9dd924c417baacc2714fafd3ab3",
+          "response_sha256": "398fa888c676d6ccc732fdad8a8bf548a7624a0ab3530d11ed7a0d500e4f0dd5"
+        },
+        {
+          "request_sha256": "54ec9799046eb399433ae93b3af1d3226c3af3caee58cc3d4f4566de31bba3e4",
+          "logical_call_sha256": "a93a35e10e2b3b98622e9f4d568074631b6f2ab59d96cccb5eb8a7d635917ec8",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.0033260000636801124,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "5cad81a9cf6b45dca79bf49c773b6661",
+          "response_sha256": "7e9b28c1482bbb5fbb00dfdafaa0b3c6d8d22be4781ce36948d772577ca85a12"
+        },
+        {
+          "request_sha256": "3855de957a98c53613a6ccbb86b6eb6c64c719b596b5baf0ca1a16fc6cf2ae06",
+          "logical_call_sha256": "3855de957a98c53613a6ccbb86b6eb6c64c719b596b5baf0ca1a16fc6cf2ae06",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.002341417013667524,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "a7f26ba2905141c2b2318873166aa53a",
+          "response_sha256": "80b4744b8d370f256565b1e238ba95c49393e35de7b7a8e439656eeeeac80830"
+        },
+        {
+          "request_sha256": "e0c5fb033cd35f473a48ce8c308aba7b017f95e8e0d04b8c31357dbf5b065954",
+          "logical_call_sha256": "e0c5fb033cd35f473a48ce8c308aba7b017f95e8e0d04b8c31357dbf5b065954",
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "cost_eur": null,
+          "status": "admitted",
+          "elapsed_seconds": 0.0022552080918103456,
+          "configured_model": "synthetic",
+          "resolved_model": null,
+          "model_evidence": "configured_only",
+          "correlation_id": "5413777443e8415b9a85391e798bda54",
+          "response_sha256": "a5bb30867d9b373d98ad461ccc15b2266ef4dede84b2732a78c260206116776f"
+        }
+      ],
+      "extraction_transport_sha256": "4221bc9d869f510655461a52716abf03b7ac162fbeae6e717ce10c7920b36096",
+      "output_framing_sha256": "d020b41e9c231e0ff92d2ab9b5a793ff0a3b79acbb3ffcb189d060ddcaa08963"
+    }
+  }
+}

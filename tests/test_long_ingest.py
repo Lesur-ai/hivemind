@@ -43,7 +43,8 @@ import inspect
 import json
 import logging
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, call, patch
 
 import pytest
 
@@ -198,16 +199,18 @@ def test_new_long_tools_are_not_aliases() -> None:
     assert "long_query" not in ALIAS_MAP.values()
 
 
-def test_graph_register_returns_sixteen() -> None:
-    """The graph category registers the legacy four plus twelve direct long/ontology/catalog tools."""
+def test_graph_register_returns_nineteen() -> None:
+    """The graph category registers the legacy four and fifteen direct LONG tools."""
     mcp = MCPServer(name="test-graph-count")
     n = graph_tools.register(mcp)
-    assert n == 16
+    assert n == 19
     names = set(mcp._tool_manager._tools)
     assert {
         "long_ingest",
         "long_query",
         "long_reindex",
+        "long_archive_reindex",
+        "long_ontology_set",
         "ontology_list",
         "ontology_get",
         "ontology_validate",
@@ -217,6 +220,7 @@ def test_graph_register_returns_sixteen() -> None:
         "long_ingest_cancel",
         "long_document_list",
         "long_document_get",
+        "long_pending_list",
     } <= names
     # The legacy four are still there.
     assert {"graph_connect", "graph_push", "graph_status", "graph_disconnect"} <= names
@@ -452,25 +456,26 @@ async def test_apply_is_deferred_no_blind_ingest() -> None:
 # =============================================================================
 
 
-async def test_long_query_returns_memory_query_results() -> None:
+@pytest.mark.parametrize("scope", [None, "document"])
+async def test_long_query_returns_memory_query_results(scope) -> None:
     """long_query is a thin READ-ONLY tool over LongEngine.query: it issues a
     single memory_query and returns the GM payload verbatim."""
     long_query = _tool_fn("long_query")
 
     storage = FakeStorage()
     await storage.put_json(f"{_SPACE}/_meta.json", _meta_connected())
-    canned = {"status": "ok", "results": [{"id": 1, "text": "routing answer"}]}
+    canned = {"status": "ok", "memory_id": _MEM, "results": [{"id": 1, "text": "routing answer"}]}
     patches, storage_patch, factory = _wire(storage, responses={"memory_query": canned})
 
     reset = _set_token(_token("reader", ["read"]))
     try:
         with patches, storage_patch:
-            result = await long_query(space_id=_SPACE, query="how does routing work", limit=5)
+            result = await long_query(space_id=_SPACE, query="how does routing work", limit=5, **({"scope": scope} if scope else {}))
     finally:
         reset()
 
     # Returned verbatim from the fake transport.
-    assert result == canned
+    assert result == (canned if scope is None else {**canned, "space_id": _SPACE, "scope": scope})
     inst = factory.instances[-1]
     assert inst.tool_names() == ["memory_query"]
     (args,) = inst.args_for("memory_query")
@@ -486,11 +491,188 @@ def test_long_query_is_read_only_annotation() -> None:
     assert tool.annotations.read_only_hint is True
 
 
+@pytest.mark.parametrize("scopes", [["document"], ["mid_archive"], ["mid_archive", "document"]])
+async def test_long_query_answer_synthesizes_only_selected_scoped_passages(scopes):
+    def receipt(space_id, query, *, limit, scope, capture_selection="all"):
+        return {"status": "ok", "space_id": space_id, "scope": scope, "memory_id": "mem-" + scope,
+                "rag_chunks": [{"doc_id": f"doc-{n}", "filename": "same-name.md", "text": f"{scope} evidence {n}"}
+                               for n in range(1, limit + 1)],
+                "source_documents": [{"id": "same-id", "filename": "same-name.md"}]}
+
+    engine = SimpleNamespace(query=AsyncMock(side_effect=receipt), answer_graph=AsyncMock(return_value={"status": "ok"}))
+    citations = [6, len(scopes) * 8]
+    answer = {"text": "One grounded answer", "citations": citations}
+    provider = SimpleNamespace(
+        profile=SimpleNamespace(max_output_tokens=1000, context_window=16000),
+        complete=AsyncMock(return_value=SimpleNamespace(finish_reason="stop", text=json.dumps(answer))),
+    )
+    reset = _set_token(_token("reader", ["read"]))
+    try:
+        with (patch("live_mem.core.engines.get_engine_registry",
+                    return_value=SimpleNamespace(long_engine=lambda: engine)),
+              patch("live_mem.core.graph_answer.get_inference_runtime",
+                    return_value=SimpleNamespace(chat_provider=lambda: provider))):
+            result = await _tool_fn("long_query")(space_id=_SPACE, query="What changed?", answer_scopes=scopes)
+    finally:
+        reset()
+
+    # Memory is first read over the latest capture of each bank file (#3022); documents as before.
+    assert engine.query.call_args_list == [
+        call(_SPACE, "What changed?", limit=8, scope=scope,
+             **({"capture_selection": "latest"} if scope == "mid_archive" else {})) for scope in scopes]
+    if len(scopes) == 1:
+        engine.answer_graph.assert_awaited_once_with(_SPACE, scopes[0], "mem-" + scopes[0],
+                                                    {"doc-6": "same-name.md", "doc-8": "same-name.md"}, answer["text"])
+        assert result["answer_graph"] == {"status": "ok"}
+    else:
+        engine.answer_graph.assert_not_awaited()
+        assert "answer_graph" not in result
+    provider.complete.assert_awaited_once()
+    request = provider.complete.call_args.args[0]
+    assert request.retry_policy == "none"
+    assert json.loads(request.messages[1].content) == {
+        "question": "What changed?",
+        "excerpts": [{"number": index * 8 + n, "origin": scope,
+                      "text": f"{scope} evidence {n}", "complete": True}
+                     for index, scope in enumerate(scopes) for n in range(1, 9)],
+    }
+    assert result["answer"] == {"status": "ok", **answer}
+    assert [(s["number"], s["scope"], s["filename"]) for s in result["sources"]] == [
+        (index * 8 + n, scope, "same-name.md")
+        for index, scope in enumerate(scopes) for n in range(1, 9)]
+
+
+@pytest.mark.parametrize("window", [64000, 3500])
+async def test_long_query_answer_flags_an_excerpt_shortened_to_its_bound(window):
+    """#2140 R1-F1: the excerpt is LONG's rendered passage, bounded; a shortened one is
+    partial, never silent (the far_header context case lives with the private bundle
+    in test_long_chunk_annotation)."""
+    from live_mem.core.graph_answer import answer_question
+
+    rendered = 'Source context [introduction; 0:42]: {"recorded": "2022-04-12"}\nMira adopted Pip last week.\n'
+    chunk = {"doc_id": "note", "chunk_text": "Mira adopted Pip last week.", "text": rendered + "x" * 6000}
+    engine = SimpleNamespace(answer_graph=AsyncMock(return_value={}), query=AsyncMock(return_value={
+        "status": "ok", "space_id": _SPACE, "scope": "document", "partial": False, "rag_chunks": [chunk],
+        "source_documents": [{"id": "note", "filename": "note.md"}],
+    }))
+    provider = SimpleNamespace(
+        profile=SimpleNamespace(max_output_tokens=1000, context_window=window),
+        complete=AsyncMock(return_value=SimpleNamespace(
+            finish_reason="stop", text='{"text":"In early April 2022.","citations":[1]}')),
+    )
+    with patch("live_mem.core.graph_answer.get_inference_runtime",
+               return_value=SimpleNamespace(chat_provider=lambda: provider)):
+        result = await answer_question(engine, _SPACE, "When did Mira adopt Pip?", ["document"], AsyncMock(return_value=None))
+    (excerpt,) = json.loads(provider.complete.call_args.args[0].messages[1].content)["excerpts"]
+    (source,) = result["sources"]
+    assert excerpt["text"] == source["passage"]
+    assert chunk["text"].startswith(source["passage"])
+    assert source["passage"].startswith(rendered)
+    assert excerpt["complete"] is source["complete"] is (window == 64000)
+    assert (source["passage"] == chunk["text"]) is (window == 64000)
+    assert result["corpora"] == [{"scope": "document", "status": "ok", "partial": window != 64000}]
+
+
+@pytest.mark.parametrize(("body", "window"), [("x", 16000), ("記", 131072), ("記", 2000)])
+async def test_long_query_answer_fits_the_aggregate_prompt_to_the_provider_budget(body, window):
+    """#2140 R2-F1 / #2241: all sixteen excerpts (both corpora) fit the provider window
+    whole-prompt, keeping each rendered source context first and marking what was
+    shortened; a window too small for any evidence is unavailable, never sent."""
+    from live_mem.core.graph_answer import _INSTRUCTIONS, answer_question
+
+    header = "Source context [introduction; 0:42]: 2022-04-12\n"
+
+    def receipt(space_id, query, *, limit, scope, capture_selection="all"):
+        return {"status": "ok", "space_id": space_id, "scope": scope, "partial": False,
+                "rag_chunks": [{"doc_id": f"{scope}-{n}", "filename": f"{n}.md",
+                                "text": header + body * (4000 - len(header))} for n in range(limit)]}
+
+    engine = SimpleNamespace(query=AsyncMock(side_effect=receipt))
+    provider = SimpleNamespace(
+        profile=SimpleNamespace(max_output_tokens=1000, context_window=window),
+        complete=AsyncMock(return_value=SimpleNamespace(
+            finish_reason="stop", text='{"text":"On 2022-04-12.","citations":[1,16]}')),
+    )
+    with patch("live_mem.core.graph_answer.get_inference_runtime",
+               return_value=SimpleNamespace(chat_provider=lambda: provider)):
+        result = await answer_question(engine, _SPACE, "When?", ["mid_archive", "document"],
+                                       AsyncMock(return_value=None))
+    assert len(result["sources"]) == 16
+    if window == 2000:
+        assert result["answer"] == {"status": "unavailable"}
+        provider.complete.assert_not_awaited()
+        return
+    request = provider.complete.call_args.args[0]
+    payload = request.messages[1].content
+    assert len(payload) + len(_INSTRUCTIONS) + request.max_output_tokens < window
+    excerpts = json.loads(payload)["excerpts"]
+    assert [e["text"] for e in excerpts] == [s["passage"] for s in result["sources"]]
+    assert all(e["text"].startswith(header) and e["complete"] is False for e in excerpts)
+    assert result["answer"] == {"status": "ok", "text": "On 2022-04-12.", "citations": [1, 16]}
+    # This engine does not echo a latest-only selection, so its archive read covered history (#3022).
+    assert result["corpora"] == [{"scope": "mid_archive", "status": "ok", "partial": True, "captures": "history"},
+                                 {"scope": "document", "status": "ok", "partial": True}]
+
+
+@pytest.mark.parametrize("failure", ["wrong_scope", "revoked_before", "revoked_after", "forged_citation"])
+async def test_long_query_answer_refuses_unproven_evidence_or_access(failure):
+    from live_mem.core.graph_answer import answer_question
+
+    engine = SimpleNamespace(query=AsyncMock(return_value={
+        "status": "ok", "space_id": _SPACE,
+        "scope": "mid_archive" if failure == "wrong_scope" else "document",
+        "rag_chunks": [{"doc_id": "doc", "filename": "report.md", "text": "Private evidence"}],
+    }))
+    denied = {"status": "error", "code": "access_denied"}
+    authorize = AsyncMock(side_effect=[denied if failure == "revoked_before" else None,
+                                       denied if failure == "revoked_after" else None])
+    provider = SimpleNamespace(
+        profile=SimpleNamespace(max_output_tokens=1000, context_window=16000),
+        complete=AsyncMock(return_value=SimpleNamespace(
+            finish_reason="stop", text='{"text":"Answer","citations":[99]}')),
+    )
+    with patch("live_mem.core.graph_answer.get_inference_runtime",
+               return_value=SimpleNamespace(chat_provider=lambda: provider)):
+        result = await answer_question(engine, _SPACE, "What changed?", ["document"], authorize)
+    if failure.startswith("revoked"):
+        assert result == denied
+    elif failure == "wrong_scope":
+        assert result["sources"] == []
+        assert result["corpora"] == [{"scope": "document", "status": "unavailable"}]
+    else:
+        assert result["answer"] == {"status": "unavailable"}
+        assert result["sources"][0]["passage"] == "Private evidence"
+    assert provider.complete.await_count == int(failure in {"revoked_after", "forged_citation"})
+
+
 # =============================================================================
 # (5) VOLATILE — source_path basename activeContext.md / progress.md is REJECTED
 # by default; include_volatile opt-in requires 'manage' (refused without) and
 # emits the long_ingest_volatile_optin audit.
 # =============================================================================
+
+
+async def test_ingest_permission_floor_including_empty_volatile_optin() -> None:
+    """Read is insufficient; write admits ordinary plans and opt-in needs manage."""
+    long_ingest = _tool_fn('long_ingest')
+    storage = FakeStorage()
+    await storage.put_json(f'{_SPACE}/_meta.json', _meta_connected())
+    patches, storage_patch, factory = _wire(storage)
+    documents = [{'source_path': _DOC_A['source_path'], 'content': _DOC_A['content']}]
+    with patches, storage_patch:
+        for permissions, volatile, expected in [
+            (['read'], False, 'error'), (['read', 'write'], False, 'ok'),
+            (['read', 'write'], True, 'error'), (['read', 'write'], 1, 'error'),
+            (['read', 'write', 'manage'], True, 'ok'),
+        ]:
+            reset = _set_token(_token('floor', permissions))
+            try:
+                result = await long_ingest(space_id=_SPACE, documents=documents,
+                                           include_volatile=volatile)
+            finally:
+                reset()
+            assert result['status'] == expected
+    assert factory.instances == []
 
 
 async def test_volatile_source_path_rejected_by_default() -> None:
@@ -684,6 +866,13 @@ def _imports_of(tree: ast.AST) -> list[str]:
 # Commit-path modules the long/graph tool + engine + bridge path must never
 # import. ``hivemind`` is the strict blanket marker (its __init__ eagerly loads
 # the commit-state module), matching test_long_engine.py.
+# Immutable IDs, plus the selective-maintenance context propagated to Graph
+# (#1419); neither module imports the commit path.
+_INDEPENDENT_INFERENCE_IMPORTS = frozenset({
+    "from hivemind_inference.registry import EMBEDDING_PROVIDER_IDS",
+    "from hivemind_inference.selective_maintenance import CURRENT, PARENT_HEADER",
+})
+
 _COMMIT_MODULE_MARKERS = (
     "consolidator",
     "hivemind",
@@ -705,9 +894,9 @@ def test_long_path_imports_no_commit_module(label: str, tree: ast.AST) -> None:
     """No module on the long_ingest / long_query code path imports a commit-path
     module (consolidator / hivemind / write_sink / mid engine)."""
     for imp in _imports_of(tree):
-        # Only immutable IDs from the independent inference package are allowed;
-        # test_p13_inference_package.py pins its dependency direction.
-        if imp == "from hivemind_inference.registry import EMBEDDING_PROVIDER_IDS":
+        # Only these exact imports from the independent inference package are
+        # allowed; test_p13_inference_package.py pins its dependency direction.
+        if imp in _INDEPENDENT_INFERENCE_IMPORTS:
             continue
         low = imp.lower()
         for marker in _COMMIT_MODULE_MARKERS:
@@ -779,3 +968,33 @@ async def test_check_remote_is_deterministic() -> None:
     r2, names2 = await run()
     assert r1 == r2
     assert names1 == names2
+
+
+@pytest.mark.parametrize("outcome", ["measured", "no_usage", "raised"])
+async def test_long_query_answer_reports_its_model_tokens_to_the_space(monkeypatch, outcome):
+    """#2170: a document answer's tokens count for its space; a call without usage is unmeasured."""
+    from live_mem.core import analytics
+    from live_mem.core.graph_answer import answer_question
+
+    seen = []
+    meter = SimpleNamespace(add=lambda space, counts: seen.append((space, counts)))
+    monkeypatch.setattr(analytics, "get_writer", lambda: SimpleNamespace(usage=meter))
+    engine = SimpleNamespace(answer_graph=AsyncMock(return_value={}), query=AsyncMock(return_value={
+        "status": "ok", "space_id": _SPACE, "scope": "document", "partial": False,
+        "rag_chunks": [{"doc_id": "note", "text": "Mira adopted Pip."}],
+        "source_documents": [{"id": "note", "filename": "note.md"}],
+    }))
+    reply = SimpleNamespace(finish_reason="stop", text='{"text":"Last week.","citations":[1]}',
+                            **({"input_tokens": 40, "output_tokens": 8} if outcome == "measured" else {}))
+    provider = SimpleNamespace(
+        profile=SimpleNamespace(max_output_tokens=1000, context_window=64000),
+        complete=AsyncMock(side_effect=RuntimeError("provider down") if outcome == "raised" else None,
+                           return_value=reply),
+    )
+    with patch("live_mem.core.graph_answer.get_inference_runtime",
+               return_value=SimpleNamespace(chat_provider=lambda: provider)):
+        try:
+            await answer_question(engine, _SPACE, "When?", ["document"], AsyncMock(return_value=None))
+        except RuntimeError:
+            assert outcome == "raised"
+    assert seen == [(_SPACE, (40, 8, 0, 0, 0) if outcome == "measured" else (0, 0, 1, 0, 0))]

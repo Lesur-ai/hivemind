@@ -2,6 +2,17 @@
  * Live Memory - Dashboard (panneau gauche)
  */
 
+// #2810: "Created by" with its provenance, as plain text.
+function createdByText(value) {
+    if (!value || typeof value !== 'object') return '';
+    const name = typeof value.name === 'string' && value.name.trim() ? value.name.trim() : '';
+    if (value.source === 'recorded') return name || 'Unnamed account';
+    if (value.source === 'legacy_owner') return `${name} (from legacy Owner field)`;
+    if (value.source === 'restored') return value.kind ? `${name || 'Unnamed account'} (restored from an archive)` : 'Restored from an archive';
+    if (value.source === 'default') return `${name || 'Unnamed account'} (default attribution)`;
+    return '';
+}
+
 function renderDashboard() {
     const el = document.getElementById('dashboardContent');
     const info = app.info;
@@ -14,7 +25,8 @@ function renderDashboard() {
         <div class="dash-section-title">🏷️ Space</div>
         <div class="dash-row"><span>ID</span><span class="val">${esc(info.space_id||app.spaceId)}</span></div>
         <div class="dash-row"><span>Description</span><span class="val">${esc(info.description||'-')}</span></div>
-        <div class="dash-row"><span>Owner</span><span class="val">${esc(info.owner||'-')}</span></div>
+        ${info.kind === 'personal' && info.owner ? `<div class="dash-row"><span>Owner</span><span class="val">${esc(info.owner)}</span></div>` : ''}
+        ${createdByText(info.created_by) ? `<div class="dash-row"><span>Created by</span><span class="val">${esc(createdByText(info.created_by))}</span></div>` : ''}
         <div class="dash-row"><span>Created</span><span class="val">${fmtDate(info.created_at)}</span></div>
     </div>`;
 

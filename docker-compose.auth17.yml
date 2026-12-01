@@ -1,0 +1,74 @@
+# Store-based Core. The base Compose file owns the persistent Core volume.
+#
+# One backup unit (#1796): the Core private volume `hivemind_core_data` holds
+# the authority store, the `local/` and `oidc/` private stores, the embedded
+# Graph transport credential (`secrets/`) and Graph's binding (`graph/graph.env`).
+# Nothing secret lives on the host. The base file's separate secret volume is
+# not mounted by this stack. Requires Docker Compose >= 2.30 (volume subpath).
+# AUTHORITY_STORE_PATH must stay directly in /data/core: the credential and
+# Graph's binding sit next to the store, at the volume root.
+services:
+  hivemind:
+    environment:
+      AUTHORITY_BACKEND: ${AUTHORITY_BACKEND:-sqlite}
+      AUTHORITY_STORE_PATH: ${AUTHORITY_STORE_PATH:-/data/core/authority.sqlite}
+      LONG_EMBEDDED_TOKEN_FILE: /data/core/secrets/long_embedded_token
+    volumes: !override
+      - hivemind_core_data:/data/core
+      - hivemind_operational:/data/operational
+      - ./operator-reports:/data/operator:ro
+    depends_on: !override
+      graph-memory:
+        # Graph readiness may call Core; do not wait for its health here.
+        condition: service_started
+  hivemind-worker:
+    environment:
+      AUTHORITY_BACKEND: ${AUTHORITY_BACKEND:-sqlite}
+      AUTHORITY_STORE_PATH: ${AUTHORITY_STORE_PATH:-/data/core/authority.sqlite}
+      LONG_EMBEDDED_TOKEN_FILE: /data/core/secrets/long_embedded_token
+    volumes: !override
+      - hivemind_core_data:/data/core
+      - hivemind_operational:/data/operational
+  # The legacy secret-volume initializer is never part of the store stack.
+  hivemind-secrets-init:
+    profiles: ["legacy-secret-volume"]
+  graph-memory:
+    # The image's UID 10001 user owns the Core volume files Graph reads.
+    user: hivemind-local
+    environment:
+      # Graph must never accept the Core bootstrap key as an independent admin.
+      ADMIN_BOOTSTRAP_KEY: ""
+      HIVEMIND_AUTH_ENV_FILE: /run/hivemind-graph/graph.env
+    volumes:
+      # Only the installer-written binding, read-only: never the authority
+      # store, the private stores or Core's own credential file.
+      - type: volume
+        source: hivemind_core_data
+        target: /run/hivemind-graph
+        read_only: true
+        volume:
+          subpath: graph
+          nocopy: true
+  # Explicit one-time adoption of a 1.6 or earlier 1.7 secret volume into the
+  # Core volume; networkless, never started by `up`. It receives only the
+  # optional environment credential, which Core prefers over any file.
+  hivemind-core-volume-adopt:
+    image: ${HIVEMIND_IMAGE:-hivemind:latest}
+    pull_policy: never
+    profiles: ["core-volume-adopt"]
+    command: ["python", "-m", "live_mem.auth_install_cli", "core-volume", "adopt",
+              "--store-path", "${AUTHORITY_STORE_PATH:-/data/core/authority.sqlite}",
+              "--legacy-secret", "/data/legacy-secrets/long_embedded_token"]
+    network_mode: none
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    environment:
+      LONG_EMBEDDED_TOKEN: ${LONG_EMBEDDED_TOKEN:-}
+      LONG_EMBEDDED_TOKEN_FILE: /data/core/secrets/long_embedded_token
+    volumes:
+      - hivemind_core_data:/data/core
+      - hivemind_secrets:/data/legacy-secrets:ro
+    restart: "no"
+    healthcheck:
+      disable: true

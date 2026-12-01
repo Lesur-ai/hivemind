@@ -9,18 +9,38 @@ source. Every handler still enforces its own fresh call-time guards.
 
 | Effective permission | Count | Advertised canonical names |
 |---|---:|---|
-| `read` | 17 | `system_about`, `system_health`, `system_whoami`, `space_list`, `space_info`, `space_rules`, `space_summary`, `short_read`, `short_search`, `mid_list`, `mid_read`, `mid_read_all`, `bank_consolidation_queues`, `bank_consolidation_status`, `bank_stale_spaces`, `long_query`, `long_status` |
-| `write` | 20 | `system_about`, `system_health`, `system_whoami`, `space_list`, `space_info`, `space_rules`, `space_summary`, `short_read`, `short_search`, `mid_list`, `mid_read`, `mid_read_all`, `bank_consolidation_queues`, `bank_consolidation_status`, `bank_stale_spaces`, `long_query`, `long_status`, `short_note`, `long_push`, `mid_consolidate` |
-| `manage` | 24 | `system_about`, `system_health`, `system_whoami`, `space_list`, `space_info`, `space_rules`, `space_summary`, `short_read`, `short_search`, `mid_list`, `mid_read`, `mid_read_all`, `bank_consolidation_queues`, `bank_consolidation_status`, `bank_stale_spaces`, `long_query`, `long_status`, `short_note`, `long_push`, `mid_consolidate`, `long_ingest`, `space_create`, `token_create`, `space_invite_token` |
-| `admin` | 24 | `system_about`, `system_health`, `system_whoami`, `space_list`, `space_info`, `space_rules`, `space_summary`, `short_read`, `short_search`, `mid_list`, `mid_read`, `mid_read_all`, `bank_consolidation_queues`, `bank_consolidation_status`, `bank_stale_spaces`, `long_query`, `long_status`, `short_note`, `long_push`, `mid_consolidate`, `long_ingest`, `space_create`, `token_create`, `space_invite_token` |
+| `read` | 20 | `system_about`, `system_health`, `system_whoami`, `space_list`, `space_info`, `space_rules`, `space_summary`, `short_read`, `short_search`, `mid_list`, `mid_read`, `mid_read_all`, `journal_query`, `short_trash_list`, `short_trash_read`, `bank_consolidation_queues`, `bank_consolidation_status`, `bank_stale_spaces`, `long_query`, `long_status` |
+| `write` | 25 | `system_about`, `system_health`, `system_whoami`, `space_list`, `space_info`, `space_rules`, `space_summary`, `short_read`, `short_search`, `mid_list`, `mid_read`, `mid_read_all`, `journal_query`, `short_trash_list`, `short_trash_read`, `bank_consolidation_queues`, `bank_consolidation_status`, `bank_stale_spaces`, `long_query`, `long_status`, `short_note`, `long_push`, `mid_consolidate`, `short_trash_restore`, `long_ingest` |
+| `manage` | 28 | `system_about`, `system_health`, `system_whoami`, `space_list`, `space_info`, `space_rules`, `space_summary`, `short_read`, `short_search`, `mid_list`, `mid_read`, `mid_read_all`, `journal_query`, `short_trash_list`, `short_trash_read`, `bank_consolidation_queues`, `bank_consolidation_status`, `bank_stale_spaces`, `long_query`, `long_status`, `short_note`, `long_push`, `mid_consolidate`, `short_trash_restore`, `long_ingest`, `space_create`, `token_create`, `space_invite_token` |
+| `admin` | 28 | `system_about`, `system_health`, `system_whoami`, `space_list`, `space_info`, `space_rules`, `space_summary`, `short_read`, `short_search`, `mid_list`, `mid_read`, `mid_read_all`, `journal_query`, `short_trash_list`, `short_trash_read`, `bank_consolidation_queues`, `bank_consolidation_status`, `bank_stale_spaces`, `long_query`, `long_status`, `short_note`, `long_push`, `mid_consolidate`, `short_trash_restore`, `long_ingest`, `space_create`, `token_create`, `space_invite_token` |
 
 Historical aliases and operator tools remain registered and callable by
 exact name, subject to their handler authorization, but are not advertised
-by regular MCP discovery.
+by authenticated MCP discovery.
+
+## Local mode discovery
+
+Under `HIVEMIND_AUTH=off` a local caller is advertised every canonical
+tool of the local capability profile L, whatever its audience; tools the
+profile refuses and historical aliases are never advertised.
+
+| Mode | Count | Advertised canonical names |
+|---|---:|---|
+| `off` | 53 | `system_about`, `system_health`, `system_whoami`, `space_list`, `space_info`, `space_rules`, `space_summary`, `short_read`, `short_search`, `mid_list`, `mid_read`, `mid_read_all`, `journal_query`, `bank_consolidation_queues`, `bank_consolidation_status`, `bank_stale_spaces`, `long_query`, `long_status`, `short_note`, `long_push`, `mid_consolidate`, `long_ingest`, `space_create`, `space_update`, `space_update_rules`, `space_auto_consolidation`, `space_export`, `space_delete`, `mid_write`, `mid_delete`, `bank_repair`, `mid_archive_retry`, `bank_compact`, `long_reindex`, `long_archive_reindex`, `ontology_list`, `long_ontology_set`, `ontology_get`, `ontology_validate`, `long_ingest_async`, `long_ingest_status`, `long_ingest_list`, `long_pending_list`, `long_ingest_cancel`, `long_document_list`, `long_document_get`, `backup_create`, `backup_list`, `backup_restore`, `backup_download`, `backup_delete`, `space_activity_summary`, `space_activity_operations` |
+
+## Not available on this release line
+
+`short_note_once`, `short_note_receipt` are not available in Hivemind 1.7.0 (#2500). They are
+not registered, so no discovery profile, console listing or call by
+exact name reaches them (an exact-name call is an unknown tool), and
+`system_about.capabilities.short_write_receipts` answers
+`{"version": 1, "available": false}`. Startup refuses to serve if
+either name is registered. `short_note` is the SHORT write tool of this
+line.
 
 ## Complete registered surface
 
-60 registry entries cover 73 registered names.
+84 registry entries cover 97 registered names.
 
 | Canonical name | Historical aliases | Audience | Minimum profile | Operation | Space-scope argument |
 |---|---|---|---|---|---|
@@ -36,6 +56,9 @@ by regular MCP discovery.
 | `mid_list` | `bank_list` | `agent_core` | `read` | `read` | `space_id` |
 | `mid_read` | `bank_read` | `agent_core` | `read` | `read` | `space_id` |
 | `mid_read_all` | `bank_read_all` | `agent_core` | `read` | `read` | `space_id` |
+| `journal_query` | — | `agent_core` | `read` | `read` | `space_id` |
+| `short_trash_list` | — | `agent_core` | `read` | `read` | `space_id` |
+| `short_trash_read` | — | `agent_core` | `read` | `read` | `space_id` |
 | `bank_consolidation_queues` | — | `agent_core` | `read` | `read` | `space_ids` |
 | `bank_consolidation_status` | — | `agent_core` | `read` | `read` | — |
 | `bank_stale_spaces` | — | `agent_core` | `read` | `read` | `space_ids` |
@@ -44,12 +67,25 @@ by regular MCP discovery.
 | `short_note` | `live_note` | `agent_core` | `write` | `mutation` | `space_id` |
 | `long_push` | `graph_push` | `agent_core` | `write` | `mutation` | `space_id` |
 | `mid_consolidate` | `bank_consolidate` | `agent_core` | `write` | `mutation` | `space_id` |
-| `long_ingest` | — | `agent_core` | `manage` | `mutation` | `space_id` |
+| `short_trash_restore` | — | `agent_core` | `write` | `mutation` | `space_id` |
+| `long_ingest` | — | `agent_core` | `write` | `mutation` | `space_id` |
 | `space_create` | — | `agent_core` | `manage` | `mutation` | `space_id` |
 | `token_create` | — | `agent_core` | `manage` | `mutation` | — |
 | `space_invite_token` | — | `agent_core` | `manage` | `mutation` | `space_id` |
+| `space_personal` | — | `operator` | `read` | `mutation` | — |
+| `publication_draft` | — | `operator` | `write` | `mutation` | — |
+| `publication_revise` | — | `operator` | `write` | `mutation` | — |
+| `publication_submit` | — | `operator` | `write` | `mutation` | — |
+| `publication_cancel` | — | `operator` | `write` | `mutation` | — |
+| `publication_apply` | — | `operator` | `write` | `mutation` | — |
+| `publication_get` | — | `operator` | `read` | `read` | — |
+| `publication_list` | — | `operator` | `read` | `read` | — |
+| `publication_review` | — | `operator` | `manage` | `mutation` | — |
+| `publication_policy_get` | — | `operator` | `read` | `read` | `space_id` |
+| `publication_policy_set` | — | `operator` | `manage` | `mutation` | `space_id` |
 | `space_update` | — | `operator` | `write` | `mutation` | `space_id` |
 | `space_update_rules` | — | `operator` | `manage` | `mutation` | `space_id` |
+| `space_auto_consolidation` | — | `operator` | `manage` | `mutation` | `space_id` |
 | `space_export` | — | `operator` | `read` | `read` | `space_id` |
 | `space_delete` | — | `operator` | `manage` | `mutation` | `space_id` |
 | `mid_write` | `bank_write` | `operator` | `manage` | `mutation` | `space_id` |
@@ -60,12 +96,15 @@ by regular MCP discovery.
 | `long_connect` | `graph_connect` | `operator` | `write` | `mutation` | `space_id` |
 | `long_disconnect` | `graph_disconnect` | `operator` | `write` | `mutation` | `space_id` |
 | `long_reindex` | — | `operator` | `manage` | `mutation` | `space_id` |
+| `long_archive_reindex` | — | `operator` | `manage` | `mutation` | `space_id` |
 | `ontology_list` | — | `operator` | `read` | `read` | `space_id` |
+| `long_ontology_set` | — | `operator` | `manage` | `mutation` | `space_id` |
 | `ontology_get` | — | `operator` | `read` | `read` | `space_id` |
 | `ontology_validate` | — | `operator` | `read` | `read` | `space_id` |
 | `long_ingest_async` | — | `operator` | `manage` | `mutation` | `space_id` |
 | `long_ingest_status` | — | `operator` | `read` | `read` | `space_id` |
 | `long_ingest_list` | — | `operator` | `read` | `read` | `space_id` |
+| `long_pending_list` | — | `operator` | `read` | `read` | `space_id` |
 | `long_ingest_cancel` | — | `operator` | `write` | `mutation` | `space_id` |
 | `long_document_list` | — | `operator` | `read` | `read` | `space_id` |
 | `long_document_get` | — | `operator` | `read` | `read` | `space_id` |
@@ -75,6 +114,7 @@ by regular MCP discovery.
 | `backup_restore` | — | `operator` | `manage` | `mutation` | — |
 | `backup_download` | — | `operator` | `read` | `read` | — |
 | `backup_delete` | — | `operator` | `manage` | `mutation` | — |
+| `admin_configuration` | — | `operator` | `admin` | `read` | — |
 | `admin_audit_recent` | — | `operator` | `admin` | `read` | — |
 | `admin_create_token` | — | `operator` | `admin` | `mutation` | — |
 | `admin_list_tokens` | — | `operator` | `admin` | `read` | — |
@@ -84,3 +124,7 @@ by regular MCP discovery.
 | `admin_update_token` | — | `operator` | `admin` | `mutation` | — |
 | `admin_bulk_update_tokens` | — | `operator` | `admin` | `mutation` | — |
 | `admin_gc_notes` | — | `operator` | `admin` | `mutation` | `space_id` |
+| `space_activity_summary` | — | `operator` | `read` | `read` | `space_ids` |
+| `space_activity_operations` | — | `operator` | `read` | `read` | `space_ids` |
+| `space_hourly_summaries` | — | `operator` | `read` | `read` | `space_ids` |
+| `space_hourly_sources` | — | `operator` | `read` | `read` | `space_id` |

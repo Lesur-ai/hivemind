@@ -35,8 +35,12 @@ import time
 import base64
 import hashlib
 import asyncio
+import inspect
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
+from contextvars import ContextVar
 import logging
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Optional, Any
 
@@ -47,13 +51,37 @@ import httpx2
 from ..config import get_settings
 from .storage import get_storage, bank_relpath
 from .models import GraphMemoryConfig, EMBEDDED_TOKEN_SENTINEL
+from .auth_long_ingest import managed_ingest_caller, put_managed_ingest_binding
 from .chunk_render import rebound
 from .memory_id import derive_memory_id, reserved_space_error
 from .embedded_secret import resolve_embedded_token
+from .graph_secret_refs import (
+    GraphSecretRefError, REF_ERROR, ReferenceClient, reference_context,
+    resolve_graph_secret, parse_reference_metadata,
+)
 from .url_guard import validate_gm_url
 from .reservation_guard import assert_space_not_reserved
 
 logger = logging.getLogger("live_mem.graph_bridge")
+_GRAPH_REQUEST_HEADERS: ContextVar[dict | None] = ContextVar("graph_request_headers", default=None)
+_GRAPH_REQUEST_TIMEOUT: ContextVar[float | None] = ContextVar("graph_request_timeout", default=None)
+
+
+def _graph_http_limits():
+    # Bundled Uvicorn expires idle sockets at 5s. Leave a client-side margin
+    # instead of racing its close; retain HTTPX's existing connection caps.
+    return httpx2.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=4.0)
+
+
+async def _apply_graph_request_headers(request) -> None:
+    """Apply call-scoped credentials and discard cookies retained by the pool."""
+    request.headers.pop("cookie", None)
+    headers = _GRAPH_REQUEST_HEADERS.get()
+    if headers:
+        request.headers.update(headers)
+    timeout = _GRAPH_REQUEST_TIMEOUT.get()
+    if timeout is not None and isinstance(getattr(request, 'extensions', None), dict):
+        request.extensions['timeout'] = {key: timeout for key in ('connect', 'read', 'write', 'pool')}
 
 
 async def _finish_local_mutation(operation):
@@ -73,10 +101,82 @@ async def _finish_local_mutation(operation):
             task.exception()  # Consume any write error; cancellation remains visible.
         raise
 
+def _local_store_caller(space_id=None) -> bool:
+    """#2223: the ingress-bound ``off`` caller on the authority-store runtime.
+
+    #2913: or, for ``space_id``, the local job of this task (an ``off`` capture
+    whose captured submission was proven for this epoch and common space).
+    """
+    from ..auth.context import get_local_caller
+    from .auth_runtime import get_auth_runtime
+    from .local_mode import current_local_job
+    runtime = get_auth_runtime()
+    local = get_local_caller() is not None or (
+        space_id is not None and current_local_job(space_id) is not None)
+    return local and runtime is not None and getattr(runtime, '_store_only', False)
+
+
+def _local_job_storage(space_id, storage):
+    """#2913 (§7.5): the storage of an ``off`` job's LONG bookkeeping.
+
+    Inside a local job scope (an ``off`` capture being projected) every write
+    re-proves the job's epoch and common space first; elsewhere unchanged.
+    """
+    from .local_mode import LocalJobStorage, current_local_job
+    submission = current_local_job(space_id)
+    return storage if submission is None else LocalJobStorage(storage, submission, space_id)
+
+
+async def _prove_local_job(space_id):
+    """Re-prove an ``off`` job's epoch and space before a remote LONG effect."""
+    from .local_mode import LocalJobStorage, current_local_job
+    submission = current_local_job(space_id)
+    if submission is not None:
+        await LocalJobStorage(get_storage(), submission, space_id).prove()
+
+
+_long_listener: Optional[Callable[[str, float], None]] = None
+
+
+def set_long_listener(listener: Optional[Callable[[str, float], None]]) -> None:
+    """Register the one OP3 observer told about confirmed LONG outcomes."""
+    global _long_listener
+    _long_listener = listener
+
+
+def _long_changed(space_id: str, delay: float = 0.0) -> None:
+    """Tell the operational observer a LONG outcome was confirmed for a space.
+
+    Synchronous, I/O-free and swallowed: the confirmed business result is never
+    altered by an observation notice, and nothing here awaits Graph or the store.
+    """
+    listener = _long_listener
+    if listener is None or type(space_id) is not str:
+        return
+    try:
+        listener(space_id, delay)
+    except Exception:
+        logger.warning("LONG observation notice failed; the outcome is unaffected")
+
+
+_JOB_SETTLED = frozenset({"succeeded", "failed", "cancelled", "skipped", "changed_skipped", "held"})
+
+
+def _job_settled(reply: object) -> bool:
+    """A Graph job reply showing a settled job: a confirmed source outcome."""
+    if type(reply) is not dict:
+        return False
+    if reply.get("status") in _JOB_SETTLED:
+        return True
+    jobs = reply.get("jobs")
+    return type(jobs) is list and any(type(job) is dict and job.get("status") in _JOB_SETTLED for job in jobs)
+
+
 # P7-3 — classification EXPLICITE du binding persisté dans le bloc
 # ``graph_memory`` (jamais inférée depuis url/token).
 _BINDING_EMBEDDED = "embedded"
 _BINDING_EXPLICIT = "explicit"
+_BANK_PROJECTION_PREFIX = "__hivemind_bank__/"
 _GRAPH_VIEW_MAX_NODES = 160
 _GRAPH_VIEW_MAX_EDGES = 320
 
@@ -92,6 +192,34 @@ _LONG_AUTHORITY_MARKER: dict = {
         "commit / rollback / audit / recovery path (ADR-0010)"
     ),
 }
+
+# Space incarnation shape written by ``datetime.now(timezone.utc).isoformat()``.
+_INCARNATION_SHAPE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{6})?(?:Z|\+00:00)")
+
+
+def _document_fields(d: dict) -> dict:
+    """Allowlisted catalogue fields; backend URIs, hashes and metadata stay out."""
+    return {
+        "document_id": d.get("document_id") or d.get("id"),
+        "filename": d.get("filename"),
+        "sha256": d.get("sha256") or d.get("hash"),
+        "source_path": d.get("source_path"),
+        "repo_path": d.get("repo_path"),
+        "source_modified_at": d.get("source_modified_at"),
+        "ingested_at": d.get("ingested_at"),
+        "ingestion_status": d.get("ingestion_status") or d.get("status") or "unknown",
+        "last_ingest_job_id": d.get("last_ingest_job_id"),
+        "chunk_count": d.get("chunk_count", 0),
+        "size_bytes": d.get("size_bytes", 0),
+        "text_length": d.get("text_length", 0),
+        "content_type": d.get("content_type"),
+    }
+
+
+def _archive_capture_field(document: dict) -> dict:
+    stamp = document.get("captured_at")
+    return {"captured_at": stamp} if isinstance(stamp, str) and _INCARNATION_SHAPE.fullmatch(stamp) else {}
+
 
 _EMBEDDING_COLLECTION_ERROR_REASONS: dict[str, frozenset[str]] = {
     # Exact reason/state pairs reachable from
@@ -142,6 +270,8 @@ _REINDEX_ERROR_REASONS = frozenset(
     {
         "active_target_changed",
         "activation_unverified",
+        # #1281: Core refused the managed caller's ticket right before the switch.
+        "auth17_ticket_denied",
         "backend_unavailable",
         "chunking_config_changed",
         "chunking_config_unavailable",
@@ -182,6 +312,9 @@ _REINDEX_POST_SWITCH_ERROR_REASONS = frozenset(
 )
 _REINDEX_BOUNDARY_ERROR_REASONS = frozenset(
     {
+        "archive_destination_changed",
+        "archive_not_configured",
+        "archive_unavailable",
         "binding_unavailable",
         "invalid_result",
         "reindex_failed",
@@ -464,9 +597,10 @@ def _graph_view_payload(raw: dict) -> dict:
     repository paths, source document lists, and backend identifiers. The admin
     console needs none of them. This boundary uses synthetic node IDs and an
     explicit display-field allowlist so those values cannot reach the browser.
+    The one deliberate exception is the bare ``document_id`` of document nodes.
     """
-    if not isinstance(raw, dict) or raw.get("status") != "ok":
-        return {"status": "unavailable", "message": "Graph data is unavailable."}
+    if not isinstance(raw, dict) or raw.get("status") != "ok" or raw.get("format") != "preview":
+        return {"status": "unavailable", "message": "Bounded graph data is unavailable; update Graph Memory."}
 
     raw_nodes = raw.get("nodes") if isinstance(raw.get("nodes"), list) else []
     raw_edges = raw.get("edges") if isinstance(raw.get("edges"), list) else []
@@ -510,6 +644,12 @@ def _graph_view_payload(raw: dict) -> dict:
         }
         if node_type == "document":
             display_node["filename"] = _graph_view_text(node.get("filename") or node.get("label"), 160)
+            # Graph Memory names document nodes ``doc:<document_id>``. The bare
+            # document identifier is the one backend id this view exposes: the
+            # Portal matches it with the document catalogue, because filenames
+            # repeat across archive captures (#2693). Derived view only.
+            if raw_id.startswith("doc:") and len(raw_id) > 4:
+                display_node["document_id"] = raw_id[4:]
         public_nodes.append(display_node)
 
     public_edges: list[dict] = []
@@ -540,15 +680,19 @@ def _graph_view_payload(raw: dict) -> dict:
         if len(public_edges) >= _GRAPH_VIEW_MAX_EDGES:
             break
 
+    total_nodes = raw.get("total_node_count", len(raw_nodes))
+    total_edges = raw.get("total_edge_count", len(raw_edges))
+    total_nodes = max(len(raw_nodes), total_nodes) if type(total_nodes) is int else len(raw_nodes)
+    total_edges = max(len(raw_edges), total_edges) if type(total_edges) is int else len(raw_edges)
     return {
         "status": "ok",
         "nodes": public_nodes,
         "edges": public_edges,
         "node_count": len(public_nodes),
         "edge_count": len(public_edges),
-        "total_node_count": len(raw_nodes),
-        "total_edge_count": len(raw_edges),
-        "truncated": len(public_nodes) < len(raw_nodes) or len(public_edges) < len(raw_edges),
+        "total_node_count": total_nodes,
+        "total_edge_count": total_edges,
+        "truncated": len(public_nodes) < total_nodes or len(public_edges) < total_edges,
     }
 
 
@@ -557,18 +701,24 @@ def _graph_view_payload(raw: dict) -> dict:
 # ─────────────────────────────────────────────────────────────
 
 
+@dataclass(frozen=True)
+class _TimedGraphRead:
+    name: str
+    arguments: dict
+    timeout: float
+
+
 class GraphMemoryClient:
     """
     Client MCP Streamable HTTP pour appeler les outils de Graph Memory.
 
-    Chaque appel call_tool() crée sa propre connexion MCP complète
-    (transport + session + initialize + appel + fermeture).
+    Chaque appel garde son propre transport MCP et sa session complète
+    (initialize + appels + fermeture), sur le pool HTTPX détenu par le Core.
 
     C'est volontaire : le SDK MCP utilise des anyio TaskGroups qui ne
     supportent pas d'être ouvertes dans une task et fermées dans une
-    autre (erreur "cancel scope in different task"). Comme le serveur
-    MCP exécute les outils dans ses propres tasks, un context manager
-    persistant casse. Chaque appel auto-contenu résout le problème.
+    autre (erreur "cancel scope in different task"). Le pool partage les
+    connexions TCP, pas les sessions MCP ni leurs scopes d'annulation.
 
     Pour les opérations multi-appels (push), on utilise call_tools_batch()
     qui exécute tout dans un seul scope asyncio.
@@ -578,7 +728,8 @@ class GraphMemoryClient:
         result = await gm.call_tool("memory_list", {})
     """
 
-    def __init__(self, base_url: str, token: str, timeout: float = 120.0):
+    def __init__(self, base_url: str, token: str, timeout: float = 120.0, *,
+                 http_client_provider=None, observer_proof: str | None = None):
         """
         Args:
             base_url: URL de base de graph-memory (ex: "http://localhost:8080")
@@ -587,8 +738,8 @@ class GraphMemoryClient:
         """
         # NOTE: ce pont Hivemind→graph-memory est du trafic INTERNE (réseau
         # Compose) et reste TOUJOURS direct, même si PROXY_URL est défini —
-        # c'est la classification P12-3 (#268). Le client HTTPX2 est détenu
-        # par chaque appel avec trust_env=False pour garantir ce chemin direct.
+        # c'est la classification P12-3 (#268). Le pool HTTPX2 Core utilise
+        # trust_env=False; les credentials restent attachés à chaque appel.
         # L'egress Internet du service graph-memory lui-même (LLM, S3) honore
         # PROXY_URL depuis P12-3 côté service embarqué.
 
@@ -599,6 +750,58 @@ class GraphMemoryClient:
                 self._base_url = self._base_url[: -len(suffix)]
         self._token = token
         self._timeout = timeout
+        self._http_client_provider = http_client_provider
+        self._observer_proof = observer_proof
+
+    @asynccontextmanager
+    async def _http_client(self):
+        if self._http_client_provider is not None:
+            client = await self._http_client_provider(self._base_url)
+            token = _GRAPH_REQUEST_HEADERS.set(self._headers)
+            timeout_token = _GRAPH_REQUEST_TIMEOUT.set(self._timeout)
+            try:
+                yield client
+            finally:
+                _GRAPH_REQUEST_TIMEOUT.reset(timeout_token)
+                _GRAPH_REQUEST_HEADERS.reset(token)
+            return
+        verify = httpx2.create_ssl_context(trust_env=True) if self._base_url.startswith("https://") else True
+        async with httpx2.AsyncClient(headers=self._headers, timeout=self._timeout, trust_env=False,
+                follow_redirects=False, verify=verify, limits=_graph_http_limits()) as client:
+            yield client
+
+    async def call_library_tool(self, name: str, arguments: dict) -> dict:
+        """Native embedded models have no memory namespace or end-user bearer.
+
+        External bindings and legacy runtimes keep their existing MCP contract.
+        The private route only receives the installed transport, never a caller
+        header, and cannot read a memory's applied ontology.
+        """
+        from .auth_runtime import get_auth_runtime
+        runtime = get_auth_runtime()
+        settings = get_settings()
+        embedded = GraphMemoryClient(settings.long_embedded_url, '')._base_url
+        if (runtime is None or not runtime.native_route_ready or self._base_url != embedded
+                or self._token != resolve_embedded_token(settings, generate=False)):
+            return await self.call_tool(name, arguments)
+        async with asyncio.timeout(self._timeout):
+            async with self._http_client() as client:
+                async with client.stream('POST', self._base_url + '/internal/ontology-library',
+                        json={'tool': name, 'arguments': arguments}) as response:
+                    if response.status_code == 400:
+                        return {'status': 'error', 'code': 'ontology_library_refused',
+                                'message': 'The shared ontology request was refused.'}
+                    if response.status_code != 200:
+                        raise ConnectionError('Ontology library is unavailable.')
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        body.extend(chunk)
+                        if len(body) > settings.response_max_bytes:
+                            raise ConnectionError('Ontology library response is too large.')
+        result = json.loads(body)
+        if type(result) is not dict:
+            raise ConnectionError('Ontology library response is invalid.')
+        return result
 
     @property
     def _headers(self) -> dict:
@@ -606,6 +809,55 @@ class GraphMemoryClient:
         h = {}
         if self._token:
             h["Authorization"] = f"Bearer {self._token}"
+        from hivemind_inference.selective_maintenance import CURRENT, PARENT_HEADER
+        parent = CURRENT.get()
+        if parent is not None and not parent.closed:
+            settings = get_settings()
+            embedded = settings.long_embedded_url.rstrip('/')
+            for suffix in ('/sse', '/mcp'):
+                if embedded.endswith(suffix):
+                    embedded = embedded[:-len(suffix)]
+            # Never forward this local capability to an explicit external LONG.
+            if self._base_url == embedded and self._token == resolve_embedded_token(settings, generate=False):
+                h[PARENT_HEADER] = parent.identifier
+        if self._observer_proof is not None:
+            settings = get_settings()
+            embedded = GraphMemoryClient(settings.long_embedded_url, '')._base_url
+            if self._base_url != embedded or self._token != resolve_embedded_token(settings, generate=False):
+                raise ConnectionError('The LONG observer proof requires the embedded Core transport.')
+            h["X-Hivemind-Auth17-Caller"] = json.dumps(
+                {'kind': 'long_observer', 'proof': self._observer_proof}, separators=(',', ':'))
+            return h
+        from ..auth.context import graph_caller, graph_session_caller
+        caller = graph_caller()
+        if caller is not None:
+            settings = get_settings()
+            embedded = settings.long_embedded_url.rstrip('/')
+            for suffix in ('/sse', '/mcp'):
+                if embedded.endswith(suffix):
+                    embedded = embedded[:-len(suffix)]
+            if (self._base_url != embedded
+                    or self._token != resolve_embedded_token(settings, generate=False)):
+                raise ConnectionError('A managed Graph caller requires the embedded Core transport.')
+            # The bound managed caller of an admitted Graph read or mutation; only
+            # set once the embedded binding resolved its memory.
+            if "memory_id" not in caller:
+                raise ConnectionError("Graph caller binding has no resolved memory.")
+            h["X-Hivemind-Auth17-Caller"] = json.dumps(caller, sort_keys=True, separators=(",", ":"))
+        session = graph_session_caller()
+        bound = [(name, value) for name, value in (("X-Hivemind-Auth17-Session-Caller", session),)
+                 if value is not None and "memory_id" in value]
+        if bound and caller is None:
+            # #1592: only to the embedded Graph with Core's own transport; an
+            # explicit external LONG binding keeps its own credential and no header.
+            settings = get_settings()
+            embedded = settings.long_embedded_url.rstrip('/')
+            for suffix in ('/sse', '/mcp'):
+                if embedded.endswith(suffix):
+                    embedded = embedded[:-len(suffix)]
+            if self._base_url == embedded and self._token == resolve_embedded_token(settings, generate=False):
+                name, value = bound[0]
+                h[name] = json.dumps(value, sort_keys=True, separators=(",", ":"))
         return h
 
     @property
@@ -616,7 +868,7 @@ class GraphMemoryClient:
         """
         Appelle un outil MCP sur Graph Memory (session auto-contenue).
 
-        Crée une connexion complète pour chaque appel :
+        Ouvre une session MCP sur le pool HTTP partagé :
         transport → session → initialize → call_tool → fermeture.
 
         Args:
@@ -627,11 +879,7 @@ class GraphMemoryClient:
             Résultat de l'outil (dict)
         """
         try:
-            async with httpx2.AsyncClient(
-                headers=self._headers, timeout=self._timeout, trust_env=False,
-                # Honor operator CA settings without enabling environment proxies.
-                verify=httpx2.create_ssl_context(trust_env=True),
-            ) as http_client, streamable_http_client(
+            async with self._http_client() as http_client, streamable_http_client(
                 self._mcp_url, http_client=http_client,
                 # SDK 1 allowed large backup/export responses; only requests are size-bounded.
                 max_sse_event_size=None,
@@ -663,7 +911,7 @@ class GraphMemoryClient:
         except Exception as e:
             raise ConnectionError(f"Graph Memory MCP error for '{tool_name}': {e}")
 
-    async def call_tools_batch(self, calls: list[tuple[str, dict]]) -> list[dict]:
+    async def call_tools_batch(self, calls: list[tuple[str, dict] | _TimedGraphRead], on_result=None) -> list[dict]:
         """
         Exécute plusieurs appels d'outils dans une seule session MCP.
 
@@ -672,17 +920,28 @@ class GraphMemoryClient:
 
         Args:
             calls: Liste de (tool_name, arguments) tuples
+            on_result: optional ``(index, reply)`` callback, awaited if async,
+                before advancing to the next call. It may append dependent reads
+                to ``calls``. A caller whose own deadline
+                cancels the batch keeps what already completed. A callback
+                fault never alters a reply.
 
         Returns:
             Liste de résultats (même ordre que les appels)
         """
         results = []
+
+        async def keep(reply):
+            results.append(reply)
+            if on_result is not None:
+                try:
+                    delivered = on_result(len(results) - 1, reply)
+                    if inspect.isawaitable(delivered):
+                        await delivered
+                except Exception:
+                    logger.warning("call_tools_batch: result callback failed; the reply is unaffected")
         try:
-            async with httpx2.AsyncClient(
-                headers=self._headers, timeout=self._timeout, trust_env=False,
-                # Honor operator CA settings without enabling environment proxies.
-                verify=httpx2.create_ssl_context(trust_env=True),
-            ) as http_client, streamable_http_client(
+            async with self._http_client() as http_client, streamable_http_client(
                 self._mcp_url, http_client=http_client,
                 # SDK 1 allowed large backup/export responses; only requests are size-bounded.
                 max_sse_event_size=None,
@@ -692,39 +951,47 @@ class GraphMemoryClient:
                 ) as session:
                     await session.initialize()
 
-                    for tool_name, arguments in calls:
+                    for call in calls:
+                        if isinstance(call, _TimedGraphRead):
+                            tool_name, arguments, timeout = call.name, call.arguments, min(call.timeout, self._timeout)
+                        else:
+                            tool_name, arguments = call
+                            timeout = self._timeout
+                        timeout_token = _GRAPH_REQUEST_TIMEOUT.set(timeout)
                         try:
                             result = await asyncio.wait_for(
                                 session.call_tool(tool_name, arguments),
-                                timeout=self._timeout,
+                                timeout=timeout,
                             )
                             if result.content and len(result.content) > 0:
                                 text = result.content[0].text
                                 try:
-                                    results.append(json.loads(text))
+                                    await keep(json.loads(text))
                                 except (json.JSONDecodeError, TypeError):
-                                    results.append({"status": "ok", "raw": text})
+                                    await keep({"status": "ok", "raw": text})
                             else:
-                                results.append({"status": "ok", "raw": ""})
+                                await keep({"status": "ok", "raw": ""})
                         except asyncio.TimeoutError:
-                            results.append(
+                            await keep(
                                 {
                                     "status": "error",
-                                    "message": f"Timed out after {self._timeout}s running '{tool_name}'",
+                                    "message": f"Timed out after {timeout}s running '{tool_name}'",
                                 }
                             )
                         except Exception as e:
-                            results.append(
+                            await keep(
                                 {
                                     "status": "error",
                                     "message": f"'{tool_name}' error: {e}",
                                 }
                             )
+                        finally:
+                            _GRAPH_REQUEST_TIMEOUT.reset(timeout_token)
 
         except Exception as e:
             # Si la connexion elle-même échoue, remplir tous les résultats manquants
             while len(results) < len(calls):
-                results.append(
+                await keep(
                     {
                         "status": "error",
                         "message": f"Graph Memory connection failed: {e}",
@@ -748,6 +1015,57 @@ class GraphMemoryClient:
 # ─────────────────────────────────────────────────────────────
 # Service Graph Bridge
 # ─────────────────────────────────────────────────────────────
+
+
+_SPACE_LONG_TIMEOUT = 3.0
+_SPACE_LONG_CONCURRENCY = 4
+_OBSERVE_RESOLVE_TIMEOUT = 10.0  # one space's metadata resolution; frees its permit if it stalls
+_OBSERVE_CALL_TIMEOUT = 10.0  # one Graph call; GraphMemoryClient turns an expired call into an error entry
+_OBSERVE_SESSION_SLACK = 15.0  # session backstop = (calls + 1) * call timeout + this: the connection and the
+                               # MCP initialize each take up to the client's own 10 s before the first call
+_OBSERVE_SESSION_SPACES = 25  # spaces per Graph session: bounds what one stall can cost
+_INGEST_NUDGE_SECONDS = 30.0
+_MAX_DOCUMENT_COUNT = 2**53 - 1
+
+
+@dataclass(frozen=True)
+class LongReading:
+    """One background LONG observation: never a URL, token or memory id.
+
+    ``binding`` is the non-secret identity of the Graph binding that was read
+    (None when it could not be resolved, so a transient fault keeps the current
+    source epoch instead of retiring a good value).
+    """
+    state: str  # known | not_connected | unknown | unavailable
+    reason: Optional[str] = None
+    documents: Optional[int] = None
+    binding: Optional[str] = None
+
+
+def _constant_binding(name: str) -> str:
+    return hashlib.sha256(f"graph.long.v1|{name}".encode()).hexdigest()
+
+
+def _session_backstop(spaces: int) -> float:
+    """Longest a healthy-or-stalled session of `spaces` memories may take: every call
+    bounded on its own, the listing included, plus slack for the connection."""
+    return (spaces + 1) * _OBSERVE_CALL_TIMEOUT + _OBSERVE_SESSION_SLACK
+
+
+def _fetch_budget(group_sizes: list[int]) -> float:
+    """Default fetch-phase budget: the sequential worst case of every session.
+
+    Groups share a few permits and a group holds one for all its sessions, so the real
+    schedule can need several waves; an average or a longest-group bound can fall below
+    it. The sum is an upper bound whatever the scheduling, and it is only a safety net:
+    each session already carries its own backstop."""
+    return sum(_session_backstop(min(_OBSERVE_SESSION_SPACES, size - start))
+               for size in group_sizes for start in range(0, size, _OBSERVE_SESSION_SPACES))
+
+
+def _resolve_budget(spaces: int) -> float:
+    """Default resolution-phase budget: every concurrency wave of per-space bounds."""
+    return -(-spaces // _SPACE_LONG_CONCURRENCY) * _OBSERVE_RESOLVE_TIMEOUT + _OBSERVE_SESSION_SLACK
 
 
 class GraphBridgeService:
@@ -774,13 +1092,138 @@ class GraphBridgeService:
         # un lambda) : zéro frame intermédiaire, la preuve byte-for-byte tient.
         self._client_factory = client_factory or GraphMemoryClient
         self._url_validator = url_validator or validate_gm_url
+        self._http_client = None
+        self._http_client_loop = None
+        self._http_client_creations = 0
+        self._http_ssl_context = None
+        self._archive_pin_cache: dict[tuple[str, str], tuple[str, ...] | None] = {}
+        self._archive_meta_generation: dict[str, int] = {}
 
     def _make_client(self, url: str, token: str, **kwargs) -> "GraphMemoryClient":
         # Site unique de construction. La factory par défaut EST la classe
         # GraphMemoryClient, donc cet appel est byte-for-byte identique à la
         # construction inline historique, y compris le kwarg timeout=180.0 du
         # chemin push/ingest (forwardé via **kwargs).
+        if self._client_factory is GraphMemoryClient:
+            kwargs.setdefault('http_client_provider', self._pooled_http_client)
         return self._client_factory(url, token, **kwargs)
+
+    async def _pooled_http_client(self, url: str):
+        """Lazily share one connection pool while keeping credentials call-scoped."""
+        loop = asyncio.get_running_loop()
+        if self._http_client is not None:
+            if self._http_client_loop is not loop:
+                raise RuntimeError("Graph HTTP client belongs to another event loop")
+            return self._http_client
+        # The pooled client can serve both schemes; derive TLS trust once from
+        # the process environment even when its first request is plain HTTP.
+        if self._http_ssl_context is None:
+            self._http_ssl_context = httpx2.create_ssl_context(trust_env=True)
+        self._http_client = httpx2.AsyncClient(
+            timeout=180.0, trust_env=False, follow_redirects=False, verify=self._http_ssl_context,
+            limits=_graph_http_limits(),
+            event_hooks={"request": [_apply_graph_request_headers]},
+        )
+        self._http_client_loop = loop
+        self._http_client_creations += 1
+        return self._http_client
+
+    async def close_http_client(self) -> None:
+        """Close the process pool after Core has drained its Graph callers."""
+        client, self._http_client = self._http_client, None
+        self._http_client_loop = None
+        if client is not None:
+            await client.aclose()
+
+    def invalidate_pinned_archive(self, space_id: str) -> None:
+        self._archive_meta_generation[space_id] = self._archive_meta_generation.get(space_id, 0) + 1
+        for key in tuple(self._archive_pin_cache):
+            if key[0] == space_id:
+                del self._archive_pin_cache[key]
+
+    async def pinned_archive(self, space_id: str, incarnation: str | None = None) -> list[str]:
+        """Return a previously verified archive pin for this space incarnation."""
+        def normalized(value):
+            if type(value) is not str:
+                return None
+            try:
+                stamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
+                if stamp.tzinfo is None:
+                    return None
+                return stamp.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+            except ValueError:
+                return None
+
+        expected_incarnation = normalized(incarnation) if incarnation is not None else None
+        if incarnation is not None:
+            if expected_incarnation is None:
+                return []
+            key = (space_id, expected_incarnation)
+            if key in self._archive_pin_cache:
+                cached = self._archive_pin_cache[key]
+                return [] if cached is None else list(cached)
+        else:
+            cached = next((value for (sid, _), value in self._archive_pin_cache.items() if sid == space_id), ...)
+            if cached is not ...:
+                return [] if cached is None else list(cached)
+        generation = self._archive_meta_generation.get(space_id, 0)
+        try:
+            raw_meta = await get_storage().get(f"{space_id}/_meta.json")
+            if generation != self._archive_meta_generation.get(space_id, 0):
+                return []
+            if raw_meta is None:
+                if expected_incarnation is not None:
+                    self._archive_pin_cache[(space_id, expected_incarnation)] = None
+                return []
+            _, meta, marker, error = await self._archive_context(space_id, raw_meta=raw_meta)
+            if generation != self._archive_meta_generation.get(space_id, 0):
+                return []
+            actual_incarnation = meta.get('created_at') if isinstance(meta, dict) else None
+            cache_incarnation = normalized(actual_incarnation)
+            if (error is not None or marker is None or type(actual_incarnation) is not str
+                    or cache_incarnation is None
+                    or (expected_incarnation is not None and cache_incarnation != expected_incarnation)):
+                if (error is None and type(actual_incarnation) is str and cache_incarnation is not None
+                        and expected_incarnation is not None):
+                    self._archive_pin_cache[(space_id, expected_incarnation)] = None
+                elif (error is None and marker is None and cache_incarnation is not None):
+                    self._archive_pin_cache[(space_id, cache_incarnation)] = None
+                return []
+            value = (marker['memory_id'],)
+            if generation != self._archive_meta_generation.get(space_id, 0):
+                return []
+            self._archive_pin_cache[(space_id, cache_incarnation)] = value
+            return list(value)
+        except Exception:
+            return []
+
+    def _make_bound_client(self, config: GraphMemoryConfig, **kwargs):
+        if config.secret_ref is None:
+            return self._make_client(config.url, config.token, **kwargs)
+        secret = config._reference_token
+        if not secret:
+            raise GraphSecretRefError()
+        with reference_context(secret):
+            try:
+                return ReferenceClient(self._make_client(config.url, secret, **kwargs), secret)
+            except Exception:
+                raise ConnectionError("Graph reference client is unavailable.") from None
+
+    async def _reference_metadata_error(self, space_id, metadata, *, raw_metadata=None):
+        try:
+            # Inspect raw keys too: duplicate graph_memory can hide a reference
+            # behind null OR a truthy legacy block. Never select that fallback.
+            if raw_metadata is None:
+                raw_metadata = await get_storage().get(f"{space_id}/_meta.json")
+            exact = parse_reference_metadata(raw_metadata)
+            if exact is None:
+                return None
+            block = metadata.get("graph_memory")
+            if exact == metadata and isinstance(block, dict) and "secret_ref" in block:
+                return None
+        except GraphSecretRefError:
+            pass
+        return {"status": "error", "connected": False, "message": REF_ERROR}
 
     async def _load_gm_config(
         self, space_id: str, *, provision: bool = False
@@ -790,7 +1233,8 @@ class GraphBridgeService:
         Thin wrapper sur le seam unique ``_resolve_or_embedded`` (P7-3) :
         conserve la signature ``(config, err)`` pour les méthodes typées de
         projection. ``provision=False`` → aucune écriture ; un space non lié
-        renvoie l'erreur historique not_found / non-connecté (byte-for-byte).
+        renvoie le refus historique not_found / non-connecté, avec un code
+        explicite lorsque le catalogue attend sa première liaison embarquée.
         """
         # Only the first asynchronous ingest needs to publish its newly
         # provisioned binding. Reads and already-bound calls stay unchanged.
@@ -821,14 +1265,33 @@ class GraphBridgeService:
             ):
                 return None, {"status": "error", "message": "Space or long binding changed during provisioning."}
             persisted = self._sentinelize_for_persist(block)
-            await _finish_local_mutation(storage.put_json(key, {**latest, "graph_memory": persisted}))
+            from ..auth.context import graph_caller, graph_session_caller
+            if graph_session_caller() is not None and 'operation' in graph_session_caller():
+                from ..auth.long_session import put_metadata
+                await put_metadata(space_id, latest, {**latest, 'graph_memory': persisted})
+            elif graph_caller() is not None and graph_caller().get('kind') == 'mid_capture':
+                from .auth_capture import put_metadata
+                await put_metadata(key, latest, {**latest, 'graph_memory': persisted})
+            elif graph_caller() is not None and original_meta.get('owner_user_id'):
+                from .auth_personal_graph import put_metadata
+                await put_metadata(space_id, latest, {**latest, 'graph_memory': persisted})
+            elif managed_ingest_caller(space_id) is not None:
+                await put_managed_ingest_binding(space_id, latest, {**latest, 'graph_memory': persisted})
+            else:
+                await _finish_local_mutation(_local_job_storage(space_id, storage).put_json(
+                    key, {**latest, "graph_memory": persisted}))
             observed = await storage.get_json(key)
             if observed is None or observed.get("created_at") != original_meta.get("created_at") or (
                 observed.get("graph_memory") != persisted
             ):
                 return None, {"status": "error", "message": "Long binding persistence could not be verified."}
-        except Exception:
-            return None, {"status": "error", "message": "Long binding persistence failed."}
+        except Exception as error:
+            from .control_errors import ControlError
+            result = {"status": "error", "message": "Long binding persistence failed."}
+            if isinstance(error, ControlError):
+                result['code'] = str(error)
+            return None, result
+        _long_changed(space_id)
         return config, err
 
     def _guard_url(self, url: str) -> Optional[dict]:
@@ -928,7 +1391,8 @@ class GraphBridgeService:
         }
 
     async def _resolve_or_embedded(
-        self, space_id: str, *, provision: bool = False
+        self, space_id: str, *, provision: bool = False, guard_in_thread: bool = False,
+        raw_meta=None, vault_status: bool = False,
     ) -> tuple[Optional[GraphMemoryConfig], Optional[dict], Optional[dict]]:
         """SOURCE UNIQUE de résolution de la config ``graph_memory`` d'un space.
 
@@ -947,22 +1411,88 @@ class GraphBridgeService:
         embedded ET explicite (corrige le trou pré-P7-3 où push/status
         construisaient un client sans ``_guard_url``, graph_bridge.py:638/:907).
         """
+        async def guard_url(url):
+            # Page reads must not block the event loop on synchronous DNS.
+            if guard_in_thread:
+                return await asyncio.to_thread(self._guard_url, url)
+            return self._guard_url(url)
+
         namespace_error = reserved_space_error(space_id)
         if namespace_error is not None:
             return None, None, namespace_error
         storage = get_storage()
-        meta_data = await storage.get_json(f"{space_id}/_meta.json")
+        if raw_meta is None:
+            # Preserve the archive mutation path's independently observable
+            # metadata read; the raw duplicate-key check follows below.
+            meta_data = await storage.get_json(f"{space_id}/_meta.json")
+        else:
+            try:
+                meta_data = json.loads(raw_meta)
+            except (TypeError, ValueError):
+                return None, None, self._archive_error()
         if meta_data is None:
             return None, None, {
                 "status": "not_found",
                 "message": f"Space '{space_id}' not found",
             }
 
+        if meta_data.get("ontology_setup") is not None:
+            from .ontology_setup import OntologySetup
+            try:
+                OntologySetup.model_validate(meta_data["ontology_setup"])
+            except ValueError:
+                return None, None, {"status": "error", "message": "Ontology setup is invalid"}
+
+        reference_error = await self._reference_metadata_error(space_id, meta_data, raw_metadata=raw_meta)
+        if reference_error is not None:
+            return None, None, reference_error
+
         block = meta_data.get("graph_memory")
         settings = get_settings()
         embedded_url = settings.long_embedded_url
 
+        from ..auth.context import graph_session_caller
+        session = graph_session_caller()
+        if session is not None and 'operation' in session and block:
+            # Inspect the binding before resolving any explicit credential or
+            # constructing an external client. Browser authority stays in Core.
+            from .memory_id import derive_memory_id
+            if (not isinstance(block, dict) or block.get('binding') != _BINDING_EMBEDDED
+                    or block.get('memory_id') != derive_memory_id(space_id)
+                    or 'secret_ref' in block or block.get('token') != EMBEDDED_TOKEN_SENTINEL):
+                return None, None, {'status': 'error', 'code': 'auth17_remote_unqualified',
+                    'message': 'Session LONG operations require the embedded primary memory.'}
+
+        from ..auth.context import graph_caller
+        capture_write = graph_caller() is not None and graph_caller().get('kind') == 'mid_capture'
+        if block and meta_data.get('owner_user_id') and graph_caller() is not None and not capture_write:
+            from .auth_personal_graph import authority
+            try:
+                _, _, _, expected_memory = authority(space_id)
+                if (not isinstance(block, dict) or block.get('memory_id') != expected_memory
+                        or block.get('binding') != 'embedded' or block.get('token') != EMBEDDED_TOKEN_SENTINEL
+                        or 'secret_ref' in block):
+                    raise ValueError
+            except Exception:
+                return None, None, {'status': 'error', 'code': 'auth17_personal_long_binding',
+                    'message': 'Personal LONG binding requires separately authorized operator recovery.'}
+
         if block:
+            if isinstance(block, dict) and "secret_ref" in block:
+                try:
+                    secret = resolve_graph_secret(space_id, block)
+                    cfg = GraphMemoryConfig(**block)
+                    cfg._reference_token = secret
+                except (GraphSecretRefError, ValueError):
+                    return None, None, {"status": "error", "connected": False, "message": REF_ERROR}
+                guard = await guard_url(cfg.url)
+                if guard is not None:
+                    return None, None, guard
+                if self._canonical_url(cfg.url) == self._canonical_url(embedded_url):
+                    namespace_error = await self._local_memory_namespace_error(cfg.memory_id)
+                    if namespace_error is not None:
+                        return None, None, namespace_error
+                return cfg, block, None
             if self._canonical_url(block.get("url", "")) == self._canonical_url(embedded_url):
                 namespace_error = await self._local_memory_namespace_error(block.get("memory_id", ""))
                 if namespace_error is not None:
@@ -975,9 +1505,18 @@ class GraphBridgeService:
                 binding is None and token == EMBEDDED_TOKEN_SENTINEL
             )
 
+            from ..auth.context import graph_caller, _graph_caller
+            caller = graph_caller()
+            if not is_embedded and caller is not None:
+                # #1281: only the embedded native Graph carries the ticket barrier.
+                return None, None, {
+                    "status": "error", "code": "auth17_remote_unqualified",
+                    "message": "A managed caller can mutate only the embedded Graph binding.",
+                    "long_authority": _LONG_AUTHORITY_MARKER,
+                }
             if not is_embedded:
                 # (1) Override explicite → tel quel, garde SSRF sur l'URL persistée.
-                guard = self._guard_url(block.get("url", ""))
+                guard = await guard_url(block.get("url", ""))
                 if guard is not None:
                     return None, None, guard
                 return GraphMemoryConfig(**block), block, None
@@ -999,7 +1538,8 @@ class GraphBridgeService:
                 }
             # Chemin lecture (provision=False) : NE GÉNÈRE PAS de secret (status
             # reste read-only). Chemin write (provision=True) : peut générer.
-            live_token = resolve_embedded_token(settings, generate=provision)
+            live_token = resolve_embedded_token(settings, generate=provision and session is None and not capture_write
+                and managed_ingest_caller(space_id) is None and not _local_store_caller(space_id))
             if not live_token:
                 return None, None, {
                     "status": "error",
@@ -1008,23 +1548,51 @@ class GraphBridgeService:
                 "message": "Embedded long-runtime secret is unavailable.",
                     "long_authority": _LONG_AUTHORITY_MARKER,
                 }
-            guard = self._guard_url(block.get("url", ""))
+            guard = await guard_url(block.get("url", ""))
             if guard is not None:
                 return None, None, guard
             cfg = GraphMemoryConfig(**{**block, "token": live_token})
+            if caller is not None:
+                _graph_caller.set({**caller, "memory_id": cfg.memory_id})
+            from ..auth.context import _graph_session_caller
+            session = _graph_session_caller.get()
+            if session is not None:
+                _graph_session_caller.set({**session, "memory_id": cfg.memory_id})
             return cfg, block, None
 
         # (3) Aucun bloc persisté.
         if not provision:
+            # #3096: with the embedded runtime the first write binds LONG, so
+            # the read must not send the agent to graph_connect. Keep the words
+            # "is not connected to Graph Memory": _resolve_read_client matches them.
+            auto_binds = block is None and bool(embedded_url)
+            error = {"status": "error"}
+            if auto_binds:
+                error["code"] = "long_not_bound"
+            elif vault_status and block is None:
+                # Status alone needs to recognize absence without an embedded runtime.
+                error["code"] = "long_not_configured"
             return None, None, {
-                "status": "error",
+                **error,
                 "message": (
                     f"Space '{space_id}' is not connected to Graph Memory. "
-                    "Use graph_connect first."
+                    + ("The embedded long runtime is configured; the first long_push "
+                       "or ingestion creates the binding automatically."
+                       if auto_binds else "Use graph_connect first.")
                 ),
             }
 
         # (3b) provision=True — chemin d'écriture (graph_push) UNIQUEMENT.
+        from ..auth.context import graph_caller
+        if graph_caller() is not None and not capture_write:
+            if meta_data.get('owner_user_id'):
+                from .auth_personal_graph import provision as provision_personal
+                return await provision_personal(self, space_id, meta_data, settings)
+            if managed_ingest_caller(space_id) is None:
+                return None, None, {
+                    "status": "error",
+                    "message": f"Space '{space_id}' is not connected to Graph Memory.",
+                }
         return await self._provision_embedded(space_id, meta_data, settings)
 
     async def _provision_embedded(
@@ -1040,12 +1608,35 @@ class GraphBridgeService:
         persisté (l'appelant n'atteint pas la persistance) ; le token enregistré
         est un état infra idempotent bénin, réutilisé au bind suivant.
         """
+        from .ontology_setup import OntologySetup
+        setup_data = meta_data.get("ontology_setup")
+        try:
+            setup = OntologySetup.model_validate(setup_data) if setup_data is not None else None
+        except ValueError:
+            return None, None, {"status": "error", "message": "Ontology setup is invalid"}
+        setup_id = hashlib.sha256((space_id + "\n" + str(meta_data.get("created_at", "")) + "\n" + (setup.model_dump_json() if setup else "")).encode()).hexdigest()
+        selected_name = setup.name if setup and setup.mode == "named" else "general"
+        setup_arguments = ({"ontology_setup_mode": setup.mode, "ontology_setup_id": setup_id,
+                            "ontology_setup_yaml": setup.content if setup.mode == "named" else None}
+                           if setup else {})
         memory_id = derive_memory_id(space_id)
         namespace_error = await self._local_memory_namespace_error(memory_id)
         if namespace_error is not None:
             return None, None, namespace_error
+        # #2913: an ``off`` job re-proves its epoch before any remote effect.
+        await _prove_local_job(space_id)
         url = settings.long_embedded_url
-        token = resolve_embedded_token(settings)
+        from ..auth.context import graph_session_caller, _graph_session_caller
+        session = graph_session_caller()
+        session_write = session is not None and 'operation' in session
+        from ..auth.context import graph_caller
+        capture_write = graph_caller() is not None and graph_caller().get('kind') == 'mid_capture'
+        ingest_caller = managed_ingest_caller(space_id)
+        qualified_write = session_write or capture_write or ingest_caller is not None
+        # #2223: under ``off`` the store runtime is the only identity authority;
+        # its installed machine credential is proven, never registered again.
+        local_store_write = not qualified_write and _local_store_caller(space_id)
+        token = resolve_embedded_token(settings, generate=not (qualified_write or local_store_write))
         if not url or not token or token == EMBEDDED_TOKEN_SENTINEL:
             return None, None, {
                 "status": "error",
@@ -1063,7 +1654,31 @@ class GraphBridgeService:
         # dans _system/tokens.json). Idempotent + rotation (P7-3 R1/R5).
         from .tokens import get_token_service
 
-        reg = await _finish_local_mutation(get_token_service().register_internal_long_token(token))
+        if qualified_write or local_store_write:
+            # Use the already installed machine transport. A browser journey
+            # never creates or rotates an MCP credential, and an ``off`` local
+            # caller never reaches the retired JSON registry (#2223).
+            from .auth_runtime import get_auth_runtime
+            from .auth_policy import RuntimeRefusal
+            runtime = get_auth_runtime()
+            unavailable = {'status': 'error', 'code': 'auth17_remote_unqualified',
+                           'message': 'The existing LONG transport is unavailable.'}
+            try:
+                if runtime is None or (await runtime.authenticate(token, internal=True)).mode != 'internal':
+                    return None, None, unavailable
+            except RuntimeRefusal:
+                if not local_store_write:
+                    raise
+                # A revoked or unknown machine credential is an explicit refusal.
+                return None, None, unavailable
+            if session_write:
+                _graph_session_caller.set({**session, 'memory_id': memory_id})
+            if ingest_caller is not None:
+                from ..auth.context import _graph_caller
+                _graph_caller.set({**ingest_caller, 'memory_id': memory_id})
+            reg = {'status': 'ok', 'current_active': True}
+        else:
+            reg = await _finish_local_mutation(get_token_service().register_internal_long_token(token))
         if reg.get("status") != "ok" or reg.get("current_active") is not True:
             return None, None, {
                 "status": "error",
@@ -1103,8 +1718,8 @@ class GraphBridgeService:
                     timeout=graph_health_timeout,
                 )
 
-            health = await gm.call_tool("system_health", {})
-            if not self._health_ok(health):
+            health = None if qualified_write else await gm.call_tool("system_health", {})
+            if not qualified_write and not self._health_ok(health):
                 return None, None, {
                     "status": "error",
                     "connected": False,
@@ -1122,6 +1737,9 @@ class GraphBridgeService:
                 ]
 
             if memory_id not in existing_ids:
+                # #2913: re-prove an ``off`` job's epoch and space after the
+                # awaited health/list calls, immediately before the mutation.
+                await _prove_local_job(space_id)
                 create = await gm.call_tool(
                     "memory_create",
                     {
@@ -1130,7 +1748,8 @@ class GraphBridgeService:
                         "description": (
                             f"Embedded long memory for Hivemind space '{space_id}'"
                         ),
-                        "ontology": "general",
+                        "ontology": selected_name,
+                        **setup_arguments,
                     },
                 )
                 # Race (P7-3 R4) : GM renvoie « existe déjà » en DICT d'erreur
@@ -1154,6 +1773,22 @@ class GraphBridgeService:
                             ),
                             "long_authority": _LONG_AUTHORITY_MARKER,
                         }
+            if setup:
+                # A managed agent uses the existing read proof for this exact
+                # derived namespace, before publishing its first binding.
+                from ..auth.context import graph_caller, graph_caller_scope
+                with ExitStack() as reads:
+                    if ingest_caller is not None:
+                        reads.enter_context(graph_caller_scope({**graph_caller(), 'level': 'read'}))
+                    applied = await gm.call_tool("ontology_get", {"memory_id": memory_id})
+                matches = (isinstance(applied, dict) and applied.get("status") == "ok"
+                           and applied.get("setup_id") == setup_id)
+                if setup.mode == "named":
+                    matches = matches and applied.get("frozen") is True and applied.get("content") == setup.content
+                else:
+                    matches = matches and applied.get("kind") == "automatic" and (applied.get("state") == "pending" or applied.get("frozen") is True)
+                if not matches:
+                    return None, None, {"status": "error", "message": "Embedded memory does not match the space ontology setup"}
         except ConnectionError as e:
             return None, None, {
                 "status": "error",
@@ -1177,7 +1812,7 @@ class GraphBridgeService:
             "url": url,
             "token": EMBEDDED_TOKEN_SENTINEL,
             "memory_id": memory_id,
-            "ontology": "general",
+            "ontology": "auto" if setup and setup.mode == "automatic" else selected_name,
         }
         cfg = GraphMemoryConfig(**{**block, "token": token})
         return cfg, block, None
@@ -1193,12 +1828,14 @@ class GraphBridgeService:
         token: str,
         memory_id: str,
         ontology: str = "general",
+        secret_ref: Optional[str] = None,
     ) -> dict:
         """Change the binding outside any active space lifecycle operation."""
         from .locks import get_lock_manager
 
         async with get_lock_manager().space_lifecycle(space_id):
-            return await self._connect_locked(space_id, url, token, memory_id, ontology)
+            return await self._connect_locked(space_id, url, token, memory_id, ontology,
+                **({"secret_ref": secret_ref} if secret_ref is not None else {}))
 
     async def _connect_locked(
         self,
@@ -1207,6 +1844,7 @@ class GraphBridgeService:
         token: str,
         memory_id: str,
         ontology: str = "general",
+        secret_ref: Optional[str] = None,
     ) -> dict:
         """
         Connecte un space à une instance Graph Memory.
@@ -1247,11 +1885,27 @@ class GraphBridgeService:
 
         # Vérifier que le space existe
         meta_data = await storage.get_json(f"{space_id}/_meta.json")
+        if meta_data and meta_data.get("ontology_setup") is not None:
+            return {"status": "error", "code": "ontology_locked", "message": "Ontology and memory destination are fixed at space creation"}
+
         if meta_data is None:
             return {
                 "status": "not_found",
                 "message": f"Space '{space_id}' not found",
             }
+
+        graph_config = None
+        if secret_ref is not None:
+            try:
+                secret = resolve_graph_secret(space_id, {
+                    "url": url, "memory_id": memory_id, "token": token,
+                    "binding": _BINDING_EXPLICIT, "secret_ref": secret_ref,
+                })
+                graph_config = GraphMemoryConfig(url=url, token="", memory_id=memory_id,
+                    ontology=ontology, secret_ref=secret_ref)
+                graph_config._reference_token = secret
+            except (GraphSecretRefError, ValueError):
+                return {"status": "error", "message": REF_ERROR}
 
         # Garde SSRF sur l'URL fournie AVANT toute construction de client.
         guard = self._guard_url(url)
@@ -1265,7 +1919,8 @@ class GraphBridgeService:
 
         # Tester la connexion à graph-memory
         try:
-            gm = self._make_client(url, token)
+            gm = (self._make_client(url, token) if graph_config is None
+                  else self._make_bound_client(graph_config))
 
             # Vérifier la santé — fail-closed : healthy UNIQUEMENT si status ∈
             # {ok, healthy} (une réponse malformée n'est PAS un succès, MINOR-1).
@@ -1332,16 +1987,13 @@ class GraphBridgeService:
         # Sauvegarder la config dans _meta.json — binding EXPLICITE (P7-3) :
         # un override opérateur est classé "explicit", jamais confondu avec un
         # embedded. _sentinelize_for_persist est un no-op ici (token conservé).
-        graph_config = GraphMemoryConfig(
-            url=url,
-            token=token,
-            memory_id=memory_id,
-            ontology=ontology,
-        )
+        if graph_config is None:
+            graph_config = GraphMemoryConfig(url=url, token=token, memory_id=memory_id, ontology=ontology)
         meta_data["graph_memory"] = self._sentinelize_for_persist(
             {**graph_config.model_dump(), "binding": _BINDING_EXPLICIT}
         )
         await storage.put_json(f"{space_id}/_meta.json", meta_data)
+        _long_changed(space_id)
 
         logger.info(
             "Space '%s' connected to Graph Memory '%s' (%s)",
@@ -1358,6 +2010,7 @@ class GraphBridgeService:
                 "memory_id": memory_id,
                 "ontology": ontology,
                 "memory_created": memory_created,
+                **({"secret_ref": secret_ref} if secret_ref is not None else {}),
             },
         }
 
@@ -1485,13 +2138,28 @@ class GraphBridgeService:
             bank_relpath(item["key"], space_id): item["content"] for item in bank_data
         }
 
+        from .auth_authorship import read_sources
+        from .control_errors import ControlError
+        authorship_by_file, skipped_authorship = {}, set()
+        for name, content in bank_files.items():
+            try:
+                authorship_by_file[name] = read_sources(content)
+            except ControlError:
+                skipped_authorship.add(name)
+        original_empty = not bank_files
+        bank_files = {name: content for name, content in bank_files.items()
+                      if name not in skipped_authorship}
+        if skipped_authorship and not bank_files:
+            return {"status": "ok", "space_id": space_id, "pushed": 0,
+                    "pushed_files": [], "errors": len(skipped_authorship),
+                    "skipped_authorship": sorted(skipped_authorship)}
+
         # Le test d'early-return s'appuie sur l'emptiness ORIGINALE de la bank
         # (avant filtrage volatil), de sorte qu'une bank vide → no-write path
         # (pas de contact GM, pas d'orphelins, pas de watermark), invariant pinné
         # par test_empty_bank_skips_push_and_records_no_watermark. Une bank
         # NON-vide mais 100% volatile, elle, PROCÈDE jusqu'à GM pour que les
         # orphelins bank-mirror enregistrés soient quand même réconciliés.
-        original_empty = not bank_files
 
         # Garde-fou volatil (P4-8) : partition APRÈS bank_relpath, match sur le
         # BASENAME du relpath normalisé (un "1.MEMORY_BANK/activeContext.md" est
@@ -1520,6 +2188,22 @@ class GraphBridgeService:
                 "errors": 0,
             }
 
+        if meta_data.get("ontology_setup") is not None:
+            documents = []
+            for filename, content in bank_files.items():
+                raw = content.encode("utf-8")
+                documents.append({"filename": filename, "source_path": _BANK_PROJECTION_PREFIX + filename,
+                                  "content_base64": base64.b64encode(raw).decode("ascii"),
+                                  "sha256": hashlib.sha256(raw).hexdigest(),
+                                  **({"metadata": {"authorship_sources": authorship_by_file[filename]}} if authorship_by_file[filename] else {})})
+            result = await self.ingest_async(space_id, documents=documents, options={"replace_existing": True}, _bank_projection=True)
+            if result.get("status") != "ok":
+                return result
+            return {**result, "space_id": space_id, "status": "queued",
+                    "message": "Bank batch admitted; follow ingestion jobs for completion.",
+                    "pushed": 0, "pushed_files": [], "deleted": 0, "errors": len(result.get("errors", [])),
+                    "skipped_volatile": skipped_volatile}
+
         # P7-3 : chemin d'écriture → résout (et auto-bind embedded si non lié).
         # ``gm_config`` est le bloc brut (token sentinel pour un embedded) que le
         # tail ré-persiste ; ``config`` porte le token VIVANT pour le client.
@@ -1531,7 +2215,7 @@ class GraphBridgeService:
         memory_id = config.memory_id
 
         # Connexion à graph-memory
-        gm = self._make_client(config.url, config.token, timeout=180.0)
+        gm = self._make_bound_client(config, timeout=180.0)
 
         try:
             # 1. Lister les documents existants dans graph-memory
@@ -1613,6 +2297,12 @@ class GraphBridgeService:
                 # Encoder en base64 et ingérer
                 content_bytes = content.encode("utf-8")
                 content_b64 = base64.b64encode(content_bytes).decode("ascii")
+                metadata = {"authorship_sources": authorship_by_file[filename]} if authorship_by_file[filename] else {}
+                # LOCAL-2 (§4.4): the pushing local caller's closed provenance.
+                [projected], refusal = _with_submission([{"metadata": metadata}], None)
+                if refusal is not None:
+                    return refusal
+                metadata = projected.get("metadata") or {}
                 calls.append(
                     (
                         "memory_ingest",
@@ -1620,6 +2310,7 @@ class GraphBridgeService:
                             "memory_id": memory_id,
                             "content_base64": content_b64,
                             "filename": filename,
+                            **({"metadata": metadata} if metadata else {}),
                         },
                     )
                 )
@@ -1639,7 +2330,7 @@ class GraphBridgeService:
             # bank_files.keys()`` est INTERDIT : il supprimerait des docs
             # canoniques/archive.
             prior_mirror = set(gm_config.get("bank_mirror") or [])
-            orphan_candidates = (prior_mirror & existing_docs) - set(bank_files.keys())
+            orphan_candidates = (prior_mirror & existing_docs) - set(bank_files.keys()) - skipped_authorship
             # Garde-fou volatil : ne jamais évincer un volatil déjà présent dans
             # GM — comparaison par basename pour couvrir les noms préfixés.
             orphan_docs = {
@@ -1684,8 +2375,9 @@ class GraphBridgeService:
             pushed_files: list[str] = []
             deleted_before_reingest = 0
             cleaned = 0
-            errors = 0
-            error_details = []
+            errors = len(skipped_authorship)
+            error_details = [{"filename": name, "error": "invalid_authorship"}
+                             for name in sorted(skipped_authorship)]
 
             for (action, filename), result in zip(call_metadata, results):
                 if result.get("status") == "error":
@@ -1747,7 +2439,10 @@ class GraphBridgeService:
         # le chemin de commit, jamais fabriqué, monotone-ou-absent.
         bv, cid, term = await self._read_committed_coords(space_id)
         prev_bv = gm_config.get("bank_version")
-        if bv is None:
+        if skipped_authorship:
+            # A partial source projection cannot claim the newer commit.
+            gm_config["flagged"] = True
+        elif bv is None:
             # Coords absentes (cas courant : #8 production de commits non landé).
             if isinstance(prev_bv, int):
                 # Préserve les coords réelles antérieures ; ne régresse pas.
@@ -1781,14 +2476,23 @@ class GraphBridgeService:
         # P7-8 : les orphelins dont le nettoyage a été SAUTÉ faute d'id mirror
         # résolvable RESTENT au ledger — ils redeviennent candidats au prochain
         # push au lieu de sortir silencieusement du périmètre de nettoyage.
-        gm_config["bank_mirror"] = sorted(set(bank_files.keys()) | unresolved_orphans)
+        gm_config["bank_mirror"] = sorted(set(bank_files.keys()) | unresolved_orphans
+                                         | (prior_mirror & skipped_authorship))
 
         # P7-3 : re-persistance SENTINELISÉE — pour un binding embedded, le token
         # vivant (dé-sentinelisé dans ``config``) n'est JAMAIS réécrit sur disque
         # (donc jamais copié tel quel dans un backup brut de _meta.json). No-op
         # pour un binding explicite (token opérateur conservé).
-        meta_data["graph_memory"] = self._sentinelize_for_persist(gm_config)
-        await storage.put_json(f"{space_id}/_meta.json", meta_data)
+        updated_meta = {**meta_data, 'graph_memory': self._sentinelize_for_persist(gm_config)}
+        from ..auth.context import graph_caller, graph_session_caller
+        if graph_session_caller() is not None and 'operation' in graph_session_caller():
+            from ..auth.long_session import put_metadata
+            await put_metadata(space_id, meta_data, updated_meta)
+        elif graph_caller() is not None and meta_data.get('owner_user_id'):
+            from .auth_personal_graph import put_metadata
+            await put_metadata(space_id, meta_data, updated_meta)
+        else:
+            await storage.put_json(f"{space_id}/_meta.json", updated_meta)
 
         result = {
             "status": "ok",
@@ -1797,11 +2501,13 @@ class GraphBridgeService:
             "pushed": pushed,
             "pushed_files": pushed_files,
             "skipped_volatile": skipped_volatile,
+            "skipped_authorship": sorted(skipped_authorship),
             "deleted_before_reingest": deleted_before_reingest,
             "cleaned_orphans": cleaned,
             "errors": errors,
             "duration_seconds": duration,
         }
+        _long_changed(space_id)
 
         if error_details:
             result["error_details"] = error_details
@@ -1822,16 +2528,305 @@ class GraphBridgeService:
     # STATUS — Vérifier la connexion et les stats
     # ─────────────────────────────────────────────────────────
 
-    async def status(self, space_id: str, *, include_graph: bool = False) -> dict:
+    async def document_counts(self, space_ids: list[str]) -> dict[str, dict]:
+        """Read display-only counts for an already authorized page (at most 100).
+
+        No provisioning, document listing or protocol decisions. The page budget
+        covers local binding resolution, session setup and all stats calls.
+        """
+        from ..auth.context import _graph_caller, graph_caller, get_effective_token_info, is_managed
+        from ..tools.exposure import _managed_personal_long_read
+
+        def view(state, documents=None, reason=None):
+            return dict(state=state, documents=documents,
+                        as_of=datetime.now(timezone.utc).isoformat(), reason=reason)
+
+        if len(space_ids) > 100:
+            raise ValueError('LONG counts require a bounded space page')
+        counts = {sid: view('unavailable', reason='timeout') for sid in space_ids}
+        groups = {}
+        semaphore = asyncio.Semaphore(_SPACE_LONG_CONCURRENCY)
+        managed = is_managed(get_effective_token_info())
+        deadline = asyncio.get_running_loop().time() + _SPACE_LONG_TIMEOUT
+
+        async def resolve(sid):
+            async with semaphore:
+                async def read():
+                    meta = await get_storage().get_json(f'{sid}/_meta.json')
+                    if not isinstance(meta, dict):
+                        counts[sid] = view('unavailable', reason='error')
+                        return
+                    if not meta.get('graph_memory'):
+                        error = await self._reference_metadata_error(sid, meta)
+                        counts[sid] = (view('unavailable', reason='error') if error
+                                       else view('not_connected'))
+                        return
+                    config, _, error = await self._resolve_or_embedded(sid, provision=False, guard_in_thread=True)
+                    if error or config is None:
+                        counts[sid] = view('unavailable', reason='error')
+                        return
+                    caller = graph_caller()
+                    # #1592: a browser session caller is bound to one memory, so
+                    # it travels with its own space's batch (R1-F2).
+                    from ..auth.context import graph_session_caller
+                    session = graph_session_caller()
+                    # Match the client's suffix normalization, preserving URL case.
+                    url = config.url.rstrip('/')
+                    for suffix in ('/mcp', '/sse'):
+                        if url.endswith(suffix):
+                            url = url[:-len(suffix)]
+                    credential = config._reference_token if config.secret_ref else config.token
+                    key = (url, credential, json.dumps(caller, sort_keys=True),
+                           sid if managed or session is not None else None)
+                    groups.setdefault(key, []).append((sid, config, caller, session))
+
+                try:
+                    # Reuse the existing personal read authority, never the
+                    # global embedded token alone for a managed personal space.
+                    result = await _managed_personal_long_read(read, sid, (), {})
+                    if isinstance(result, dict):
+                        counts[sid] = view('unavailable', reason='error')
+                except Exception:
+                    counts[sid] = view('unavailable', reason='error')
+
+        async def fetch(rows):
+            from ..auth.context import _graph_session_caller
+            async with semaphore:
+                token = _graph_caller.set(rows[0][2])
+                session = _graph_session_caller.set(rows[0][3])
+                try:
+                    remaining = max(0.001, deadline - asyncio.get_running_loop().time())
+                    client = self._make_bound_client(rows[0][1], timeout=remaining)
+                    results = await client.call_tools_batch([
+                        ('memory_stats', {'memory_id': config.memory_id}) for _, config, _, _ in rows])
+                    for index, (sid, _, _, _) in enumerate(rows):
+                        stats = results[index] if isinstance(results, list) and index < len(results) else None
+                        if not isinstance(stats, dict) or stats.get('status') != 'ok':
+                            counts[sid] = view('unavailable', reason='error')
+                            continue
+                        count = stats.get('document_count')
+                        counts[sid] = (view('known', count) if type(count) is int and 0 <= count <= 2**53 - 1
+                                       else view('unknown', reason='invalid_response'))
+                except TimeoutError:
+                    for sid, *_ in rows:
+                        counts[sid] = view('unavailable', reason='timeout')
+                except Exception:
+                    for sid, *_ in rows:
+                        counts[sid] = view('unavailable', reason='unreachable')
+                finally:
+                    _graph_session_caller.reset(session)
+                    _graph_caller.reset(token)
+
+        try:
+            async with asyncio.timeout(_SPACE_LONG_TIMEOUT):
+                await asyncio.gather(*(resolve(sid) for sid in space_ids))
+                await asyncio.gather(*(fetch(rows) for rows in groups.values()))
+        except TimeoutError:
+            pass  # Unfinished entries retain their explicit timeout observation.
+        return counts
+
+    async def observe_long(self, space_ids: list[str], *, timeout: Optional[float] = None) -> dict[str, LongReading]:
+        """Background LONG counts for the operational observer (OP3), at most 100 spaces.
+
+        Unlike `document_counts` this has no request principal and mints none.
+        A managed personal space needs a per-principal Graph identity and a
+        sealed local-mode space is absent from every count, so both are reported
+        unobservable without a Graph call. It never provisions or writes. Graph
+        answers `memory_stats` with `ok` and zeros for a memory that does not
+        exist, so a zero is accepted only when the same session lists the memory.
+        """
+        from . import local_mode
+        from .auth_runtime import get_auth_runtime
+        from .authority_reads import long_observer_proof
+
+        runtime = get_auth_runtime()
+        native = runtime is not None and runtime.native_route_ready
+
+        if len(space_ids) > 100:
+            raise ValueError('LONG observations require a bounded space batch')
+        loop = asyncio.get_running_loop()
+        # An explicit `timeout` bounds the whole call (split between the two phases);
+        # by default each phase gets a budget derived from its own bounds.
+        resolve_budget = timeout / 2 if timeout is not None else _resolve_budget(len(space_ids))
+        deadline = loop.time() + timeout if timeout is not None else None
+        readings = {sid: LongReading('unavailable', 'timeout') for sid in space_ids}
+        groups: dict = {}
+        semaphore = asyncio.Semaphore(_SPACE_LONG_CONCURRENCY)
+
+        async def resolve_one(sid):
+            try:
+                if not local_mode.space_visible(sid):
+                    readings[sid] = LongReading('unavailable', 'unobservable', binding=_constant_binding('unobservable'))
+                    return
+                meta = await get_storage().get_json(f'{sid}/_meta.json')
+                if not isinstance(meta, dict):
+                    readings[sid] = LongReading('unavailable', 'error')
+                    return
+                if meta.get('owner_user_id'):
+                    readings[sid] = LongReading('unavailable', 'unobservable', binding=_constant_binding('unobservable'))
+                    return
+                if not meta.get('graph_memory'):
+                    error = await self._reference_metadata_error(sid, meta)
+                    readings[sid] = (LongReading('unavailable', 'error') if error
+                                     else LongReading('not_connected', binding=_constant_binding('unbound')))
+                    return
+                config, block, error = await self._resolve_or_embedded(sid, provision=False, guard_in_thread=True)
+                if error or config is None or not isinstance(block, dict):
+                    readings[sid] = LongReading('unavailable', 'error')
+                    return
+                # Identity of the binding, never its credential: replacing the
+                # target or kind retires the source epoch, rotating a secret does not.
+                kind, url = _binding_view(block), self._canonical_url(config.url)
+                binding = hashlib.sha256(json.dumps(['graph.long.v1', kind, url, config.memory_id],
+                    separators=(',', ':')).encode()).hexdigest()
+                scoped = native and kind == _BINDING_EMBEDDED
+                if scoped and (config.memory_id != derive_memory_id(sid) or config.secret_ref is not None
+                               or block.get('token') != EMBEDDED_TOKEN_SENTINEL):
+                    readings[sid] = LongReading('unavailable', 'error', binding=binding)
+                    return
+                credential = config._reference_token if config.secret_ref else config.token
+                groups.setdefault((url, credential, scoped), []).append((sid, config, binding))
+                readings[sid] = LongReading('unavailable', 'timeout', binding=binding)  # until its session answers
+            except Exception:
+                readings[sid] = LongReading('unavailable', 'error')
+
+        async def resolve(sid):
+            async with semaphore:
+                try:
+                    # Bounded per space: a stalled read frees its permit instead of holding it
+                    # until the phase ends, so spaces queued behind it still resolve.
+                    await asyncio.wait_for(resolve_one(sid), _OBSERVE_RESOLVE_TIMEOUT)
+                except TimeoutError:
+                    readings[sid] = LongReading('unavailable', 'timeout')
+
+        async def fetch(group, scoped):
+            async with semaphore:
+                # Short sessions, each applied as soon as it ends: a stall or a
+                # whole-call deadline only costs the session in flight, never the
+                # readings of earlier sessions or of healthy memories.
+                group = sorted(group, key=lambda row: row[0])  # reproducible sessions
+                for start in range(0, len(group), _OBSERVE_SESSION_SPACES):
+                    await session(group[start:start + _OBSERVE_SESSION_SPACES], scoped)
+
+        def settle(rows, answered, failure, finished):
+            """Turn the replies obtained so far into readings. Synchronous on purpose: it
+            also runs when the whole-call deadline cancels a session, so what completed is kept."""
+            listing = answered.get(0)
+            memories = listing.get('memories') if isinstance(listing, dict) and listing.get('status') == 'ok' else None
+            listed = ({m.get('id') for m in memories if isinstance(m, dict)}
+                      if isinstance(memories, list) else None)
+            for index, (sid, config, binding) in enumerate(rows, start=1):
+                if index not in answered:
+                    if failure:
+                        readings[sid] = LongReading('unavailable', failure, binding=binding)
+                    elif finished:
+                        readings[sid] = LongReading('unknown', 'invalid_response', binding=binding)
+                    continue  # cancelled before it answered: its provisional timeout reading stands
+                stats = answered[index]
+                if not isinstance(stats, dict) or stats.get('status') != 'ok':
+                    readings[sid] = LongReading('unavailable', 'error', binding=binding)
+                    continue
+                count = stats.get('document_count')
+                if type(count) is not int or not 0 <= count <= _MAX_DOCUMENT_COUNT:
+                    readings[sid] = LongReading('unknown', 'invalid_response', binding=binding)
+                elif count == 0 and (listed is None or config.memory_id not in listed):
+                    readings[sid] = LongReading('unknown', 'memory_unconfirmed', binding=binding)
+                else:
+                    readings[sid] = LongReading('known', documents=count, binding=binding)
+
+        async def session(rows, scoped):
+            answered: dict = {}
+            failure, finished = None, False
+            budget = _session_backstop(len(rows))
+
+            async def read_batch():
+                async with AsyncExitStack() as stack:
+                    options = {}
+                    if scoped:
+                        options['observer_proof'] = await stack.enter_async_context(
+                            long_observer_proof(runtime, [sid for sid, _, _ in rows], timeout=budget))
+                    client = self._make_bound_client(rows[0][1], timeout=_OBSERVE_CALL_TIMEOUT, **options)
+                    return await client.call_tools_batch(
+                        [('memory_list', {})]
+                        + [('memory_stats', {'memory_id': config.memory_id}) for _, config, _ in rows],
+                        on_result=answered.__setitem__)
+
+            try:
+                # The session cap covers proof issuance and all Graph calls. The
+                # phase deadline can still settle replies obtained before cancellation.
+                returned = await asyncio.wait_for(read_batch(), budget)
+                if isinstance(returned, list):
+                    for index, reply in enumerate(returned):
+                        answered.setdefault(index, reply)
+                finished = True
+            except TimeoutError:
+                failure = 'timeout'
+            except Exception:
+                failure = 'unreachable'
+            finally:
+                settle(rows, answered, failure, finished)
+
+        # Two phases with their own budgets: a stalled metadata read costs only its
+        # own space (resolved ones keep going), and a stalled session only its own.
+        try:
+            async with asyncio.timeout(resolve_budget):
+                await asyncio.gather(*(resolve(sid) for sid in space_ids))
+        except TimeoutError:
+            pass  # Unresolved entries keep their explicit timeout reading.
+        if groups:  # unbound, sealed and personal spaces need no Graph session at all
+            fetch_budget = (max(0.001, deadline - loop.time()) if deadline is not None
+                            else _fetch_budget([len(rows) for rows in groups.values()]))
+            try:
+                async with asyncio.timeout(fetch_budget):
+                    await asyncio.gather(*(fetch(rows, scoped) for (_, _, scoped), rows in groups.items()))
+            except TimeoutError:
+                pass  # Unfinished entries keep their explicit timeout reading.
+        return readings
+
+    async def status(self, space_id: str, *, include_graph: bool = False, archive: bool = False) -> dict:
         """Read connection state and the independent MID archive backlog."""
-        from .mid_archive import projection_status
+        from .mid_archive import archive_index_hold, projection_status
         from .mid_automation import automation_policy
 
-        result = await self._connection_status(space_id, include_graph=include_graph)
+        result = (await self._archive_graph_status(space_id, include_graph=include_graph)
+                  if archive else await self._connection_status(space_id, include_graph=include_graph))
         if result.get("status") != "not_found":
-            result["mid_automation"] = automation_policy()
+            result["mid_automation"] = await automation_policy(space_id)
             result["mid_archive_projection"] = await projection_status(get_storage(), space_id)
+            index = result if archive else result.get("mid_archive_index")
+            hold = archive_index_hold(index) if isinstance(index, dict) else None
+            if hold:
+                result["mid_archive_projection"]["hold"] = hold
         return result
+
+    async def _archive_graph_status(self, space_id: str, *, include_graph: bool) -> dict:
+        """Inspect an existing archive through its read-only incarnation guard."""
+        client, memory_id, _, err = await self._resolve_archive_destination(space_id, vault_status=True)
+        base = {"status": "ok", "space_id": space_id, "archive": True}
+        if err is not None:
+            absent = err.get("reason") == "archive_not_configured" or err.get("status") == "not_configured"
+            if err.get("code") in ("long_not_bound", "long_not_configured"):
+                absent = await self._archive_pin_inventory_empty(space_id)
+            return {**base, "connected": not absent, "reachable": False,
+                    "reason": "archive_not_configured" if absent else "archive_unavailable",
+                    "message": "Memory Vault has not been created yet." if absent else "Memory Vault is unavailable."}
+        try:
+            stats = await client.call_tool("memory_stats", {"memory_id": memory_id})
+            if not isinstance(stats, dict) or stats.get("status") != "ok":
+                raise ValueError("archive statistics unavailable")
+            result = {**base, "connected": True, "reachable": True,
+                      "graph_stats": {key: stats.get(key, 0) for key in
+                                      ("document_count", "entity_count", "relation_count")},
+                      "embedding_collection": _embedding_collection_view(stats.get("embedding_collection")),
+                      "embedding_identity": _embedding_identity_view(stats.get("embedding_identity"))}
+            result["graph_stats"]["entity_types"] = stats.get("entity_types", {})
+            if include_graph:
+                raw = await client.call_tool("memory_graph", {"memory_id": memory_id, "format": "preview"})
+                result["graph_view"] = _graph_view_payload(raw)
+            return result
+        except Exception:
+            return {**base, "connected": True, "reachable": False,
+                    "reason": "archive_unavailable", "message": "Memory Vault is unavailable."}
 
     async def _connection_status(self, space_id: str, *, include_graph: bool = False) -> dict:
         """
@@ -1863,6 +2858,9 @@ class GraphBridgeService:
 
         gm_config = meta_data.get("graph_memory")
         if not gm_config:
+            reference_error = await self._reference_metadata_error(space_id, meta_data)
+            if reference_error is not None:
+                return reference_error
             # P7-3 : non lié → rapport READ-ONLY (aucun réseau, aucune écriture,
             # aucune génération de secret). Si le runtime embarqué est configuré,
             # on signale la liaison automatique au premier long_push.
@@ -1902,7 +2900,7 @@ class GraphBridgeService:
 
         # Tester la connexion et récupérer les stats + documents
         try:
-            gm = self._make_client(config.url, config.token)
+            gm = self._make_bound_client(config)
 
             calls = [
                 ("memory_stats", {"memory_id": config.memory_id}),
@@ -1912,10 +2910,10 @@ class GraphBridgeService:
                 calls.append(
                     (
                         "memory_graph",
-                        {"memory_id": config.memory_id, "format": "full"},
+                        {"memory_id": config.memory_id, "format": "preview"},
                     )
                 )
-            results = await gm.call_tools_batch(calls)
+            results, mid_archive_index = await self._status_reads(space_id, config, gm, calls, include_graph=include_graph)
 
             stats = results[0]
             doc_list = results[1]
@@ -1950,7 +2948,8 @@ class GraphBridgeService:
                     )
 
             graph_view = _graph_view_payload(results[2]) if include_graph else None
-            mid_archive_index = await self.archive_index_status(space_id)
+            if mid_archive_index is None:
+                mid_archive_index = await self.archive_index_status(space_id)
 
         except ConnectionError as e:
             return {
@@ -1963,6 +2962,7 @@ class GraphBridgeService:
                     "url": config.url,
                     "memory_id": config.memory_id,
                     "ontology": config.ontology,
+                    **({"secret_ref": config.secret_ref} if config.secret_ref is not None else {}),
                 },
                 "last_push": config.last_push,
                 "push_count": config.push_count,
@@ -1982,6 +2982,7 @@ class GraphBridgeService:
                     "url": config.url,
                     "memory_id": config.memory_id,
                     "ontology": config.ontology,
+                    **({"secret_ref": config.secret_ref} if config.secret_ref is not None else {}),
                 },
                 "long_authority": _LONG_AUTHORITY_MARKER,
                 "watermark": _watermark_view(gm_config),
@@ -1998,6 +2999,7 @@ class GraphBridgeService:
                 "url": config.url,
                 "memory_id": config.memory_id,
                 "ontology": config.ontology,
+                **({"secret_ref": config.secret_ref} if config.secret_ref is not None else {}),
             },
             "last_push": config.last_push,
             "push_count": config.push_count,
@@ -2012,6 +3014,61 @@ class GraphBridgeService:
             "long_authority": _LONG_AUTHORITY_MARKER,
             "watermark": _watermark_view(gm_config),
         }
+
+    async def _status_reads(self, space_id, config, client, calls, *, include_graph):
+        """Continue one plain read's batch only while its binding/caller agree.
+
+        The batch owns every MCP cancellation scope. No session escapes into
+        another call/task, and transport faults retain batch error handling.
+        Reference clients and full-graph reads retain their existing contract.
+        """
+        if include_graph or not isinstance(client, GraphMemoryClient):
+            return await client.call_tools_batch(calls), None
+
+        archive = self._archive_error("archive_unavailable")
+        marker = None
+        fallback = False
+        headers = client._headers
+
+        async def continue_read(index, reply):
+            nonlocal archive, marker, fallback
+            if index == 1:
+                # Preserve the second binding resolution, at the same point as
+                # the old archive read. Its ContextVar rebinding must not change
+                # the identity carried by the already opened batch.
+                from ..auth.context import _graph_caller, _graph_session_caller
+                caller_token = _graph_caller.set(_graph_caller.get())
+                session_token = _graph_session_caller.set(_graph_session_caller.get())
+                try:
+                    archive_config, _, marker, error = await self._archive_context(space_id)
+                    if error is not None:
+                        archive = error
+                    elif marker is None:
+                        archive = {"status": "error", "reason": "archive_not_configured",
+                                   "message": "No archive destination is configured."}
+                    elif archive_config.model_dump() != config.model_dump() or client._headers != headers:
+                        fallback = True
+                    else:
+                        calls.append(_TimedGraphRead("memory_list", {}, 60.0))
+                except Exception:
+                    archive = self._archive_error("archive_unavailable")
+                finally:
+                    _graph_session_caller.reset(session_token)
+                    _graph_caller.reset(caller_token)
+            elif index == 2:
+                try:
+                    remote = self._archive_remote_memory_result(reply, marker["memory_id"])
+                    if not self._archive_destination_matches(marker, remote):
+                        archive = self._archive_error()
+                    else:
+                        calls.append(_TimedGraphRead("memory_embedding_status", {"memory_id": marker["memory_id"]}, 60.0))
+                except Exception:
+                    archive = self._archive_error("archive_unavailable")
+            elif index == 3:
+                archive = self._archive_embedding_status(reply)
+
+        results = await client.call_tools_batch(calls, on_result=continue_read)
+        return results[:2], None if fallback else archive
 
     # ─────────────────────────────────────────────────────────
     # DISCONNECT — Retirer la connexion graph-memory
@@ -2047,6 +3104,9 @@ class GraphBridgeService:
         storage = get_storage()
 
         meta_data = await storage.get_json(f"{space_id}/_meta.json")
+        if meta_data and meta_data.get("ontology_setup") is not None:
+            return {"status": "error", "code": "ontology_locked", "message": "Ontology and memory destination are fixed at space creation"}
+
         if meta_data is None:
             return {
                 "status": "not_found",
@@ -2069,6 +3129,7 @@ class GraphBridgeService:
         old_config = meta_data["graph_memory"]
         meta_data["graph_memory"] = None
         await storage.put_json(f"{space_id}/_meta.json", meta_data)
+        _long_changed(space_id)
 
         logger.info(
             "Space '%s' disconnected from Graph Memory '%s'",
@@ -2148,6 +3209,7 @@ class GraphBridgeService:
         persisted_block = self._sentinelize_for_persist(embedded_block)
         latest_meta["graph_memory"] = persisted_block
         await storage.put_json(f"{space_id}/_meta.json", latest_meta)
+        _long_changed(space_id)
 
         previous_view: dict | None = None
         if isinstance(previous_config, dict):
@@ -2175,6 +3237,7 @@ class GraphBridgeService:
                 "url": config.url,
                 "memory_id": config.memory_id,
                 "ontology": config.ontology,
+                **({"secret_ref": config.secret_ref} if config.secret_ref is not None else {}),
             },
             "previous_graph_memory": previous_view,
             "note": (
@@ -2196,6 +3259,27 @@ class GraphBridgeService:
     # ne lisent/écrivent jamais commit_id/bank_version/term, n'appellent jamais
     # assert_commit_allowed, ne touchent jamais _hivemind/.
 
+    async def analytics_target(self, space_id: str, *, archive: bool = False):
+        """Resolve local, guarded analytics routing without a Graph session.
+
+        Archive remote-incarnation validation travels in the observer's one
+        batched session; this method never provisions, lists Graph memories,
+        consumes content or supplies business authority.
+        """
+        from .analytics.activity import destination
+        if archive:
+            config, _, marker, error = await self._archive_context(space_id)
+            if error is not None or marker is None or not marker.get('remote_created_at'):
+                return None
+            memory_id = marker['memory_id']
+        else:
+            config, error = await self._load_gm_config(space_id)
+            if error is not None or config is None or self._guard_url(config.url) is not None:
+                return None
+            marker, memory_id = None, config.memory_id
+        client = self._make_bound_client(config, timeout=60.0)
+        return destination(config.url,memory_id), client, memory_id, marker
+
     async def _resolve_read_client_and_memory(
         self, space_id: str
     ) -> tuple[Any, Optional[str], Optional[dict]]:
@@ -2205,28 +3289,20 @@ class GraphBridgeService:
             guard = self._guard_url(config.url)
             if guard is not None:
                 return None, None, guard
-            return self._make_client(config.url, config.token), config.memory_id, None
+            return self._make_bound_client(config), config.memory_id, None
 
         return None, None, err or {"status": "error", "message": "Graph Memory binding is unavailable"}
 
     async def _resolve_read_client(self, space_id: str) -> tuple[Any, Optional[dict]]:
         """Resolve global ontology access, without granting a memory namespace."""
-        client, _, err = await self._resolve_read_client_and_memory(space_id)
-        if err is None:
-            return client, None
-
-        if err is not None and not ("is not connected to Graph Memory" in err.get("message", "")):
-            return None, err
-
-        # Global ontology tools do not take memory_id. No document/job call
-        # may use this unbound client or infer a memory ID from space_id.
-        storage = get_storage()
-        meta_data = await storage.get_json(f"{space_id}/_meta.json")
-        if meta_data is None:
-            return None, {
-                "status": "not_found",
-                "message": f"Space '{space_id}' not found",
-            }
+        if space_id:
+            client, _, err = await self._resolve_read_client_and_memory(space_id)
+            if err is None:
+                return client, None
+            if "is not connected to Graph Memory" not in (err or {}).get("message", ""):
+                return None, err
+            if await get_storage().get_json(f"{space_id}/_meta.json") is None:
+                return None, {"status": "not_found", "message": "Space not found"}
 
         settings = get_settings()
         embedded_url = settings.long_embedded_url
@@ -2253,7 +3329,7 @@ class GraphBridgeService:
             return err
 
         try:
-            return await gm.call_tool("ontology_list", {})
+            return await gm.call_library_tool("ontology_list", {})
         except ConnectionError as e:
             return {
                 "status": "error",
@@ -2275,7 +3351,7 @@ class GraphBridgeService:
             return err
 
         try:
-            return await gm.call_tool("ontology_get", {"name": name})
+            return await gm.call_library_tool("ontology_get", {"name": name})
         except ConnectionError as e:
             return {
                 "status": "error",
@@ -2287,6 +3363,219 @@ class GraphBridgeService:
                 "message": f"ontology_get error: {e}",
             }
 
+    async def get_effective_ontology(self, space_id: str, scope: str) -> dict:
+        """Read the default catalogue applied to one server-resolved namespace.
+
+        ``scope`` is ``document`` (the space's documentary memory) or
+        ``mid_archive`` (its pinned MID-archive memory). The memory ID never
+        comes from the caller and never leaves this method.
+        """
+        unavailable = {"status": "error", "scope": scope,
+                       "message": "The effective ontology is unavailable.", **_LONG_AUTHORITY_MARKER}
+        meta = None
+        if scope == "document":
+            meta = await get_storage().get_json(f"{space_id}/_meta.json")
+            if meta and meta.get("ontology_setup") is not None and not meta.get("graph_memory"):
+                from .ontology_setup import OntologySetup
+                try:
+                    setup = OntologySetup.model_validate(meta["ontology_setup"])
+                except ValueError:
+                    return unavailable
+                return {"status": "ok", "space_id": space_id, "scope": scope,
+                        "kind": setup.mode, "state": "pending" if setup.mode == "automatic" else "ready",
+                        "frozen": setup.mode == "named", "name": setup.name, "content": setup.content,
+                        "usage": "empty", "can_change": True,
+                        "selection_etag": self._unbound_ontology_etag(meta, scope),
+                        **_LONG_AUTHORITY_MARKER}
+            if isinstance(meta, dict) and not meta.get('graph_memory') and get_settings().long_embedded_url:
+                return {'status': 'ok', 'space_id': space_id, 'scope': scope,
+                    'kind': 'unconfigured', 'state': 'pending', 'frozen': False,
+                    'name': '', 'content': '', 'usage': 'empty', 'can_change': True,
+                    'selection_etag': self._unbound_ontology_etag(meta, scope), **_LONG_AUTHORITY_MARKER}
+        if scope == "document":
+            client, memory_id, err = await self._resolve_read_client_and_memory(space_id)
+        elif scope == "mid_archive":
+            try:
+                client, memory_id, err = await self._optional_archive_reader(space_id)
+                if err is None and client is None:
+                    err = await self._absent_archive_error(space_id) or {
+                        "status": "error", "reason": "archive_not_configured",
+                        "message": "No archive destination is configured."}
+                if err is not None and (
+                    err.get("reason") == "archive_not_configured" or err.get("code") == "long_not_bound"
+                ):
+                    if not await self._archive_pin_inventory_empty(space_id):
+                        err = self._archive_error("archive_unavailable")
+                    elif get_settings().long_embedded_url:
+                        meta = await get_storage().get_json(f"{space_id}/_meta.json")
+                        if isinstance(meta, dict) and self._valid_incarnation(meta.get("created_at")):
+                            return {"status": "ok", "space_id": space_id, "scope": scope,
+                                    "kind": "automatic", "state": "pending", "frozen": False,
+                                    "name": "", "content": "", "usage": "empty", "can_change": True,
+                                    "selection_etag": self._unbound_ontology_etag(meta, scope),
+                                    **_LONG_AUTHORITY_MARKER}
+            except Exception:
+                client, memory_id, err = None, None, self._archive_error("archive_unavailable")
+        else:
+            return {"status": "error", "message": "scope must be 'document' or 'mid_archive'"}
+        if err is not None:
+            return {**err, "scope": scope, **_LONG_AUTHORITY_MARKER}
+        try:
+            res = await client.call_tool("ontology_get", {"memory_id": memory_id})
+        except Exception:
+            return unavailable
+        if not isinstance(res, dict) or res.get("status") != "ok":
+            # Graph messages may name the backend memory: keep them out.
+            return unavailable
+        selection = {"usage": res.get("usage") if res.get("usage") in ("empty", "used") else "unknown",
+                     "can_change": res.get("can_change") is True,
+                     "selection_etag": res.get("selection_etag") if isinstance(res.get("selection_etag"), str) else "",
+                     "selection_origin": "saved" if isinstance(res.get('setup_id'), str) and re.fullmatch('[a-f0-9]{64}', res['setup_id'])
+                        else "restored" if isinstance(meta, dict) and isinstance(meta.get('catalog_restore_origin'), dict) else "unknown"}
+        if res.get("kind") == "automatic" and res.get("state") == "pending":
+            return {"status": "ok", "space_id": space_id, "scope": scope, "kind": "automatic",
+                    "state": "pending", "frozen": False, "name": "", "content": "", **selection, **_LONG_AUTHORITY_MARKER}
+        kind, name, content = res.get("kind"), res.get("name"), res.get("content")
+        if kind not in ("named", "automatic") or not isinstance(name, str) or not isinstance(content, str):
+            return unavailable
+        automatic = re.fullmatch(r"auto_[0-9a-f]{16}", name) is not None
+        if automatic != (kind == "automatic") or (
+            automatic and name != "auto_" + hashlib.sha256(content.encode()).hexdigest()[:16]
+        ):
+            return unavailable
+        return {
+            "status": "ok",
+            "space_id": space_id,
+            "scope": scope,
+            "kind": kind,
+            "state": "ready",
+            "frozen": automatic or res.get("frozen") is True,
+            "name": name,
+            "version": res.get("version") if isinstance(res.get("version"), str) else "",
+            "description": res.get("description") if isinstance(res.get("description"), str) else "",
+            "entity_types_count": res.get("entity_types_count") if type(res.get("entity_types_count")) is int else 0,
+            "relation_types_count": res.get("relation_types_count") if type(res.get("relation_types_count")) is int else 0,
+            "content": content,
+            **selection,
+            **_LONG_AUTHORITY_MARKER,
+        }
+
+    @staticmethod
+    def _unbound_ontology_etag(meta, scope):
+        return hashlib.sha256(json.dumps([meta.get('created_at'), meta.get('ontology_setup'), scope],
+            sort_keys=True).encode()).hexdigest()
+
+    async def set_ontology(self, space_id, scope, ontology, expected_selection):
+        """Resolve the exact corpus; Graph alone changes its stored definition."""
+        from .locks import get_lock_manager
+        from .ontology_setup import prepare_ontology_setup
+        from ..auth.context import (graph_caller, graph_caller_scope,
+            graph_session_caller, graph_session_caller_scope)
+        if scope not in ('document', 'mid_archive'):
+            return {'status': 'error', 'code': 'invalid_ontology_scope'}
+        try:
+            setup = await prepare_ontology_setup(ontology, None)
+        except ValueError:
+            return {'status': 'error', 'code': 'invalid_ontology', 'message': 'The selected ontology model is unavailable.'}
+        session, caller = graph_session_caller(), graph_caller()
+        async with get_lock_manager().space_lifecycle(space_id):
+            meta = await get_storage().get_json(f'{space_id}/_meta.json')
+            if not isinstance(meta, dict):
+                return {'status': 'not_found'}
+            unbound = not meta.get('graph_memory')
+            initial_archive = False
+            if scope == 'mid_archive':
+                if unbound:
+                    if (meta.get('graph_memory') is not None or not self._valid_incarnation(meta.get('created_at'))
+                            or not await self._archive_pin_inventory_empty(space_id)):
+                        return {**self._archive_error('archive_unavailable'), 'scope': scope}
+                    if expected_selection != self._unbound_ontology_etag(meta, scope):
+                        return {'status': 'error', 'code': 'ontology_selection_changed'}
+                    _, error = await self._load_gm_config(space_id, provision=True)
+                    if error is not None:
+                        return error
+                _, archive_meta, marker, error = await self._archive_context(space_id)
+                if error is not None:
+                    return error
+                if marker is None and not await self._archive_pin_inventory_empty(space_id):
+                    return {**self._archive_error('archive_unavailable'), 'scope': scope}
+                initial_archive = marker is None or not marker.get('remote_created_at')
+                if initial_archive:
+                    if expected_selection != self._unbound_ontology_etag(meta, scope):
+                        return {'status': 'error', 'code': 'ontology_selection_changed'}
+                    error = await self._provision_selection_archive(space_id, archive_meta, marker)
+                    if error is not None:
+                        return error
+            elif unbound:
+                if expected_selection != self._unbound_ontology_etag(meta, scope):
+                    return {'status': 'error', 'code': 'ontology_selection_changed'}
+                config, error = await self._load_gm_config(space_id, provision=True)
+                if error is not None:
+                    return error
+            with ExitStack() as reads:
+                if scope == 'mid_archive' and session is not None:
+                    reads.enter_context(graph_session_caller_scope({k:session[k] for k in
+                        ('user_id', 'session_id', 'binding_id', 'space_id')}))
+                if scope == 'mid_archive' and caller is not None:
+                    reads.enter_context(graph_caller_scope({**caller, 'level': 'read'}))
+                if scope == 'document':
+                    client, memory_id, error = await self._resolve_read_client_and_memory(space_id)
+                else:
+                    client, memory_id, error = await self._resolve_archive_read_client_and_memory(space_id)
+                if error is not None:
+                    return {**error, 'scope': scope}
+                if unbound or initial_archive:
+                    initial = await client.call_tool('ontology_get', {'memory_id': memory_id})
+                    if initial.get('can_change') is not True:
+                        return {'status': 'error', 'code': 'ontology_in_use', 'scope': scope}
+                    expected_selection = initial.get('selection_etag')
+            with ExitStack() as write:
+                if session is not None:
+                    write.enter_context(graph_session_caller_scope({**session, 'memory_id': memory_id,
+                        'operation': 'long_archive_ontology_set' if scope == 'mid_archive' else 'long_ontology_set'}))
+                if caller is not None:
+                    write.enter_context(graph_caller_scope({**caller, 'memory_id': memory_id}))
+                result = await client.call_tool('memory_ontology_set', {'memory_id': memory_id,
+                    'expected_selection': expected_selection, 'mode': setup.mode,
+                    'content': setup.content if setup.mode == 'named' else None})
+            if not isinstance(result, dict) or result.get('status') != 'ok':
+                return {'status': 'error', 'scope': scope,
+                    'code': result.get('code', 'ontology_selection_unavailable') if isinstance(result, dict) else 'ontology_selection_unavailable',
+                    'message': 'The ontology change was refused or could not be confirmed. Refresh before repeating.'}
+            _long_changed(space_id)
+            return {'status': 'ok', 'space_id': space_id, 'scope': scope}
+
+    async def _provision_selection_archive(self, space_id, meta, marker):
+        """The ordinary archive shell, explicitly chosen before its first capture."""
+        from ..auth.context import graph_session_caller, graph_session_caller_scope
+        session = graph_session_caller()
+        if session is None:
+            return {'status': 'error', 'code': 'auth17_user_session_required',
+                'message': 'The first Memory Vault setup requires a current user session.'}
+        config, _, _, error = await self._archive_context(space_id)
+        if error is not None:
+            return error
+        memory_id = self._archive_memory_id(space_id, meta)
+        if marker is None:
+            marker = {'memory_id': memory_id, 'initial_preimage_id': 'ontology_setup'}
+            await self._persist_archive_marker(space_id, meta, marker, previous=None)
+        if marker.get('initial_preimage_id') != 'ontology_setup':
+            return self._archive_error('initial_capture_pending')
+        identity = self._unbound_ontology_etag(meta, 'mid_archive')
+        client = self._make_bound_client(config, timeout=60.0)
+        with graph_session_caller_scope({**session, 'operation': 'long_archive_ontology_set', 'memory_id': memory_id}):
+            created = await client.call_tool('memory_create', {'memory_id': memory_id,
+                'name': f'MID archives — {space_id}', 'description': 'Retained working-memory captures',
+                'ontology': 'general', 'ontology_setup_mode': 'automatic', 'ontology_setup_id': identity})
+            if created.get('status') not in ('created', 'exists'):
+                return self._archive_error('archive_unavailable')
+            choice = await client.call_tool('ontology_get', {'memory_id': memory_id})
+            remote = await self._archive_remote_memory(client, memory_id)
+        if choice.get('setup_id') != identity or remote is None:
+            return self._archive_error()
+        await self._persist_archive_marker(space_id, meta, {**marker, 'remote_created_at': remote['created_at']}, previous=marker)
+        return None
+
     async def validate_ontology(self, space_id: str, content_yaml: str) -> dict:
         """Valide une ontologie YAML sans persistance.
 
@@ -2297,7 +3586,7 @@ class GraphBridgeService:
             return err
 
         try:
-            return await gm.call_tool("ontology_validate", {"content_yaml": content_yaml})
+            return await gm.call_library_tool("ontology_validate", {"content_yaml": content_yaml})
         except ConnectionError as e:
             return {
                 "status": "error",
@@ -2310,14 +3599,29 @@ class GraphBridgeService:
             }
 
 
+    async def _absent_archive_error(self, space_id: str) -> Optional[dict]:
+        """After the reader found no pin, None only for a bound space without archive.
+
+        An unknown space, a missing or unusable binding (including after a
+        disconnect that left a pin behind) returns the documentary binding
+        error, so an archive-only read never reports a confirmed absence.
+        """
+        _, err = await self._load_gm_config(space_id)
+        return err
+
     async def _optional_archive_reader(self, space_id: str):
         # Legacy/documentary-only spaces keep their original transport contract.
-        meta = await get_storage().get_json(f"{space_id}/_meta.json")
-        if not meta or not isinstance(meta.get("created_at"), str) or not meta["created_at"] or (
-            not isinstance(meta.get("graph_memory"), dict)
-        ):
+        storage = get_storage()
+        meta = await storage.get_json(f"{space_id}/_meta.json")
+        if not meta or not isinstance(meta.get("graph_memory"), dict):
             return None, None, None
-        if await get_storage().get_json(self._archive_binding_key(space_id, meta)) is None:
+        if not self._valid_incarnation(meta.get("created_at")):
+            # Without a valid incarnation the pin key cannot be derived. Absence
+            # is proven only by an empty pin inventory; any pin is unverifiable.
+            if await self._archive_pin_inventory_empty(space_id):
+                return None, None, None
+            return None, None, self._archive_error("archive_unavailable")
+        if await storage.get_json(self._archive_binding_key(space_id, meta)) is None:
             return None, None, None
         return await self._resolve_archive_read_client_and_memory(space_id)
 
@@ -2342,6 +3646,36 @@ class GraphBridgeService:
         return {**result, "partial": True, "warnings": [*result.get("warnings", []), {"scope": "mid_archive", "reason": reason,
             "message": "Archive evidence is unavailable; documentary results only."}]}
 
+    @staticmethod
+    async def _pending_archive_warning(space_id: str) -> dict | None:
+        from .mid_archive import pending_prefix
+        try:
+            # Presence is enough: only the projector's exact document proof
+            # removes an intent. Never scan bodies or guess from job status.
+            pending = await get_storage().list_objects(pending_prefix(space_id), max_keys=1)
+            if not isinstance(pending, list):
+                raise ValueError
+            if not pending:
+                return None
+            reason = "archive_projection_pending"
+            message = "Retained MID captures are not yet verified in LONG; results may omit compacted facts."
+        except Exception:
+            reason = "archive_projection_unavailable"
+            message = "Retained MID capture availability could not be verified; results may omit compacted facts."
+        return {"scope": "mid_archive", "reason": reason, "message": message, "action": "long_pending_list"}
+
+    async def _with_pending_archive(self, space_id: str, before: dict | None, result: dict) -> dict:
+        # Keep a pending observation even if ACK completes during Graph I/O,
+        # and also notice captures created while these indexes were read.
+        after = await self._pending_archive_warning(space_id)
+        if before is None and after is None:
+            return result
+        warnings = list(result.get("warnings", []))
+        for warning in (before, after):
+            if warning is not None and warning not in warnings:
+                warnings.append(warning)
+        return {**result, "partial": True, "warnings": warnings}
+
     async def _query_with_archives(self, space_id: str, query: str, limit: int, tool: str) -> dict:
         config, err = await self._load_gm_config(space_id)
         if err is not None:
@@ -2349,22 +3683,27 @@ class GraphBridgeService:
         guard = self._guard_url(config.url)
         if guard is not None:
             return guard
+        before = await self._pending_archive_warning(space_id)
+
+        async def finish(result):
+            return await self._with_pending_archive(space_id, before, result)
+
         try:
-            gm = self._make_client(config.url, config.token)
+            gm = self._make_bound_client(config)
             result = await gm.call_tool(tool, {"memory_id": config.memory_id, "query": query, "limit": limit})
             if not isinstance(result, dict) or result.get("status") != "ok":
                 return result
             try:
                 archive, archive_id, err = await self._optional_archive_reader(space_id)
                 if err is not None:
-                    return self._archive_partial(result, err)
+                    return await finish(self._archive_partial(result, err))
                 if archive is None:
-                    return result
+                    return await finish(result)
                 other = await archive.call_tool(tool, {"memory_id": archive_id, "query": query, "limit": limit})
                 if not isinstance(other, dict) or other.get("status") != "ok":
-                    return self._archive_partial(result, other if isinstance(other, dict) else None)
+                    return await finish(self._archive_partial(result, other if isinstance(other, dict) else None))
             except Exception:
-                return self._archive_partial(result)
+                return await finish(self._archive_partial(result))
             ids = [config.memory_id, archive_id]
             out = {**result, "memory_ids": ids}
             if any('partial' in r or 'warnings' in r for r in (result, other)):
@@ -2402,15 +3741,107 @@ class GraphBridgeService:
                 out["stats"] = {**result["stats"], "entities_found": len(out["entities"]),
                     "rag_chunks_retained": len(out["rag_chunks"]), "rag_chunk_limit": chunk_limit,
                     "rag_chunks_filtered": result["stats"]["rag_chunks_filtered"] + other["stats"]["rag_chunks_filtered"]}
-            return out
+            return await finish(out)
         except ConnectionError as e:
             return {"status": "error", "message": f"Could not connect to Graph Memory: {e}"}
         except Exception as e:
             return {"status": "error", "message": f"{tool} error: {e}"}
 
-    async def query(self, space_id: str, query: str, limit: int = 10) -> dict:
-        """Structured retrieval across documents and archives, without an LLM."""
-        return await self._query_with_archives(space_id, query, limit, "memory_query")
+    async def answer_graph(self, space_id, scope, expected_memory, documents, text):
+        """Use the guarded binding of the cited corpus. Older servers can supply only citations."""
+        nodes = [{"id": "doc:" + ident, "label": title, "filename": title, "node_type": "document"}
+                 for ident, title in documents.items()]
+        raw = {"status": "ok", "format": "preview", "nodes": nodes, "edges": []}
+        partial = True
+        try:
+            # The text is ready. Bound optional graph enrichment, including archive resolution.
+            async with asyncio.timeout(5):
+                resolve = (self._resolve_archive_read_client_and_memory if scope == "mid_archive"
+                           else self._resolve_read_client_and_memory)
+                client, memory_id, error = await resolve(space_id)
+                if not error and memory_id and memory_id == expected_memory:
+                    result = await client.call_tool("memory_graph", {
+                        "memory_id": memory_id, "format": "preview", "document_ids": list(documents), "answer_text": text})
+                    if (result.get("status") == "ok" and result.get("memory_id") == memory_id
+                            and result.get("format") == "answer"):
+                        raw["nodes"] = nodes + [n for n in result["nodes"] if n.get("node_type") == "entity"]
+                        raw["edges"] = result["edges"]
+                        partial = result.get("truncated", False)
+        except Exception:
+            # The cited passages already establish the document nodes.
+            pass
+        view = _graph_view_payload(raw)
+        view["truncated"] |= partial
+        return view
+
+    async def query(self, space_id: str, query: str, limit: int = 10, *, scope: str = "all",
+                    capture_selection: str = "all") -> dict:
+        """Structured retrieval across documents and archives, without an LLM.
+
+        ``capture_selection="latest"`` asks Graph Memory for the latest
+        succeeded capture of each bank file only (#3022). The response's
+        ``capture_selection`` then states what was really searched.
+        """
+        # Omitted scope is the established agent contract. A page's explicit
+        # selection must never turn into a fallback to the other namespace.
+        if scope == "all" and capture_selection == "all":
+            return await self._query_with_archives(space_id, query, limit, "memory_query")
+        # Only the archive holds successive captures of the same bank file.
+        latest = capture_selection == "latest" and scope == "mid_archive"
+        if (not isinstance(scope, str) or scope not in {"document", "mid_archive"}
+                or not isinstance(query, str) or not 0 < len(query) <= 4000 or not query.strip()
+                or type(limit) is not int or not 1 <= limit <= 20
+                or not (latest or capture_selection == "all")):
+            return {"status": "error", "message": "Invalid query scope or bounds"}
+        if scope == "mid_archive":
+            client, memory_id, err = await self._resolve_archive_read_client_and_memory(space_id)
+            if err is not None:
+                return err
+        else:
+            config, err = await self._load_gm_config(space_id)
+            if err is not None:
+                return err
+            guard = self._guard_url(config.url)
+            if guard is not None:
+                return guard
+            client, memory_id = self._make_bound_client(config), config.memory_id
+        # A Memory-only read keeps the combined read's retained-capture
+        # observation: an older readable archive is not evidence for a newer
+        # capture. Documents are another corpus and carry no such warning.
+        archive = scope == "mid_archive"
+        before = await self._pending_archive_warning(space_id) if archive else None
+        try:
+            arguments = {"memory_id": memory_id, "query": query, "limit": limit}
+            # The default call stays byte-identical for every existing caller.
+            result = await client.call_tool(
+                "memory_query", {**arguments, "capture_selection": "latest"} if latest else arguments)
+            answered = (isinstance(result, dict) and result.get("status") == "ok"
+                        and result.get("memory_id") == memory_id)
+            if latest and not answered:
+                # A Graph Memory that predates capture selection may refuse the
+                # argument; one plain read keeps the corpus available.
+                result = await client.call_tool("memory_query", arguments)
+            if not isinstance(result, dict) or result.get("status") != "ok":
+                return {"status": "error", "message": "Graph query is unavailable"}
+            rows = [row for key in ("entities", "rag_chunks", "source_documents")
+                    for row in result.get(key, [])] if all(isinstance(result.get(key, []), list)
+                    for key in ("entities", "rag_chunks", "source_documents")) else [None]
+            if result.get("memory_id") != memory_id or any(
+                not isinstance(row, dict) or row.get("memory_id", memory_id) != memory_id for row in rows
+            ):
+                return {"status": "error", "message": "Graph query scope mismatch"}
+            out = {**result, "space_id": space_id, "scope": scope}
+            if latest:
+                # Only the echo of the answering call proves a latest-only read:
+                # a Graph Memory that ignored the argument searched full history,
+                # and that read must never be presented as the latest captures.
+                if not (answered and result.get("capture_selection") == "latest"):
+                    out.pop("capture_selection_documents", None)
+                    out["capture_selection"] = "all"
+            return await self._with_pending_archive(space_id, before, out) if archive else out
+        except Exception:
+            # Upstream errors may contain credentials or private endpoint URLs.
+            return {"status": "error", "message": "Graph query is unavailable"}
 
     async def search(self, space_id: str, query: str, limit: int = 10) -> dict:
         """Graph-first retrieval across independently typed document/archive graphs."""
@@ -2446,6 +3877,11 @@ class GraphBridgeService:
                 "message": "Provide exactly one of content or content_base64",
             }
 
+        if isinstance(source_path, str) and source_path.strip().lstrip("/").startswith(_BANK_PROJECTION_PREFIX):
+            meta = await get_storage().get_json(f"{space_id}/_meta.json")
+            if meta and meta.get("ontology_setup") is not None:
+                return {"status": "error", "message": "Source path is reserved for internal MID indexing"}
+
         config, err = await self._load_gm_config(space_id)
         if err is not None:
             return err
@@ -2468,11 +3904,17 @@ class GraphBridgeService:
             arguments["source_path"] = source_path
         if source_modified_at is not None:
             arguments["source_modified_at"] = source_modified_at
+        # LOCAL-2 (§4.4): same server-written provenance as asynchronous work.
+        [projected], refusal = _with_submission(
+            [{} if metadata is None else {"metadata": metadata}], None)
+        if refusal is not None:
+            return refusal
+        metadata = projected.get("metadata")
         if metadata is not None:
             arguments["metadata"] = metadata
 
         try:
-            gm = self._make_client(config.url, config.token, timeout=180.0)
+            gm = self._make_bound_client(config, timeout=180.0)
             return await gm.call_tool("memory_ingest", arguments)
         except ConnectionError as e:
             return {
@@ -2537,14 +3979,85 @@ class GraphBridgeService:
             # redirect this maintenance operation to an explicit endpoint.
             return _reindex_error("unsupported_runtime")
 
-        gm = self._make_client(
-            config.url,
-            config.token,
+        return await self._dispatch_reindex(config, config.memory_id)
+
+    async def reindex_archive(self, space_id: str) -> dict:
+        """Resolve the existing embedded pin, then maintain only its archive index."""
+        from ..auth.context import (graph_caller, graph_caller_scope, graph_session_caller,
+                                   graph_session_caller_scope)
+        from .locks import get_lock_manager
+
+        lifecycle = get_lock_manager().space_lifecycle(space_id)
+        meta_key = f"{space_id}/_meta.json"
+        session, caller = graph_session_caller(), graph_caller()
+        try:
+            storage = get_storage()
+            with ExitStack() as scope:
+                # The remote pin proof is a read in the same caller's space.
+                if session is not None:
+                    scope.enter_context(graph_session_caller_scope({
+                        key: session[key] for key in ("user_id", "session_id", "binding_id", "space_id")
+                    }))
+                if caller is not None:
+                    scope.enter_context(graph_caller_scope({**caller, "level": "read"}))
+                async with lifecycle:
+                    raw_meta = await storage.get(meta_key)
+                    if raw_meta is None:
+                        return _reindex_error("space_not_found")
+                    block = json.loads(raw_meta).get("graph_memory")
+                    if not isinstance(block, dict):
+                        return _reindex_error("archive_not_configured")
+                    if (block.get("binding") != _BINDING_EMBEDDED
+                            or block.get("token") != EMBEDDED_TOKEN_SENTINEL or "secret_ref" in block):
+                        return _reindex_error("unsupported_runtime")
+                    config, meta, marker, error = await self._archive_context(space_id, raw_meta=raw_meta)
+                    if error is not None:
+                        return _reindex_error("binding_unavailable")
+                    if marker is None:
+                        return _reindex_error("archive_not_configured")
+                memory_id = marker["memory_id"]
+                remote = await self._archive_remote_memory(
+                    self._make_bound_client(config, timeout=60.0), memory_id)
+                if not self._archive_destination_matches(marker, remote):
+                    return _reindex_error("archive_destination_changed")
+
+            # Recheck the local pin after Graph I/O. Operational metadata may
+            # change without changing the archive's identity.
+            if not await self._archive_pin_current(space_id, meta, block, marker):
+                return _reindex_error("archive_destination_changed")
+        except Exception:
+            return _reindex_error("archive_unavailable")
+
+        # Graph serializes maintenance for this exact namespace. Holding the
+        # space lock during rebuild would also stall unrelated receipt and worker paths.
+        with ExitStack() as scope:
+            if session is not None:
+                scope.enter_context(graph_session_caller_scope({**session, "memory_id": memory_id}))
+            if caller is not None:
+                scope.enter_context(graph_caller_scope({**caller, "memory_id": memory_id}))
+            return await self._dispatch_reindex(config, memory_id)
+
+    async def _archive_pin_current(self, space_id, meta, block, marker):
+        """Recheck the local incarnation and complete archive pin after the remote read."""
+        from .locks import get_lock_manager
+        storage = get_storage()
+        async with get_lock_manager().space_lifecycle(space_id):
+            latest = await storage.get_json(f"{space_id}/_meta.json")
+            current = latest.get("graph_memory") if isinstance(latest, dict) else None
+            return (isinstance(current, dict) and latest.get("created_at") == meta["created_at"]
+                    and self._archive_parent_identity(current) == self._archive_parent_identity(block)
+                    and current.get("binding") == _BINDING_EMBEDDED
+                    and current.get("token") == EMBEDDED_TOKEN_SENTINEL and "secret_ref" not in current
+                    and await storage.get_json(self._archive_binding_key(space_id, meta)) == marker)
+
+    async def _dispatch_reindex(self, config: GraphMemoryConfig, memory_id: str) -> dict:
+        gm = self._make_bound_client(
+            config,
             timeout=_REINDEX_CLIENT_TIMEOUT_SECONDS,
         )
         try:
             raw_result = await gm.call_tool(
-                "memory_reindex", {"memory_id": config.memory_id}
+                "memory_reindex", {"memory_id": memory_id}
             )
         except (ConnectionError, TimeoutError):
             return _reindex_uncertain("runtime_unavailable")
@@ -2641,7 +4154,7 @@ class GraphBridgeService:
                 return guard
 
             try:
-                gm = self._make_client(config.url, config.token)
+                gm = self._make_bound_client(config)
                 # UN seul read read-only : document_list.
                 doc_list = await gm.call_tool(
                     "document_list", {"memory_id": config.memory_id}
@@ -2712,6 +4225,23 @@ class GraphBridgeService:
             "archive_unavailable": "The archive destination could not be verified.",
         }[reason]}
 
+    @staticmethod
+    def _valid_incarnation(value) -> bool:
+        """Only a value the space producer writes may derive a pin key.
+
+        Legacy metadata uses ``+00:00`` and authority-store spaces use the
+        canonical microsecond ``Z`` form. Both must round-trip unchanged.
+        """
+        if not isinstance(value, str) or _INCARNATION_SHAPE.fullmatch(value) is None:
+            return False
+        try:
+            if value.endswith('Z'):
+                parsed = datetime.fromisoformat(value[:-1] + '+00:00')
+                return parsed.isoformat(timespec='microseconds').replace('+00:00', 'Z') == value
+            return datetime.fromisoformat(value).isoformat() == value
+        except ValueError:
+            return False
+
     def _archive_memory_id(self, space_id: str, meta: dict) -> str:
         block = meta["graph_memory"]
         identity = [space_id, meta["created_at"], self._canonical_url(block["url"]), block["memory_id"]]
@@ -2719,6 +4249,16 @@ class GraphBridgeService:
 
     def _archive_binding_key(self, space_id: str, meta: dict) -> str:
         return f"{space_id}/_mid_archive_bindings/{self._archive_memory_id(space_id, meta)}.json"
+
+    @staticmethod
+    async def _archive_pin_inventory_empty(space_id: str) -> bool:
+        # The expected key can disappear when the parent or incarnation
+        # changes. A retained pin anywhere under the prefix blocks first setup.
+        try:
+            pins = await get_storage().list_objects(f"{space_id}/_mid_archive_bindings/", max_keys=1)
+        except Exception:
+            return False
+        return isinstance(pins, list) and not pins
 
     def _archive_parent_identity(self, block):
         if not isinstance(block, dict):
@@ -2728,20 +4268,9 @@ class GraphBridgeService:
             binding = "embedded" if block.get("token") == EMBEDDED_TOKEN_SENTINEL else "explicit"
         return binding, self._canonical_url(block.get("url", "")), block.get("memory_id")
 
-    async def _archive_context(self, space_id: str):
-        """Read the parent binding and validate its local archive marker, without provisioning."""
-        config, block, err = await self._resolve_or_embedded(space_id)
-        if err is not None:
-            return None, None, None, err
-        # Resolve credentials/SSRF once, then choose the pin belonging to this
-        # parent and space incarnation. Operational counters are not identity.
-        meta = await get_storage().get_json(f"{space_id}/_meta.json")
-        if not meta or not isinstance(meta.get("created_at"), str) or not meta["created_at"] or (
-            self._archive_parent_identity(meta.get("graph_memory")) != self._archive_parent_identity(block)
-        ):
-            return None, None, None, self._archive_error()
-        marker = await get_storage().get_json(self._archive_binding_key(space_id, meta))
-        if marker is not None and (
+    def _valid_archive_marker(self, marker, space_id, meta):
+        """Validate the existing Core-owned MID archive pin without effects."""
+        return marker is None or not (
             not isinstance(marker, dict)
             or set(marker) - {"memory_id", "initial_preimage_id", "remote_created_at"}
             or marker.get("memory_id") != self._archive_memory_id(space_id, meta)
@@ -2750,7 +4279,34 @@ class GraphBridgeService:
             or ("remote_created_at" in marker and (
                 not isinstance(marker["remote_created_at"], str) or not marker["remote_created_at"]
             ))
+        )
+
+    async def _archive_context(self, space_id: str, *, raw_meta=None, vault_status: bool = False):
+        """Read the parent binding and validate its local archive marker, without provisioning."""
+        if raw_meta is None:
+            # Archive mutations retain the second read so a metadata change in
+            # the middle of validation cannot authorize a mixed incarnation.
+            if vault_status:
+                config, block, err = await self._resolve_or_embedded(space_id, vault_status=True)
+            else:
+                config, block, err = await self._resolve_or_embedded(space_id)
+            meta = await get_storage().get_json(f"{space_id}/_meta.json")
+        else:
+            config, block, err = await self._resolve_or_embedded(space_id, raw_meta=raw_meta)
+            try:
+                meta = json.loads(raw_meta)
+            except (TypeError, ValueError):
+                return None, None, None, self._archive_error()
+        if err is not None:
+            return None, None, None, err
+        # Resolve credentials/SSRF once, then choose the pin belonging to this
+        # parent and space incarnation. Operational counters are not identity.
+        if not meta or not self._valid_incarnation(meta.get("created_at")) or (
+            self._archive_parent_identity(meta.get("graph_memory")) != self._archive_parent_identity(block)
         ):
+            return None, None, None, self._archive_error()
+        marker = await get_storage().get_json(self._archive_binding_key(space_id, meta))
+        if not self._valid_archive_marker(marker, space_id, meta):
             return None, None, None, self._archive_error()
         if self._canonical_url(config.url) == self._canonical_url(get_settings().long_embedded_url):
             namespace_error = await self._local_memory_namespace_error(self._archive_memory_id(space_id, meta))
@@ -2770,7 +4326,16 @@ class GraphBridgeService:
             raise ValueError("archive binding changed")
         # Push/disconnect rewrite metadata independently. They must never own
         # the archive pin, including while construction is still resumable.
-        await _finish_local_mutation(storage.put_json(key, marker))
+        from ..auth.context import graph_caller, graph_session_caller
+        if graph_session_caller() is not None and graph_session_caller().get('operation') == 'long_ontology_set':
+            from ..auth.long_session import put_archive_marker
+            await put_archive_marker(space_id, key, previous, marker)
+        elif graph_caller() is not None and graph_caller().get('kind') == 'mid_capture':
+            from .auth_capture import put_metadata
+            await put_metadata(key, previous, marker)
+        else:
+            await _finish_local_mutation(_local_job_storage(space_id, storage).put_json(key, marker))
+        self.invalidate_pinned_archive(space_id)
         observed = await storage.get_json(meta_key)
         if not observed or observed.get("created_at") != meta["created_at"] or (
             self._archive_parent_identity(observed.get("graph_memory")) != self._archive_parent_identity(meta["graph_memory"])
@@ -2781,6 +4346,10 @@ class GraphBridgeService:
     @staticmethod
     async def _archive_remote_memory(client, memory_id: str):
         result = await client.call_tool("memory_list", {})
+        return GraphBridgeService._archive_remote_memory_result(result, memory_id)
+
+    @staticmethod
+    def _archive_remote_memory_result(result, memory_id: str):
         if not isinstance(result, dict) or result.get("status") != "ok" or (
             not isinstance(result.get("memories"), list)
         ):
@@ -2796,7 +4365,14 @@ class GraphBridgeService:
     @staticmethod
     def _archive_frozen(remote: dict) -> bool:
         name = remote.get("ontology")
-        return isinstance(name, str) and re.fullmatch(r"auto_[0-9a-f]{16}", name) is not None
+        return isinstance(name, str) and (re.fullmatch(r"auto_[0-9a-f]{16}", name) is not None
+            or remote.get('ontology_setup_mode') == 'named')
+
+    @staticmethod
+    def _archive_destination_matches(marker: dict, remote: dict | None) -> bool:
+        return remote is not None and marker.get("remote_created_at") == remote["created_at"] and (
+            remote.get("ontology") == "general" or GraphBridgeService._archive_frozen(remote)
+        )
 
     async def prepare_archive_ingest(self, space_id: str, *, preimage_id: str) -> dict:
         """Pin the first complete capture, then bootstrap its independent archive catalogue."""
@@ -2809,7 +4385,7 @@ class GraphBridgeService:
             config, meta, marker, err = await self._archive_context(space_id)
             if err is not None:
                 return err
-            client = self._make_client(config.url, config.token, timeout=60.0)
+            client = self._make_bound_client(config, timeout=60.0)
             memory_id = marker["memory_id"] if marker else self._archive_memory_id(space_id, meta)
             remote = await self._archive_remote_memory(client, memory_id)
             if marker is None:
@@ -2830,6 +4406,7 @@ class GraphBridgeService:
                     return self._archive_error("initial_capture_pending")
                 # The shell has no content. Only the complete initial batch may
                 # replace this temporary default with the automatic catalogue.
+                await _prove_local_job(space_id)  # #2913: an ``off`` job's epoch first.
                 await client.call_tool("memory_create", {
                     "memory_id": marker["memory_id"], "name": f"MID archives — {space_id}",
                     "description": "Retained working-memory captures", "ontology": "general",
@@ -2848,26 +4425,28 @@ class GraphBridgeService:
                 updated = {**marker, "remote_created_at": remote["created_at"]}
                 await self._persist_archive_marker(space_id, meta, updated, previous=marker)
                 marker = updated
-            if not frozen and marker["initial_preimage_id"] != preimage_id:
+            if not frozen and remote.get('ontology_setup_mode') != 'automatic' and marker["initial_preimage_id"] != preimage_id:
                 return self._archive_error("initial_capture_pending")
             return {"status": "ok", "ontology_mode": "frozen" if frozen else "auto"}
         except Exception:
             return self._archive_error("archive_unavailable")
 
-    async def _resolve_archive_destination(self, space_id: str):
+    async def _resolve_archive_destination(self, space_id: str, *, vault_status: bool = False):
         """Resolve only a previously pinned namespace; never recreate or retarget it."""
         try:
-            config, _, marker, err = await self._archive_context(space_id)
+            if vault_status:
+                context = await self._archive_context(space_id, vault_status=True)
+            else:
+                context = await self._archive_context(space_id)
+            config, _, marker, err = context
             if err is not None:
                 return None, None, None, err
             if marker is None:
                 return None, None, None, {"status": "error", "reason": "archive_not_configured",
                                           "message": "No archive destination is configured."}
-            client = self._make_client(config.url, config.token, timeout=60.0)
+            client = self._make_bound_client(config, timeout=60.0)
             remote = await self._archive_remote_memory(client, marker["memory_id"])
-            if remote is None or marker.get("remote_created_at") != remote["created_at"] or (
-                remote.get("ontology") != "general" and not self._archive_frozen(remote)
-            ):
+            if not self._archive_destination_matches(marker, remote):
                 return None, None, None, self._archive_error()
             return client, marker["memory_id"], remote, None
         except Exception:
@@ -2884,23 +4463,30 @@ class GraphBridgeService:
         if err is not None:
             return err
         try:
-            stats = await client.call_tool("memory_stats", {"memory_id": memory_id})
-            if not isinstance(stats, dict) or stats.get("status") != "ok":
-                return self._archive_error("archive_unavailable")
-            return {"status": "ok",
-                    "embedding_collection": _embedding_collection_view(stats.get("embedding_collection")),
-                    "embedding_identity": _embedding_identity_view(stats.get("embedding_identity"))}
+            stats = await client.call_tool("memory_embedding_status", {"memory_id": memory_id})
+            return self._archive_embedding_status(stats)
         except Exception:
             return self._archive_error("archive_unavailable")
 
-    async def ingest_archive(self, space_id: str, *, documents: list[dict], automatic: bool) -> dict:
+    def _archive_embedding_status(self, stats):
+        if not isinstance(stats, dict) or stats.get("status") != "ok":
+            return self._archive_error("archive_unavailable")
+        return {"status": "ok",
+                "embedding_collection": _embedding_collection_view(stats.get("embedding_collection")),
+                "embedding_identity": _embedding_identity_view(stats.get("embedding_identity"))}
+
+    async def ingest_archive(self, space_id: str, *, documents: list[dict], automatic: bool,
+                             _submission: Optional[dict] = None) -> dict:
+        documents, refusal = _with_submission(documents, _submission)
+        if refusal is not None:
+            return refusal
         client, memory_id, remote, err = await self._resolve_archive_destination(space_id)
         if err is not None:
             return err
-        if not automatic and not self._archive_frozen(remote):
+        if not automatic and not self._archive_frozen(remote) and remote.get('ontology_setup_mode') != 'automatic':
             return self._archive_error("initial_capture_pending")
         arguments = {"memory_id": memory_id, "documents": documents, "replace_existing": False}
-        if automatic:
+        if automatic and remote.get('ontology_setup_mode') != 'automatic':
             arguments["ontology"] = "auto"
         try:
             return await client.call_tool("memory_ingest_batch_async", arguments)
@@ -2939,11 +4525,35 @@ class GraphBridgeService:
         *,
         documents: list[dict],
         options: Optional[dict] = None,
+        _bank_projection: bool = False,
+        _submission: Optional[dict] = None,
     ) -> dict:
         """Soumet un lot de documents pour ingestion asynchrone dans Graph Memory.
 
-        Outil GM : ``memory_ingest_batch_async``.
+        Outil GM : ``memory_ingest_batch_async``. ``_submission`` is the closed
+        provenance of a retained ``off`` capture (projector only); a request
+        uses its own local caller (LOCAL-2 §7.5).
         """
+        documents, refusal = _with_submission(documents, _submission)
+        if refusal is not None:
+            return refusal
+        meta = await get_storage().get_json(f"{space_id}/_meta.json")
+        if meta and meta.get("ontology_setup") is not None and isinstance(options, dict) and ("ontology" in options or "ontology_yaml" in options):
+            # Ingest may repeat the space's automatic choice. Use that saved
+            # choice; never treat this as permission to override its definition.
+            if (managed_ingest_caller(space_id) is not None
+                    and meta["ontology_setup"].get("mode") == "automatic"
+                    and options.get("ontology") == "auto" and "ontology_yaml" not in options):
+                options = {key: value for key, value in options.items() if key != "ontology"}
+            else:
+                return {"status": "error", "code": "ontology_locked", "message": "Ontology is fixed at space creation"}
+        if meta and meta.get("ontology_setup") is not None and not _bank_projection and isinstance(documents, list):
+            if any(isinstance(doc, dict) and isinstance(doc.get("source_path"), str)
+                   and doc["source_path"].strip().lstrip("/").startswith(_BANK_PROJECTION_PREFIX)
+                   for doc in documents):
+                return {"status": "error", "message": "Source path is reserved for internal MID indexing"}
+        from .analytics.activity import binding_for
+        analytics_binding = binding_for(space_id)
         config, err = await self._load_gm_config(space_id, provision=True)
         if err is not None:
             return err
@@ -2993,19 +4603,32 @@ class GraphBridgeService:
         if ontology is not None:
             arguments["ontology"] = ontology
 
+        from .analytics import records as analytics_records
+        from .analytics.activity import submitted
+        queued_at = analytics_records.utc_now()
+        result = None
         try:
-            gm = self._make_client(config.url, config.token, timeout=60.0)
-            return await gm.call_tool("memory_ingest_batch_async", arguments)
+            gm = self._make_bound_client(config, timeout=60.0)
+            result = await gm.call_tool("memory_ingest_batch_async", arguments)
+            return result
         except ConnectionError as e:
-            return {
+            result = {
                 "status": "error",
                 "message": f"Could not connect to Graph Memory: {e}",
             }
+            return result
         except Exception as e:
-            return {
+            result = {
                 "status": "error",
                 "message": f"memory_ingest_batch_async error: {e}",
             }
+            return result
+        finally:
+            submitted(space_id, config, documents, result, queued_at=queued_at, binding=analytics_binding)
+            if type(result) is dict and result.get("status") != "error":
+                # An accepted submission: one nudge after the job likely settled;
+                # the settled state itself is confirmed by ingest_status/list.
+                _long_changed(space_id, _INGEST_NUDGE_SECONDS)
 
     async def ingest_status(self, space_id: str, job_id: str) -> dict:
         """Consulte l'état d'avancement d'un job d'ingestion asynchrone.
@@ -3017,10 +4640,13 @@ class GraphBridgeService:
             return err
 
         try:
-            return await client.call_tool(
+            reply = await client.call_tool(
                 "ingest_job_status",
                 {"job_id": job_id, "expected_memory_id": memory_id},
             )
+            if _job_settled(reply):
+                _long_changed(space_id)
+            return reply
         except ConnectionError as e:
             return {
                 "status": "error",
@@ -3072,7 +4698,10 @@ class GraphBridgeService:
             arguments["status"] = status
 
         try:
-            return await client.call_tool("ingest_job_list", arguments)
+            reply = await client.call_tool("ingest_job_list", arguments)
+            if not archive and _job_settled(reply):
+                _long_changed(space_id)  # the pinned MID archive is a separate memory
+            return reply
         except ConnectionError as e:
             if archive:
                 return self._archive_error("archive_unavailable")
@@ -3102,7 +4731,7 @@ class GraphBridgeService:
             return guard
 
         try:
-            gm = self._make_client(config.url, config.token, timeout=30.0)
+            gm = self._make_bound_client(config, timeout=30.0)
             return await gm.call_tool(
                 "ingest_job_cancel",
                 {"job_id": job_id, "expected_memory_id": config.memory_id},
@@ -3126,18 +4755,16 @@ class GraphBridgeService:
         offset: int = 0,
         status: Optional[str] = None,
         query: Optional[str] = None,
+        origin: Optional[str] = None,
     ) -> dict:
         """Liste les documents indexés dans la Long Memory d'un espace.
 
-        Outil GM : ``document_list``.
+        Outil GM : ``document_list``. Each row carries ``origin`` from the
+        namespace that served it; ``origin`` filters to one namespace.
         """
-        client, memory_id, err = await self._resolve_read_client_and_memory(space_id)
-        if err is not None:
-            return err
-
-        arguments: dict = {
-            "memory_id": memory_id,
-        }
+        if origin not in (None, "document", "mid_archive"):
+            return {"status": "error", "message": "origin must be 'document' or 'mid_archive'"}
+        arguments: dict = {}
         if limit is not None:
             arguments["limit"] = limit
             arguments["offset"] = offset
@@ -3146,15 +4773,29 @@ class GraphBridgeService:
         if query is not None:
             arguments["query"] = query
 
+        if origin == "mid_archive":
+            return await self._list_archive_documents(space_id, arguments, limit=limit, offset=offset)
+
+        client, memory_id, err = await self._resolve_read_client_and_memory(space_id)
+        if err is not None:
+            if err.get("code") == "long_not_bound":
+                # No binding is not proof of an empty remote catalogue. Keep
+                # this read effect-free and let the first ingestion bind LONG.
+                return {"status": "not_configured", "code": "long_not_bound", "space_id": space_id,
+                        "message": "LONG will connect automatically on the first ingestion. No catalogue has been inspected."}
+            return err
+        arguments["memory_id"] = memory_id
+
         try:
             res = await client.call_tool("document_list", arguments)
             if not isinstance(res, dict) or res.get("status") != "ok":
                 return res
 
-            raw_docs = res.get("documents", [])
+            raw_docs = [{**d, "_origin": "document"} for d in res.get("documents", []) if isinstance(d, dict)]
             total_count = res.get("total_count", len(raw_docs))
             try:
-                archive, archive_id, err = await self._optional_archive_reader(space_id)
+                archive, archive_id, err = (None, None, None) if origin == "document" else (
+                    await self._optional_archive_reader(space_id))
                 if err is not None:
                     res = self._archive_partial(res, err)
                 elif archive is not None:
@@ -3166,44 +4807,14 @@ class GraphBridgeService:
                         res = self._archive_partial(res, other if isinstance(other, dict) else None)
                     else:
                         raw_docs = [{**d, "memory_id": memory_id} for d in raw_docs] + [
-                            {**d, "memory_id": archive_id} for d in other["documents"]]
+                            {**d, "memory_id": archive_id, "_origin": "mid_archive"}
+                            for d in other["documents"] if isinstance(d, dict)]
                         if limit is not None:
                             raw_docs = raw_docs[:limit]
                         total_count += other.get("total_count", len(other["documents"]))
             except Exception:
                 res = self._archive_partial(res)
-            projected = []
-            for d in raw_docs:
-                if isinstance(d, dict):
-                    projected.append({
-                        **({"memory_id": d["memory_id"]} if "memory_id" in d else {}),
-                        "document_id": d.get("document_id") or d.get("id"),
-                        "filename": d.get("filename"),
-                        "sha256": d.get("sha256") or d.get("hash"),
-                        "source_path": d.get("source_path"),
-                        "repo_path": d.get("repo_path"),
-                        "source_modified_at": d.get("source_modified_at"),
-                        "ingested_at": d.get("ingested_at"),
-                        "ingestion_status": d.get("ingestion_status") or d.get("status") or "unknown",
-                        "last_ingest_job_id": d.get("last_ingest_job_id"),
-                        "chunk_count": d.get("chunk_count", 0),
-                        "size_bytes": d.get("size_bytes", 0),
-                        "text_length": d.get("text_length", 0),
-                        "content_type": d.get("content_type"),
-                    })
-
-            out = {
-                "status": "ok",
-                "space_id": space_id,
-                "count": len(projected),
-                "total_count": total_count,
-                "documents": projected,
-                **({"partial": True, "warnings": res["warnings"]} if res.get("partial") else {}),
-            }
-            if limit is not None:
-                out["limit"] = limit
-                out["offset"] = offset
-            return out
+            return self._document_page(space_id, raw_docs, total_count, res, limit=limit, offset=offset)
         except ConnectionError as e:
             return {
                 "status": "error",
@@ -3215,6 +4826,48 @@ class GraphBridgeService:
                 "message": f"document_list error: {e}",
             }
 
+    async def _list_archive_documents(self, space_id: str, arguments: dict, *, limit, offset) -> dict:
+        """List only the pinned archive; a failed archive read is never an empty page."""
+        try:
+            archive, archive_id, err = await self._optional_archive_reader(space_id)
+            if err is not None:
+                return err
+            if archive is None:
+                # No local pin: positively no archive namespace for this space.
+                return await self._absent_archive_error(space_id) or self._document_page(
+                    space_id, [], 0, {}, limit=limit, offset=offset)
+            other = await archive.call_tool("document_list", {**arguments, "memory_id": archive_id})
+            if not isinstance(other, dict) or other.get("status") != "ok" or (
+                not isinstance(other.get("documents"), list)
+            ):
+                return self._archive_error("archive_unavailable")
+            raw_docs = [{**d, "_origin": "mid_archive"} for d in other["documents"] if isinstance(d, dict)]
+            return self._document_page(space_id, raw_docs, other.get("total_count", len(raw_docs)), other,
+                                       limit=limit, offset=offset)
+        except Exception:
+            return self._archive_error("archive_unavailable")
+
+    @staticmethod
+    def _document_page(space_id: str, raw_docs: list, total_count, res: dict, *, limit, offset) -> dict:
+        projected = [{
+            **({"memory_id": d["memory_id"]} if "memory_id" in d else {}),
+            "origin": d["_origin"],
+            **_document_fields(d),
+            **(_archive_capture_field(d) if d["_origin"] == "mid_archive" else {}),
+        } for d in raw_docs]
+        out = {
+            "status": "ok",
+            "space_id": space_id,
+            "count": len(projected),
+            "total_count": total_count,
+            "documents": projected,
+            **({"partial": True, "warnings": res["warnings"]} if res.get("partial") else {}),
+        }
+        if limit is not None:
+            out["limit"] = limit
+            out["offset"] = offset
+        return out
+
     async def get_document(
         self,
         space_id: str,
@@ -3223,32 +4876,36 @@ class GraphBridgeService:
         source_path: Optional[str] = None,
         include_content: bool = False,
         content_format: str = "text",
+        origin: Optional[str] = None,
     ) -> dict:
         """Récupère les détails d'un document indexé par document_id ou source_path.
 
         Outil GM : ``document_get``.
         """
-        client, memory_id, err = await self._resolve_read_client_and_memory(space_id)
-        if err is not None:
-            return err
-
-        arguments: dict = {
-            "memory_id": memory_id,
-            "include_content": include_content,
-            "content_format": content_format,
-        }
-        if document_id is not None:
-            arguments["document_id"] = document_id
-        if source_path is not None:
-            arguments["source_path"] = source_path
-
+        if origin not in (None, "document", "mid_archive"):
+            return {"status": "error", "message": "origin must be 'document' or 'mid_archive'"}
         try:
+            if origin == "mid_archive":
+                client, memory_id, err = await self._optional_archive_reader(space_id)
+                if err is None and client is None:
+                    err = await self._absent_archive_error(space_id) or {"status": "not_found"}
+            else:
+                client, memory_id, err = await self._resolve_read_client_and_memory(space_id)
+            if err is not None:
+                return err
+
+            arguments = {"memory_id": memory_id, "include_content": include_content, "content_format": content_format}
+            if document_id is not None:
+                arguments["document_id"] = document_id
+            if source_path is not None:
+                arguments["source_path"] = source_path
             res = await client.call_tool("document_get", arguments)
             target = document_id or source_path
             missing = isinstance(res, dict) and (res.get("status") == "not_found" or (
                 res.get("status") == "error" and res.get("message") == f"Document '{target}' not found"))
-            archive_id = None
-            if missing:
+            archive_id = memory_id if origin == "mid_archive" else None
+            # The unscoped MCP contract still searches the pinned archive on a primary miss.
+            if origin is None and missing:
                 archive, archive_id, err = await self._optional_archive_reader(space_id)
                 if err is not None:
                     return err
@@ -3259,20 +4916,10 @@ class GraphBridgeService:
 
             raw_doc = res.get("document", {})
             doc_dict = {
-                **({"memory_id": archive_id} if archive_id is not None else {}),
-                "document_id": raw_doc.get("document_id") or raw_doc.get("id"),
-                "filename": raw_doc.get("filename"),
-                "sha256": raw_doc.get("sha256") or raw_doc.get("hash"),
-                "source_path": raw_doc.get("source_path"),
-                "repo_path": raw_doc.get("repo_path"),
-                "source_modified_at": raw_doc.get("source_modified_at"),
-                "ingested_at": raw_doc.get("ingested_at"),
-                "ingestion_status": raw_doc.get("ingestion_status") or raw_doc.get("status") or "unknown",
-                "last_ingest_job_id": raw_doc.get("last_ingest_job_id"),
-                "chunk_count": raw_doc.get("chunk_count", 0),
-                "size_bytes": raw_doc.get("size_bytes", 0),
-                "text_length": raw_doc.get("text_length", 0),
-                "content_type": raw_doc.get("content_type"),
+                **({"memory_id": archive_id} if archive_id is not None and origin is None else {}),
+                "origin": "mid_archive" if archive_id is not None else "document",
+                **_document_fields(raw_doc),
+                **(_archive_capture_field(raw_doc) if archive_id is not None else {}),
             }
 
             out = {
@@ -3328,3 +4975,62 @@ def get_graph_bridge() -> GraphBridgeService:
     if _graph_bridge is None:
         _graph_bridge = GraphBridgeService()
     return _graph_bridge
+
+
+def _invalidate_space_archive_pin(key: str) -> None:
+    suffix = '/_meta.json'
+    if type(key) is str and key.endswith(suffix):
+        space_id = key[:-len(suffix)]
+        if space_id and _graph_bridge is not None:
+            _graph_bridge.invalidate_pinned_archive(space_id)
+
+
+from .storage import register_space_meta_write_listener as _register_space_meta_write_listener
+_register_space_meta_write_listener(_invalidate_space_archive_pin)
+
+
+SUBMISSION_METADATA_KEY = "hivemind_submission"
+MODE_METADATA_KEY = "hivemind_mode"
+
+
+def _with_submission(documents, submission):
+    """LOCAL-2 (§4.4, §7.5): server-written provenance on every document sent to Graph.
+
+    The key is reserved: a caller-supplied value is refused in both modes.
+    Under ``off`` the submission is the request's local caller, or the retained
+    capture's provenance for the projector; an ``off`` submission without
+    either is refused. Graph gates a job carrying it on the mode epoch.
+    Returns ``(documents, refusal)``.
+    """
+    from ..auth.context import get_local_caller
+    from .local_mode import local_mode_active, capture_job_context
+
+    if not isinstance(documents, list):
+        return documents, None  # Existing validation reports the shape.
+    if any(isinstance(doc, dict) and isinstance(doc.get("metadata"), dict)
+           and any(key in doc["metadata"] for key in (SUBMISSION_METADATA_KEY, MODE_METADATA_KEY)) for doc in documents):
+        return documents, {"status": "error", "code": "reserved_metadata",
+                           "message": "metadata.hivemind_submission is written by the server"}
+    caller = get_local_caller()
+    if submission is None and caller is not None:
+        submission = caller.submission()
+    if submission is None:
+        if local_mode_active():
+            return documents, {"status": "error", "code": "local_caller_required",
+                               "message": "Local mode submits LONG work only with its provenance"}
+        if capture_job_context() is None:
+            return documents, None
+    projected = []
+    for doc in documents:
+        if not isinstance(doc, dict):
+            projected.append(doc)
+            continue
+        metadata = doc.get("metadata")
+        metadata = dict(metadata) if isinstance(metadata, dict) else {}
+        if submission is not None:
+            metadata[SUBMISSION_METADATA_KEY] = dict(submission)
+        context = capture_job_context()
+        if context is not None and submission is None:
+            metadata[MODE_METADATA_KEY] = context
+        projected.append({**doc, "metadata": metadata})
+    return projected, None

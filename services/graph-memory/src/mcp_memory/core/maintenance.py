@@ -91,6 +91,10 @@ class MaintenanceCoordinator:
         # that ownership, so the process-wide coordinator is terminally
         # poisoned until process recycle (or the explicit test reset).
         self._corrupted = False
+        # #2962: capture holds, memory key -> (token, release event, task).
+        self._holds: dict[str, tuple[str, asyncio.Event, asyncio.Task[None]]] = {}
+        # A token holds a memory once: an expired or lost hold is never renewed.
+        self._spent: set[tuple[str, str]] = set()
 
     @staticmethod
     def _memory_key(memory_id: str) -> str:
@@ -202,6 +206,13 @@ class MaintenanceCoordinator:
 
     @asynccontextmanager
     async def ordinary(self, memory_id: str) -> AsyncIterator[None]:
+        from hivemind_inference.selective_maintenance import operation
+        async with operation('graph', memory_id, 'mutation'):
+            async with self._ordinary(memory_id):
+                yield
+
+    @asynccontextmanager
+    async def _ordinary(self, memory_id: str) -> AsyncIterator[None]:
         """Admit one ordinary namespace mutation.
 
         Multiple ordinary tasks may overlap.  Re-entry by the same task tracks
@@ -265,6 +276,30 @@ class MaintenanceCoordinator:
 
     @asynccontextmanager
     async def maintenance(
+        self,
+        memory_id: str,
+        *,
+        idle_check: IdleCheck | None = None,
+        reuse_current: bool = False,
+    ) -> AsyncIterator[None]:
+        from hivemind_inference.selective_maintenance import operation
+        async with operation('graph', memory_id, 'mutation'):
+            if reuse_current and idle_check is None:
+                self._raise_if_corrupted()
+                state = self._states.get(self._memory_key(memory_id))
+                if (
+                    state is not None
+                    and state.maintenance_owner is self._current_task()
+                    and state.maintenance_phase == "active"
+                ):
+                    # Only this task can release its already active admission.
+                    yield
+                    return
+            async with self._maintenance(memory_id, idle_check=idle_check):
+                yield
+
+    @asynccontextmanager
+    async def _maintenance(
         self,
         memory_id: str,
         *,
@@ -353,6 +388,70 @@ class MaintenanceCoordinator:
                     release(),
                     prior_cancellation=prior_cancellation,
                 )
+
+    async def hold(self, memory_id: str, token: str, *, ttl: float, idle_check: IdleCheck) -> None:
+        """#2962: keep one capture's exclusive maintenance across its requests.
+
+        A complete backup exports a LONG namespace in several requests (and
+        on S3 Core inventories its objects in between). The hold is one
+        ordinary ``maintenance`` admission, owned by a dedicated task, from
+        this call until ``release(memory_id, token)`` or ``ttl`` seconds: the
+        namespace is exactly as frozen across those requests as during one
+        export. Acquisition keeps maintenance's fail-fast rules and its
+        ``idle_check``; a second hold of the same memory, or a second hold by
+        the same token, is refused, so a capture whose hold expired or was lost
+        (process restart) can never continue under a new one.
+        """
+        key = self._memory_key(memory_id)
+        if key in self._holds or (key, token) in self._spent:
+            raise MaintenanceAdmissionError(memory_id, MaintenanceRejectionReason.MAINTENANCE_ACTIVE)
+        self._spent.add((key, token))
+        entered: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        released = asyncio.Event()
+
+        async def keep() -> None:
+            try:
+                async with self.maintenance(memory_id, idle_check=idle_check):
+                    entered.set_result(None)
+                    try:
+                        await asyncio.wait_for(released.wait(), ttl)
+                    except asyncio.TimeoutError:
+                        pass
+            except BaseException as error:
+                if not entered.done():
+                    entered.set_exception(error)
+                    return
+                raise
+            finally:
+                entry = self._holds.get(key)
+                if entry is not None and entry[1] is released:
+                    del self._holds[key]
+
+        task = asyncio.create_task(keep())
+        self._holds[key] = (token, released, task)
+        try:
+            await entered
+        except BaseException:
+            if self._holds.get(key, (None, None))[1] is released:
+                del self._holds[key]
+            raise
+
+    def held(self, memory_id: str, token: str) -> bool:
+        """Whether this exact capture currently holds ``memory_id``."""
+        entry = self._holds.get(self._memory_key(memory_id))
+        return entry is not None and entry[0] == token and not entry[2].done()
+
+    async def release(self, memory_id: str, token: str) -> bool:
+        """End this capture's hold; ``False`` when it holds nothing (idempotent)."""
+        entry = self._holds.get(self._memory_key(memory_id))
+        if entry is None or entry[0] != token:
+            return False
+        entry[1].set()
+        try:
+            await entry[2]
+        except Exception:
+            pass
+        return True
 
 
 _coordinator = MaintenanceCoordinator()

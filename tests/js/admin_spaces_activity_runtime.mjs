@@ -22,11 +22,15 @@ function harness() {
         document: { hidden: false, getElementById: id => elements[id] || null, querySelectorAll: () => cells },
         setTimeout(fn, ms) { const t = { fn, ms, cancelled: false }; timers.push(t); return t; },
         clearTimeout(t) { t.cancelled = true; },
-        callTool: async (name, args) => { calls.push({ name, args }); return response(name, args); },
+        callTool: async (name, args) => {
+            calls.push({ name, args });
+            const data = await response(name, args);
+            return data?.lanes && data.status === 'ok' ? catalog(data) : data;
+        },
     };
     vm.createContext(ctx);
     const source = fs.readFileSync(sourcePath, 'utf8');
-    const instrumented = source.replace("AdminViews.register('spaces', render);", 'globalThis.__spaces = { render, _loadTable, _refreshActivity, _computeRows, _activityHtml, _latestFinished, _tableRowsHtml, _renderBody };');
+    const instrumented = source.replace("AdminViews.register('spaces', render);", 'globalThis.__spaces = { render, _loadTable, _refreshActivity, _applyQueues, _computeRows, _activityHtml, _latestFinished, _tableRowsHtml, _renderBody };');
     vm.runInContext(instrumented, ctx);
     const pending = () => timers.filter(t => !t.cancelled && !t.fired);
     return { ctx, calls, actions, elements, cells, pending, response(fn) { response = fn; }, nextSession() { generation++; }, async tick() { const t = pending()[0]; assert.ok(t); assert.equal(t.ms, 60000); t.fired = true; await t.fn(); await settle(); } };
@@ -40,15 +44,17 @@ const running = { status: 'ok', lanes: [
     { space_id: 'alpha', lane_state: 'idle', queued_count: 0, latest_jobs: [] },
     { space_id: 'zebra', lane_state: 'running', running_job: { job_id: 'j1', status: 'running', scope_label: 'Agent: Alice', progress: { notes_done: 12, notes_total: 22 } }, queued_count: 1, latest_jobs: [] },
 ] };
+const catalog = payload => ({ ...spaces, spaces: spaces.spaces.map(space => ({ ...space,
+    consolidation: payload.lanes.find(lane => lane.space_id === space.space_id) })) });
 async function loaded(payload = running) {
-    const h = harness(); h.response(name => name === 'space_list' ? spaces : payload);
+    const h = harness(); h.response(() => payload?.status === 'ok' ? catalog(payload) : payload);
     h.ctx.__spaces.render(element(), {}, { epoch: 1, sessionGeneration: 1, identity: {} });
     await settle(); await settle(); return h;
 }
 // Real names, stable local search, units, safe strings, and terminal history selection.
 {
     const h = await loaded();
-    assert.equal(h.calls.length, 2, 'one aggregate inventory and one queues request');
+    assert.equal(h.calls.length, 1, 'one catalog response includes inventory and lanes');
     assert.equal(h.calls.filter(c => c.name === 'space_info' || c.name === 'bank_stale_spaces').length, 0);
     assert.equal(h.ctx.__spaces._computeRows().map(s => s.space_id).join(','), 'alpha,zebra');
     const html = h.elements.spacesTableWrap.innerHTML;
@@ -58,11 +64,15 @@ async function loaded(payload = running) {
     assert.ok(html.includes('12 / 22 notes') && html.includes('Agent: Alice') && html.includes('1 queued'));
     const id = 'space-' + 'a'.repeat(58);
     assert.ok(h.ctx.__spaces._tableRowsHtml([{ space_id: id }]).includes('>' + id + '</a>'), 'full 64-character label');
-    h.elements.spacesSearch.value = 'alice'; h.elements.spacesSearch.oninput();
+    h.elements.spacesSearch.value = 'unsafe'; h.elements.spacesSearch.oninput();
     assert.equal(h.ctx.__spaces._computeRows().map(s => s.space_id).join(','), 'zebra');
+    // #2810: a stored owner label is neither searched nor shown.
+    h.elements.spacesSearch.value = 'alice'; h.elements.spacesSearch.oninput();
+    assert.equal(h.ctx.__spaces._computeRows().length, 0);
+    assert.ok(!h.ctx.__spaces._tableRowsHtml(spaces.spaces).includes('Bob'));
     h.elements.spacesSearch.value = 'missing'; h.elements.spacesSearch.oninput();
     assert.ok(h.elements.spacesTableWrap.innerHTML.includes('No spaces match your search'));
-    assert.equal(h.calls.length, 2, 'search does not call tools');
+    assert.equal(h.calls.length, 1, 'search does not call tools');
     assert.equal(h.pending().length, 0, 'no polling when search paints no active space');
     const lane = { lane_state: 'failed', queued_count: 0, latest_jobs: [
         { job_id: 'active', status: 'running', finished_at: '2026-09-10T01:00:00Z' },
@@ -92,6 +102,14 @@ async function loaded(payload = running) {
         }
     }
 }
+// A permitted newest result survives an older redacted terminal result.
+{
+    const h = await loaded();
+    const own = { status: 'succeeded', job_id: 'own', finished_at: '2026-09-10T00:00:00Z', result: {} };
+    const hidden = { status: 'failed', redacted: true };
+    assert.ok(h.ctx.__spaces._activityHtml({ queued_count: 0, lane_state: 'idle', latest_jobs: [own, hidden] }).includes('Completed'));
+    assert.ok(h.ctx.__spaces._activityHtml({ queued_count: 0, lane_state: 'idle', latest_jobs: [hidden, own] }).includes('Unavailable'));
+}
 // Typed unavailable responses stop the automatic loop until a successful manual read.
 for (const status of ['rate_limited', 'truncated', 'read_only']) {
     const h = await loaded();
@@ -104,7 +122,7 @@ for (const status of ['rate_limited', 'truncated', 'read_only']) {
     assert.equal(h.elements.spacesTableWrap.innerHTML, snapshot, 'retain the active snapshot after ' + status);
     h.elements.spacesSearch.value = 'zebra'; h.elements.spacesSearch.oninput();
     assert.equal(h.pending().length, 0, 'search does not restart a paused loop');
-    h.response(name => name === 'space_list' ? spaces : running);
+    h.response(() => catalog(running));
     await h.ctx.__spaces._loadTable(1);
     assert.equal(h.pending().length, 1, 'successful manual refresh resumes known activity');
     assert.equal(h.elements.spacesFreshness.dataset.stale, 'false');
@@ -118,9 +136,10 @@ for (const status of ['rate_limited', 'truncated', 'read_only']) {
     const anchor = { innerHTML: 'prior activity', focused: true };
     h.cells.push({ dataset: { space: 'zebra' }, querySelector: () => anchor });
     const t = h.pending()[0]; t.fired = true; t.fn(); await settle();
-    assert.equal(h.calls.at(-1).args.space_ids, 'alpha,zebra');
+    assert.equal(h.calls.at(-1).name, 'space_list');
+    assert.equal(h.calls.at(-1).args.include_counts, false);
     void h.ctx.__spaces._refreshActivity(1); void h.ctx.__spaces._loadTable(1); await settle();
-    assert.equal(h.calls.length, 3, 'no overlapping live or manual requests');
+    assert.equal(h.calls.length, 2, 'no overlapping live or manual requests');
     resolve({ status: 'error', message: 'temporary outage' }); await settle(); await settle();
     assert.equal(h.elements.spacesTableWrap.innerHTML, snapshot, 'failed refresh retains the inventory and focused controls');
     assert.ok(h.elements.spacesFreshness.innerHTML.includes('showing last successful data'));
@@ -137,41 +156,42 @@ for (const status of ['rate_limited', 'truncated', 'read_only']) {
 {
     const h = await loaded();
     h.elements.spacesSearch.value = 'zebra'; h.elements.spacesSearch.oninput();
-    h.response(() => ({ status: 'ok', lanes: [running.lanes[1]] }));
+    const hiddenChange = { ...running.lanes[0], lane_state: 'running', running_job: { job_id: 'hidden-new', status: 'running' } };
+    h.response(() => ({ status: 'ok', lanes: [hiddenChange, running.lanes[1]] }));
     await h.tick();
-    assert.equal(h.calls.at(-1).args.space_ids, 'zebra');
+    assert.equal(h.calls.at(-1).name, 'space_list');
     h.elements.spacesSearch.value = 'alpha'; h.elements.spacesSearch.oninput();
     assert.ok(h.elements.spacesTableWrap.innerHTML.includes('No recent history'), 'hidden lane cache survives a scoped tick');
     assert.equal(h.pending().length, 0, 'filtering to idle rows stops polling');
 }
-// F4: a scoped refresh replaces only access warnings for its requested IDs.
+// A scoped queue result retains refusals belonging to other spaces.
 {
-    const h = await loaded({ ...running, lanes: [running.lanes[1]], denied_spaces: [{ space_id: 'alpha', message: 'Original access denial' }] });
-    h.elements.spacesSearch.value = 'zebra'; h.elements.spacesSearch.oninput();
-    h.response(() => ({ status: 'ok', lanes: [running.lanes[1]], denied_spaces: [] }));
-    await h.tick();
-    assert.ok(h.elements.spacesQueueWarnings.innerHTML.includes('alpha: Original access denial'), 'filtered-out denied warning must survive scoped activity refresh');
-    h.elements.spacesSearch.value = ''; h.elements.spacesSearch.oninput();
-    h.response(() => ({ status: 'ok', lanes: [running.lanes[1]], denied_spaces: [{ space_id: 'alpha', message: 'Updated access denial' }] }));
-    await h.tick();
-    assert.ok(h.elements.spacesQueueWarnings.innerHTML.includes('alpha: Updated access denial'));
-    assert.ok(!h.elements.spacesQueueWarnings.innerHTML.includes('Original access denial'), 'requested warning is replaced, not duplicated');
-    h.response(() => running);
-    await h.tick();
-    assert.equal(h.elements.spacesQueueWarnings.innerHTML, '', 'confirmed access for requested IDs removes their prior warning');
+    const h = await loaded();
+    h.ctx.__spaces._applyQueues({ status: 'ok', lanes: running.lanes,
+        denied_spaces: [{ space_id: 'alpha', message: 'retained warning' }] });
+    h.ctx.__spaces._applyQueues({ status: 'ok', lanes: [running.lanes[1]] }, ['zebra']);
+    assert.match(h.elements.spacesQueueWarnings.innerHTML, /alpha: retained warning/);
+}
+// OP6: a successful catalog refresh cannot retain rows outside current scope.
+{
+    const h = await loaded();
+    h.response(() => ({ status: 'ok', spaces: [] }));
+    await h.tick(); await settle();
+    assert.equal(h.elements.spacesQueueWarnings.innerHTML, '');
+    assert.equal(h.ctx.__spaces._computeRows().length, 0, 'revoked spaces leave the client inventory');
 }
 // F8: typing keeps the existing deadline while some active row remains visible.
 {
     const h = await loaded();
     const timer = h.pending()[0];
-    for (const query of ['z', 'ze', 'zebra', 'Alice']) {
+    for (const query of ['z', 'ze', 'zebra', 'Project']) {
         h.elements.spacesSearch.value = query; h.elements.spacesSearch.oninput();
         assert.equal(h.pending()[0], timer, 'search must retain the timer identity and original deadline');
         assert.equal(timer.cancelled, false);
         assert.equal(timer.ms, 60000);
     }
     await h.tick();
-    assert.equal(h.calls.at(-1).args.space_ids, 'zebra', 'retained timer still reads the currently painted IDs');
+    assert.equal(h.calls.at(-1).name, 'space_list', 'retained timer refreshes the catalog');
     const next = h.pending()[0];
     h.elements.spacesSearch.value = 'alpha'; h.elements.spacesSearch.oninput();
     assert.equal(next.cancelled, true, 'no visible active rows cancels the timer');
@@ -180,20 +200,25 @@ for (const status of ['rate_limited', 'truncated', 'read_only']) {
 // Visibility, navigation, and session changes stop requests/late DOM effects.
 {
     const h = await loaded(); h.ctx.document.hidden = true; await h.tick();
-    assert.equal(h.calls.length, 2, 'hidden tab has no network call');
+    assert.equal(h.calls.length, 1, 'hidden tab has no network call');
     h.ctx.document.hidden = false; h.ctx.AdminRouter.epoch++; await h.tick();
-    assert.equal(h.calls.length, 2, 'route exit has no network call');
+    assert.equal(h.calls.length, 1, 'route exit has no network call');
 }
 {
     const h = await loaded(); h.nextSession(); await h.tick();
-    assert.equal(h.calls.length, 2, 'session change independently stops a tick');
+    assert.equal(h.calls.length, 1, 'session change independently stops a tick');
 }
 {
     const h = await loaded(); let resolve;
     h.response(() => new Promise(r => { resolve = r; }));
     const t = h.pending()[0]; t.fired = true; t.fn(); await settle();
     const before = h.elements.spacesFreshness.innerHTML;
-    h.nextSession(); resolve({ status: 'ok', lanes: [], denied_spaces: [{ space_id: 'secret', message: 'cross-session' }] }); await settle();
+    const anchor = { innerHTML: 'prior activity' };
+    h.cells.push({ dataset: { space: 'zebra' }, querySelector: () => anchor });
+    h.nextSession();
+    resolve({ status: 'ok', lanes: running.lanes.map(lane => ({ ...lane, running_job: null, queued_count: 0, lane_state: 'idle' })) });
+    await settle();
+    assert.equal(anchor.innerHTML, 'prior activity', 'late cross-session completion cannot repaint an activity cell');
     assert.equal(h.elements.spacesFreshness.innerHTML, before, 'late cross-session completion has no DOM effect');
     assert.equal(h.elements.spacesQueueWarnings.innerHTML, '', 'late cross-session diagnostics cannot repaint');
     assert.equal(h.pending().length, 0);

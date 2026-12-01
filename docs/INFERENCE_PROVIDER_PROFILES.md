@@ -147,6 +147,12 @@ The legacy family remains supported through the 1.x line, but it is one
 generic OpenAI-compatible endpoint shared by both roles. Migration is an
 atomic environment replacement, never field-by-field fallback.
 
+On the legacy unified `LLMAAS_*` path, one provider must expose both
+`/chat/completions` and `/embeddings`. Split `INFERENCE_*` profiles configure
+each role separately; native Anthropic chat uses its own Messages API. The v1.4
+Cloud Temple reference chat model is `Qwen/Qwen3.6-27B-FP8` (the
+`cloud-temple-reference` profile above).
+
 | Legacy variable | Mechanical split replacement |
 | --- | --- |
 | `LLMAAS_API_URL` | copy to both `INFERENCE_CHAT_API_URL` and `INFERENCE_EMBEDDING_API_URL` |
@@ -157,6 +163,7 @@ atomic environment replacement, never field-by-field fallback.
 | `LLMAAS_TEMPERATURE` | optional `INFERENCE_CHAT_TEMPERATURE` |
 | `LLMAAS_EMBEDDING_MODEL` | `INFERENCE_EMBEDDING_MODEL` |
 | `LLMAAS_EMBEDDING_DIMENSIONS` | `INFERENCE_EMBEDDING_DIMENSIONS` |
+| `LLMAAS_EMBEDDING_MAX_INPUT_BYTES` | `INFERENCE_EMBEDDING_MAX_INPUT_BYTES` |
 
 Both token variables are provider generation budgets and may include hidden
 reasoning. Hivemind accepts values through **1,000,000**, provided the selected
@@ -525,3 +532,115 @@ send only `model` and `input`. Relevant provider references are the
 [chat endpoint](https://docs.mistral.ai/api/endpoint/chat),
 [embeddings endpoint](https://docs.mistral.ai/api/endpoint/embeddings), and
 [models endpoint](https://docs.mistral.ai/api/endpoint/models).
+
+
+## Embedding input capacity (1.7, #1090)
+
+### 1.7 upgrade and manual qualification
+
+Before upgrading a deployment with a configured embedding profile that has no
+built-in ceiling, declare the operator-qualified `INFERENCE_EMBEDDING_MAX_INPUT_BYTES`
+(or `LLMAAS_EMBEDDING_MAX_INPUT_BYTES` for the legacy family). Graph Memory
+refuses to start without it and names the exact variable in its startup log.
+
+With `docker-compose.yml` alone, Core waits for Graph Memory's `/ready`.
+The `docker-compose.local.yml` and `docker-compose.auth17.yml` overlays let Core
+start while Graph Memory checks readiness because Graph Memory can depend on Core.
+With either overlay, the Portal can remain available while LONG is unavailable.
+Use `docker compose logs graph-memory` with the same Compose files used at
+startup to see the missing variable.
+
+Both `question_answer` and `memory_query` return `status: error` /
+`embedding_request_invalid` for invalid embedding requests. The ceiling is
+admission metadata and preserves existing index identity and data.
+
+Both manual provider workflows require `embedding_max_input_bytes`, a positive
+bounded integer in UTF-8 bytes, qualified by the operator for the selected
+profile. It is carried through the CLI, direct embedding profile and generated
+certification stack `.env`. Missing, invalid or insufficient capacity for the
+fixed direct inputs is refused before paid work. The certification confirmation
+appends `:<embedding_max_input_bytes>`; registered provider authority binds the
+new input in the existing authorization/input digest. GitHub dispatch inputs
+provide the audit record of the declaration; this is not proof of every possible
+provider input. Programmatic live verification passes
+`embedding_max_input_bytes=...` too. Supplying it does not authorize dispatch,
+payment, promotion, reingestion or a native campaign.
+
+
+Declare `INFERENCE_EMBEDDING_MAX_INPUT_BYTES` (or
+`LLMAAS_EMBEDDING_MAX_INPUT_BYTES` for an entirely legacy configuration) as a
+positive integer: a **provider-qualified ceiling on each actual UTF-8 input**,
+including any provider-added token overhead. Choose it against the effective
+model, tokenizer, endpoint limits and server configuration, with Unicode-heavy
+inputs; a model's token count is not a byte count. Do not copy the OpenAI limit
+to another provider. This setting is admission metadata, never a wire parameter
+or a change to vector dimensions/model/collection identity. Changing it needs a
+service restart, and does not reindex existing documents.
+
+For the explicit `openai` profile and exactly `text-embedding-3-large`,
+`text-embedding-3-small`, or `text-embedding-ada-002`, the built-in ceiling is
+8192 UTF-8 bytes. Their byte-BPE token count cannot exceed that byte count; this
+is deliberately conservative, not an exact tokenizer or a new 8192-byte provider
+limit. An explicit lower ceiling tightens it; a larger value cannot raise it.
+See the [OpenAI embeddings input contract](https://developers.openai.com/api/reference/resources/embeddings/methods/create).
+Generic gateways, aliases and other model/provider pairs must declare their own
+qualified ceiling. Programmatic named-profile callers pass it through
+`resolve(embedding_max_input_bytes=...)` or `resolve_embedding(max_input_bytes=...)`;
+the frozen model catalogue does not invent one. Deterministic reference fixtures
+use an explicit synthetic cap, which is not provider capacity qualification.
+Graph Memory validates this requirement at startup. Direct adapter callers
+without a ceiling receive `capacity_unconfigured` before provider egress,
+including for search and query inputs. Discovery-only probes do not prove the
+provider's input capacity.
+
+Documents whose chunks fit retain their native strings. The chunker subdivides oversized native
+chunks from retained source ranges at line/word boundaries, falling back to
+Unicode code-point boundaries, preserving source content, order, metadata and
+original offsets. It includes generated context and overlap in the final byte
+check. Already-covered overlap may be dropped to preserve progression. A prefix
+or single character that cannot fit is an explicit error, never truncation.
+`CHUNK_SIZE` and `CHUNK_OVERLAP` remain semantic size estimates, not provider
+safety limits. Input validation covers the whole embedding batch before any
+request, including Gemini singleton fanout; an oversized query is rejected,
+never silently split or truncated. No external tokenizer assets are downloaded.
+
+Ingestion and explicit reindex use the same chunker; its configuration signature
+includes the byte ceiling. There is no independent chunk-count cache in this
+server. Persisted `chunk_count` describes the original generation. If a later
+explicit reindex computes another count, the existing accounting guard still
+refuses it; this patch does not migrate counts or trigger an implicit rebuild.
+Keep existing indexes readable; rebuild only through a separately authorized
+operation whose accounting supports the new generation.
+
+Qdrant writes, including ordinary ingestion, import and reindex-shadow writes,
+are partitioned by the actual pinned SDK JSON bytes, including vectors,
+payloads, commas and envelope, at the bundled server's 32 MiB request ceiling.
+The planner validates every point before sending the first batch; an oversized
+single point or unserializable later payload fails before any point write.
+Every batch requires a completed acknowledgement with `wait=True`. IDs, order
+and payloads are preserved; failure stops remaining batches, and completed
+batches are never replayed. A customized server with a lower request ceiling
+can still refuse a request explicitly; no automatic cap-raising is attempted. A rejected, missing,
+partial or ambiguous result returns failure and is never blindly replayed.
+Safe diagnostics retain the existing reason (`upsert_failed`, `import_failed`
+or `shadow_write_failed`) and add a local correlation ID, closed category
+(`http_rejected`, `transport_ambiguous`, `ack_ambiguous`, `request_too_large`,
+`invalid_payload`, `unknown`) and a numeric
+HTTP status when available. They contain no exception message, response body,
+headers, source text or credential. Ambiguous delivery is not proof of collection
+corruption or a reason to recreate it. The retained BEAM logs and SHA-verified embedding responses establish a
+separate Qdrant capacity violation: ten HTTP 400 writes (one after the earlier
+nine-error snapshot) had 42,515,461–59,496,912 serialized vector bytes alone,
+above 33,554,432 before payload and envelope. All six HTTP 200 writes remained
+below the cap. The original writer sent each document's complete point list in
+one request. A local disposable instance of the exact stopped server image,
+with network disabled and no corpus/vectors, reproduces that request-size
+refusal before body admission. This justifies byte partitioning; it is distinct
+from the two OpenAI embedding token-limit errors. The server's
+[JSON size admission code](https://github.com/qdrant/qdrant/blob/v1.16.2/src/actix/mod.rs)
+rejects oversized JSON as HTTP 400. No cancelled pilot was restarted.
+
+Before a future authorized native campaign, qualify the effective profile and
+isolated ingestion/write failures on the exact reviewed build, including the
+configured cap and tokenizer. Offline source replay is necessary but does not
+prove a live provider, network or Qdrant server's behavior.

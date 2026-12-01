@@ -92,6 +92,7 @@ LEGACY_KNOWN_VARIABLES: tuple[str, ...] = (
     "LLMAAS_EFFORT",
     "LLMAAS_EMBEDDING_MODEL",
     "LLMAAS_EMBEDDING_DIMENSIONS",
+    "LLMAAS_EMBEDDING_MAX_INPUT_BYTES",
 )
 
 # ASCII base-10 only: ``\d`` also matches Unicode decimal digits (e.g.
@@ -296,7 +297,7 @@ def _resolve_new_role(
     else:
         prefix = _EMBEDDING_PREFIX
         required = EMBEDDING_REQUIRED_VARIABLES
-        optional = EMBEDDING_REQUIRED_VARIABLES[:0]
+        optional = ("INFERENCE_EMBEDDING_MAX_INPUT_BYTES",)
         allowed_providers = EMBEDDING_PROVIDER_IDS
 
     family = {
@@ -450,6 +451,12 @@ def _resolve_new_role(
         family["INFERENCE_EMBEDDING_DIMENSIONS"],
         errors,
     )
+    max_input_bytes = None
+    if "INFERENCE_EMBEDDING_MAX_INPUT_BYTES" in family:
+        max_input_bytes = _parse_positive_int(
+            "INFERENCE_EMBEDDING_MAX_INPUT_BYTES",
+            family["INFERENCE_EMBEDDING_MAX_INPUT_BYTES"], errors,
+        )
     if dimensions is None or not url_ok:
         return None
     return ResolvedEmbeddingProfile(
@@ -459,6 +466,7 @@ def _resolve_new_role(
         api_key=api_key,
         configured_model=model,
         expected_dimensions=dimensions,
+        max_input_bytes=max_input_bytes,
         source="inference",
     )
 
@@ -566,6 +574,12 @@ def _resolve_legacy(
         reasoning_effort=effort,
         source="llmaas-legacy",
     )
+    max_input_bytes = None
+    if "LLMAAS_EMBEDDING_MAX_INPUT_BYTES" in present:
+        max_input_bytes = _parse_positive_int(
+            "LLMAAS_EMBEDDING_MAX_INPUT_BYTES",
+            present["LLMAAS_EMBEDDING_MAX_INPUT_BYTES"], errors,
+        )
     embedding = ResolvedEmbeddingProfile(
         provider_id="openai-compatible",
         adapter_id="openai-compatible",
@@ -573,6 +587,7 @@ def _resolve_legacy(
         api_key=key,
         configured_model=embedding_model.strip(),
         expected_dimensions=dimensions,
+        max_input_bytes=max_input_bytes,
         source="llmaas-legacy",
     )
     return chat, embedding, True

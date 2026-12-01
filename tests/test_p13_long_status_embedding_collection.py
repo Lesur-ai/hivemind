@@ -61,10 +61,14 @@ class _FakeStorage:
             },
         }
 
-    async def get_json(self, key: str):
+    async def get(self, key: str):
         if key != _META_KEY:
             return None
-        return json.loads(json.dumps(self._meta))
+        return json.dumps(self._meta)
+
+    async def get_json(self, key: str):
+        raw = await self.get(key)
+        return None if raw is None else json.loads(raw)
 
 
 class _DictSubclass(dict):

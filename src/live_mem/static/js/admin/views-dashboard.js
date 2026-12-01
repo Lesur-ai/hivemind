@@ -1,204 +1,169 @@
-/** Dashboard: recent consolidated spaces from lightweight metadata; explicit
- * visible-card queues and <=3 selected note feeds share PortalRefresh. */
+/** Dashboard (#698, STATS-5): the interactive statistical Dashboard of EPIC #692.
+ * One controller, two destinations (#1458). Mode `dashboard` is the analytical page: the
+ * summary only. Mode `operations` is the Operator-tools page: one bounded cycle per
+ * refresh of `space_activity_summary` and `space_activity_operations` (contract §7, §9.3:
+ * two analytics calls), plus, only while the summary reports active consolidations, one
+ * operations lookup of their spaces and one `bank_consolidation_queues` read for the live
+ * job payloads the shared #779 tiles need. The Operations scope lives in the URL fragment
+ * (`#/operator/operations?...`, parsed by the model) so that back/forward and hand-offs
+ * from the Dashboard restore it. PortalRefresh owns scheduling; the pure model, charts
+ * and panels (dashboard-*.js) own data semantics and markup; this view owns
+ * request ownership (generation guards), filters, drill-down and painting.
+ * Service health lives in the shell header (§18.3). */
 (function () {
-    const BEST_EFFORT_TOOLTIP = 'Job state lives in server memory: it does not survive a restart and history is trimmed.';
+    const SPACE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+    const ROUTE_RE = /^\/spaces\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(\/consolidation|\/documents\/jobs)?$/;
+    const ACTIVE_SPACES_LIMIT = 12;
+    const ACTIVE_CARDS_LIMIT = 6;
+    const TITLES = {
+        dashKpis: 'Key figures', dashTimeline: 'Activity timeline', dashResults: 'Results by family', dashRanking: 'Busiest spaces',
+        dashDurations: 'Durations', dashCompaction: 'Compactions', dashLong: 'LONG memory', dashMatrix: 'Space activity',
+        dashBacklog: 'Backlog and sizes', dashService: 'Service diagnostics',
+    };
+    const SECTION_OF = {
+        dashKpis: 'kpis', dashTimeline: 'series', dashResults: 'families', dashRanking: 'ranking', dashDurations: 'distributions',
+        dashCompaction: 'compaction', dashLong: 'long', dashMatrix: 'heatmap', dashBacklog: 'backlog', dashService: 'service',
+    };
 
-    let _epoch = -1;
-    let _lastHealth = null;
+    const M = () => globalThis.PortalDashboardModel;
+    const P = () => globalThis.PortalDashboardPanels;
+    const OPERATIONS = 'operations';
+    const ANALYTICS = 'analytics';
+    const LOCAL_MESSAGE = 'Not available in local mode.';
+    const QUERY_NOTICES = {
+        query: 'The link carried too much data: it was ignored.',
+    };
+
     let _viewCtx = null;
     let _spaces = [];
     let _lanes = [];
+    let _home = null;
 
-    function _isAdmin(identity) {
-        return !!(identity && Array.isArray(identity.permissions) && identity.permissions.includes('admin'));
+    const external = () => typeof HivemindLegacyHost !== 'undefined' && HivemindLegacyHost.dashboardView?.external();
+    function _publish(view) {
+        if (!external() || !view?.mount?.isConnected || _home !== view || !_current(view.ctx)) return false;
+        // No mutable controller state crosses the presentation boundary.
+        const admin = _isAdmin(view.ctx.identity);
+        const snapshot = JSON.parse(JSON.stringify({
+            feed: view.feed, homeAttention: view.homeAttention, mode: view.mode, notices: view.notices, admin, refused: view.refused,
+            filters: view.filters, table: view.table, page: view.page, summary: view.summary,
+            ui: view.ui, active: view.active, recent: view.recent, cardLimit: view.cardLimit,
+            spaces: _spaces, inventorySuccess: view.inventorySuccess, inventoryError: view.inventoryError || '',
+            homeLaneAccessChanged: view.homeLaneAccessChanged,
+            busy: PortalRefresh.state().busy, readOnly: _readOnly(view.ctx.identity), canConsolidate: _canConsolidate(view.ctx.identity),
+            canIdentity: _canIdentity(view.ctx.identity), detail: view.detail || null,
+        }));
+        // Instance diagnostics are administrative whatever the page: never hand them to a presentation
+        // that was not entitled to them, even if a payload carried the section.
+        if (!admin && snapshot.summary && snapshot.summary.data) delete snapshot.summary.data.service;
+        const freeze = value => {
+            if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); }
+            return value;
+        };
+        HivemindLegacyHost.dashboardView.publish(Object.freeze({
+            mount: view.mount, snapshot: freeze(snapshot),
+            change(name, value) {
+                if (_home !== view || !_current(view.ctx) || !view.mount.isConnected) return;
+                _onChange({ target: { dataset: { filter: name }, value } });
+            },
+            homeAction(action, value, extra) { _homeAction(view, action, value, extra); },
+            dismiss() {
+                if (_home !== view || !_current(view.ctx)) return;
+                view.detail = null; _publish(view);
+            },
+        }));
+        return true;
     }
 
+    // Identity and access shortcuts open the native administration. A Google/OIDC browser session
+    // (#1593) has the read API tier, so its operator capability decides; token sessions keep manage.
+    function _canIdentity(identity) {
+        return identity && identity.auth_mode === 'browser'
+            ? identity.operator_scope === 'deployment_operator' : _hasManage(identity);
+    }
     function _hasManage(identity) {
         if (!identity || !Array.isArray(identity.permissions)) return false;
-        return identity.auth_type === 'bootstrap' || identity.permissions.includes('manage') || _isAdmin(identity);
+        return identity.auth_type === 'bootstrap' || identity.permissions.includes('manage') || identity.permissions.includes('admin');
+    }
+
+    function _isAdmin(identity) {
+        return !!(identity && identity.client_name && Array.isArray(identity.permissions) && identity.permissions.includes('admin'));
     }
 
     function _canConsolidate(identity) {
+        if (identity && identity.caller_kind === 'local_declared') {
+            return typeof toolCapabilityHint === 'function'
+                && toolCapabilityHint('mid_consolidate', identity).available === true;
+        }
         const permissions = identity && Array.isArray(identity.permissions) ? identity.permissions : [];
         return permissions.some(permission => ['write', 'manage', 'admin'].includes(permission));
+    }
+
+    // Read-only Portal session (#598, §17.8): no Consolidation route, launcher
+    // or instance diagnostics; space links open the consolidated MID memory.
+    function _readOnly(identity) {
+        return typeof portalSessionIsReadOnly === 'function' && portalSessionIsReadOnly(identity);
+    }
+
+    function _spaceActivityHref(identity, spaceId) {
+        return '#/spaces/' + encodeURIComponent(spaceId) + (_readOnly(identity) ? '/memory/mid' : '/consolidation');
     }
 
     function _current(ctx) {
         return !!ctx && AdminRouter.epoch === ctx.epoch && sessionGenerationIsCurrent(ctx.sessionGeneration);
     }
 
-    function _svcSeverity(status) {
-        if (status === 'ok') return 'ok';
-        if (status === 'warning') return 'warn';
-        if (status === 'error') return 'error';
-        return 'neutral';
-    }
-
-    function _fmtUptime(seconds) {
-        if (typeof seconds !== 'number' || Number.isNaN(seconds)) return '';
-        const totalMin = Math.floor(seconds / 60);
-        const days = Math.floor(totalMin / 1440);
-        const hours = Math.floor((totalMin % 1440) / 60);
-        const mins = totalMin % 60;
-        if (days > 0) return `${days}d ${hours}h`;
-        if (hours > 0) return `${hours}h ${mins}m`;
-        return `${mins}m`;
-    }
-
-    // ═══════════════ Health card + drill-down (system_health) ═══════════════
-
-    // Success state: the whole card body is a single full-bleed <button>
-    // that opens the drill-down. The card container itself is a plain <div>
-    // (see render()), so this button is never nested inside another
-    // interactive control — and the error state (its own Retry button) never
-    // renders a button-in-a-button (§2.8 accessibility).
-    function _healthCardBody(health) {
-        const sev = health.status === 'healthy' ? 'ok' : 'warn';
-        const label = health.status === 'healthy' ? 'Healthy' : 'Degraded';
-        const spacesText = (health.spaces_count === -1 || health.spaces_count === undefined)
-            ? 'spaces unavailable'
-            : `${health.spaces_count} spaces`;
-        const uptimeText = _fmtUptime(health.uptime_seconds);
-        const s3 = (health.services && health.services.s3) || {};
-        const llm = (health.services && health.services.llmaas) || {};
-        return `<button type="button" class="dash-card-btn" data-action="dash-open-health" aria-label="System health — open details">
-            <span class="micro-label">System health</span>
-            ${statusDot(sev, label)}
-            <span class="metric-value">v${esc(String(health.version || '?'))}</span>
-            <span class="body-small dash-meta">${esc([uptimeText, spacesText].filter(Boolean).join(' · '))}</span>
-            <div class="dash-health-services">
-                ${statusDot(_svcSeverity(s3.status), 'S3')}
-                ${statusDot(_svcSeverity(llm.status), 'LLMaaS')}
-            </div>
-        </button>`;
-    }
-
-    function _healthCardError(resp) {
-        return `<div class="dash-card-body">
-            <span class="micro-label">System health</span>
-            ${stateError({ title: "Couldn't load system health", message: resp && resp.message, retryAction: 'dash-refresh-health' })}
-        </div>`;
-    }
-
-    function _healthModalBody(health) {
-        const s3 = (health.services && health.services.s3) || {};
-        const llm = (health.services && health.services.llmaas) || {};
-        const sev = health.status === 'healthy' ? 'ok' : 'warn';
-        const label = health.status === 'healthy' ? 'Healthy' : 'Degraded';
-        const spacesText = (health.spaces_count === -1 || health.spaces_count === undefined) ? 'unavailable' : String(health.spaces_count);
-        return `<div class="dash-health-modal">
-            ${statusDot(sev, label)}
-            <dl class="dash-health-modal-grid">
-                <dt>Service</dt><dd>${esc(String(health.service_name || '—'))}</dd>
-                <dt>Version</dt><dd>${esc(String(health.version || '—'))}</dd>
-                <dt>Uptime</dt><dd>${esc(_fmtUptime(health.uptime_seconds) || '—')}</dd>
-                <dt>Spaces</dt><dd>${esc(spacesText)}</dd>
-            </dl>
-            <div class="dash-health-modal-service">
-                <h3>S3</h3>
-                ${statusDot(_svcSeverity(s3.status), s3.status || 'unknown')}
-                ${s3.bucket ? `<p class="body-small">Bucket: ${esc(String(s3.bucket))}</p>` : ''}
-                ${typeof s3.latency_ms === 'number' ? `<p class="body-small">Latency: ${esc(String(s3.latency_ms))} ms</p>` : ''}
-                ${s3.message ? serverMessage(s3.message) : ''}
-            </div>
-            <div class="dash-health-modal-service">
-                <h3>LLMaaS</h3>
-                ${statusDot(_svcSeverity(llm.status), llm.status || 'unknown')}
-                ${llm.model ? `<p class="body-small">Model: ${esc(String(llm.model))}</p>` : ''}
-                ${typeof llm.latency_ms === 'number' ? `<p class="body-small">Latency: ${esc(String(llm.latency_ms))} ms</p>` : ''}
-                ${llm.message ? serverMessage(llm.message) : ''}
-            </div>
-            <button type="button" class="btn btn-secondary btn-sm" id="dashHealthModalRefreshBtn" data-action="dash-refresh-health-modal">${icon('refresh')} Check services</button>
-        </div>`;
-    }
-
-    function _setHealthModalRefreshButton(inFlight) {
-        const btn = document.getElementById('dashHealthModalRefreshBtn');
-        if (!btn) return;
-        btn.disabled = inFlight;
-        btn.innerHTML = inFlight ? 'Checking…' : `${icon('refresh')} Check services`;
-    }
-
-    // The shell owns one session-bound probe; all visible copies share its snapshot.
-    function _applyHealth() {
-        if (AdminRouter.epoch !== _epoch) return;
-        _setHealthModalRefreshButton(!!_portalHealthFlight);
-        const resp = _dashHealth;
-        if (!resp || _portalHealthFlight) return;
-        const card = document.getElementById('dashHealthCard');
-        const modalOpen = !!document.getElementById('dashHealthModalRefreshBtn');
-        if (resp && (resp.status === 'healthy' || resp.status === 'degraded')) {
-            _lastHealth = resp;
-            if (card) card.innerHTML = _healthCardBody(resp);
-            if (modalOpen) {
-                const modalBody = document.querySelector('#adminModal .modal-body');
-                if (modalBody) modalBody.innerHTML = _healthModalBody(resp);
-            }
-        } else {
-            _lastHealth = null;
-            if (card) card.innerHTML = _healthCardError(resp);
-            if (modalOpen) {
-                _setHealthModalRefreshButton(false);
-                showToast('error', (resp && resp.message) || 'Refresh failed');
-            }
-        }
-    }
-
-    registerAction('dash-refresh-health', () => {
-        void checkPortalServices();
-    });
-
-    registerAction('dash-open-health', () => {
-        if (!_lastHealth) {
-            showModal('System health', stateUnavailable('Health data is not available yet.'));
-            return;
-        }
-        showModal('System health', _healthModalBody(_lastHealth));
-    });
-
-    registerAction('dash-refresh-health-modal', () => {
-        void checkPortalServices();
-    });
-    document.addEventListener('portal:services-change', _applyHealth);
-
-    // ═══════════════ Spaces summary tile (space_list) ═══════════════
-
-    function _spacesTileBody(resp, canManage) {
-        if (!resp) return stateLoading('');
-        if (resp.status !== 'ok') {
-            return `<span class="micro-label">Spaces</span>${stateError({ title: "Couldn't load spaces", message: resp.message, retryAction: 'dash-refresh-rest' })}`;
-        }
-        const spaces = resp.spaces || [];
-        const total = resp.total ?? spaces.length;
-        if (total === 0) {
-            return `<span class="micro-label">Spaces</span>${stateEmpty({
-                title: 'No spaces yet',
-                hint: canManage ? 'Create your first space to get started.' : 'A manager can create the first space.',
-                actionHtml: canManage
-                    ? '<a class="btn btn-primary btn-sm" href="#/spaces">Create space</a>'
-                    : '',
-            })}`;
-        }
-        return `<a class="dash-tile-link" href="#/spaces">
-            <span class="micro-label">Accessible spaces</span>
-            <span class="metric-value">${esc(String(total))}</span>
-            <span class="body-small dash-meta">Explore all spaces →</span>
-        </a>`;
-    }
-
-    // Home owns one bounded activity cycle; the shared controller owns scheduling.
-    let _home = null;
-    let _selectionSession = null;
-    let _selectedSpaces = [];
-    const SPACE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
-
     function _html(el, html) {
         if (el && el.innerHTML !== html) el.innerHTML = html;
+    }
+
+    function _line(title) {
+        return stateEmpty({ title, compact: true });
+    }
+
+    // ═══════════════ Painting: stable focus, roving tab stops, open details ═══════════════
+
+    function _applyRoving(el) {
+        const view = _home;
+        if (!view || !el || typeof el.querySelectorAll !== 'function') return;
+        for (const container of el.querySelectorAll('[data-roving]')) {
+            const key = view.ui.roving[container.dataset.rovingId];
+            if (!key) continue;
+            const items = Array.from(container.querySelectorAll('[data-roving-item]'));
+            const target = items.find(item => item.dataset.focusKey === key);
+            if (!target) continue;
+            items.forEach(item => item.setAttribute('tabindex', item === target ? '0' : '-1'));
+        }
+    }
+
+    // A repaint that removes the focused control must not drop the keyboard to the document start.
+    function _keepFocusInPage(hadFocus) {
+        if (!hadFocus) return;
+        const active = document.activeElement;
+        if (active && active !== document.body) return;
+        const content = document.getElementById('content');
+        if (content && typeof content.focus === 'function') content.focus({ preventScroll: true });
+    }
+
+    function _patch(el, html) {
+        if (!el || el.innerHTML === html) return;
+        const active = document.activeElement;
+        const hadFocus = !!(active && active.dataset && el.contains(active));
+        const key = hadFocus ? active.dataset.focusKey : null;
+        el.innerHTML = html;
+        _applyRoving(el);
+        if (key && typeof el.querySelectorAll === 'function') {
+            const target = Array.from(el.querySelectorAll('[data-focus-key]')).find(node => node.dataset.focusKey === key);
+            if (target && !target.disabled) target.focus({ preventScroll: true });
+        }
+        _keepFocusInPage(hadFocus);
     }
 
     function _freshness(el, timestamp, error) {
         _html(el, `${timestamp ? `Updated ${renderTimestamp(timestamp)}` : 'Not updated yet'}${error ? `<p class="state-degraded" role="status">${esc(error)}</p>` : ''}`);
     }
+
+    // ═══════════════ Recent-space tiles (lifetime totals, #633/#699) ═══════════════
 
     function _consolidationTime(value) {
         if (typeof value !== 'string') return null;
@@ -223,19 +188,19 @@
         return view.recent.slice(0, view.cardLimit).map(space => space.space_id);
     }
 
+    // Tiles are uniform: no tile is highlighted for its position; hover, focus
+    // and an explicit selection are the only highlights (CSS).
     function _paintSpaces(view) {
+        if (view.mode !== 'dashboard') return;
+        if (external()) { view.cardLimit = _cardLayout().limit; _publish(view); return; }
         const parent = document.getElementById('dashRecentSpaces');
         const layout = _cardLayout();
         view.cardLimit = layout.limit;
         parent.style.setProperty('--dash-columns', String(layout.columns));
         const visible = view.recent.slice(0, view.cardLimit);
-        const latest = view.recent[0];
         const invalidDates = _spaces.filter(space => _consolidationTime(space.last_consolidation) === null
             && ((space.last_consolidation != null && space.last_consolidation !== '')
                 || [space.consolidation_count, space.total_notes_processed].some(value => Number.isFinite(value) && value > 0))).length;
-        _html(document.getElementById('dashLatestSignal'), latest
-            ? `<span>Latest consolidation</span><a href="${esc('#/spaces/' + encodeURIComponent(latest.space_id) + '/consolidation')}">${esc(latest.space_id)}</a>${renderTimestamp(latest.last_consolidation)}`
-            : invalidDates ? 'Consolidation dates unavailable.' : _spaces.length ? 'Your first consolidation will appear here.' : 'Start a shared memory space to see its activity.');
         const retained = new Set();
         const counter = value => Number.isSafeInteger(value) && value >= 0 ? String(value) : 'Unavailable';
         visible.forEach((space, index) => {
@@ -247,216 +212,117 @@
             }
             const focused = document.activeElement;
             const focusHref = focused && card.contains(focused) ? focused.getAttribute('href') : null;
-            _html(card, `<div class="dash-space-card-heading"><span class="micro-label">${index === 0 ? 'Latest consolidation' : 'Last consolidated'}</span>${renderTimestamp(space.last_consolidation)}</div>
+            _html(card, `<div class="dash-space-card-heading"><span class="micro-label">Last consolidated</span>${renderTimestamp(space.last_consolidation)}</div>
                 <h3><a href="${esc('#/spaces/' + encodeURIComponent(space.space_id))}">${esc(space.space_id)}</a></h3>
                 <p class="dash-space-description">${esc(space.description || 'Shared project memory')}</p>
                 <div class="dash-space-results"><span class="micro-label">Lifetime totals</span><dl>
                     <div><dt>Consolidations</dt><dd>${esc(counter(space.consolidation_count))}</dd></div>
                     <div><dt>Notes processed</dt><dd>${esc(counter(space.total_notes_processed))}</dd></div>
-                </dl></div><a class="dash-space-action" href="${esc('#/spaces/' + encodeURIComponent(space.space_id) + '/consolidation')}">View consolidation →</a>`);
+                </dl></div><a class="dash-space-action" href="${esc(_spaceActivityHref(view.ctx.identity, space.space_id))}">${_readOnly(view.ctx.identity) ? 'View memory →' : 'View consolidation →'}</a>`);
             if (parent.children[index] !== card) parent.insertBefore(card, parent.children[index] || null);
             if (focusHref && document.activeElement !== focused) Array.from(card.querySelectorAll('a')).find(link => link.getAttribute('href') === focusHref)?.focus({ preventScroll: true });
         });
         for (const [id, card] of view.cards) if (!retained.has(id)) { card.remove(); view.cards.delete(id); }
-        _html(document.getElementById('dashSpacesEmpty'), visible.length ? '' : stateEmpty({
-            title: invalidDates ? 'Consolidation dates unavailable' : _spaces.length ? 'No consolidations yet' : 'No spaces available',
-            hint: invalidDates ? 'Some consolidation dates could not be read. Explore Spaces for details.' : _spaces.length ? 'Consolidated spaces will appear here as notes become shared memory.'
-                : _hasManage(view.ctx.identity) ? 'Create a space to start building shared memory.' : 'Ask a manager for access to a memory space.',
-            actionHtml: _spaces.length ? '<a class="btn btn-secondary" href="#/spaces">Explore spaces</a>'
-                : _hasManage(view.ctx.identity) ? '<a class="btn btn-primary" href="#/spaces" data-action="dash-create-space">Create a space</a>' : '',
-        }));
-        const label = document.getElementById('dashCardScope');
-        if (label) label.textContent = visible.length ? `Latest ${visible.length} of ${view.recent.length} consolidated spaces · jobs below cover these cards only.${invalidDates ? ` ${invalidDates} consolidation date(s) unavailable.` : ''}`
-            : 'Recent consolidations across your accessible spaces.';
-    }
-
-    function _resetQueues(view) {
-        view.data = null; view.lastSuccess = null; _lanes = [];
-        _paintQueues(view, { lanes: [] });
-        _freshness(document.getElementById('dashLanesFreshness'), null, 'Loading visible activity…');
+        const manage = _hasManage(view.ctx.identity);
+        _html(document.getElementById('dashSpacesEmpty'), visible.length ? '' : invalidDates ? _line('Consolidation dates unavailable.')
+            : _spaces.length ? _line('No consolidations yet.')
+                : stateEmpty({ compact: true, title: 'No spaces yet.', actionHtml: manage ? '<a class="btn btn-secondary btn-sm" href="#/spaces">Create a space</a>' : '' }));
+        _html(document.getElementById('dashCardScope'), visible.length
+            ? esc(`Latest ${visible.length} of ${view.recent.length} consolidated spaces${invalidDates ? ` · ${invalidDates} consolidation date(s) unavailable` : ''}`) : '');
     }
 
     function _resizeCards() {
         const view = _home;
-        if (!view || !_current(view.ctx) || !view.inventorySuccess || document.hidden || !PortalRefresh.state().available) return;
+        if (!view || view.mode !== 'dashboard' || !_current(view.ctx) || !view.inventorySuccess || document.hidden || !PortalRefresh.state().available) return;
         if (PortalRefresh.state().busy) { view.resizePending = true; return; }
         view.resizePending = false;
-        const before = _visibleIds(view).join(',');
         _paintSpaces(view);
-        if (before !== _visibleIds(view).join(',')) { _resetQueues(view); _visibleRefresh(); }
     }
     window.addEventListener('resize', _resizeCards);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) _resizeCards(); });
 
     function _controls() {
         if (!_home || !_current(_home.ctx)) return;
+        if (external()) { _publish(_home); if (!PortalRefresh.state().busy && _home.resizePending) _resizeCards(); return; }
         const busy = PortalRefresh.state().busy;
-        const set = (id, disabled) => { const el = document.getElementById(id); if (el) { el.disabled = disabled; el.setAttribute('aria-disabled', String(busy || disabled)); } };
-        set('dashNoteSpace', !_spaces.length || _selectedSpaces.length >= 3);
-        set('dashAddNotes', !_spaces.length || _selectedSpaces.length >= 3);
-        set('dashStartConsolidationBtn', !_spaces.length || !_canConsolidate(_home.ctx.identity));
+        const button = _home.mode === 'dashboard' ? document.getElementById('dashStartConsolidationBtn') : null;
+        if (button) {
+            const disabled = !_spaces.length || !_canConsolidate(_home.ctx.identity);
+            button.disabled = disabled;
+            button.setAttribute('aria-disabled', String(busy || disabled));
+        }
         if (!busy && _home.resizePending) _resizeCards();
-        for (const card of _home.notes.values()) card.node.querySelector('button').setAttribute('aria-disabled', String(busy));
     }
     document.addEventListener('portal:refresh-change', _controls);
 
-    function _applySpaces(resp, canManage) {
-        const previousIds = _visibleIds(_home).join(',');
+    function _spaceIds() {
+        return _spaces.map(space => space.space_id).sort();
+    }
+
+    function _applySpaces(resp) {
         _spaces = resp.spaces.filter(space => space && typeof space.space_id === 'string' && SPACE_ID_RE.test(space.space_id))
             .filter((space, index, all) => all.findIndex(other => other.space_id === space.space_id) === index);
         _home.recent = _spaces.filter(space => _consolidationTime(space.last_consolidation) !== null)
             .sort((a, b) => _consolidationTime(b.last_consolidation) - _consolidationTime(a.last_consolidation)
                 || (a.space_id < b.space_id ? -1 : a.space_id > b.space_id ? 1 : 0));
-        _selectedSpaces = _selectedSpaces.filter(id => _spaces.some(space => space.space_id === id));
-        _html(document.getElementById('dashSpacesTile'), _spacesTileBody(resp, canManage));
-        const select = document.getElementById('dashNoteSpace');
-        if (select) {
-            const previous = select.value;
-            _html(select, '<option value="">Select a space</option>' + _spaces.map(space => `<option value="${esc(space.space_id)}">${esc(space.space_id)}</option>`).join(''));
-            if (_spaces.some(space => space.space_id === previous)) select.value = previous;
-        }
-        _syncNoteCards(_home);
         _paintSpaces(_home);
-        if (previousIds !== _visibleIds(_home).join(',')) {
-            _resetQueues(_home);
-        }
+        _paintFilters(_home);
+        _controls();
     }
 
-    function _jobRow(job, view) {
-        const key = `${job.space_id}/${job.job_id}`;
-        let row = view.rows.get(key);
-        if (!row) {
-            row = document.createElement('article');
-            row.className = 'consol-job-row';
-            row.dataset.jobId = String(job.job_id || ''); row.dataset.space = job.space_id;
-            row.innerHTML = `<div class="consol-job-heading"><a class="consol-space-name" href="${esc('#/spaces/' + encodeURIComponent(job.space_id))}">${esc(job.space_id)}</a><span data-part="status"></span>${job.job_id ? `<button type="button" class="btn btn-secondary btn-sm" data-action="dash-job" data-job-id="${esc(job.job_id)}" data-space="${esc(job.space_id)}">Details</button>` : ''}</div><p class="consol-job-meta body-small" data-part="meta"></p><div data-part="progress"></div><div data-part="outcome"></div><div data-part="id"></div>`;
-            view.rows.set(key, row);
-        }
-        const labels = { running: 'Running', queued: 'Queued', succeeded: 'Completed', failed: 'Failed' };
-        const active = ['running', 'queued'].includes(job.status);
-        const partial = job.result && (job.result.status === 'partial' || (job.result.status !== 'error'
-            && (job.result.partial === true || (Number.isSafeInteger(job.result.batches_completed)
-                && Number.isSafeInteger(job.result.batches_total) && job.result.batches_completed > 0
-                && job.result.batches_completed < job.result.batches_total))));
-        const label = Object.hasOwn(labels, job.status) ? labels[job.status] : 'Unknown';
-        _html(row.querySelector('[data-part="status"]'), statusDot(job.status === 'failed' ? 'error' : active || partial ? 'warn' : job.status === 'succeeded' ? 'ok' : 'neutral', label));
-        const stamp = active ? job.started_at || job.queued_at || job.requested_at : job.finished_at;
-        const elapsed = job.status === 'running' && Number.isFinite(Date.parse(job.started_at)) ? `${Math.max(0, Math.floor((Date.now() - Date.parse(job.started_at)) / 1000))} s elapsed at refresh` : '';
-        const position = job.status === 'queued' && Number.isSafeInteger(job.queue_position) && job.queue_position >= 2 ? ` · Position ${job.queue_position}` : '';
-        _html(row.querySelector('[data-part="meta"]'), _activityMeta(job, position, stamp, elapsed));
-        _html(row.querySelector('[data-part="progress"]'), active ? PortalJobView.progressBar(job.progress) : '');
-        _html(row.querySelector('[data-part="outcome"]'), _activityOutcome(job, partial, label));
-        _html(row.querySelector('[data-part="id"]'), job.job_id ? `<span title="${esc(job.job_id)}">${copyable(job.job_id, truncateMiddle(job.job_id, 10, 6))}</span>` : '');
-        return row;
-    }
+    // ═══════════════ Active consolidations (#779 tiles, job-level details) ═══════════════
 
-    function _activityMeta(job, position, stamp, elapsed) {
-        const scope = typeof job.scope_label === 'string' && job.scope_label ? job.scope_label : 'Scope unavailable';
+    function _activityScope(job) {
+        const scope = PortalJobView.scopeLabel(job);
         const agent = typeof job.agent === 'string' ? job.agent : '';
         const requester = typeof job.requested_by === 'string' ? job.requested_by : '';
-        const scopeNamesAgent = !!agent && (scope === `Agent: ${agent}` || scope === `Agent ${agent}`);
+        const scopeNamesAgent = !!agent && (scope === `Agent: ${agent}` || scope === `Agent ${agent}` || scope === `Local actor: ${agent}`);
         const actors = [];
-        if (agent && !scopeNamesAgent && agent !== requester) actors.push(`Agent ${agent}`);
+        if ((job.scope !== 'agent' || job.guarantee !== 'durable') && agent && !scopeNamesAgent && agent !== requester) actors.push(`Agent ${agent}`);
         if (requester && requester !== agent) actors.push(`Requested by ${requester}`);
         else if (requester && !scopeNamesAgent) actors.push(`Requested by ${requester}`);
-        const time = stamp && Number.isFinite(Date.parse(stamp)) ? renderTimestamp(stamp) : 'Time unavailable';
-        return [esc(scope) + esc(position), ...actors.map(esc), time, elapsed].filter(Boolean).join(' · ');
+        return [esc(scope), ...actors.map(actor => `<span class="body-small">${esc(actor)}</span>`)].join('');
     }
 
-    function _activityOutcome(job, partial, label) {
-        const result = job.result && typeof job.result === 'object' ? job.result : null;
-        const state = job.kind === 'manual_compaction'
-            ? (job.status === 'running' ? 'Manual compaction in progress'
-                : job.status === 'failed' ? 'Manual compaction failed'
-                    : job.status === 'succeeded' ? 'Manual compaction completed' : 'Manual compaction status unavailable')
-            : job.status === 'failed' ? 'Consolidation failed'
-            : job.status === 'queued' ? 'Waiting for consolidation to start'
-                : job.status === 'running' ? 'Consolidation in progress'
-                    : job.status === 'succeeded' ? (partial ? 'Consolidation result incomplete' : 'Consolidation completed')
-                        : 'Consolidation status unavailable';
-        const summary = [`<p class="dash-job-summary${job.status === 'failed' ? ' state-error' : ''}">${esc(state)}</p>`];
-        // A partial result may represent durable ambiguity, even with no completed
-        // batch. Preserve the terminal failure and report only the server's counts.
-        if (partial) {
-            summary.push('<p class="dash-job-partial body-small">Partial result reported</p>');
-            if (result && Number.isSafeInteger(result.batches_completed) && Number.isSafeInteger(result.batches_total)
-                && result.batches_completed >= 0 && result.batches_total >= result.batches_completed) {
-                summary.push(`<p class="dash-job-result body-small">${result.batches_completed} of ${result.batches_total} batches reported completed</p>`);
-            }
-        }
-        if (job.kind === 'manual_compaction' && result?.recovery_required === true) summary.push(`<p class="body-small">${statusDot('error', 'Recovery required')}</p>`);
-        if (job.status === 'succeeded' && !partial && result && Number.isFinite(result.notes_processed) && Number.isFinite(result.notes_total)) {
-            const notes = result.notes_total === 0 ? 'No notes to process'
-                : `${result.notes_processed} of ${result.notes_total} notes processed`;
-            summary.push(`<p class="dash-job-result body-small">${esc(notes)}</p>`);
-        }
-        if (label === 'Unknown') summary.push(`<p class="body-small">Status code: ${esc(job.status || 'Not reported')}</p>`);
-
-        const compaction = result && result.auto_compaction && typeof result.auto_compaction === 'object'
-            ? result.auto_compaction : null;
-        const compactionLabels = {
-            ok: 'Files compacted', not_needed: 'No oversized files', disabled: 'Disabled by configuration',
-            not_applicable: 'Space not eligible', error: 'Compaction failed', partial: 'Compaction incomplete',
-            cancelled: 'Compaction interrupted',
-        };
-        let maintenance = '';
-        if (compaction) {
-            const compactionLabel = Object.hasOwn(compactionLabels, compaction.status)
-                ? compactionLabels[compaction.status] : 'Unknown compaction outcome';
-            const severity = compaction.status === 'error' || compaction.recovery_required === true ? 'error'
-                : ['partial', 'cancelled'].includes(compaction.status) ? 'warn'
-                    : compaction.status === 'ok' ? 'ok' : 'neutral';
-            maintenance = `<p class="dash-maintenance-summary body-small">${statusDot(severity, `Automatic compaction: ${compactionLabel}`)}${compaction.recovery_required === true ? ` ${statusDot('error', 'Recovery required')}` : ''}</p>`;
-            summary.push(maintenance);
-        }
-
-        const jobDetails = [job.error, job.message].some(value => typeof value === 'string' && value.length > 0)
-            ? `${job.error ? serverMessage(job.error) : ''}${job.message ? serverMessage(job.message) : ''}` : '';
-        const compactionDetails = compaction ? renderAutoCompaction(result) : '';
-        const details = jobDetails || compactionDetails
-            ? `<details class="dash-job-details"><summary>Server and maintenance details</summary>${jobDetails}${compactionDetails}</details>`
-            : '';
-        return summary.join('') + details;
+    function _jobCard(job) {
+        const running = job.status === 'running';
+        const label = running ? 'Running' : job.status === 'queued' ? 'Queued' : 'Unknown';
+        const position = job.status === 'queued' && Number.isSafeInteger(job.queue_position) && job.queue_position >= 2 ? ` · position ${job.queue_position}` : '';
+        const elapsed = running && Number.isFinite(Date.parse(job.started_at))
+            ? `<span class="body-small">${Math.max(0, Math.floor((Date.now() - Date.parse(job.started_at)) / 1000))} s elapsed at refresh</span>` : '';
+        const tiles = PortalJobView.progressTiles(job);
+        return `<article class="dash-job-card${running ? ' dash-job-card--running' : ''}" data-job-id="${esc(String(job.job_id || ''))}" data-space="${esc(job.space_id)}">`
+            + `<div class="dash-job-head"><a class="consol-space-name" href="${esc('#/spaces/' + encodeURIComponent(job.space_id))}">${esc(job.space_id)}</a>${statusDot(running ? 'warn' : 'neutral', label + position)}</div>`
+            + `<div class="dash-job-kind body-small">${job.kind === 'manual_compaction' ? 'Manual compaction' : 'Consolidation'}</div>`
+            + `<div class="dash-job-scope body-small">${_activityScope(job)}</div>${elapsed}${tiles}`
+            + `<div class="dash-job-foot">${job.job_id ? `<span title="${esc(job.job_id)}">${copyable(job.job_id, truncateMiddle(job.job_id, 10, 6))}</span><button type="button" class="btn btn-secondary btn-sm" data-action="dash-job" data-job-id="${esc(job.job_id)}" data-space="${esc(job.space_id)}" data-focus-key="job:${esc(job.space_id)}:${esc(job.job_id)}">Details</button>` : ''}</div></article>`;
     }
 
-    function _paintQueues(view, data) {
-        const focused = document.activeElement;
-        const restoreFocus = focused && [...view.rows.values()].some(row => row.contains(focused));
-        const jobs = PortalJobView.collectJobs(data.lanes);
-        const active = [...jobs.active.filter(job => job.status === 'running'), ...jobs.active.filter(job => job.status === 'queued'), ...jobs.unreported];
-        const recent = jobs.history.slice(0, 10);
-        const noScope = !view.recent.length && !!view.inventorySuccess;
-        const denied = data.denied_spaces || [];
-        const missing = view.data ? _visibleIds(view).filter(id => !data.lanes.some(lane => lane.space_id === id) && !denied.some(item => item.space_id === id)) : [];
-        const unknown = data.lanes.filter(lane => !['idle', 'running', 'queued', 'failed'].includes(lane.lane_state) || (lane.queued_count > 0 && !(lane.queued_jobs || []).length));
-        const complete = !missing.length && !denied.length && !unknown.length;
-        const retained = new Set();
-        for (const [id, items] of [['dashRunningJobs', active], ['dashRecentJobs', recent]]) {
-            const parent = document.getElementById(id);
-            if (!parent) continue;
-            items.forEach((job, index) => {
-                retained.add(`${job.space_id}/${job.job_id}`);
-                const row = _jobRow(job, view);
-                if (parent.children[index] !== row) parent.insertBefore(row, parent.children[index] || null);
-            });
-        }
-        for (const [key, row] of view.rows) if (!retained.has(key)) { row.remove(); view.rows.delete(key); }
-        if (restoreFocus && focused.isConnected && document.activeElement !== focused) focused.focus({ preventScroll: true });
-        _html(document.getElementById('dashActivityEmpty'), active.length ? '' : stateEmpty(noScope
-            ? { title: 'No recent spaces to follow', hint: 'Jobs for all accessible spaces are available in Consolidation.' } : view.data
-            ? { title: data.lanes.length && complete ? 'No jobs in progress' : 'Activity unavailable for some cards', hint: data.lanes.length && complete ? 'Use Auto-refresh to discover work started by agents.' : 'No accessible activity was returned. Open Consolidation for the full view.' }
-            : { title: 'Activity not loaded for these cards', hint: 'See the activity status above.' }));
-        _html(document.getElementById('dashRecentEmpty'), recent.length ? '' : stateEmpty(noScope
-            ? { title: 'Explore Consolidation for job history', hint: 'Recent consolidated spaces will appear above when available.' } : view.data
-            ? { title: complete ? 'No completed jobs available' : 'Recent history unavailable for some cards', hint: complete ? 'History may have been cleared by a restart or trimmed.' : 'Open Consolidation to inspect all accessible activity.' }
-            : { title: 'Recent jobs not loaded', hint: 'See the activity status above.' }));
-        _html(document.getElementById('dashQueueWarnings'), missing.map(id => serverMessage(`${id}: Activity unavailable`)).join('') + denied.map(item => serverMessage(`${item.space_id}: ${item.message || 'Not accessible'}`)).join('') + unknown.map(lane => serverMessage(`${lane.space_id}: ${lane.queued_count > 0 ? 'Queued jobs; details unavailable' : 'Consolidation state unavailable'}`)).join(''));
-        const guarantees = [...new Set(data.lanes.map(lane => lane.guarantee).filter(value => typeof value === 'string' && value))];
-        _html(document.getElementById('dashHistoryGuarantee'), guarantees.map(value => `<p>History guarantee: <code>${esc(value)}</code></p>`).join(''));
-        _updateInspector(view);
+    function _paintActive(view) {
+        if (_publish(view)) return;
+        const el = document.getElementById('dashActive');
+        if (!el) return;
+        const active = view.active;
+        if (!active || (!active.jobs.length && !active.error)) { _patch(el, ''); el.hidden = true; return; }
+        el.hidden = false;
+        const running = active.jobs.filter(job => job.status === 'running').length;
+        const queued = active.jobs.filter(job => job.status === 'queued').length;
+        const link = _readOnly(view.ctx.identity) ? '' : '<a class="dash-live-link" href="#/consolidation" data-focus-key="open-consolidation">Open Consolidation →</a>';
+        const hidden = Math.max(0, active.jobs.length - ACTIVE_CARDS_LIMIT) + (active.more || 0);
+        const more = hidden ? `<p class="body-small dash-live-note">${esc(String(hidden))} more active job${hidden === 1 ? '' : 's'} or space${hidden === 1 ? '' : 's'} not shown${_readOnly(view.ctx.identity) ? '.' : ': open Consolidation to follow them.'}</p>` : '';
+        const error = active.error ? `<p class="body-small dash-live-note" role="status">${esc(active.error)}</p>` : '';
+        const guarantees = PortalJobView.queueGuarantees(active.data?.lanes || []);
+        const history = guarantees.entries.length ? `<details class="diagnostic-details body-small dash-live-history"><summary>History details</summary>
+            ${guarantees.mixed ? '<p>Mixed queue guarantees across the reported spaces.</p>' : ''}
+            ${guarantees.entries.map(({ codes, label, help }) => `<p>Queue guarantee: ${esc(label)}${codes.size ? ` (${[...codes].map(code => `<code>${esc(code)}</code>`).join(', ')})` : ''}. ${esc(help)}</p>`).join('')}
+            <p>Queue guarantees describe queued work. Open a job receipt for its own guarantee. The Operations history shows recorded activity within the selected period.</p></details>` : '';
+        _patch(el, `<div class="dash-live-head"><span class="dash-pulse" aria-hidden="true"></span><h2 id="dashActiveTitle">${active.jobs.some(job => job.kind === 'manual_compaction') ? 'Active work' : 'Consolidating now'}</h2>`
+            + `<span class="dash-live-count" role="status">${running} running · ${queued} queued</span>${link}</div>`
+            + `<div class="dash-job-grid">${active.jobs.slice(0, ACTIVE_CARDS_LIMIT).map(_jobCard).join('')}</div>${more}${error}${history}`);
     }
 
     function _inspectorCurrent(view) {
+        if (external()) return _home === view && _current(view.ctx) && view.mount?.isConnected && view.detail?.type === 'job';
         const inspector = view.inspector;
         return inspector && _home === view && _current(view.ctx) && inspector.node.isConnected
             && document.getElementById('dashJobSnapshot') === inspector.node
@@ -465,143 +331,619 @@
 
     function _updateInspector(view, error = '') {
         if (!_inspectorCurrent(view)) return;
-        const inspector = view.inspector;
+        const inspector = external() ? view.detail : view.inspector;
         if (!['running', 'queued'].includes(inspector.job.status)) return;
-        const match = !error && view.data && view.data.lanes.flatMap(lane => [lane.running_job, lane.manual_compaction, ...(lane.queued_jobs || []), ...(lane.latest_jobs || [])].filter(Boolean).map(job => ({ ...job, space_id: lane.space_id })))
+        const lanes = view.active && view.active.data ? view.active.data.lanes : [];
+        const match = !error && lanes.flatMap(lane => [lane.running_job, lane.manual_compaction, ...(lane.queued_jobs || []), ...(lane.latest_jobs || [])].filter(Boolean).map(job => ({ ...job, space_id: lane.space_id })))
             .find(job => job.job_id === inspector.job.job_id && job.space_id === inspector.job.space_id);
+        if (external()) {
+            if (match) { inspector.job = match; inspector.lastSuccess = view.active.lastSuccess; }
+            inspector.error = error || (!match ? 'This job is no longer returned for these spaces. The last snapshot is retained; open Consolidation to inspect it.' : '');
+            _publish(view); return;
+        }
         if (match) {
-            inspector.job = match; inspector.lastSuccess = view.lastSuccess;
+            inspector.job = match; inspector.lastSuccess = view.active.lastSuccess;
             const focused = document.activeElement;
             const restoreFocus = focused && inspector.node.contains(focused) && focused.dataset;
             _html(inspector.node, PortalJobView.renderJob(match));
             if (restoreFocus) Array.from(inspector.node.querySelectorAll('[data-action]')).find(button =>
                 button.dataset.action === restoreFocus.action && button.dataset.value === restoreFocus.value)?.focus();
         }
-        _freshness(document.getElementById('dashJobFreshness'), inspector.lastSuccess, error || (!match ? 'This job is no longer returned on these visible cards. The last snapshot is retained; open Consolidation to inspect it.' : ''));
+        _freshness(document.getElementById('dashJobFreshness'), inspector.lastSuccess, error || (!match ? 'This job is no longer returned for these spaces. The last snapshot is retained; open Consolidation to inspect it.' : ''));
     }
 
     registerAction('dash-job', data => {
         const view = _home;
-        if (!view || !_current(view.ctx) || !view.data) return;
-        const jobs = PortalJobView.collectJobs(view.data.lanes);
+        if (!view || !_current(view.ctx) || !view.active || !view.active.data) return;
+        const jobs = PortalJobView.collectJobs(view.active.data.lanes);
         const job = [...jobs.active, ...jobs.history, ...jobs.unreported].find(item => item.job_id === data.jobId && item.space_id === data.space);
         if (!job) return;
-        showModal('Consolidation job', `<div id="dashJobFreshness"></div><div id="dashJobSnapshot"></div><p><a href="${esc('#/spaces/' + encodeURIComponent(job.space_id) + '/consolidation')}" data-action="portal-open-jobs" data-space-id="${esc(job.space_id)}">Open Consolidation</a></p>`);
-        view.inspector = { job, lastSuccess: view.lastSuccess, node: document.getElementById('dashJobSnapshot') };
+        if (external()) { view.detail = { type: 'job', job, lastSuccess: view.active.lastSuccess, error: '' }; _publish(view); return; }
+        const openJobs = _readOnly(view.ctx.identity) ? '' : `<p><a href="${esc('#/spaces/' + encodeURIComponent(job.space_id) + '/consolidation')}" data-action="portal-open-jobs" data-space-id="${esc(job.space_id)}">Open Consolidation</a></p>`;
+        showModal('Consolidation job', `<div id="dashJobFreshness"></div><div id="dashJobSnapshot"></div>${openJobs}`);
+        view.inspector = { job, lastSuccess: view.active.lastSuccess, node: document.getElementById('dashJobSnapshot') };
         _html(view.inspector.node, PortalJobView.renderJob(job));
-        _freshness(document.getElementById('dashJobFreshness'), view.lastSuccess, '');
+        _freshness(document.getElementById('dashJobFreshness'), view.active.lastSuccess, '');
     });
 
-    function _syncNoteCards(view) {
-        const parent = document.getElementById('dashNotesPanel');
-        for (const [id, card] of view.notes) if (!_selectedSpaces.includes(id)) { card.node.remove(); view.notes.delete(id); }
-        for (const id of _selectedSpaces) if (!view.notes.has(id)) {
-            const node = document.createElement('section'); node.className = 'panel'; node.dataset.space = id;
-            node.innerHTML = `<div class="panel-header"><h3>${esc(id)}</h3><button type="button" class="btn btn-ghost btn-sm" data-action="dash-remove-notes" data-space="${esc(id)}" aria-label="Remove notes for ${esc(id)}">Remove</button></div><div data-part="freshness" class="body-small text-muted"></div><div data-part="list"></div><p data-part="bound" class="body-small"></p>`;
-            parent.appendChild(node); view.notes.set(id, { node, rows: new Map(), lastSuccess: null });
-        }
-        _html(document.getElementById('dashNoteMessage'), !_selectedSpaces.length ? '<p class="body-small">Choose up to three spaces to read their latest notes. No notes are read until selected.</p>' : `<p class="body-small">${_selectedSpaces.length} of 3 selected. Showing at most 20 notes per space. Each refresh reads all notes in these spaces.</p>`);
-    }
-
-    function _paintNotes(card, data) {
-        const parent = card.node.querySelector('[data-part="list"]');
-        const retained = new Set();
-        data.notes.slice(0, 20).forEach((note, index) => {
-            const key = String(note.filename || note.note_id || index); retained.add(key);
-            let row = card.rows.get(key);
-            if (!row) { row = document.createElement('article'); row.className = 'consol-job-row'; row.dataset.noteId = key; row.innerHTML = '<p class="body-small" data-part="meta"></p><p data-part="content"></p>'; card.rows.set(key, row); }
-            _html(row.querySelector('[data-part="meta"]'), `${esc(note.agent || 'Agent unavailable')} · ${esc(note.category || 'Category unavailable')} · ${note.timestamp ? renderTimestamp(note.timestamp) : 'Time unavailable'}`);
-            const content = row.querySelector('[data-part="content"]');
-            const text = String(note.content ?? '');
-            if (content.textContent !== text) content.textContent = text;
-            if (parent.children[index] !== row) parent.insertBefore(row, parent.children[index] || null);
-        });
-        for (const [key, row] of card.rows) if (!retained.has(key)) { row.remove(); card.rows.delete(key); }
-        card.node.querySelector('[data-part="bound"]').textContent = data.has_more === true ? 'More notes are available in Short memory.' : data.notes.length ? '' : 'No notes returned.';
-    }
-
-    async function _readQueues(view, ids, current) {
-        if (!ids.length) {
-            view.data = null; view.lastSuccess = null; _lanes = []; _paintQueues(view, { lanes: [] });
-            _html(document.getElementById('dashLanesFreshness'), view.inventorySuccess ? 'No consolidated spaces available for activity.' : 'Activity awaits a successful space inventory.');
-            return;
-        }
+    // Live payloads for the spaces that have active work: bounded, and skipped when there is none.
+    // A space whose job inspector is open is read too, so the inspector reaches the terminal result.
+    async function _readActive(view, summary, current) {
+        const families = M().activeWorkFamilies(view.filters);
+        const total = families.reduce((sum, family) => {
+            const counts = summary && summary.families && summary.families[family] && summary.families[family].active;
+            return sum + (counts && typeof counts === 'object'
+                ? ['queued', 'running', 'blocked'].reduce((n, key) => n + (Number.isSafeInteger(counts[key]) ? counts[key] : 0), 0) : 0);
+        }, 0);
+        const wanted = !view.filters.outcome || view.filters.outcome === 'active';
+        const inspector = external() ? view.detail : view.inspector;
+        const inspected = _inspectorCurrent(view) && SPACE_ID_RE.test(inspector.job.space_id) ? inspector.job.space_id : '';
+        const done = () => { _paintActive(view); _updateInspector(view); };
+        if ((!total || !wanted) && !inspected) { view.active = null; done(); return; }
         try {
-            const data = await callTool('bank_consolidation_queues', { space_ids: ids.join(',') });
+            let ids = [];
+            if (total && wanted) {
+                const listing = M().classifyPage(await callTool('space_activity_operations', M().activeWorkArgs(view.filters)));
+                if (!current()) return;
+                if (!listing.rows) throw new Error('Active operations unavailable');
+                ids = [...new Set(listing.rows.filter(row => row.active && row.space).map(row => row.space))];
+            }
+            if (inspected) ids = [inspected, ...ids.filter(id => id !== inspected)];
+            if (!ids.length) { view.active = null; done(); return; }
+            const chosen = ids.slice(0, ACTIVE_SPACES_LIMIT);
+            const data = await callTool('bank_consolidation_queues', { space_ids: chosen.join(',') });
             if (!current()) return;
             if (!data || data.status !== 'ok' || !Array.isArray(data.lanes)) throw new Error(data?.message || 'Activity read failed');
-            view.data = { ...data, lanes: data.lanes.filter(lane => lane && ids.includes(lane.space_id)), denied_spaces: (data.denied_spaces || []).filter(item => item && ids.includes(item.space_id)) };
-            _lanes = view.data.lanes; view.lastSuccess = new Date().toISOString();
-            _paintQueues(view, view.data); _freshness(document.getElementById('dashLanesFreshness'), view.lastSuccess, '');
+            const lanes = data.lanes.filter(lane => lane && chosen.includes(lane.space_id));
+            const jobs = PortalJobView.collectJobs(lanes);
+            _lanes = lanes;
+            view.active = {
+                data: { ...data, lanes }, jobs: [...jobs.active.filter(job => job.status === 'running'), ...jobs.active.filter(job => job.status === 'queued'), ...jobs.unreported],
+                lastSuccess: new Date().toISOString(), error: '', more: Math.max(0, ids.length - chosen.length),
+            };
         } catch (error) {
-            if (current()) { _freshness(document.getElementById('dashLanesFreshness'), view.lastSuccess, error.message || 'Activity read failed'); _updateInspector(view, 'Activity read failed. Last snapshot retained.'); }
-            throw error;
-        }
-    }
-
-    async function _readNotes(view, id, current) {
-        const card = view.notes.get(id);
-        try {
-            const data = await callTool('live_read', { space_id: id, limit: 20 });
             if (!current()) return;
-            if (!data || data.status !== 'ok' || !Array.isArray(data.notes)) throw new Error(data?.message || 'Notes read failed');
-            _paintNotes(card, data); card.lastSuccess = new Date().toISOString();
-            _freshness(card.node.querySelector('[data-part="freshness"]'), card.lastSuccess, '');
-        } catch (error) {
-            if (current()) _freshness(card.node.querySelector('[data-part="freshness"]'), card.lastSuccess, error.message || 'Notes read failed');
-            throw error;
+            // The last live snapshot is kept and labelled; the analytics panels are unaffected.
+            const previous = view.active;
+            view.active = { data: previous ? previous.data : null, jobs: previous ? previous.jobs : [], lastSuccess: previous ? previous.lastSuccess : null, error: 'Live job detail could not be refreshed.', more: previous ? previous.more : 0 };
+            _updateInspector(view, 'Activity read failed. Last snapshot retained.');
+        }
+        _paintActive(view);
+        if (!view.active || !view.active.error) _updateInspector(view);
+    }
+
+    // ═══════════════ Summary painting ═══════════════
+
+    function _paintFilters(view) {
+        if (_publish(view)) return;
+        _patch(document.getElementById('dashFilters'), P().filterBar(view.filters, _spaceIds(), view.mode === OPERATIONS
+            ? { label: 'Operations filters', pristine: M().operationsQuery(view.filters, view.table) === '', disabled: view.refused } : {}));
+    }
+
+    function _guard(id, render) {
+        try { return render(); } catch (_) { return P().section(id.replace(/^dash/, '').toLowerCase(), TITLES[id] || 'Panel', { body: P().failedSection('render_failed') }); }
+    }
+
+    function _paintSummary(view) {
+        if (_publish(view)) return;
+        const s = view.summary;
+        const data = s.state === 'ready' ? s.data : null;
+        const options = {};
+        _patch(document.getElementById('dashScope'), P().scopeLine(view.filters, { updatedAt: s.at, stale: s.stale, summary: data }, options)
+            + (view.mode === ANALYTICS ? `<p class="body-small text-muted">${view.filters.outcome ? 'The result filter narrows operation series, rankings and duration samples.' : 'Operation series, rankings, matrix and duration samples include executed states only (succeeded, partial and failed).'} KPIs and measured totals retain all outcomes for the selected families.</p>` : ''));
+        _patch(document.getElementById('dashCoverage'), data ? _guard('dashCoverage', () => P().coverageBanner(data, options) + _truncated(data)) : '');
+        let notice = '';
+        if (s.state === 'loading') notice = P().loading('Loading activity…');
+        else if (s.state !== 'ready') {
+            notice = `<div class="dash-state dash-state-unavailable" role="status"><span class="micro-label">${s.state === 'disabled' ? 'Disabled' : 'Not available'}</span><p>${esc(s.message || 'Activity analytics are unavailable.')}</p>`
+                + (s.state === 'disabled' || s.message === LOCAL_MESSAGE ? '' : '<button type="button" class="btn btn-secondary btn-sm" data-action="dash-retry" data-focus-key="retry-summary">Retry</button>') + '</div>';
+        }
+        _patch(document.getElementById('dashNotice'), notice);
+        const failed = new Map(data ? (Array.isArray(data.errors) ? data.errors : []).filter(item => item && typeof item.section === 'string').map(item => [item.section, item.code]) : []);
+        const ui = { hidden: view.ui.hidden, open: view.ui.open, selected: view.ui.selectedBucket, cell: view.ui.cell };
+        if (view.mode === ANALYTICS) {
+            _patch(document.getElementById('dashKpis'), data ? _guard('dashKpis', () => P().kpiRow(data, true)) : '');
+            const charts = data ? M().analyticsCharts(data) : [];
+            const groups = [['Activity and reliability', charts.slice(0, 4)], ['Consolidation and inference', charts.slice(4, 6)], ['Memory and backlog', charts.slice(6, 10)]];
+            _patch(document.getElementById('analyticsPanels'), data ? groups.map(([title, panels]) => `<section class="dash-analytics-section"><h2>${esc(title)}</h2><div class="dash-grid">${panels.map(chart => P().analyticsPanel(chart, data, view.filters, ui, options)).join('')}</div></section>`).join('') : '');
+            return;
+        }
+        // The service section is administrative: Operations paints it for administrators only.
+        const regions = view.mode === OPERATIONS ? (_isAdmin(view.ctx.identity) ? { dashService: () => P().servicePanel(data, ui, options) } : {}) : {
+            dashKpis: () => P().kpiRow(data, view.mode === ANALYTICS),
+            dashTimeline: () => P().timelinePanel(data, ui, options),
+            dashResults: () => P().resultsPanel(data),
+            dashRanking: () => P().rankingPanel(data, view.filters),
+            dashDurations: () => P().durationsPanel(data),
+            dashCompaction: () => P().compactionPanel(data),
+            dashLong: () => P().longPanel(data),
+            dashMatrix: () => P().matrixPanel(data, ui, options),
+            dashBacklog: () => P().backlogPanel(data, view.filters, options),
+        };
+        for (const [id, render] of Object.entries(regions)) {
+            let html = '';
+            if (data) {
+                const code = failed.get(SECTION_OF[id]);
+                html = code ? P().section(id.replace(/^dash/, '').toLowerCase(), TITLES[id], { body: P().failedSection(code) }) : _guard(id, render);
+            }
+            _patch(document.getElementById(id), html);
         }
     }
 
-    async function _refreshHome({ automatic, isCurrent }) {
-        const view = _home;
-        const current = () => _home === view && _current(view.ctx) && isCurrent();
+    function _truncated(data) {
+        const names = Array.isArray(data.truncated_sections) ? data.truncated_sections.filter(name => typeof name === 'string').slice(0, 8) : [];
+        return names.length ? `<p class="dash-coverage body-small" role="note">Some lists were shortened to fit the response: ${names.map(esc).join(', ')}.</p>` : '';
+    }
+
+    function _paintOperations(view) {
+        if (view.mode !== OPERATIONS) return;
+        if (_publish(view)) return;
+        _patch(document.getElementById('dashOperations'), _guard('dashOperations', () => P().operationsPanel(view.filters, view.table, view.page, _spaceIds(), { disabled: view.refused })));
+    }
+
+    // ═══════════════ Reads ═══════════════
+
+    // Home is a consumer of ACT/FEED; it never generates summaries or reads
+    // individual spaces on refresh. The legacy Dashboard fallback stays intact.
+    const _fullHome = view => view.mode === 'dashboard' && external();
+    const HOME_FEED_OPENABLE = new Set(['ok', 'failed', 'pending', 'empty']);
+    const HOME_FEED_STATES = new Set([...HOME_FEED_OPENABLE, 'source_unavailable', 'provenance_expired', 'unverifiable']);
+    const _homeLive = view => _home === view && _current(view.ctx) && view.mount?.isConnected;
+    const _emptyFeed = (state = 'loading', message = '') => ({ state, message, entries: [], pending: null, open: null, source: null });
+    function _homeClear(view, message) {
+        view.summary = { state: 'unavailable', data: null, message };
+        view.feed = _emptyFeed('unavailable', message);
+        view.homeAttention = null;
+        view.sourceGen++;
+        _publish(view);
+    }
+    async function _readHomeSummary(view, current) {
+        // Drop cached confidential values on ANY unsuccessful response. In
+        // particular a changed scope must never leave old aggregate values.
+        try {
+            const answer = await callTool('space_activity_summary', { window: view.filters.window,
+                space_ids: view.filters.space || '', compare: false });
+            if (!current()) return;
+            const parsed = M().classifySummary(answer);
+            const denied = answer?.scope?.denied_spaces;
+            if (denied?.length || answer?.reason === 'scope_changed' || answer?.code === 'permission_denied') view.homeLaneAccessChanged = true;
+            if (answer?.status === 'rate_limited') view.homeRateLimited = true;
+            view.summary = parsed.data && !denied?.length
+                ? { state: 'ready', data: parsed.data, at: answer.as_of }
+                : { state: parsed.kind === 'disabled' ? 'disabled' : 'unavailable', data: null, message: denied?.length ? 'Scope changed. Refresh your spaces.' : parsed.message || answer?.reason || 'Activity is unavailable.' };
+        } catch (_) {
+            if (!current()) return;
+            view.summary = { state: 'error', data: null, message: 'Activity could not be read.' };
+        }
+        _publish(view);
+    }
+    async function _readHomeFeed(view, current) {
+        // Clear bodies while checking current authority. A source the user was
+        // already reading is fetched afresh only after its immutable ref survives.
+        const identity = view.ctx.identity;
+        // #3099: local mode never has hourly summaries. Its own state keeps Home from presenting it as a delay.
+        if (identity?.caller_kind === 'local_declared'
+            && typeof toolCapabilityHint === 'function'
+            && toolCapabilityHint('space_hourly_summaries', identity).available === false) {
+            view.sourceGen++; view.feed = _emptyFeed('local_unavailable', LOCAL_MESSAGE);
+            _publish(view); return;
+        }
+        const reading = view.feed.source?.state === 'ready' ? { ref: view.feed.open, index: view.feed.source.index } : null;
+        view.sourceGen++; view.feed.source = null; _publish(view);
+        let answer;
+        try { answer = await callTool('space_hourly_summaries', { space_ids: view.filters.space || '', limit: 10, days: 7 }); }
+        catch (_) { answer = null; }
         if (!current()) return;
-        const inventory = !view.visibleOnly; view.visibleOnly = false;
+        const valid = answer && ['ok', 'partial'].includes(answer.status) && answer.content === 'untrusted_data'
+            && Array.isArray(answer.entries) && answer.entries.length <= 10 && Number.isFinite(Date.parse(answer.as_of));
+        if (answer?.status === 'rate_limited') view.homeRateLimited = true;
+        if (!valid || answer.scope?.denied?.length) {
+            const changed = answer?.scope?.denied?.length || answer?.reason === 'scope_changed' || answer?.code === 'permission_denied';
+            if (changed) view.homeLaneAccessChanged = true;
+            view.feed = _emptyFeed(answer?.status === 'disabled' ? 'disabled' : 'unavailable',
+                _homeFeedMessage(changed ? { reason: 'scope_changed' } : answer));
+            _publish(view); return;
+        }
+        const entries = answer.entries.filter(row => row && SPACE_ID_RE.test(row.space_id || '')
+            && (!view.filters.space || row.space_id === view.filters.space)
+            && /^[a-f0-9]{32}$/.test(row.ref || '') && HOME_FEED_STATES.has(row.status)
+            && Number.isFinite(Date.parse(row.interval?.from)) && Date.parse(row.interval.from) % 3600000 === 0
+            && Date.parse(row.interval?.to) === Date.parse(row.interval.from) + 3600000
+            && Date.parse(row.interval.to) <= Math.floor(Date.parse(answer.as_of) / 3600000) * 3600000)
+            .sort((a, b) => Date.parse(b.interval.from) - Date.parse(a.interval.from) || a.space_id.localeCompare(b.space_id));
+        const old = view.feed;
+        // Keep row positions while a detail is open, but always use freshly
+        // checked data. Source availability can change without a new revision.
+        const byRef = new Map(entries.map(row => [row.ref, row]));
+        const stillOpen = old.open && HOME_FEED_OPENABLE.has(byRef.get(old.open)?.status);
+        const same = JSON.stringify(entries.map(row => row.ref)) === JSON.stringify(old.entries.map(row => row.ref));
+        view.feed = { state: entries.length === answer.entries.length ? answer.status : 'partial',
+            at: answer.as_of, coverage: answer.coverage, message: '',
+            entries: stillOpen && !same ? old.entries.map(row => byRef.get(row.ref)).filter(Boolean) : entries,
+            pending: stillOpen && !same ? entries : null, open: stillOpen ? old.open : null, source: null };
+        _publish(view);
+        if (reading && view.feed.open === reading.ref) await _homeSource(view, reading.ref, reading.index);
+    }
+    function _homeFeedMessage(answer) {
+        const messages = { scope_changed: 'Activity access changed. Refresh to continue.',
+            entry_changed: 'This hourly summary changed. Refresh activity.', busy: 'Hourly activity is busy. Refresh later.',
+            inventory_unavailable: 'Space access could not be verified. Refresh later.',
+            not_started: 'Hourly activity has not started yet.', index_warming: 'Hourly activity is warming up.' };
+        return messages[answer?.reason] || (answer?.status === 'disabled' ? 'Hourly summaries are disabled.' :
+            answer?.status === 'rate_limited' ? 'Hourly activity is rate limited. Refresh later.' : 'Hourly activity could not be read.');
+    }
+    async function _readHomeAttention(view, current) {
+        let answer;
+        try { answer = await callTool('space_activity_operations', { window: view.filters.window,
+            space_ids: view.filters.space || '', outcomes: 'failed,blocked', limit: 10 }); } catch (_) { answer = null; }
+        if (!current()) return;
+        if (answer?.status === 'rate_limited') view.homeRateLimited = true;
+        if (answer?.scope?.denied_spaces?.length || answer?.reason === 'scope_changed' || answer?.code === 'permission_denied') view.homeLaneAccessChanged = true;
+        const valid = ['ok', 'partial'].includes(answer?.status) && Array.isArray(answer.rows)
+            && answer.rows.length <= 10 && !answer.scope?.denied_spaces?.length;
+        view.homeAttention = valid ? { rows: answer.rows.filter(row => ['failed', 'blocked'].includes(row.state)
+            && SPACE_ID_RE.test(row.space_id || '') && (!view.filters.space || row.space_id === view.filters.space)),
+            more: !!answer.next_cursor, at: answer.as_of } : { rows: [], message: answer?.status === 'disabled' ? '' : 'Operation attention could not be verified. Open the space’s Activity for current status.' };
+        _publish(view);
+    }
+    async function _homeSource(view, ref, index) {
+        const row = view.feed.entries.find(item => item.ref === ref);
+        if (!row || !HOME_FEED_OPENABLE.has(row.status) || view.feed.open !== ref || !Number.isInteger(index) || !row.sources?.some(source => source.index === index)) return;
+        const ticket = ++view.sourceGen, gen = view.generation;
+        const current = () => _homeLive(view) && view.generation === gen && view.sourceGen === ticket && view.feed.open === ref;
+        view.feed.source = { state: 'loading', index }; _publish(view);
+        let answer;
+        try { answer = await callTool('space_hourly_sources', { space_id: row.space_id, hour: row.interval.from, entry: ref, sources: String(index) }); }
+        catch (_) { answer = null; }
+        if (!current()) return;
+        const source = answer?.sources?.find(item => item.index === index);
+        view.feed.source = answer?.status === 'ok' && answer.content === 'untrusted_data' && answer.ref === ref && source
+            ? { state: 'ready', index, row: source }
+            : { state: 'unavailable', index, message: _homeFeedMessage(answer) };
+        // A refusal can mean revoked authorization: discard the listed prose too.
+        if (answer?.reason === 'scope_changed' || answer?.code === 'permission_denied') view.homeLaneAccessChanged = true;
+        if (['scope_changed', 'entry_changed'].includes(answer?.reason) || answer?.code === 'not_found' || answer?.code === 'permission_denied' || answer?.status === 'error') view.feed = _emptyFeed('unavailable', 'Activity access changed. Refresh to continue.');
+        _publish(view);
+    }
+    function _homeAction(view, action, value, extra) {
+        if (!_homeLive(view) || !_fullHome(view)) return;
+        if (action === 'open') {
+            view.sourceGen++; view.feed.source = null;
+            view.feed.open = view.feed.open === value ? null : view.feed.entries.find(row => row.ref === value && HOME_FEED_OPENABLE.has(row.status))?.ref || null;
+            if (!view.feed.open && view.feed.pending) { view.feed.entries = view.feed.pending; view.feed.pending = null; }
+        } else if (action === 'apply') {
+            view.sourceGen++; view.feed.open = null; view.feed.source = null;
+            if (view.feed.pending) view.feed.entries = view.feed.pending;
+            view.feed.pending = null;
+        } else if (action === 'source') { void _homeSource(view, value, extra); return; }
+        _publish(view);
+    }
+
+    async function _readSummary(view, current) {
+        let result;
+        try {
+            const args = view.mode === ANALYTICS ? M().analyticsSummaryArgs(view.filters) : M().summaryArgs(view.filters);
+            result = M().classifySummary(await callTool('space_activity_summary', args));
+        } catch (error) {
+            if (!current()) return;
+            _summaryFailed(view, 'The activity summary could not be read.');
+            throw error;
+        }
+        if (!current()) return;
+        if (result.data) {
+            view.summary = { state: 'ready', data: result.data, at: new Date().toISOString(), stale: false, message: '' };
+            _paintSummary(view);
+            if (view.mode === OPERATIONS) await _readActive(view, result.data, current);
+            return;
+        }
+        if (result.kind === 'disabled' || result.kind === 'unavailable') {
+            view.active = null; _paintActive(view);
+            view.summary = { state: result.kind, data: null, at: null, stale: false, message: result.message };
+            _paintSummary(view);
+            return;
+        }
+        // A refused, truncated, rate-limited or unreadable answer is a failed refresh: stale data stay, labelled.
+        _summaryFailed(view, result.message || 'The activity summary could not be read.');
+        throw new Error('The activity summary could not be read.');
+    }
+
+    // Every change of scope resets the summary to loading, so the data kept here are always those of these filters.
+    function _summaryFailed(view, message) {
+        const s = view.summary;
+        if (s.state === 'ready') view.summary = { ...s, stale: true };
+        else view.summary = { state: 'error', data: null, at: null, stale: false, message };
+        _paintSummary(view);
+    }
+
+    async function _loadPage(view, index, { reset = false } = {}) {
+        const ticket = ++view.pageGen;
+        const current = () => _home === view && _current(view.ctx) && view.pageGen === ticket;
+        const page = view.page;
+        if (!M().operationsApplicable(view.filters, view.table)) {
+            view.page = { state: 'skipped', rows: [], hasNext: false, index: 0, cursors: [null], stale: false, message: '' };
+            _paintOperations(view);
+            return;
+        }
+        if (reset) { page.cursors = [null]; index = 0; }
+        const cursor = page.cursors[index] || null;
+        const keep = page.state === 'ok' && page.cursors.length && !reset;
+        if (!keep) { view.page = { ...page, state: 'loading', rows: [], hasNext: false, index, cursors: page.cursors, stale: false }; _paintOperations(view); }
+        let result;
+        try {
+            result = M().classifyPage(await callTool('space_activity_operations', M().operationsArgs(view.filters, view.table, cursor)));
+        } catch (error) {
+            if (!current()) return;
+            _pageFailed(view, index, 'Operations could not be read.');
+            throw error;
+        }
+        if (!current()) return;
+        if (result.rows) {
+            const cursors = view.page.cursors.slice(0, index + 1);
+            if (result.next) cursors[index + 1] = result.next;
+            view.page = { state: 'ok', rows: result.rows, hasNext: !!result.next, index, cursors, stale: false, message: '' };
+            _paintOperations(view);
+            return;
+        }
+        if (result.cursorRefused && index > 0) {
+            // The snapshot behind that cursor no longer applies: back to the first page, one line, no error wall.
+            await _loadPage(view, 0, { reset: true });
+            return;
+        }
+        if (result.kind === 'unavailable' || result.kind === 'disabled') {
+            view.page = { state: 'unavailable', rows: [], hasNext: false, index: 0, cursors: [null], stale: false, message: result.message };
+            _paintOperations(view);
+            return;
+        }
+        _pageFailed(view, index, 'Operations could not be read.');
+        throw new Error('Operations could not be read.');
+    }
+
+    function _pageFailed(view, index, message) {
+        const page = view.page;
+        if (page.state === 'ok') view.page = { ...page, stale: true };
+        else view.page = { state: 'error', rows: [], hasNext: false, index, cursors: page.cursors || [null], stale: false, message };
+        _paintOperations(view);
+    }
+
+    // ═══════════════ Scope in the URL (#1458) ═══════════════
+
+    // A link may name a space this session cannot see (deleted, revoked, mistyped). Once the authorized
+    // inventory is known, such a scope is dropped before any read of this pass, and said so.
+    function _scopeToInventory(view) {
+        if (view.mode !== OPERATIONS && view.mode !== ANALYTICS && !_fullHome(view)) return;
+        const known = new Set(_spaceIds());
+        const unknown = [view.filters.space, view.table.space].find(space => space && !known.has(space));
+        if (!unknown) return;
+        if (_fullHome(view)) { view.generation++; view.dirty = true; _homeClear(view, 'Scope changed. Reloading authorized spaces.'); }
+        view.filters = { ...view.filters, space: '' }; view.table = { ...view.table, space: '' };
+        view.page = { state: 'loading', rows: [], hasNext: false, index: 0, cursors: [null], stale: false, message: '' };
+        view.notices = [...view.notices.filter(item => !item.startsWith('The space ')), 'The space in this link is not available to this session: all authorized spaces are shown.'];
+        _syncUrl(view);
+        _paintFilters(view); _paintSummary(view); _paintOperations(view); _paintNotices(view);
+    }
+
+    function _paintNotices(view) {
+        if (_publish(view)) return;
+        _patch(document.getElementById('opsNotices'), view.notices.map(item => `<p class="dash-coverage body-small" role="status">${esc(item)}</p>`).join(''));
+    }
+
+    // The scope of an Operations view is recorded as a history entry without dispatching the route:
+    // the open page keeps its state, back/forward dispatch it again from the URL.
+    function _syncUrl(view) {
+        if ((![OPERATIONS, ANALYTICS].includes(view.mode) && !_fullHome(view)) || _home !== view || typeof AdminRouter.record !== 'function') return;
+        const path = view.mode === OPERATIONS ? M().operationsPath(view.filters, view.table) : M().analyticsPath(view.filters).replace(/^\/analytics/, view.mode === 'dashboard' ? '/dashboard' : '/analytics');
+        AdminRouter.record(path);
+    }
+
+    // ═══════════════ Refresh cycle ═══════════════
+
+    async function _pass(view, gen, { inventory, resetPage, isCurrent }) {
+        const current = () => _home === view && _current(view.ctx) && view.generation === gen && isCurrent();
         let failure = null;
         if (inventory) {
             try {
                 const spacesResp = await callTool('space_list', { include_counts: false });
-                if (!current()) return;
+                if (!current()) return { failure: null };
                 if (!spacesResp || spacesResp.status !== 'ok' || !Array.isArray(spacesResp.spaces)) throw new Error(spacesResp?.message || 'Space inventory read failed');
-                _applySpaces(spacesResp, _hasManage(view.ctx.identity)); view.inventorySuccess = new Date().toISOString();
-                _freshness(document.getElementById('dashInventoryFreshness'), view.inventorySuccess, '');
+                view.inventorySuccess = new Date().toISOString(); view.inventoryError = ''; view.homeLaneAccessChanged = false; _applySpaces(spacesResp);
+                _scopeToInventory(view);
+                !external() && _freshness(document.getElementById('dashInventoryFreshness'), view.inventorySuccess, '');
             } catch (error) {
-                if (!current()) return;
-                failure = error; _freshness(document.getElementById('dashInventoryFreshness'), view.inventorySuccess, error.message || 'Space inventory read failed');
-                if (!view.inventorySuccess) {
-                    _html(document.getElementById('dashSpacesTile'), _spacesTileBody({ status: 'error', message: error.message }, _hasManage(view.ctx.identity)));
-                    _html(document.getElementById('dashSpacesEmpty'), stateUnavailable('Recent consolidations unavailable. Retry the overview.'));
-                    _html(document.getElementById('dashLatestSignal'), 'Recent consolidation data unavailable.');
-                }
+                if (!current()) return { failure: null };
+                view.inventoryError = error.message || 'Space inventory read failed';
+                if (_fullHome(view)) { _homeClear(view, 'Space access could not be refreshed.'); return { failure: error }; }
+                _publish(view);
+                failure = error; !external() && _freshness(document.getElementById('dashInventoryFreshness'), view.inventorySuccess, error.message || 'Space inventory read failed');
+                if (!external() && !view.inventorySuccess) _html(document.getElementById('dashSpacesEmpty'), stateUnavailable('Recent consolidations unavailable. Retry the overview.'));
             }
         }
-        if (!current()) return;
-        const results = await Promise.allSettled([_readQueues(view, _visibleIds(view), current), ..._selectedSpaces.map(id => _readNotes(view, id, current))]);
-        if (!current()) return;
-        failure ||= results.find(result => result.status === 'rejected')?.reason;
-        if (failure) throw failure;
-        return { follow: true };
+        if (!current()) return { failure: null };
+        const jobs = _fullHome(view) && !view.refused ? [_readHomeSummary(view, current), _readHomeFeed(view, current), _readHomeAttention(view, current)] : view.mode === 'dashboard' ? [] : [_readSummary(view, current)];
+        if (view.mode === OPERATIONS && (resetPage || view.page.index === 0)) jobs.push(_loadPage(view, 0, { reset: resetPage }));
+        const settled = await Promise.allSettled(jobs);
+        for (const item of settled) if (item.status === 'rejected') failure ||= item.reason;
+        return { failure };
     }
 
-    function _visibleRefresh() {
-        _home.visibleOnly = true;
-        void PortalRefresh.refresh().catch(() => {});
+    async function _refreshHome({ automatic, isCurrent, request }) {
+        const view = _home;
+        if (!view || !_current(view.ctx) || !isCurrent()) return;
+        if (_fullHome(view)) {
+            if (automatic && view.homeRateLimited) return { follow: false };
+            if (!automatic) view.homeRateLimited = false;
+        }
+        // Entry and an explicit Refresh re-read the space inventory; filter changes never do. Only the
+        // React Home timer re-reads it too (one call per cycle), so its consolidation lanes and a
+        // silently revoked space stay current (#2136); other timers never read the inventory.
+        let inventory = !(request && request.scope === 'filters') && (!automatic || _fullHome(view));
+        let failure = null;
+        do {
+            view.dirty = false;
+            const result = await _pass(view, view.generation, { inventory, resetPage: !automatic, isCurrent });
+            inventory = false;
+            failure ||= result.failure;
+        } while (view.dirty && _home === view && _current(view.ctx) && isCurrent());
+        if (!_home || _home !== view || !_current(view.ctx) || !isCurrent()) return;
+        if (failure) throw failure;
+        return { follow: !view.homeRateLimited };
     }
-    function _canChangeScope() { return _home && _current(_home.ctx) && PortalRefresh.state().available && !PortalRefresh.state().busy; }
-    registerAction('dash-add-notes', () => {
-        if (!_canChangeScope() || _selectedSpaces.length >= 3) return;
-        const id = document.getElementById('dashNoteSpace')?.value;
-        if (!_spaces.some(space => space.space_id === id) || _selectedSpaces.includes(id)) return;
-        _selectedSpaces.push(id); _syncNoteCards(_home); _visibleRefresh();
-    });
-    registerAction('dash-remove-notes', data => {
-        if (!_canChangeScope()) return;
-        _selectedSpaces = _selectedSpaces.filter(id => id !== data.space); _syncNoteCards(_home); _controls();
-    });
-    registerAction('dash-refresh-rest', () => { if (_home && _current(_home.ctx)) void PortalRefresh.refresh().catch(() => {}); });
+
+    function _requestCycle(view) {
+        view.dirty = true;
+        void PortalRefresh.refresh({ scope: 'filters' }).catch(() => {});
+    }
+
+    // ═══════════════ Filters and drill-down ═══════════════
+
+    function _resetSelection(view) {
+        view.ui.selectedBucket = null; view.ui.cell = null;
+    }
+
+    // One entry point for every change of scope: filters first (a full cycle reloads the table
+    // too), else only the table. A filter change clears the table override it makes redundant.
+    function _setFilters(view, patch, tablePatch = {}) {
+        if (view.refused) return false;
+        const before = JSON.stringify(view.filters);
+        const next = M().normalizeFilters({ ...view.filters, ...patch });
+        const cleared = {};
+        if (next.window !== view.filters.window) cleared.range = null;
+        if (next.space !== view.filters.space) cleared.space = '';
+        if (next.family !== view.filters.family) cleared.family = '';
+        const table = M().normalizeTable({ ...view.table, ...cleared, ...tablePatch });
+        const tableChanged = JSON.stringify(table) !== JSON.stringify(view.table);
+        if (JSON.stringify(next) === before) {
+            if (tableChanged) _setTable(view, tablePatch);
+            return false;
+        }
+        if (_fullHome(view)) { view.feed = _emptyFeed(); view.homeAttention = null; view.sourceGen++; }
+        view.filters = next;
+        view.table = table;
+        view.generation += 1;
+        // Rows of the old scope never outlive it: a page read still in flight is dropped and the table restarts at page one,
+        // whichever cycle (timer or explicit) the change joins.
+        view.pageGen += 1;
+        view.page = { state: 'loading', rows: [], hasNext: false, index: 0, cursors: [null], stale: false, message: '' };
+        _paintOperations(view);
+        _resetSelection(view);
+        view.summary = { state: 'loading', data: null, at: null, stale: false, message: '' };
+        view.active = null; _paintActive(view);
+        _paintFilters(view); _paintSummary(view);
+        _syncUrl(view);
+        _requestCycle(view);
+        return true;
+    }
+
+    function _setTable(view, patch, { reload = true } = {}) {
+        if (view.refused) return;
+        view.table = M().normalizeTable({ ...view.table, ...patch });
+        _syncUrl(view);
+        if (reload) void _loadPage(view, 0, { reset: true }).catch(() => {});
+        else _paintOperations(view);
+    }
+
+    // #2118: drill-downs open the Activity tab of their space; without a known space they go nowhere
+    // (the view offers none). There is no deployment-wide operations page to fall back to.
+    function _handoff(view, patch) {
+        if (view.mode !== 'dashboard' && view.mode !== ANALYTICS) return;
+        const path = M().activityHandoff(view.filters, patch);
+        if (path) AdminRouter.go(path);
+    }
+
+    const withHome = fn => (data, node) => {
+        const view = _home;
+        if (!view || !_current(view.ctx)) return;
+        fn(view, data || {}, node);
+    };
+
+    registerAction('dash-window', withHome((view, data) => { _setFilters(view, { window: data.window }); }));
+    registerAction('dash-reset', withHome(view => {
+        const changed = _setFilters(view, M().defaultFilters(), M().defaultTable());
+        _resetSelection(view);
+        if (!changed) _paintSummary(view);
+        _paintFilters(view);
+    }));
+    registerAction('dash-space', withHome((view, data) => {
+        _setFilters(view, { space: String(data.key ?? '') });
+    }));
+    registerAction('dash-outcome', withHome((view, data) => {
+        if (view.mode === ANALYTICS) _handoff({ ...view, filters: { ...view.filters, outcome: data.outcome } }, { family: data.family });
+        else _setFilters(view, { family: data.family, outcome: data.outcome });
+    }));
+    registerAction('dash-analytics-drill', withHome((view, data) => {
+        if (view.mode !== ANALYTICS) return;
+        const family = M().OP_FAMILIES.includes(data.family) ? data.family : '';
+        const outcome = [...M().TERMINAL, 'active', 'all_terminal', 'executed'].includes(data.outcome) ? data.outcome : '';
+        const space = SPACE_ID_RE.test(data.space || '') ? data.space : '';
+        const filters = outcome ? { ...view.filters, outcome } : view.filters;
+        _handoff({ ...view, filters }, { family, space });
+    }));
+    registerAction('dash-analytics-day', withHome((view, data) => {
+        if (view.mode !== ANALYTICS) return;
+        const range = M().normalizeTable({ range: { from: data.from, to: data.to } }).range;
+        const family = M().OP_FAMILIES.includes(data.family) ? data.family : '';
+        const outcome = [...M().TERMINAL, 'active', 'all_terminal', 'executed'].includes(data.outcome) ? data.outcome : view.filters.outcome;
+        const space = SPACE_ID_RE.test(data.space || '') ? data.space : '';
+        if (range) _handoff({ ...view, filters: { ...view.filters, outcome } }, { range, family, space });
+    }));
+    registerAction('dash-series', withHome((view, data) => {
+        const hidden = new Set(view.ui.hidden);
+        if (hidden.has(data.family)) hidden.delete(data.family); else hidden.add(data.family);
+        view.ui.hidden = [...hidden];
+        if (view.summary.state === 'ready') _paintSummary(view);
+    }));
+    registerAction('dash-bucket', withHome((view, data) => {
+        const summary = view.summary.state === 'ready' ? view.summary.data : null;
+        const index = Number(data.index);
+        if (!summary || !Number.isInteger(index)) return;
+        const range = M().bucketRange(summary, index);
+        if (range) _handoff({ ...view, filters: { ...view.filters, outcome: view.filters.outcome || 'executed' } }, { range });
+    }));
+    registerAction('dash-cell', withHome((view, data) => {
+        const summary = view.summary.state === 'ready' ? view.summary.data : null;
+        const index = Number(data.index);
+        if (!summary || !Number.isInteger(index) || !SPACE_ID_RE.test(data.space || '')) return;
+        const range = M().bucketRange(summary, index);
+        if (range) _handoff({ ...view, filters: { ...view.filters, outcome: view.filters.outcome || 'executed' } }, { range, space: data.space });
+    }));
+    registerAction('dash-bin', withHome((view, data) => {
+        const summary = view.summary.state === 'ready' ? view.summary.data : null;
+        if (!summary || !M().OP_FAMILIES.includes(data.family)) return;
+        const distribution = M().distributionView(summary, data.family);
+        const bin = M().durationBinRange(distribution.edges, Number(data.bin));
+        if (bin) _handoff({ ...view, filters: { ...view.filters, outcome: view.filters.outcome || 'executed' } }, { family: data.family, minDuration: bin.min, maxDuration: bin.max });
+    }));
+    registerAction('dash-inspect', withHome((view, data) => {
+        if (M().OP_FAMILIES.includes(data.family)) _handoff(view, { family: data.family });
+    }));
+    registerAction('dash-clear-table', withHome((view, data) => {
+        if (view.mode !== OPERATIONS) return;
+        const patch = data.field === 'range' ? { range: null } : data.field === 'duration' ? { minDuration: null, maxDuration: null }
+            : data.field === 'family' ? { family: '' } : data.field === 'space' ? { space: '' } : null;
+        if (!patch) return;
+        if (data.field === 'range') { view.ui.selectedBucket = null; view.ui.cell = null; _paintSummary(view); }
+        if (data.field === 'space') { view.ui.cell = null; _paintSummary(view); }
+        _setTable(view, patch);
+    }));
+    registerAction('dash-newer', withHome(view => { if (view.page.state === 'ok' && view.page.index > 0) void _loadPage(view, view.page.index - 1).catch(() => {}); }));
+    registerAction('dash-older', withHome(view => { if (view.page.state === 'ok' && view.page.hasNext) void _loadPage(view, view.page.index + 1).catch(() => {}); }));
+    registerAction('dash-retry', withHome(view => {
+        if (view.refused) return;
+        if (view.summary.state !== 'ready') { view.summary = { ...view.summary, state: 'loading', message: '' }; _paintSummary(view); }
+        view.generation += 1; _requestCycle(view);
+    }));
+    registerAction('dash-op', withHome((view, data) => {
+        const row = view.page.rows[Number(data.index)];
+        if (!row) return;
+        if (external()) { view.detail = { type: 'operation', row }; _publish(view); return; }
+        showModal(`${row.familyLabel}${row.space ? ' in ' + row.space : ''}`, P().operationDetail(row, { readOnly: _readOnly(view.ctx.identity) }));
+    }));
+    registerAction('dash-go', withHome((view, data) => {
+        if (typeof data.route !== 'string' || !ROUTE_RE.test(data.route)) return;
+        if (external()) { view.detail = null; _publish(view); } else closeModal();
+        AdminRouter.go(data.route);
+    }));
     registerAction('dash-start-consolidation', () => {
-        if (!_current(_viewCtx) || !_canConsolidate(_viewCtx.identity) || !_spaces.length) return;
+        if (external() || !_current(_viewCtx) || !_canConsolidate(_viewCtx.identity) || !_spaces.length) return;
         const ctx = _viewCtx, spaces = _spaces;
         openConsolidationLauncher({ spaces, lanes: _lanes, ctx, onSubmitted: result => {
             if (!_current(ctx) || !result || !spaces.some(space => space.space_id === result.space_id)) return;
@@ -609,43 +951,180 @@
         } });
     });
 
-    function render(contentEl, params, ctx) {
-        _epoch = ctx.epoch; _lastHealth = null;
+    // ═══════════════ Native events: selects, roving focus, readout, open details ═══════════════
+
+    function _onChange(event) {
+        const view = _home;
+        const select = event.target && event.target.dataset ? event.target : null;
+        if (!view || !_current(view.ctx) || !select || !select.dataset.filter) return;
+        const name = select.dataset.filter;
+        const value = String(select.value ?? '');
+        if (name === 'window') _setFilters(view, { window: value });
+        else if (name === 'space') _setFilters(view, { space: value });
+        else if (name === 'family') _setFilters(view, { family: value });
+        else if (name === 'outcome') _setFilters(view, { outcome: value });
+        else if (name === 'rankBy') _setFilters(view, { rankBy: value });
+        else if (name === 'origin') _setTable(view, { origin: value });
+        else if (name === 'limit') _setTable(view, { limit: Number(value) });
+    }
+
+    function _focusItem(view, container, item) {
+        for (const other of container.querySelectorAll('[data-roving-item]')) other.setAttribute('tabindex', other === item ? '0' : '-1');
+        if (container.dataset.rovingId && item.dataset.focusKey) view.ui.roving[container.dataset.rovingId] = item.dataset.focusKey;
+        item.focus();
+    }
+
+    function _onKeydown(event) {
+        const view = _home;
+        const target = event.target && typeof event.target.closest === 'function' ? event.target.closest('[data-roving-item]') : null;
+        if (!view || !target) return;
+        const container = target.closest('[data-roving]');
+        if (!container) return;
+        const items = Array.from(container.querySelectorAll('[data-roving-item]'));
+        const index = items.indexOf(target);
+        let next = null;
+        if (container.dataset.roving === 'grid') {
+            const row = Number(target.dataset.row), col = Number(target.dataset.col);
+            const at = (r, c) => items.find(item => Number(item.dataset.row) === r && Number(item.dataset.col) === c);
+            const last = Math.max(...items.map(item => Number(item.dataset.col)));
+            const bottom = Math.max(...items.map(item => Number(item.dataset.row)));
+            if (event.key === 'ArrowRight') next = at(row, col + 1);
+            else if (event.key === 'ArrowLeft') next = at(row, col - 1);
+            else if (event.key === 'ArrowDown') next = at(row + 1, col);
+            else if (event.key === 'ArrowUp') next = at(row - 1, col);
+            else if (event.key === 'Home') next = event.ctrlKey ? at(0, 0) : at(row, 0);
+            else if (event.key === 'End') next = event.ctrlKey ? at(bottom, last) : at(row, last);
+        } else if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = items[Math.min(items.length - 1, index + 1)];
+        else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = items[Math.max(0, index - 1)];
+        else if (event.key === 'Home') next = items[0];
+        else if (event.key === 'End') next = items[items.length - 1];
+        if (!next) return;
+        event.preventDefault();
+        _focusItem(view, container, next);
+    }
+
+    function _readoutOf(node) {
+        const chart = node && typeof node.closest === 'function' ? node.closest('.dash-chart') : null;
+        return chart ? chart.querySelector('[data-readout-target]') : null;
+    }
+
+    function _onReadout(event) {
+        const bucket = event.target && typeof event.target.closest === 'function' ? event.target.closest('[data-action="dash-bucket"]') : null;
+        const readout = _readoutOf(bucket);
+        if (bucket && readout) readout.textContent = bucket.dataset.readout || '';
+    }
+
+    function _onReadoutEnd(event) {
+        const bucket = event.target && typeof event.target.closest === 'function' ? event.target.closest('[data-action="dash-bucket"]') : null;
+        const readout = _readoutOf(bucket);
+        if (bucket && readout) readout.textContent = readout.dataset.rest || '';
+    }
+
+    function _onToggle(event) {
+        const view = _home;
+        const details = event.target && event.target.dataset ? event.target : null;
+        if (!view || !details || !details.dataset.details) return;
+        const open = new Set(view.ui.open);
+        if (details.open) open.add(details.dataset.details); else open.delete(details.dataset.details);
+        view.ui.open = [...open];
+    }
+
+    // ═══════════════ Render ═══════════════
+
+    function _queryNotices(rejected) {
+        if (!rejected.length) return [];
+        if (rejected.includes('query')) return [QUERY_NOTICES.query];
+        return [`These link parameters were not valid and were ignored: ${rejected.join(', ')}.`];
+    }
+
+    // Local mode reads the analytics (profile L, #1666). Should the capability hint ever mark them
+    // unavailable for a declared-local caller, say so up front and ask nothing.
+    function _localRefusal(identity) {
+        return identity.caller_kind === 'local_declared'
+            && typeof toolCapabilityHint === 'function' && toolCapabilityHint('space_activity_operations', identity).available === false;
+    }
+
+    function render(contentEl, params, ctx, mode = 'dashboard') {
         const identity = ctx.identity || {};
-        _viewCtx = { epoch: _epoch, sessionGeneration: ctx.sessionGeneration ?? currentSessionGeneration(), identity };
-        if (_selectionSession !== _viewCtx.sessionGeneration) _selectedSpaces = [];
-        _selectionSession = _viewCtx.sessionGeneration;
+        const operations = mode === OPERATIONS;
+        const parsed = operations ? M().parseOperationsQuery(params && params.query)
+            : mode === ANALYTICS || (mode === 'dashboard' && external()) ? M().parseAnalyticsQuery(params && params.query) : null;
+        _viewCtx = { epoch: ctx.epoch, sessionGeneration: ctx.sessionGeneration ?? currentSessionGeneration(), identity };
         _spaces = []; _lanes = [];
-        _home = { ctx: _viewCtx, recent: [], cards: new Map(), cardLimit: _cardLayout().limit, resizePending: false, visibleOnly: false, data: null, lastSuccess: null, inventorySuccess: null, rows: new Map(), notes: new Map(), inspector: null };
-        contentEl.innerHTML = `<div class="page dash-page">
-            ${pageHeader('Dashboard', '')}
-            <section class="dash-hero" aria-label="Shared memory overview"><div><p class="micro-label">Collective memory</p><h2>Memory in motion.</h2><div id="dashLatestSignal" class="dash-latest-signal">Loading recent consolidations…</div></div><img src="/static/img/hivemind-mark-dark.svg" alt="" width="150" height="150"></section>
-            <section class="dash-consolidated" aria-labelledby="dashRecentTitle"><div class="dash-section-heading"><div><h2 id="dashRecentTitle">Recently consolidated</h2><p id="dashCardScope" class="body-small text-muted">Recent consolidations across your accessible spaces.</p></div><a class="btn btn-ghost btn-sm" href="#/spaces">All spaces →</a></div>
-            <div id="dashInventoryFreshness" class="body-small text-muted"></div><div id="dashRecentSpaces" class="dash-space-grid"></div><div id="dashSpacesEmpty">${stateLoading('Loading recent consolidations…')}</div></section>
-            <details class="dash-operations" open><summary>Live jobs and recent results</summary>
-            ${_canConsolidate(identity) ? '<button type="button" class="btn btn-primary btn-sm" id="dashStartConsolidationBtn" data-action="dash-start-consolidation" disabled>Start a consolidation</button>' : ''}<p class="body-small text-muted">Activity for the spaces shown above. Open a space’s Consolidation view for its full queue.</p>
-            <div id="dashLanesFreshness" class="body-small text-muted"></div>
-            ${panel('<div class="panel-header"><h2>In progress</h2></div><div id="dashLanesPanel"><div id="dashRunningJobs"></div><div id="dashActivityEmpty">Loading activity…</div><div id="dashQueueWarnings"></div></div>')}
-            ${panel(`<div class="panel-header"><h2>Recent jobs</h2></div><div id="dashActivityPanel"><div id="dashRecentJobs"></div><div id="dashRecentEmpty"></div><details class="diagnostic-details body-small"><summary>History details</summary><p>Up to 10 recent jobs for these cards.</p><div id="dashHistoryGuarantee"></div><p>${esc(BEST_EFFORT_TOOLTIP)}</p></details></div>`)}
-            </details><details class="dash-notes"><summary>Read latest notes</summary>
-            ${panel('<div class="panel-header"><h2>Latest notes</h2></div><div class="consol-stale-controls"><div class="form-group"><label class="form-label" for="dashNoteSpace">Read notes from a space</label><select class="form-input" id="dashNoteSpace" disabled><option value="">Select a space</option></select></div><button type="button" class="btn btn-secondary" id="dashAddNotes" data-action="dash-add-notes" disabled>Show notes</button></div><div id="dashNoteMessage"></div><div id="dashNotesPanel"></div>')}
-            </details><details class="dash-diagnostics"><summary>Instance overview</summary><div class="metric-grid"><div class="metric-card" id="dashSpacesTile">${stateLoading('Loading spaces…')}</div><div class="metric-card" id="dashHealthCard"><div class="dash-card-body"><span class="micro-label">System health</span><p>Services not checked.</p></div></div></div></details>
+        _home = {
+            mode, notices: parsed ? _queryNotices(parsed.rejected) : [], refused: false,
+            ctx: _viewCtx, recent: [], cards: new Map(), cardLimit: _cardLayout().limit, resizePending: false, dirty: false,
+            feed: _emptyFeed(), sourceGen: 0,
+            generation: 0, pageGen: 0, inventorySuccess: null, active: null, inspector: null,
+            filters: parsed ? parsed.filters : M().defaultFilters(), table: parsed ? parsed.table : M().defaultTable(),
+            ui: { hidden: [], selectedBucket: null, cell: null, open: [], roving: {} },
+            summary: { state: 'loading', data: null, at: null, stale: false, message: '' },
+            page: { state: 'loading', rows: [], hasNext: false, index: 0, cursors: [null], stale: false, message: '' },
+        };
+        const start = mode === 'dashboard' && _canConsolidate(identity) ? '<button type="button" class="btn btn-primary btn-sm" id="dashStartConsolidationBtn" data-action="dash-start-consolidation" disabled>Start a consolidation</button>' : '';
+        const page = operations ? `<div class="page dash-page" id="dashPage">
+            ${pageHeader('Operations')}
+            <div id="dashFilters"></div>
+            <div id="dashScope"></div>
+            <div id="opsNotices"></div>
+            <div id="dashCoverage"></div>
+            <div id="dashNotice"></div>
+            <section id="dashActive" class="dash-live" aria-labelledby="dashActiveTitle" hidden></section>
+            <div id="dashOperations"></div>
+            <div id="dashService"></div>
+        </div>` : `<div class="page dash-page" id="dashPage">
+            ${pageHeader(mode === ANALYTICS ? 'Analytics' : 'Home', start)}
+            ${mode === ANALYTICS ? `<div id="dashFilters"></div><div id="dashScope"></div><div id="opsNotices"></div>
+            <div id="dashCoverage"></div><div id="dashNotice"></div><div id="dashKpis"></div><div id="analyticsPanels"></div>` : ''}
+            ${mode === ANALYTICS ? '' : `<section class="dash-consolidated" aria-labelledby="dashRecentTitle">
+                <div class="dash-section-heading"><div><h2 id="dashRecentTitle">Recently consolidated</h2><p id="dashCardScope" class="body-small text-muted"></p></div></div>
+                <div id="dashInventoryFreshness" class="body-small text-muted"></div><div id="dashRecentSpaces" class="dash-space-grid"></div><div id="dashSpacesEmpty">${stateLoading('Loading recent consolidations…')}</div>
+            </section>`}
         </div>`;
-        _syncNoteCards(_home); _applyHealth();
-        document.getElementById('dashRecentSpaces').style.setProperty('--dash-columns', String(_cardLayout().columns));
+        contentEl.innerHTML = external() ? '<div id="dashboardRoot"></div>' : page;
+        if (external()) { _home.mount = document.getElementById('dashboardRoot'); _publish(_home); }
+        const root = typeof contentEl.querySelector === 'function' ? contentEl.querySelector('#dashPage') : null;
+        if (root && typeof root.addEventListener === 'function') {
+            root.addEventListener('change', _onChange);
+            root.addEventListener('keydown', _onKeydown);
+            root.addEventListener('mouseover', _onReadout);
+            root.addEventListener('focusin', _onReadout);
+            root.addEventListener('mouseout', _onReadoutEnd);
+            root.addEventListener('focusout', _onReadoutEnd);
+            root.addEventListener('toggle', _onToggle, true);
+        }
+        const grid = document.getElementById('dashRecentSpaces');
+        if (grid) grid.style.setProperty('--dash-columns', String(_cardLayout().columns));
+        if ((operations || mode === ANALYTICS || _fullHome(_home)) && _localRefusal(identity)) {
+            // The refusal outlives every later interaction: no handler below reads or reloads for a refused view.
+            if (_fullHome(_home)) _home.feed = _emptyFeed('local_unavailable', LOCAL_MESSAGE);
+            _home.refused = true;
+            _home.summary = { state: 'unavailable', data: null, at: null, stale: false, message: LOCAL_MESSAGE };
+            _home.page = { state: 'unavailable', rows: [], hasNext: false, index: 0, cursors: [null], stale: false, message: LOCAL_MESSAGE };
+            _paintFilters(_home); _paintSummary(_home); _paintOperations(_home); _paintNotices(_home);
+            if (!_fullHome(_home)) return;
+        }
+        if ((mode === ANALYTICS || _fullHome(_home)) && !identity.client_name && identity.caller_kind !== 'local_declared') {
+            if (_fullHome(_home)) _home.feed = _emptyFeed('unavailable', _localRefusal(identity) ? LOCAL_MESSAGE : 'Identity unavailable.');
+            _home.refused = true;
+            _home.summary = { state: 'unavailable', data: null, at: null, stale: false, message: 'Identity unavailable.' };
+            _paintFilters(_home); _paintSummary(_home);
+            return;
+        }
+        _paintFilters(_home); _paintSummary(_home); _paintOperations(_home); _paintActive(_home); _paintNotices(_home);
         PortalRefresh.register({ refresh: _refreshHome, canAuto: () => _current(_viewCtx) }, _viewCtx);
         if (!PortalRefresh.state().available) {
-            _selectedSpaces = []; _syncNoteCards(_home);
             const message = 'Refresh unavailable. Sign out and sign in again.';
-            _html(document.getElementById('dashInventoryFreshness'), stateUnavailable(message));
-            _html(document.getElementById('dashSpacesTile'), stateUnavailable(message));
-            _html(document.getElementById('dashActivityEmpty'), stateUnavailable(message));
+            if (external()) { _home.summary = { state: 'error', data: null, message }; _home.inventoryError = message; _publish(_home); return; }
+            _html(document.getElementById('dashNotice'), stateUnavailable(message));
+            _html(document.getElementById('dashOperations'), '');
             _html(document.getElementById('dashSpacesEmpty'), stateUnavailable(message));
-            _html(document.getElementById('dashLatestSignal'), 'Recent consolidation data unavailable.');
             return;
         }
         void PortalRefresh.refresh().catch(() => {});
     }
 
-    AdminViews.register('dashboard', render);
+    AdminViews.register('operations', (contentEl, params, ctx) => render(contentEl, params, ctx, OPERATIONS));
+    AdminViews.register('analytics', (contentEl, params, ctx) => render(contentEl, params, ctx, ANALYTICS));
+    AdminViews.register('dashboard', (contentEl, params, ctx) => render(contentEl, params, ctx, 'dashboard'));
 })();

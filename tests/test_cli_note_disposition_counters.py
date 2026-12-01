@@ -80,3 +80,57 @@ def test_the_run_summary_names_useless_and_deleted_notes_separately():
     assert "Declared useless" in out
     assert "Notes deleted" in out
     assert "Notes remaining" in out
+
+
+# Search: the cases above render the counters and the failure reason of a
+# failed job. None renders the server's closed stop cause (CONS-1): that is
+# the oracle added here, on the same renderer and the same job.
+STOPPED_JOB = FAILED_JOB | {
+    "diagnostic": {
+        "cause": "provider_auth",
+        "category": "permanent",
+        "phase": "generation",
+        "attempts": {"generation": 2, "correction": 1, "transient_retry": 0},
+        "acquired": {"notes": 2, "batches": 1},
+        "remaining": {"notes": 4, "batches": 2},
+    },
+}
+
+
+def test_a_stopped_job_shows_the_server_stop_cause_beside_its_counters():
+    out = _capture(lambda: cli_display.show_consolidation_job(STOPPED_JOB))
+    assert "Stop cause: provider_auth · phase generation · repeats until its cause is fixed" in out
+    assert "Attempts: generation=2 correction=1 transient_retry=0" in out
+    assert "Acquired: notes=2 batches=1" in out
+    assert "Remaining: notes=4 batches=2" in out
+    # The earlier lines are unchanged.
+    assert "total=6" in out and "remaining=4" in out and "batch_llm_failed" in out
+
+
+def test_each_stop_category_is_worded_without_promising_a_retry():
+    wording = {
+        "transient": "temporary condition",
+        "permanent": "repeats until its cause is fixed",
+        "intervention": "operator action required",
+        "unknown": "not established",
+    }
+    for category, text in wording.items():
+        job = {"status": "running", "job_id": "x", "space_id": "s",
+               "diagnostic": {"cause": "effect_unsettled", "category": category, "phase": "settlement"}}
+        out = _capture(lambda job=job: cli_display.show_consolidation_job(job))
+        assert f"Stop cause: effect_unsettled · phase settlement · {text}" in out
+        assert "retry" not in out.lower().replace("transient_retry", "")
+
+
+def test_a_job_without_a_readable_stop_cause_shows_none_and_never_renders_markup():
+    for diagnostic in (None, "provider_auth", {}, {"category": "permanent"}, {"cause": 7}):
+        job = FAILED_JOB | {"diagnostic": diagnostic}
+        out = _capture(lambda job=job: cli_display.show_consolidation_job(job))
+        assert "Stop cause" not in out and "total=6" in out
+    assert "Stop cause" not in _capture(lambda: cli_display.show_consolidation_job(FAILED_JOB))
+    # A value from another server is printed as text, never interpreted.
+    foreign = FAILED_JOB | {"diagnostic": {"cause": "[red]x[/red]", "category": "[b]y", "phase": "[i]z",
+                                           "attempts": {"generation": "many", "[u]k": 1}}}
+    out = _capture(lambda: cli_display.show_consolidation_job(foreign))
+    assert "Stop cause: [red]x[/red] · phase [i]z · [b]y" in out
+    assert "Attempts: [u]k=1" in out and "many" not in out

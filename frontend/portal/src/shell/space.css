@@ -1,0 +1,297 @@
+/* #1197 recovery: Spaces list, Space frame and Active work. Layout
+   only around the pinned DS components; no selectors into their private
+   structure. Both themes inherit the semantic tokens, like the accepted
+   Dashboard (#1199). Retained legacy islands keep admin.css in a
+   `.hm-legacy-fragment` box. */
+
+.hm-ds-island, .hm-ds-island > .content {
+  background: var(--hm-elevation-surface-default);
+  color: var(--hm-color-text-default);
+  font-family: var(--hm-font-body-family);
+  font-size: var(--hm-font-body-large-size);
+  line-height: var(--hm-font-body-large-line-height);
+}
+.hm-ds-island > .content { padding: var(--hm-space-300); }
+.hm-ds-island .sd-page--hosted { max-width: 1600px; margin-inline: auto; padding: 0; gap: var(--hm-space-200); }
+:is(#spacesPage, .hm-space-frame, .hm-activity) :is(p, ul, ol, dl) { margin-block: 0; }
+
+/* Retained legacy islands (D4) inside a DS screen keep the legacy variables
+   and type, as in the legacy entry. No forced-light boundary (no
+   data-hm-theme, no literal colour): their dark legibility is #1352's remap
+   of these same variables. */
+.hm-legacy-fragment {
+  isolation: isolate;
+  background: var(--hm-paper);
+  color: var(--hm-text);
+  font-family: var(--hm-font-body);
+  font-size: 14px;
+  line-height: 20px;
+  border-radius: var(--hm-radius-large);
+}
+.hm-legacy-fragment:empty { display: none; }
+#sdMidCompactionReport.hm-legacy-fragment { min-width: 0; max-width: 100%; overflow-x: auto; padding: var(--hm-space-150); }
+.hm-input-hit { padding-block: max(0px, calc((44px - var(--hm-size-control-md)) / 2)); }
+
+/* admin.css's global legacy focus outline stays off the migrated regions;
+   DS components draw their own focus, other controls the browser's. */
+:where(#spacesPage, .hm-space-frame, .hm-activity) :focus-visible:where(:not(.hm-legacy-fragment *)) { outline: revert; outline-offset: revert; }
+
+/* Shared screen typography (the Dashboard's heading scale). */
+.hm-space-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--hm-space-200); }
+.hm-space-heading h1 {
+  margin-block: var(--hm-space-050);
+  font: var(--hm-font-heading-xlarge-weight) var(--hm-font-heading-xlarge-size)/var(--hm-font-heading-xlarge-line-height) var(--hm-font-heading-xlarge-family);
+  letter-spacing: var(--hm-font-heading-xlarge-letter-spacing);
+}
+.hm-space-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-100); }
+.hm-space-muted { color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); }
+.hm-space-warning { color: var(--hm-color-text-warning); font-size: var(--hm-font-body-small-size); }
+.hm-space-warning:empty { display: none; }
+.hm-space-code, .hm-space-time { font-family: var(--hm-font-code-family); font-size: var(--hm-font-code-size); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.hm-space-stack { display: grid; gap: var(--hm-space-100); min-width: 0; }
+.hm-space-loading { display: flex; align-items: center; gap: var(--hm-space-100); padding-block: var(--hm-space-200); }
+.hm-space-server { display: grid; gap: var(--hm-space-025); padding: var(--hm-space-100); border-radius: var(--hm-radius-medium); background: var(--hm-elevation-surface-sunken); overflow-wrap: anywhere; white-space: pre-wrap; }
+.hm-space-server-label { color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); font-weight: var(--hm-font-weight-medium); }
+.hm-ds-island :is(.hm-spaces, .hm-space-frame, .hm-activity) code { font-family: var(--hm-font-code-family); font-size: var(--hm-font-code-size); padding: 0 var(--hm-space-025); border-radius: var(--hm-radius-small); background: var(--hm-elevation-surface-sunken); }
+
+/* Spaces list (#1429): the page fills the window under the shell's top bar;
+   the title and tool bands stay put and only the table scrolls, with its
+   header row and Space column frozen. Layout around the pinned DS Table
+   through its public data-slot hooks only. */
+html:is([data-hm-screen="spaces"], [data-hm-screen="backups"]:has(#backupsPage)) [data-slot="app-shell"] { height: 100svh; min-height: 0; overflow: hidden; }
+html:is([data-hm-screen="spaces"], [data-hm-screen="backups"]:has(#backupsPage)) :is([data-slot="app-shell-content"], [data-slot="app-shell-main"], .hm-ds-island, .hm-ds-island > .content, #spacesRoot, #backupsPage) {
+  display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; min-width: 0;
+}
+html:is([data-hm-screen="spaces"], [data-hm-screen="backups"]:has(#backupsPage)) [data-slot="app-shell-main"] { overflow: hidden; }
+/* The shell's top bar keeps its full (wrapped, on phones) height. */
+html:is([data-hm-screen="spaces"], [data-hm-screen="backups"]:has(#backupsPage)) [data-slot="app-shell-content"] > :not([data-slot="app-shell-main"]) { flex: none; }
+html:is([data-hm-screen="spaces"], [data-hm-screen="backups"]:has(#backupsPage)) .hm-ds-island > .content { padding: 0; }
+.hm-spaces { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; min-width: 0; }
+.hm-spaces-band { display: flex; flex: none; align-items: center; gap: var(--hm-space-100); min-width: 0; padding-inline: var(--hm-space-300); border-block-end: 1px solid var(--hm-color-border-default); }
+.hm-spaces-title { min-height: 56px; }
+.hm-spaces-title h1 {
+  margin: 0;
+  font: var(--hm-font-heading-medium-weight) var(--hm-font-heading-medium-size)/var(--hm-font-heading-medium-line-height) var(--hm-font-heading-medium-family);
+  letter-spacing: var(--hm-font-heading-medium-letter-spacing);
+}
+.hm-spaces-grow { flex: 1 1 0; }
+.hm-spaces-tools { flex-wrap: wrap; min-height: 48px; padding-block: var(--hm-space-025); }
+.hm-spaces-search { flex: 0 1 18rem; min-width: 12rem; padding-block: max(0px, calc((44px - var(--hm-size-control-sm)) / 2)); }
+.hm-spaces-tags { flex: 0 1 auto; min-width: 0; }
+.hm-spaces-loaded { color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hm-spaces-notices { display: grid; flex: none; gap: var(--hm-space-100); padding: var(--hm-space-150) var(--hm-space-300) 0; }
+.hm-spaces-notices:empty { display: none; }
+.hm-spaces-footer { min-height: 32px; border-block-end: 0; border-block-start: 1px solid var(--hm-color-border-default); }
+.hm-spaces-footer p { margin: 0; }
+.hm-spaces-menu { display: grid; gap: var(--hm-space-100); min-width: 14rem; max-height: min(50vh, 24rem); overflow-y: auto; }
+.hm-spaces-option { display: inline-flex; justify-content: space-between; gap: var(--hm-space-200); min-width: 11rem; }
+/* Filter sections stack within the catalogue popover's width; together they
+   stay within its height. */
+.hm-spaces-filters { display: grid; gap: var(--hm-space-300); }
+.hm-spaces-filters > .hm-spaces-menu { max-height: min(32vh, 24rem); }
+
+/* The table area takes the remaining height; states other than the table
+   (loading, error, empty) sit inside it with the page margin. Rules reach the
+   DS Table only through this application wrapper and the public data-slot
+   hooks, so the catalogue audit sees the same composition. Header cells are
+   44px: the sort buttons' pointer regions stay inside them. */
+.hm-spaces-table { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; min-width: 0; }
+.hm-spaces-table > :not([data-slot="table-container"]) { margin: var(--hm-space-300); }
+/* The table reads as a card on the page: raised surface, like the Dashboard's cards. */
+.hm-spaces-table > [data-slot="table-container"] { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; scroll-padding-block-start: 52px; background: var(--hm-elevation-surface-raised-default); }
+.hm-spaces-table [data-slot="table"] { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; font-variant-numeric: tabular-nums; }
+.hm-spaces-table :is([data-slot="table-head"], [data-slot="table-cell"]) { white-space: nowrap; border-block-end: 1px solid var(--hm-color-border-default); }
+.hm-spaces-table [data-slot="table-cell"] { height: 44px; }
+.hm-spaces-table [data-slot="table-head"] { height: 44px; }
+.hm-spaces-table [data-slot="table-row"] > :first-child { padding-inline-start: var(--hm-space-300); }
+.hm-spaces-table [data-slot="table-row"] > :last-child:not([data-row-actions]) { padding-inline-end: var(--hm-space-300); }
+.hm-spaces-table [data-spaces-end]:hover, .hm-spaces-table [data-spaces-end]:hover > :first-child { background: var(--hm-elevation-surface-raised-default); }
+.hm-spaces-table [data-spaces-end] > td { position: static; height: 56px; border-block-end: 0; }
+.hm-spaces-end-cell { position: sticky; inset-inline-start: var(--hm-space-300); width: min(36rem, calc(100vw - 2 * var(--hm-space-300))); white-space: normal; }
+.hm-spaces-end { display: inline-flex; align-items: center; gap: var(--hm-space-100); }
+/* #1449 filters run on the server, which only matches "is one of" for now:
+   the FilterBar's operator segment stays hidden until space_list supports
+   the other operators. */
+#spacesFilters [data-slot="filter-chip"] > button[aria-haspopup="menu"] { display: none; }
+.hm-spaces-filterbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-100); min-width: 0; }
+.hm-spaces-sort {
+  display: inline-flex; align-items: center; gap: var(--hm-space-050); padding: 0; border: 0; border-radius: var(--hm-radius-small);
+  background: none; color: inherit; font: inherit; cursor: pointer;
+}
+.hm-spaces-sort:hover { color: var(--hm-color-text-default); }
+.hm-spaces-sort [data-sort-hint] { opacity: 0; transition: opacity .1s; }
+.hm-spaces-sort:is(:hover, :focus-visible) [data-sort-hint] { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .hm-spaces-sort [data-sort-hint] { transition: none; } }
+/* The frozen Space column never takes more than 40% of the window, so a long
+   (up to 64-character) name cannot cover the other columns on a phone; the
+   name stays whole in the link text and its title. */
+.hm-spaces-name { display: inline-block; max-width: max(9rem, 40vw); overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; color: var(--hm-color-text-default); font-weight: var(--hm-font-weight-semibold, 600); text-decoration: none; border-radius: var(--hm-radius-small); }
+.hm-spaces-activity-link { color: inherit; text-decoration: none; border-radius: var(--hm-radius-small); }
+.hm-spaces-activity-link:focus-visible { outline: var(--hm-focus-ring-width, 2px) solid var(--hm-color-border-focused); outline-offset: 2px; }
+/* A description is a DS TruncatedText (layout-only class); it inherits the
+   cell's muted text colour. */
+.hm-spaces-description { display: block; max-width: 11rem; overflow: hidden; text-overflow: ellipsis; }
+.hm-spaces-table [data-spaces-description] { color: var(--hm-color-text-subtle); }
+.hm-spaces-owner { display: inline-flex; align-items: center; gap: var(--hm-space-075); }
+/* #2810: "Created by" — the creator, then its provenance as a muted note. */
+.hm-created-by { display: inline-flex; flex-wrap: wrap; align-items: center; column-gap: var(--hm-space-100); row-gap: var(--hm-space-025); }
+.hm-created-by-note { font-size: var(--hm-font-size-075, 0.75rem); }
+/* In the list the note sits under the name, so the column stays narrow. */
+.hm-spaces-table [data-spaces-created-by] .hm-created-by { flex-direction: column; align-items: flex-start; }
+.hm-created-by-name { display: inline-block; max-width: 9rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.hm-spaces-activity { display: inline-flex; align-items: center; gap: var(--hm-space-150); }
+/* The Action column is pinned to the row's end (DS Table); on phones it
+   scrolls with the row. */
+.hm-spaces-table [data-slot="table-row"] > [data-row-actions] { padding-inline: var(--hm-space-100) var(--hm-space-300); }
+@media (max-width: 700px) {
+  .hm-spaces-band { padding-inline: var(--hm-space-200); }
+  .hm-spaces-search { flex: 1 1 100%; order: -1; }
+  .hm-spaces-refresh-label { display: none; }
+  .hm-spaces-notices { padding-inline: var(--hm-space-200); }
+  .hm-spaces-table [data-slot="table-row"] > :first-child { padding-inline-start: var(--hm-space-200); }
+  .hm-spaces-table [data-slot="table-row"] > [data-row-actions] { position: static; box-shadow: none; padding-inline-end: var(--hm-space-200); }
+  .hm-spaces-table > :not([data-slot="table-container"]) { margin: var(--hm-space-200); }
+}
+/* #1446 selection. The checkbox column leads the frozen columns: the box
+   sits where the Space text started (its 44px pointer region overlaps the
+   band padding) and the Space column stays frozen just after it, its name
+   giving up that width. The DS Table paints hover, selection and the frozen
+   edge on pinned cells. */
+.hm-spaces { --hm-spaces-pick-width: calc(var(--hm-space-300) + 30px); }
+.hm-spaces-table [data-slot="table-row"] > [data-row-select] { box-sizing: border-box; width: var(--hm-spaces-pick-width); min-width: var(--hm-spaces-pick-width); max-width: var(--hm-spaces-pick-width); padding-block: 0; padding-inline: calc(var(--hm-space-300) - 14px) 0; }
+.hm-spaces-table [data-slot="table-row"] > [data-row-select] + * { padding-inline-start: var(--hm-space-100); }
+.hm-spaces-table [data-row-select] + * .hm-spaces-name { max-width: max(7rem, calc(40vw - var(--hm-spaces-pick-width))); }
+.hm-spaces-pick { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; cursor: pointer; }
+@media (max-width: 700px) {
+  .hm-spaces { --hm-spaces-pick-width: calc(var(--hm-space-200) + 30px); }
+  .hm-spaces-table [data-slot="table-row"] > [data-row-select] { padding-inline-start: calc(var(--hm-space-200) - 14px); }
+}
+.hm-spaces-batch { display: grid; gap: var(--hm-space-200); min-width: 0; }
+.hm-spaces-create, .hm-spaces-create-fields { display: grid; gap: var(--hm-space-200); min-width: 0; }
+.hm-spaces-create-fields[hidden], .hm-spaces-create > [hidden] { display: none; }
+.hm-spaces-create p { margin: 0; }
+/* The ontology island sits on the dialog's own surface, not on a second one. */
+.hm-spaces-create .hm-ontology { background: transparent; }
+.hm-space-setup { grid-template-columns: minmax(9rem, 10rem) minmax(0, 1fr); }
+/* #2118: an archive or backup source has no step list; its form spans the dialog. */
+.hm-space-setup[data-create-source] { grid-template-columns: minmax(0, 1fr); }
+.hm-space-setup > [role="alert"] { grid-column: 2; }
+/* #2878: each catalogue sm step (32px) keeps its own transparent 44px region. The 16px gap leaves 4px between
+   two steps' regions (a 12px gap made them meet, and the shared edge went to the next step), and the 6px block
+   padding keeps the first and last inside the list. */
+.hm-space-setup-steps {
+  display: grid; gap: var(--hm-space-200); align-content: start;
+  margin: 0; padding: var(--hm-space-075) var(--hm-space-150) var(--hm-space-075) 0; list-style: none;
+  border-inline-end: 1px solid var(--hm-color-border-default);
+}
+.hm-space-setup-steps button { width: 100%; justify-content: flex-start; }
+.hm-space-setup h2, .hm-space-setup h3 { margin: 0; }
+.hm-space-setup-grants { display: grid; margin: 0; padding: 0; list-style: none; }
+.hm-space-setup-grants:empty { display: none; }
+.hm-space-setup-grants > li {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  gap: var(--hm-space-100); padding-block: var(--hm-space-100);
+  border-block-start: 1px solid var(--hm-color-border-default); overflow-wrap: anywhere;
+}
+.hm-space-setup-selected > li { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); }
+.hm-space-setup-grants .hm-agent-space-row { align-items: center; min-width: 0; }
+@media (max-width: 640px) {
+  .hm-space-setup { grid-template-columns: minmax(0, 1fr); }
+  .hm-space-setup-steps { display: none; }
+  .hm-space-setup > [role="alert"] { grid-column: 1; }
+}
+@media (max-width: 420px) {
+  .hm-space-setup-selected > li { grid-template-columns: minmax(0, 1fr); }
+}
+.hm-spaces-create-attempt { display: grid; gap: var(--hm-space-100); margin: 0; }
+.hm-spaces-create-attempt > div { display: grid; grid-template-columns: minmax(7rem, 1fr) 3fr; gap: var(--hm-space-150); }
+.hm-spaces-create-attempt dt { color: var(--hm-color-text-subtle); }
+.hm-spaces-create-attempt dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.hm-spaces-batch-table { max-height: min(50vh, 24rem); overflow-y: auto; }
+/* Keep the focus indicator on the viewport while the focused table scrolls. */
+.hm-spaces-batch-table:has(> [data-slot="table"]:focus-visible) {
+  outline: var(--hm-focus-ring-width, 2px) solid var(--hm-color-border-focused);
+  outline-offset: 2px;
+}
+/* Keep the status visible when a long space ID is truncated. */
+.hm-spaces-batch-table [data-slot="table"] { table-layout: fixed; }
+.hm-spaces-batch-table [data-batch-status] { width: 8rem; }
+.hm-spaces-batch-detail { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+
+/* Space frame (follows the shell theme since the recovery) */
+.hm-space-frame { gap: var(--hm-space-150); color: var(--hm-color-text-default); }
+.hm-space-frame-name { font: var(--hm-font-heading-xlarge-weight) var(--hm-font-heading-xlarge-size)/var(--hm-font-heading-xlarge-line-height) var(--hm-font-heading-xlarge-family); letter-spacing: var(--hm-font-heading-xlarge-letter-spacing); }
+.hm-space-details { min-width: 0; }
+/* Reserve real pointer space for the pair, so a wrapped audit link cannot
+   intercept the details trigger. Component paint keeps its catalogue size. */
+.hm-space-frame-actions { display: flex; align-items: center; gap: var(--hm-space-150); min-height: 44px; margin-inline-start: auto; }
+.hm-space-frame-actions:empty { display: none; }
+.hm-space-frame-actions:has([aria-expanded="true"]) { display: contents; }
+.hm-space-frame-line .hm-space-details:has([aria-expanded="true"]) { flex-basis: 100%; order: 1; }
+.hm-space-identity { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-100); }
+.hm-space-identity > p { flex-basis: 100%; }
+.hm-space-metrics, .hm-space-meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr)); gap: var(--hm-space-150) var(--hm-space-300); }
+.hm-space-metrics dt, .hm-space-meta dt { color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); }
+.hm-space-metrics dd, .hm-space-meta dd { display: grid; gap: var(--hm-space-025); margin: var(--hm-space-050) 0 0; overflow-wrap: anywhere; }
+.hm-space-figure { font: var(--hm-font-heading-medium-weight) var(--hm-font-heading-medium-size)/var(--hm-font-heading-medium-line-height) var(--hm-font-heading-medium-family); font-variant-numeric: tabular-nums; }
+#sdFrameAlert:empty { display: none; }
+
+/* Sanitized Markdown (renderMarkdown) in the reader, with semantic tokens. */
+.hm-markdown { min-width: 0; overflow-wrap: anywhere; }
+.hm-markdown > * + * { margin-block-start: var(--hm-space-150); }
+.hm-markdown :is(h1, h2, h3, h4) { margin: var(--hm-space-200) 0 var(--hm-space-075); color: var(--hm-color-text-default); font-family: var(--hm-font-heading-medium-family); }
+.hm-markdown h1 { font: var(--hm-font-heading-large-weight) var(--hm-font-heading-large-size)/var(--hm-font-heading-large-line-height) var(--hm-font-heading-large-family); letter-spacing: var(--hm-font-heading-large-letter-spacing); }
+.hm-markdown h2 { font: var(--hm-font-heading-medium-weight) var(--hm-font-heading-medium-size)/var(--hm-font-heading-medium-line-height) var(--hm-font-heading-medium-family); }
+.hm-markdown :is(h3, h4) { font-size: var(--hm-font-body-large-size); font-weight: var(--hm-font-weight-semibold, 600); }
+.hm-markdown > :first-child { margin-block-start: 0; }
+.hm-markdown :is(ul, ol) { padding-inline-start: var(--hm-space-300); }
+.hm-markdown a { color: var(--hm-color-link-default, var(--hm-color-text-brand)); text-decoration: underline; }
+.hm-markdown pre { overflow-x: auto; padding: var(--hm-space-150); border-radius: var(--hm-radius-medium); background: var(--hm-elevation-surface-sunken); }
+.hm-markdown pre code { padding: 0; background: none; }
+.hm-markdown blockquote { margin-inline: 0; padding-inline-start: var(--hm-space-150); border-inline-start: 3px solid var(--hm-color-border-default); color: var(--hm-color-text-subtle); }
+.hm-markdown table { border-collapse: collapse; display: block; max-width: 100%; overflow-x: auto; }
+.hm-markdown :is(th, td) { padding: var(--hm-space-075) var(--hm-space-100); border: 1px solid var(--hm-color-border-default); text-align: start; }
+.hm-markdown hr { border: 0; border-block-start: 1px solid var(--hm-color-border-default); }
+
+/* Active work */
+.hm-activity-list { display: grid; gap: var(--hm-space-150); margin: 0; padding: 0; list-style: none; }
+.hm-activity-row { display: grid; gap: var(--hm-space-100); padding: var(--hm-space-200); border: 1px solid var(--hm-color-border-default); border-radius: var(--hm-radius-medium); background: var(--hm-elevation-surface-raised-default); overflow-wrap: anywhere; }
+.hm-activity-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--hm-space-100); }
+/* #2031: a row title inside the Active work card follows the DS sub-heading pattern (Banner title). */
+.hm-activity-head h3 { margin: 0; font-family: var(--hm-font-heading-medium-family); font-weight: var(--hm-font-heading-medium-weight); font-size: inherit; line-height: inherit; }
+.hm-activity-body { display: grid; gap: var(--hm-space-100); }
+.hm-activity-facts { display: flex; flex-wrap: wrap; gap: var(--hm-space-050) var(--hm-space-200); margin: 0; padding: 0; list-style: none; color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); }
+.hm-activity-jobs { display: grid; gap: var(--hm-space-100); margin: 0; padding: 0; list-style: none; }
+.hm-activity-job { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--hm-space-100); padding-block: var(--hm-space-075); border-block-start: 1px solid var(--hm-color-border-default); }
+.hm-activity-job-main { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-075) var(--hm-space-150); min-width: 0; }
+.hm-activity-actions { display: flex; flex-wrap: wrap; gap: var(--hm-space-100); }
+
+/* Public controls keep their catalogue paint (32/40px); a transparent
+   pointer region gives the product's 44px minimum, as on the Dashboard. */
+html:is([data-hm-screen="spaces"], [data-hm-screen="space"]) body { color: var(--hm-color-text-default); background: var(--hm-elevation-surface-default); font-family: var(--hm-font-body-large-family); font-size: var(--hm-font-body-large-size); line-height: var(--hm-font-body-large-line-height); }
+/* The chrome's own regions are the shell's (#1196 recovery); these cover the
+   migrated screen regions and their DS body portals. */
+html:is([data-hm-screen="spaces"], [data-hm-screen="space"]) :where(.hm-spaces :is(button, a), .hm-space-frame :is(button, a, [role="tab"]), .hm-activity :is(button, a), [data-base-ui-portal] :is(button, .hm-compaction-activity-link), #spacesBatch a):not(.hm-legacy-fragment *) { position: relative; }
+html:is([data-hm-screen="spaces"], [data-hm-screen="space"]) :where(.hm-spaces :is(button, a), .hm-space-frame :is(button, a, [role="tab"]), .hm-activity :is(button, a), [data-base-ui-portal] :is(button, .hm-compaction-activity-link), #spacesBatch a):not(.hm-legacy-fragment *)::after {
+  content: ""; position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%);
+  width: 100%; height: 100%; min-width: 44px; min-height: 44px;
+}
+
+/* Tab lists scroll (and so clip) horizontally: a little more block padding
+   keeps each tab's transparent 44px region inside the list, while the tabs
+   keep their catalogue size. */
+.hm-space-frame [data-slot="tabs-list"] { padding-block: var(--hm-space-075); }
+/* The decorative selected-tab indicator never takes a press from a tab. */
+.hm-space-frame [data-slot="tab-indicator"] { pointer-events: none; }
+
+/* Short windows (and 200% zoom) keep the reading start in the first screen. */
+@media (max-height: 600px) {
+  .hm-ds-island > .content { padding-block: var(--hm-space-100); }
+  .hm-ds-island .sd-page--hosted { gap: var(--hm-space-100); }
+  .hm-space-frame { gap: var(--hm-space-050); }
+}
+
+@media (max-width: 700px) {
+  .hm-ds-island > .content { padding: var(--hm-space-150); }
+  .hm-space-heading { align-items: start; }
+}

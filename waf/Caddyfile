@@ -85,6 +85,11 @@
 		directives `
 			Include @coraza.conf-recommended
 			Include @crs-setup.conf.example
+            # Closed binary route: the application validates MIME, gzip/tar,
+            # manifest and all hashes before any restore effect. CRS still
+            # inspects URI/headers and rate limiting remains unchanged.
+            SecRule REQUEST_URI "@rx ^/api/backups/archive(?:\?|$)" \
+                "id:900540,phase:1,pass,nolog,ctl:requestBodyAccess=Off,ctl:responseBodyAccess=Off,ctl:ruleRemoveById=920420"
 			Include @owasp_crs/*.conf
 
 			SecRuleEngine On
@@ -101,6 +106,9 @@
 				setvar:'tx.allowed_request_content_type=|application/json|text/plain|multipart/form-data|application/x-www-form-urlencoded|application/octet-stream|'"
 
 			{args[0]}
+
+
+
 
 			# ---------------------------------------------------------
 			# Exclusion ciblée : console admin authentifiée (/api/tool)
@@ -119,49 +127,88 @@
 			# de l'URI et des headers (path traversal, scanners, etc.).
 			SecRule REQUEST_URI "@beginsWith /api/tool" \
 				"id:900500,phase:1,pass,nolog,ctl:requestBodyAccess=Off"
+
+			# ---------------------------------------------------------
+			# Exclusion ciblée : redirect_uri OAuth loopback (#1264)
+			# ---------------------------------------------------------
+			# Les clients MCP natifs (Claude Code, Codex) reçoivent le code
+			# sur http://localhost:<port>/callback ou http://127.0.0.1:<port>/…
+			# (RFC 8252 §7.3). CRS 931100 (URL à adresse IP) et 934110 (SSRF
+			# « metadata URL ») prennent ce paramètre pour une attaque et
+			# bloquaient /oauth/authorize et /oauth/token (403 vérifié).
+			# Hivemind n'émet jamais de requête vers redirect_uri : il le compare
+			# exactement aux règles enregistrées du client (port seul variable en
+			# loopback natif). On retire donc ces deux règles pour ce seul
+			# argument de ces deux seules routes ; tout le reste reste inspecté.
+			SecRule REQUEST_FILENAME "@rx ^/oauth/(?:authorize|token)$" \
+				"id:900510,phase:1,pass,nolog,ctl:ruleRemoveTargetById=931100;ARGS:redirect_uri,ctl:ruleRemoveTargetById=934110;ARGS:redirect_uri"
+
+			# ---------------------------------------------------------
+			# Exclusion ciblée : installation OIDC, champ JSON « secrets » (#1570)
+			# ---------------------------------------------------------
+			# POST /api/auth17/oidc/install transporte {parent_request_id, domain,
+			# connection, secrets}. Le processeur JSON de Coraza nomme le tableau
+			# « json.secrets » et ses éléments « json.secrets.N » ; CRS 930120 (accès
+			# fichier OS) y lit le fragment « .secrets » de sa liste de fichiers
+			# sensibles et répondait 403. Le serveur ne fait jamais de lecture de fichier à partir de ces
+			# noms : le champ est un tableau fermé de secrets base64. On retire donc
+			# la seule règle 930120, pour les seules cibles ARGS_NAMES « json.secrets[.N] »,
+			# de cette seule méthode et de ce seul chemin. Le reste du corps (dont
+			# les valeurs de « secrets ») et toutes les autres règles restent
+			# inspectés. Identifiants 900520/900530 : 900510 est l'exclusion OAuth
+			# loopback ci-dessus et ne doit pas être réutilisé.
+			SecRule REQUEST_METHOD "@streq POST" \
+				"id:900520,phase:1,pass,nolog,chain"
+				SecRule REQUEST_FILENAME "@streq /api/auth17/oidc/install" \
+					"ctl:ruleRemoveTargetById=930120;ARGS_NAMES:/^json\.secrets(?:\.[0-9]+)?$/"
+
+			# ---------------------------------------------------------
+			# Exclusion ciblée : callback Google, paramètre « scope » (#1570)
+			# ---------------------------------------------------------
+			# Google renvoie sur le callback les scopes accordés, par exemple
+			# « https://www.googleapis.com/auth/userinfo.profile ». CRS 930120 y lit
+			# « .profile » (fichier de configuration shell) et répondait 403 à un
+			# callback valide. Seule la règle 930120, pour le seul argument « scope »,
+			# de la seule requête GET sur le callback Google documenté
+			# (docs/AUTH17_OIDC_INSTALL.md), est retirée ; « code », « state » et tous
+			# les autres arguments restent inspectés. Hivemind ignore ce paramètre :
+			# il n'est jamais une identité, un droit ni un chemin de fichier.
+			SecRule REQUEST_METHOD "@streq GET" \
+				"id:900530,phase:1,pass,nolog,chain"
+				SecRule REQUEST_FILENAME "@streq /auth/oidc/google/callback" \
+					"ctl:ruleRemoveTargetById=930120;ARGS:scope"
+
+			# ---------------------------------------------------------
+			# Exclusion ciblée : actions d'accès du Portal, champ « route » (#1827)
+			# ---------------------------------------------------------
+			# POST /api/auth17/browser/access/actions : la route « self.credentials »
+			# contient « .credentials », que CRS 930120 lit comme un fichier sensible
+			# (403) ; le Portal ne pouvait pas émettre de credential d'agent. Seule
+			# la règle 930120, pour le seul argument « json.route », de cette seule
+			# méthode et de ce seul chemin, est retirée ; le reste reste inspecté.
+			SecRule REQUEST_METHOD "@streq POST" \
+				"id:900541,phase:1,pass,nolog,chain"
+				SecRule REQUEST_FILENAME "@streq /api/auth17/browser/access/actions" \
+					"ctl:ruleRemoveTargetById=930120;ARGS:json.route"
 		`
 	}
 }
 
-# SITE_ADDRESS est défini par la variable d'env (défaut: :8080)
-{$SITE_ADDRESS::8080} {
-	# =========================================================================
-	# Headers de Sécurité (appliqués à TOUTES les routes)
-	# =========================================================================
-	# LM2-05 fix : 'unsafe-inline' retiré de script-src — combiné avec un XSS
-	# (LM2-01), cette directive permettait l'exfiltration du token bearer admin.
-	# 'unsafe-inline' reste sur style-src car les CSS inline sont utilisés par
-	# le placeholder dans live.html (ex: style="display:none") et n'exposent
-	# pas le même vecteur d'attaque.
-	# LM2-06 fix : les CDN externes (unpkg, jsdelivr) sont supprimés de la CSP
-	# car marked.js et purify.js sont maintenant servis depuis /static/vendor/.
-	header {
-		# HM-14 fix : form-action 'self' ajouté (ne retombe pas sur default-src).
-		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; base-uri 'self'"
-		X-Frame-Options "DENY"
-		X-Content-Type-Options "nosniff"
-		Referrer-Policy "strict-origin-when-cross-origin"
-		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
-		-Server
-		-X-Powered-By
-	}
-
-	# =========================================================================
-	# Rate Limiting par IP (appliqué AVANT le WAF)
-	# =========================================================================
-	# Limites calibrées pour des agents IA avec Streamable HTTP :
-	# - MCP : 600 événements/min/IP (un appel d'outil peut produire plusieurs
-	#   requêtes Streamable HTTP)
-	# - API REST : 120 événements/min/IP (interface web)
-	# - Global : 1 500 événements/min/IP (toutes routes confondues)
-	#
-	# Note : Streamable HTTP utilise 3 requêtes HTTP par appel d'outil :
-	#   1. POST /mcp — Initialize session
-	#   2. POST /mcp — Call tool
-	#   3. DELETE /mcp — Close session (optionnel)
-	# Ces limites sont volontairement permissives pour les agents et les tests
-	# et les scénarios multi-agents. Réduire en production si besoin.
-	# =========================================================================
+# Zones de rate limiting par IP, chargées seulement par le sélecteur
+# /etc/caddy/rate-limits.caddy (voir le site ci-dessous et #2883).
+# Limites calibrées pour des agents IA avec Streamable HTTP :
+# - MCP : 600 événements/min/IP (un appel d'outil peut produire plusieurs
+#   requêtes Streamable HTTP)
+# - API REST : 120 événements/min/IP (interface web)
+# - Global : 1 500 événements/min/IP (toutes routes confondues)
+#
+# Note : Streamable HTTP utilise 3 requêtes HTTP par appel d'outil :
+#   1. POST /mcp — Initialize session
+#   2. POST /mcp — Call tool
+#   3. DELETE /mcp — Close session (optionnel)
+# Ces limites sont volontairement permissives pour les agents et les tests
+# et les scénarios multi-agents. Réduire en production si besoin.
+(hivemind_rate_limits) {
 	rate_limit {
 		zone mesh {
 			match {
@@ -194,6 +241,50 @@
 			window 1m
 		}
 	}
+}
+
+# SITE_ADDRESS est défini par la variable d'env (défaut: :8080)
+{$SITE_ADDRESS::8080} {
+	# =========================================================================
+	# Headers de Sécurité (appliqués à TOUTES les routes)
+	# =========================================================================
+	# LM2-05 fix : 'unsafe-inline' retiré de script-src — combiné avec un XSS
+	# (LM2-01), cette directive permettait l'exfiltration du token bearer admin.
+	# 'unsafe-inline' reste sur style-src car les CSS inline sont utilisés par
+	# le placeholder dans live.html (ex: style="display:none") et n'exposent
+	# pas le même vecteur d'attaque.
+	# LM2-06 fix : les CDN externes (unpkg, jsdelivr) sont supprimés de la CSP
+	# car marked.js et purify.js sont maintenant servis depuis /static/vendor/.
+	# HM-14 fix : form-action 'self' ajouté (ne retombe pas sur default-src).
+	# #1264 : la page de consentement OAuth (/oauth/authorize) envoie sa propre
+	# CSP, plus stricte (aucun script) ; son form-action nomme en plus l'origine
+	# exacte de redirection du client et celle de l'IdP, car les navigateurs
+	# appliquent form-action aux redirections. Cette seule route la conserve.
+	@not_oauth_consent not path /oauth/authorize
+	header @not_oauth_consent Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; base-uri 'self'"
+	header {
+		X-Frame-Options "DENY"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+		-Server
+		-X-Powered-By
+	}
+
+	# =========================================================================
+	# Rate Limiting par IP (appliqué AVANT le WAF)
+	# =========================================================================
+	# Les zones sont définies dans le snippet (hivemind_rate_limits) ci-dessus.
+	# Le fichier sélecteur /etc/caddy/rate-limits.caddy décide de les charger :
+	# - waf/rate-limits.caddy (image et Compose de base) : `import
+	#   hivemind_rate_limits`, valeurs inchangées ;
+	# - waf/rate-limits.local.caddy (seul docker-compose.local.yml le monte,
+	#   #2883) : aucune zone. En local, tous les clients arrivent par la même
+	#   adresse de passerelle et se partageaient donc un seul budget.
+	# Aucune valeur à saisir : sélecteur absent ou répertoire → Caddy refuse de
+	# démarrer. scripts/check_local_compose.py vérifie le montage résolu.
+	# =========================================================================
+	import rate-limits.caddy
 
 	# =========================================================================
 	# Route 1 : MCP Streamable HTTP — SANS WAF
@@ -248,6 +339,19 @@
 				read_timeout 300s
 				write_timeout 300s
 				response_header_timeout 300s
+			}
+		}
+	}
+
+	# Complete archives are binary, disk-staged and validated by the application.
+	# Keep header/URI inspection and rate limits; never buffer GiB for CRS.
+	handle /api/backups/archive {
+		import hivemind_coraza `# Binary archive controls are scoped below by exact request URI.`
+		reverse_proxy hivemind:8002 {
+			transport http {
+				read_timeout 1800s
+				write_timeout 1800s
+				response_header_timeout 1800s
 			}
 		}
 	}

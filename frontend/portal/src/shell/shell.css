@@ -1,0 +1,373 @@
+/* React shell chrome (#1196). DS components, semantic colors and typography are
+   the visual authority (D2); this file only lays them out and adds the 44px
+   hit-area geometry around them. Legacy islands keep admin.css. */
+
+/* Migrated hosts inside a legacy island retain their pre-existing DS type
+   boundary. Dashboard/chrome no longer need this reset. */
+:where(#portalSpaceFrame, .hm-ontology) :is(h1, h2, h3) {
+  color: inherit;
+  font-family: inherit;
+  font-size: revert;
+  line-height: revert;
+  font-weight: revert;
+  letter-spacing: revert;
+}
+:where(#portalSpaceFrame) a { color: inherit; }
+/* Auth is outside the legacy island; preserve its pre-migration heading gaps. */
+:where(#loginOverlay) :is(h1, h2, h3) { margin:0; }
+
+/* Old-shell navigation hooks wrap the DS groups without a box of their own;
+   the legacy `.sidebar` rules never apply to them. */
+#sidebar.hm-shell-nav, .hm-shell-nav { display: contents; color: inherit; }
+/* The narrow legacy rule `.sidebar:not(.sidebar--drawer-open) > …` would hide them. */
+#sidebar.hm-shell-nav > .hm-shell-nav { display: contents; }
+
+/* The host targets `.app` for inert state; the DS AppShell owns the layout.
+   Its own stacking context keeps the sticky DS header below every body portal
+   (DS Drawer and tooltips, the legacy #adminModal), which carry no z-index. */
+.hm-shell-app.app { display: block; height: auto; isolation: isolate; }
+.hm-shell-chrome { font-family:var(--hm-font-body-large-family); font-size:var(--hm-font-body-large-size); line-height:var(--hm-font-body-large-line-height); }
+.hm-operator-sign-in-notice { padding: var(--hm-space-200) var(--hm-space-300) 0; }
+@media (max-width: 47.99rem) { .hm-operator-sign-in-notice { padding-inline: var(--hm-space-150); } }
+/* DS body portals (popups, the sidebar Drawer, toasts) attach to <body>, which
+   keeps the legacy type and palette outside the Dashboard; give them the DS
+   body text on every route, as the chrome has. */
+html[data-hm-bootstrap="react-shell"] [data-base-ui-portal] { color:var(--hm-color-text-default); font-family:var(--hm-font-body-large-family); font-size:var(--hm-font-body-large-size); line-height:var(--hm-font-body-large-line-height); }
+/* Legacy route host. Space's compatibility bridge in admin.css inherits the
+   same semantic theme as the Dashboard; other legacy routes keep their palette.
+   Its stacking context keeps legacy z-indexes below the DS chrome. */
+.hm-legacy-island {
+  isolation: isolate;
+  min-height: 100%;
+  background: var(--hm-paper);
+  color: var(--hm-text);
+  font-family: var(--hm-font-body);
+  font-size: 14px;
+  line-height: 20px;
+}
+.hm-legacy-island > .content { min-height: calc(100svh - 3rem); overflow: visible; }
+
+.hm-shell-topbar {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--hm-space-100) var(--hm-space-200);
+  min-width: 0;
+  padding-block: var(--hm-space-100);
+  color: var(--hm-color-text-default);
+}
+.hm-shell-header-context { display: contents; }
+.hm-shell-header-context:has(.hm-local-notice) {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  gap: var(--hm-space-100);
+}
+.hm-local-notice { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-100); min-width: 0; }
+.hm-local-notice > [data-slot="banner"] { flex: 1 1 24rem; min-width: 0; }
+/* The code block clips the 44px pointer region of its 32px Copy code button: the button itself is 44px each way
+   (as in Claude Auto-connect, identity.css, which needed only the height). */
+.hm-local-connect-code [data-code-block-copy] { min-block-size: 44px; min-inline-size: 44px; }
+.hm-shell-status, .hm-shell-health, .hm-shell-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--hm-space-100);
+  min-width: 0;
+}
+/* The status keeps a readable width; the controls wrap below it when narrow. */
+.hm-shell-status { flex: 1 1 18rem; }
+.hm-shell-controls { flex: 1 1 auto; justify-content: flex-end; }
+.hm-shell-muted { color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); }
+.hm-health-preview { display: grid; gap: var(--hm-space-150); min-width: 0; }
+.hm-health-preview p { margin: var(--hm-space-050) 0 0; }
+.hm-health-services { display: grid; gap: var(--hm-space-150); }
+.hm-health-service { display: grid; gap: var(--hm-space-050); min-width: 0; }
+.hm-health-service-heading { display: flex; align-items: center; gap: var(--hm-space-100); }
+.hm-health-service-heading > strong { flex: 1; }
+.hm-health-service-details { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--hm-space-100); padding-left: var(--hm-space-300); }
+.hm-health-service-details > span { min-width: 0; overflow-wrap: anywhere; }
+.hm-health-service-details > .hm-shell-muted { grid-column: 1; }
+.hm-health-latency { grid-column: 2; grid-row: 1 / span 2; font-size: var(--hm-font-body-small-size); font-variant-numeric: tabular-nums; }
+.hm-health-footnote { border-top: 1px solid var(--hm-color-border-default); padding-top: var(--hm-space-150); }
+.hm-shell-code { font-family: var(--hm-font-code-family); font-size: var(--hm-font-code-size); font-variant-numeric: tabular-nums; }
+.hm-shell-sr {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+
+.hm-shell-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--hm-space-100);
+  min-height: 44px;
+  padding-inline: var(--hm-space-100);
+  font-weight: 600;
+  color: var(--hm-color-text-default);
+  text-decoration: none;
+}
+/* The rail mark fills the DS size.control.sm square; the sidebar rule gives it 44px. */
+.hm-shell-rail-brand { display: flex; width: 100%; height: 100%; }
+.hm-shell-rail-brand > img { display: block; width: 100%; height: 100%; }
+.hm-shell-footer { display: grid; gap: var(--hm-space-100); }
+.hm-shell-identity { display: grid; gap: var(--hm-space-075); min-width: 0; }
+.hm-shell-identity-row { display: flex; align-items: center; justify-content: space-between; gap: var(--hm-space-100); min-width: 0; }
+/* #2191: the person's decorative avatar keeps its size and Sign out its one line; the name between them truncates. */
+.hm-shell-person { display: flex; align-items: center; gap: var(--hm-space-075); min-width: 0; }
+.hm-shell-identity-row > .hm-hit { flex: none; }
+/* `.identity-name` is an old-shell hook kept for the oracles; admin.css styles
+   it for the dark legacy sidebar and hides it below 1024px, so restate it. */
+.hm-shell-identity .identity-name {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--hm-font-body-size);
+  font-weight: 600;
+  color: var(--hm-color-text-default);
+}
+.hm-shell-chips { display: flex; flex-wrap: wrap; gap: var(--hm-space-050); }
+.hm-shell-instance { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--hm-space-050); margin: 0; color: var(--hm-color-text-subtle); overflow-wrap: anywhere; }
+
+/* Login: the static #loginOverlay node owns visibility (`.hidden` is the
+   session signal legacy views read); React renders the panel inside it. */
+.hm-shell-login {
+  position: fixed;
+  inset: 0;
+  /* Body portals opened here must paint above this auth surface. */
+  isolation: isolate;
+  display: grid;
+  /* A definite track: the panel's 100% must not grow with the brand row (#1627). */
+  grid-template-columns: minmax(0, 1fr);
+  place-items: center;
+  padding: var(--hm-space-200);
+  overflow-y: auto;
+  background: var(--hm-elevation-surface-sunken);
+  color: var(--hm-color-text-default);
+  /* The DS body text of the chrome, whatever route the surface covers. */
+  font-family: var(--hm-font-body-large-family);
+  font-size: var(--hm-font-body-large-size);
+  line-height: var(--hm-font-body-large-line-height);
+}
+/* Same hidden state as the old overlay: kept in layout, invisible and inert. */
+.hm-shell-login.hidden { opacity: 0; visibility: hidden; pointer-events: none; }
+.hm-shell-login-panel {
+  display: grid;
+  gap: var(--hm-space-150);
+  width: min(28rem, 100%);
+  padding: var(--hm-space-300);
+  border: 1px solid var(--hm-color-border-default);
+  border-radius: var(--hm-radius-xlarge);
+  background: var(--hm-elevation-surface-raised-default);
+  outline: none;
+}
+.hm-shell-login-brand { display: flex; flex-wrap: wrap; min-width: 0; align-items: center; gap: var(--hm-space-150); font-size: 1.5rem; font-weight: 600; }
+/* 200% zoom on a phone leaves ~163px for the panel: keep the wordmark inside it. */
+@media (max-width: 22rem) { .hm-shell-login-panel { padding: var(--hm-space-200); } }
+.hm-shell-login-title { margin:0; font:var(--hm-font-heading-large-weight) var(--hm-font-heading-large-size)/var(--hm-font-heading-large-line-height) var(--hm-font-heading-large-family); letter-spacing:var(--hm-font-heading-large-letter-spacing); color:var(--hm-color-text-default); }
+.hm-identity-access { display: grid; gap: var(--hm-space-200); min-width: 0; }
+/* #1665 step-up prompt: same rhythm as Identity & Groups; the action button keeps its own width. */
+.hm-step-up { display: grid; gap: var(--hm-space-200); justify-items: start; min-width: 0; }
+.hm-step-up > form, .hm-step-up > p, .hm-step-up > [role="alert"] { justify-self: stretch; }
+.hm-identity-heading { display: flex; justify-content: space-between; align-items: start; gap: var(--hm-space-150); flex-wrap: wrap; }
+.hm-identity-access h2, .hm-identity-access h3 { color: var(--hm-color-text-default); font-family: var(--hm-font-family-sans); }
+.hm-identity-tabs { overflow-x: auto; max-width: 100%; }
+.hm-identity-table { min-width: 0; max-width: 100%; overflow-x: auto; }
+.hm-identity-table td { overflow-wrap: anywhere; vertical-align: top; }
+.hm-identity-table [data-slot="lozenge"] { white-space: nowrap; overflow-wrap: normal; }
+.hm-local-methods { display: flex; flex-direction: column; align-items: flex-start; gap: var(--hm-space-050); }
+.hm-identity-table small { display: block; color: var(--hm-color-text-subtle); overflow-wrap: anywhere; }
+.hm-identity-form { margin-block: var(--hm-space-200); padding-block: var(--hm-space-150); border-block-start: 1px solid var(--hm-color-border-default); }
+.hm-identity-form summary { min-height: 44px; cursor: pointer; font-weight: 600; }
+.hm-identity-form form { display: grid; gap: var(--hm-space-150); }
+.hm-identity-content { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; font-family: var(--hm-font-code-family); color: var(--hm-color-text-default); background: var(--hm-elevation-surface-sunken); padding: var(--hm-space-150); }
+.hm-shell-login-form { display: grid; gap: var(--hm-space-150); }
+/* #2641: the First-time setup trigger (33px) extends its pointer region to 44px, 5.5px below its box, while its
+   panel starts 4px under it; this keeps the first content (the provider Banner) out of that region. */
+.hm-first-time-setup { padding-block-start: var(--hm-space-050); }
+/* The sign-in card's legacy token entry still folds under .hm-identity-form above.
+   Local sign-in (#1598): action rows, the authenticator QR and recovery codes use existing tokens only. */
+.hm-local-links { display: flex; flex-wrap: wrap; gap: var(--hm-space-100); }
+.hm-local-qr { width: min(100%, 16rem); height: auto; justify-self: center; }
+.hm-local-codes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: var(--hm-space-100); margin: 0; padding-inline-start: var(--hm-space-200); }
+/* The recovery acknowledgement activates the whole DS label on the OAuth sign-in panel. */
+.hm-oauth-local-login label:has([data-slot="checkbox"]) { min-height: 44px; align-items: center; }
+.hm-local-divider { display: flex; align-items: center; gap: var(--hm-space-150); margin: 0; color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); }
+.hm-local-divider::before, .hm-local-divider::after { content: ''; flex: 1; border-block-start: 1px solid var(--hm-color-border-default); }
+.hm-identity-status { display: flex; flex-wrap: wrap; gap: var(--hm-space-100); align-items: center; }
+.hm-shell-error { min-height: 1.25rem; margin: 0; color: var(--hm-color-text-danger); overflow-wrap: anywhere; }
+.hm-shell-error:empty { min-height: 0; }
+/* admin.css still sizes the old overlay's version (#loginOverlay #loginVersion). */
+#loginOverlay #loginVersion.hm-shell-code { font-size: var(--hm-font-code-size); }
+.hm-shell-login-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--hm-space-100); min-height: 44px; margin: 0; }
+
+/* 44x44 targets on every route (#1196 recovery, accepted Dashboard #1199):
+   the chrome, the login surface and the sidebar Drawer (a body portal) keep
+   the catalogue paint and 32/40px control sizes; only a transparent pseudo
+   element extends each pointer region to 44px. Zero specificity, so DS
+   positioning classes still apply. Legacy islands keep their own geometry. */
+:where(.hm-shell-topbar, #loginOverlay, .hm-cli-login, [data-slot="sidebar"], [data-slot="drawer-popup"]) :where(button, a),
+:where(#portalAutoControl label, #loginOverlay [data-slot="input-control"]) { position: relative; }
+:where(.hm-shell-topbar, #loginOverlay, .hm-cli-login, [data-slot="sidebar"], [data-slot="drawer-popup"]) :where(button, a)::after,
+:where(#portalAutoControl label, #loginOverlay [data-slot="input-control"])::after {
+  content: ""; position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%);
+  width: 100%; height: 100%; min-width: 44px; min-height: 44px;
+}
+/* The label's and the input's larger targets stay behind the checkbox and the
+   input themselves, so both still receive direct pointer interaction. The
+   input band focuses its input (login panel pointer handler). */
+:where(#portalAutoControl label, #loginOverlay [data-slot="input-control"]) { isolation: isolate; }
+:where(#portalAutoControl label, #loginOverlay [data-slot="input-control"])::after { z-index: -1; }
+.hm-shell-controls > button { margin-block: var(--hm-space-075); }
+/* Phones (#1966): the manual actions and the data time share one line; auto-refresh, its interval and the theme form a
+   secondary line. Only the order of non-focusable text and a wrap point change: focus order stays the DOM order. */
+@media (max-width: 600px) {
+  .hm-shell-controls { justify-content: flex-start; }
+  .hm-shell-controls > #portalFreshness { order: 1; flex: 1 1 auto; }
+  .hm-shell-controls > .hm-shell-secondary { order: 2; }
+}
+.hm-shell-nav-target { margin-block: var(--hm-space-025); }
+#portalAutoControl { display: flex; align-items: center; min-height: 44px; }
+#portalAutoControl[hidden] { display: none; }
+.hm-hit { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; }
+
+/* Space frame (#1197): DS breadcrumb, name, counts, status and section tabs,
+   rendered first in the hosted Space body (the old frame's place). It follows
+   the shell theme since the recovery (space.css). */
+.hm-space-frame { display: grid; gap: var(--hm-space-050); min-width: 0; font-family: var(--hm-font-family-sans); }
+.hm-space-frame-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-050) var(--hm-space-100); min-width: 0; }
+.hm-space-frame-name { margin: 0; font-size: 1.5rem; line-height: 2rem; font-weight: 600; color: var(--hm-color-text-default); overflow-wrap: anywhere; min-width: 0; }
+.hm-space-frame-counts { margin: 0; color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); }
+.hm-space-frame-status { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--hm-space-075); }
+.hm-space-frame-audit { margin-inline-start: auto; }
+/* The details slot and tab hooks keep no box; space.css reserves their
+   pointer space without changing catalogue paint. */
+.hm-space-frame .hm-space-frame-details { display: contents; }
+.hm-space-frame .sd-space-tab { display: contents; }
+/* 44x44 pointer regions around the catalogue paint: space.css. */
+
+/* #1204: jobs use the same semantic surface/type boundary as Dashboard.
+   Catalogue paint remains in the package; these rules only lay out content. */
+.hm-jobs, .hm-jobs-dialog {
+  color: var(--hm-color-text-default);
+  font-family: var(--hm-font-body-family);
+  font-size: var(--hm-font-body-large-size);
+  line-height: var(--hm-font-body-large-line-height);
+}
+.hm-jobs .status-dot-label { color:inherit; font:inherit; }
+.hm-jobs-heading { display:flex; align-items:center; justify-content:space-between; gap:var(--hm-space-150); }
+.hm-jobs-heading h2 { margin:0; font:var(--hm-font-heading-large-weight) var(--hm-font-heading-large-size)/var(--hm-font-heading-large-line-height) var(--hm-font-heading-large-family); letter-spacing:var(--hm-font-heading-large-letter-spacing); }
+.hm-jobs { display: grid; gap: var(--hm-space-250); min-width: 0; background:var(--hm-elevation-surface-default); }
+.hm-jobs :is(p, h3, h4, strong, dd, dt, span), .hm-jobs-dialog { overflow-wrap: anywhere; }
+:where(.hm-jobs) :is(h2,h3,h4) { color:inherit; font-family:inherit; font-size:revert; line-height:revert; font-weight:revert; letter-spacing:revert; }
+:where(.hm-jobs) a { color:inherit; }
+.hm-jobs :is(p,dl), .hm-jobs-dialog p { margin-block:0; }
+.hm-jobs :is(section,article,header,div) { min-width:0; }
+.hm-jobs-sections { display:grid; gap:var(--hm-space-250); }
+.hm-jobs-body { display:grid; gap:var(--hm-space-150); }
+.hm-jobs-body:empty, .hm-jobs-body > p:empty:not([role="status"]) { display:none; }
+.hm-jobs-actions { display:flex; flex-wrap:wrap; align-items:center; gap:var(--hm-space-100); }
+.hm-jobs-filters { align-items:end; gap:var(--hm-space-200); }
+.hm-jobs-filters > [data-slot="field"] { flex:1 1 180px; }
+.hm-jobs [hidden] { display:none !important; }
+/* Transparent hit regions preserve catalogue control paint and table density. */
+.hm-jobs :is([data-action],[role="tab"]), .hm-jobs-target, .hm-archive-retry-target { position:relative; }
+.hm-jobs :is([data-action],[role="tab"])::after, .hm-jobs-target::after, .hm-archive-retry-target::after { content:""; position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); width:100%; height:100%; min-width:44px; min-height:44px; }
+.hm-jobs-workspace { display:grid; gap:var(--hm-space-250); min-width:0; }
+.hm-jobs-history, .hm-jobs-detail { min-width:0; max-width:100%; }
+.hm-jobs-detail:focus-visible { outline:var(--hm-focus-ring-width) solid var(--hm-color-border-focused); outline-offset:var(--hm-focus-ring-offset); }
+.hm-jobs-stack { display:grid; gap:var(--hm-space-050); min-width:8rem; }
+.hm-jobs-freshness { color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); }
+.hm-jobs-time, .hm-jobs-code, .hm-jobs .sd-ingest-id, .hm-jobs-dialog code { font-family:var(--hm-font-code-family); font-size:var(--hm-font-code-size); font-variant-numeric:tabular-nums; }
+.hm-jobs-time { display:inline-block; }
+.hm-jobs [data-slot="table-container"] { max-width:100%; }
+.hm-jobs-table > table { min-width:60rem; }
+.hm-jobs td { max-width:24rem; white-space:normal; }
+.hm-jobs .sd-ingest-id { display:block; }
+.hm-jobs-metadata { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr)); gap:var(--hm-space-150) var(--hm-space-300); }
+.hm-jobs-metadata dt { color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); }
+.hm-jobs-metadata dd { margin:var(--hm-space-050) 0 0; }
+.hm-jobs-code { white-space:pre-wrap; overflow-wrap:anywhere; }
+
+/* Product identity is a logo, not component/body typography (Brand Identity §6).
+   Keep the actual Newsreader font local; serif fallback alone changes the logo. */
+@font-face {
+  font-family:'Newsreader';
+  src:url('/static/fonts/newsreader-latin.woff2') format('woff2');
+  font-style:normal;
+  font-weight:400 600;
+  font-display:swap;
+}
+.hm-shell-wordmark {
+  font-family:'Newsreader', Georgia, 'Times New Roman', serif;
+  font-size:24px;
+  font-weight:500;
+  font-synthesis:none;
+  letter-spacing:-.01em;
+  line-height:1;
+  color:#111827;
+}
+[data-hm-theme="dark"] .hm-shell-wordmark { color:#F7F8F5; }
+.hm-shell-login-brand .hm-shell-wordmark { font-size:32px; }
+
+/* Dashboard controls retain the exact catalogue paint/32–40px geometry.
+   Only the transparent pointer region extends to the product's 44px minimum.
+   Native element selectors (no private DS classes) also cover portal buttons.
+   The chrome's own regions are above, on every route. */
+html:is([data-hm-screen="dashboard"], [data-hm-screen="mesh-join"], [data-hm-screen="access"], [data-hm-screen="rules"]) body { color:var(--hm-color-text-default); background:var(--hm-elevation-surface-default); font-family:var(--hm-font-body-large-family); font-size:var(--hm-font-body-large-size); line-height:var(--hm-font-body-large-line-height); }
+html:is([data-hm-screen="dashboard"], [data-hm-screen="mesh-join"], [data-hm-screen="access"]) :where(button) { position:relative; }
+html:is([data-hm-screen="dashboard"], [data-hm-screen="mesh-join"], [data-hm-screen="access"]) :where(button)::after {
+  content:""; position:absolute; inset:50% auto auto 50%; transform:translate(-50%,-50%);
+  width:100%; height:100%; min-width:44px; min-height:44px;
+}
+
+/* Ontology setup uses the pinned DS components and semantic shell tokens. */
+.hm-ontology { display: grid; gap: var(--hm-space-200); min-width: 0; background:var(--hm-elevation-surface-default); color:var(--hm-color-text-default); font-family:var(--hm-font-body-family); font-size:var(--hm-font-body-large-size); line-height:var(--hm-font-body-large-line-height); }
+.hm-ontology h2 { font:var(--hm-font-heading-large-weight) var(--hm-font-heading-large-size)/var(--hm-font-heading-large-line-height) var(--hm-font-heading-large-family); letter-spacing:var(--hm-font-heading-large-letter-spacing); }
+/* #1990: section headings use the DS heading-medium role (as Card titles and the
+   Dashboard); the h4 sub-sections keep body-large size with the heading weight. */
+.hm-ontology h3 { font:var(--hm-font-heading-medium-weight) var(--hm-font-heading-medium-size)/var(--hm-font-heading-medium-line-height) var(--hm-font-heading-medium-family); letter-spacing:var(--hm-font-heading-medium-letter-spacing); }
+.hm-ontology h4 { font:var(--hm-font-heading-medium-weight) var(--hm-font-body-large-size)/var(--hm-font-body-large-line-height) var(--hm-font-body-large-family); letter-spacing:var(--hm-font-body-large-letter-spacing); }
+.hm-ontology :where(button) { position:relative; }
+.hm-ontology :where(button)::after { content:""; position:absolute; inset:50% auto auto 50%; transform:translate(-50%, -50%); min-width:44px; min-height:44px; width:100%; height:100%; }
+.hm-ontology h2, .hm-ontology h3, .hm-ontology h4, .hm-ontology p { margin: 0; }
+/* #2134: columns follow the width the choice actually gets (a dialog body or a page), not the viewport.
+   Grid rows stretch their cards, so each footer divider sits at the bottom of its row; a footer action
+   moves under its sibling, rather than wrapping its label, when the card is narrow. */
+.hm-ontology-modes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: var(--hm-space-200); }
+.hm-ontology-library { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); gap: var(--hm-space-200); }
+.hm-ontology-mode, .hm-ontology-model { height: 100%; min-width: 0; }
+.hm-ontology-mode [data-slot="card-footer"], .hm-ontology-model [data-slot="card-footer"] { margin-top: auto; flex-wrap: wrap; justify-content: space-between; }
+.hm-ontology-mode [data-slot="card-title"] { overflow-wrap: anywhere; }
+.hm-ontology-library-heading { display: flex; gap: var(--hm-space-200); justify-content: space-between; align-items: start; }
+.hm-ontology-selection { display: grid; gap: var(--hm-space-200); }
+.hm-ontology-library [data-slot="card-description"] { min-height: 3lh; }
+.hm-ontology-recovery { display: flex; flex-wrap: wrap; gap: var(--hm-space-100); }
+.hm-ontology-edit-row { display: grid; grid-template-columns: minmax(100px, 1fr) minmax(140px, 2fr) auto; gap: var(--hm-space-100); align-items: end; margin-block: var(--hm-space-150); }
+/* The top padding keeps open content (the positioned CodeBlock) clear of the trigger's 44px region. */
+.hm-ontology-disclosure { display: grid; gap: var(--hm-space-200); min-width: 0; padding-top: var(--hm-space-100); }
+/* Layout only: the complete YAML stays a bounded, scrollable region inside the dialog. */
+.hm-ontology-yaml-code [data-slot="code-block-pre"] { max-height: 420px; overflow: auto; }
+@media (max-width: 600px) { .hm-ontology-edit-row { grid-template-columns: 1fr; } }
+
+/* Only the creation dialog containing the migrated ontology adopts the shell
+   palette; its existing lifecycle and fields remain owned by the modal host. */
+html[data-hm-bootstrap="react-shell"] .modal-card:has(.hm-ontology) {
+  --hm-panel:var(--hm-elevation-surface-default); --hm-sunken:var(--hm-elevation-surface-sunken);
+  --hm-border:var(--hm-color-border-default); --hm-text:var(--hm-color-text-default);
+  --hm-text-muted:var(--hm-color-text-subtle); --hm-text-faint:var(--hm-color-text-subtle);
+  color:var(--hm-color-text-default); font-family:var(--hm-font-body-family);
+}
+
+.hm-ontology-yaml { display:grid; gap:var(--hm-space-150); padding-top:var(--hm-space-150); justify-items:start; }
+.hm-ontology-yaml > * { min-width:0; max-width:100%; }
+
+/* Terminal sign-in: DS Card/forms, layout only. */
+.hm-cli-login { width: min(100%, 36rem); margin: auto; padding: var(--hm-space-300); box-sizing: border-box; }
+.hm-cli-login-body { display: grid; gap: var(--hm-space-200); padding: var(--hm-space-200); overflow-wrap: anywhere; }
+.hm-cli-login-body p { margin: 0; }
+
+.hm-cli-page { min-height: 100dvh; background: var(--hm-elevation-surface-sunken); color: var(--hm-color-text-default); font-family: var(--hm-font-body-large-family); font-size: var(--hm-font-body-large-size); line-height: var(--hm-font-body-large-line-height); }

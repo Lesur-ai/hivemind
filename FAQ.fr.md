@@ -237,7 +237,7 @@ réparer les accès : cela détruit les données restaurées.
 uv run python scripts/mcp_cli.py token update sha256:xxx -p "read,write,manage"
 ```
 
-⚠️ La mise à jour de permissions **remplace** la liste complète — incluez toujours `read,write` en plus de `manage`.
+La mise à jour de permissions **remplace** la liste complète : incluez `read,write` en plus de `manage`.
 
 C'est une élévation de confiance explicite. Aucun writer n'est promu
 **automatiquement** : n'upgrader que les tokens autorisés à allouer des spaces
@@ -265,7 +265,7 @@ contourner ni le gate de démarrage ni la validation structurelle.
 
 ### Puis-je donner des droits admin à un token ?
 
-Oui, avec prudence :
+Oui :
 ```bash
 uv run python scripts/mcp_cli.py token update sha256:xxx -p "read,write,manage,admin"
 ```
@@ -341,7 +341,7 @@ Oui. Un caller manage/admin doit demander explicitement ce scope avec
 `null`) consolide toujours uniquement les propres notes du caller, quel que soit
 son niveau de permission.
 
-⚠️ **Permissions** : consolider les notes d'un autre agent ou de tous les agents nécessite un token **manage** (ou admin). Un token write ne peut consolider que ses propres notes (`agent` omis/null ou `agent="mon-nom"`).
+**Permissions** : consolider les notes d'un autre agent ou de tous les agents nécessite un token **manage** (ou admin). Un token write ne peut consolider que ses propres notes (`agent` omis/null ou `agent="mon-nom"`).
 
 ### Que deviennent les notes après consolidation ?
 
@@ -409,7 +409,9 @@ Quand les fichiers bank deviennent trop volumineux (> `BANK_FILE_MAX_SIZE`,
 35 000 octets par défaut), la consolidation les **signale** d'abord par une
 ligne WARNING et une liste `bank_size_advisory`. En 1.6.0, une consolidation
 en file terminée avec succès et ayant traité des notes lance ensuite une passe
-de compaction DirectLocal automatique par défaut. L'avertissement seul n'est
+de compaction DirectLocal automatique par défaut, quel que soit le lanceur :
+un agent, une session du Portal ou le déclenchement automatique (comme
+en 1.6 ; #2287). L'avertissement seul n'est
 qu'un indicateur : les jobs sans note traitée et les routes partagées ou non
 sûres ne compactent pas. `MID_AUTO_COMPACT=false` désactive cette suite sans
 supprimer l'outil manuel `bank_compact`.
@@ -422,16 +424,34 @@ automatique durable après crash. Consultez la
 [référence MCP](docs/MCP_TOOLS_SPEC.md) avant d'appliquer.
 
 ```bash
+# Remplacez cette URL par l'origine HTTPS du Portal (sans chemin)
+export MCP_URL=https://hivemind.example.com
+
+# Se connecter à un déploiement avec authentification native
+uv run python scripts/mcp_cli.py login
+
 # Scan seul (dry-run, par défaut)
-uv run python scripts/mcp_cli.py bank compact mon-espace
+uv run python scripts/mcp_cli.py --user bank compact mon-espace
 
 # Appliquer la compaction
-uv run python scripts/mcp_cli.py bank compact mon-espace --apply
+uv run python scripts/mcp_cli.py --user bank compact mon-espace --apply --json
+
+# Vérifier le job avec le job_id retourné
+uv run python scripts/mcp_cli.py --user bank consolidation-status JOB_ID --json
 ```
 
-`bank_compact` est un outil MCP (droit manage) : tout client MCP — un agent sur
-instruction humaine, le bouton Compact de la console ou la CLI ci-dessus —
-peut l'appeler manuellement. `MID_AUTO_ARCHIVE=true` transfère indépendamment
+L'application renvoie un reçu de job. Les états `queued` et `running`
+indiquent que le job est encore en cours. Vérifiez son état et son résultat
+avant de relancer la commande.
+
+`bank_compact` est un outil MCP (droit manage). Sous authentification native,
+seule une session utilisateur connectée avec le droit manage sur le space peut
+l'appeler, dry-run compris. Utilisez le bouton Compact de la console ou les
+commandes CLI ci-dessus avec une session connectée. Un identifiant d'agent
+(une clé MCP, celle qu'utilise la CLI par défaut) est refusé avec
+`auth17_commit_unqualified`, quel que soit son niveau sur le space. Un agent n'a pas besoin de cet outil dans le cas courant : la
+compaction automatique ci-dessus suit toute consolidation réussie ayant traité
+des notes, quel que soit son lanceur (#2287). `MID_AUTO_ARCHIVE=true` transfère indépendamment
 les captures conservées vers LONG en arrière-plan ; `false` les laisse en
 attente. Des passes répétées peuvent conserver plusieurs captures d'un fichier
 toujours trop gros : cette version n'ajoute ni déduplication entre captures ni
@@ -453,8 +473,7 @@ LLM d'extraction et d'embeddings (avec leurs sondes provider-health), S3 des
 documents, et lectures S3 du token-store partagé. C'est une **variable
 maison** (pas `HTTP_PROXY`) pour éviter d'affecter d'autres bibliothèques
 Python : le pont MCP interne Hivemind→graph-memory, Neo4j, Qdrant et les
-healthchecks locaux des conteneurs restent toujours directs, et la stack MinIO
-du profil dev, qui ne définit pas `PROXY_URL`, reste directe elle aussi. Un
+healthchecks locaux des conteneurs restent toujours directs. Un
 échec proxy échoue fermé — les requêtes ne sont jamais rejouées en direct
 silencieusement.
 
@@ -473,7 +492,7 @@ Si un agent écrit des notes mais ne consolide jamais (crash, suppression, oubli
 | Mode              | Paramètres                       | Action                                                                 |
 | ----------------- | -------------------------------- | ---------------------------------------------------------------------- |
 | **Dry-run**       | `confirm=False` (défaut)         | Scanne et rapporte                                                     |
-| **Consolidation** | `confirm=True`                   | Consolide les notes dans la bank via LLM + ajoute un avertissement « ⚠️ GC » |
+| **Consolidation** | `confirm=True`                   | Consolide les notes dans la bank via LLM + ajoute une note GC               |
 | **Suppression**   | `confirm=True, delete_only=True, expected_eligible_set_token=<token du dry-run>` | Supprime l'ensemble exact revu sans consolider (perte de données) |
 
 Par défaut, le GC effectue un dry-run en lecture seule. Son
@@ -521,19 +540,31 @@ non traitée puis la nettoyer ; consultez les champs par agent
 ### Comment tester localement ?
 
 ```bash
-# 1. Configurer l'environnement
-python scripts/configure_dev_env.py
+# 1. Configurer l'environnement pour votre bucket S3 externe (aucun serveur S3
+#    n'est embarqué ; fichier de credentials en 0600, voir docs/DEPLOYMENT.md)
+python scripts/configure_dev_env.py \
+  --s3-endpoint-url https://s3.example.com --s3-bucket my-hivemind-dev \
+  --s3-region eu-west-3 --s3-signature-mode sigv4 \
+  --s3-credentials-file ~/.config/hivemind/s3-dev.credentials
 uv sync --dev
 # Pour mid/long, définir URL/clé, modèle chat, modèle embeddings et sa dimension
 # exacte comme documenté dans .env.example.
 
-# 2. Démarrer la stack complète (WAF + Hivemind + runtime long + Neo4j + Qdrant + MinIO dev)
-docker compose --profile dev up --build -d --wait
+# 2. Démarrer la stack complète (WAF + Hivemind + runtime long + Neo4j + Qdrant)
+docker compose build
+# Fresh installation or first upgrade from pre-OP1 only; retain this volume.
+docker compose run --rm --no-deps hivemind-operational-init
+docker compose up -d --wait
 
 # 3. Tester
 uv run python scripts/test_recette.py
 uv run pytest tests/test_issue17_validation.py
 ```
+
+Operational storage: provision once on a fresh install or the first pre-OP1
+upgrade, with the same Compose configuration as Core. Ordinary restarts retain
+and validate it. Never use initialization to recover a lost/corrupt volume; see
+[the persistence contract](docs/OPERATIONAL_STORE.md).
 
 ### Comment fonctionne le WAF ?
 
@@ -570,10 +601,14 @@ Graph Memory embarqué reflètent le même réglage.
 
 ### Puis-je utiliser AWS S3 ou MinIO ?
 
-Oui ! Configurez `S3_ENDPOINT_URL` et les credentials, et définissez
-`S3_SIGNATURE_MODE=sigv4` (voir [.env.example](.env.example)). Le mode dual
-SigV2/V4 (`dual`, le défaut) n'est nécessaire que pour Dell ECS. Aucune
-modification de code n'est requise.
+Oui, comme service externe que vous opérez : configurez `S3_ENDPOINT_URL` et
+les credentials, et définissez `S3_SIGNATURE_MODE=sigv4` (voir
+[.env.example](.env.example)). Le mode dual SigV2/V4 (`dual`, le défaut) n'est
+nécessaire que pour Dell ECS. Aucune modification de code n'est requise.
+Hivemind n'embarque plus de MinIO de développement. Quel que soit le
+fournisseur, il doit respecter les écritures conditionnelles
+(`If-None-Match` / `If-Match`) ; Garage, par exemple, les ignore et n'est pas
+pris en charge.
 
 ---
 
@@ -660,7 +695,7 @@ correction par le modèle.
 **Étapes suivantes** :
 
 1. Examinez `failure_reason`, `failed_batch` et les diagnostics filtrés du job, puis vérifiez les identifiants fournisseur, les limites contexte/sortie et le profil du modèle réellement utilisé.
-2. Vérifiez les tailles et `bank_size_advisory`. Pour une compaction **manuelle** supplémentaire, sauvegardez d'abord puis inspectez le dry-run avec `uv run python scripts/mcp_cli.py bank compact mon-espace` ; l'application manuelle reste une décision humaine séparée, DirectLocal uniquement. Une consolidation ultérieure réussie peut aussi compacter automatiquement si `MID_AUTO_COMPACT` est actif.
+2. Vérifiez les tailles et `bank_size_advisory`. Pour une compaction **manuelle** supplémentaire, sauvegardez d'abord puis définissez `MCP_URL` sur l'origine HTTPS du Portal (sans chemin), connectez-vous avec `uv run python scripts/mcp_cli.py login` et inspectez le dry-run avec `uv run python scripts/mcp_cli.py --user bank compact mon-espace` ; l'application manuelle reste une décision humaine séparée, DirectLocal uniquement. Une consolidation ultérieure réussie peut aussi compacter automatiquement si `MID_AUTO_COMPACT` est actif.
 3. Examinez tout résultat `partial` et les notes conservées avant de démarrer volontairement une nouvelle consolidation. Ne resoumettez pas le job en boucle et ne supposez pas qu'un timeout a annulé les écritures précédentes.
 
 ### Pourquoi la compaction manuelle ne trouve-t-elle aucun fichier candidat ?
