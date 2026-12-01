@@ -41,9 +41,9 @@ import pytest
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _assert_creator_credit(readmes: dict[str, str], project: dict) -> None:
-    for name, content in readmes.items():
-        assert "Christophe Lesur" in content, f"{name}: missing creator credit"
+def _assert_creator_credit(project: dict) -> None:
+    # Owner decision of 2026-12-01 (#3266): the READMEs no longer carry the
+    # creator sentence; the package metadata keeps the credit.
     assert any(
         author.get("name") == "Christophe Lesur"
         for author in project.get("authors", [])
@@ -51,24 +51,14 @@ def _assert_creator_credit(readmes: dict[str, str], project: dict) -> None:
 
 
 def test_public_creator_credit_survives_packaging() -> None:
-    readmes = {
-        name: (_REPO_ROOT / name).read_text(encoding="utf-8")
-        for name in ("README.md", "README.fr.md")
-    }
     project = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    _assert_creator_credit(readmes, project)
+    _assert_creator_credit(project)
 
 
-@pytest.mark.parametrize("surface", ("README.md", "README.fr.md", "package"))
-def test_creator_credit_guard_rejects_removed_attribution(surface: str) -> None:
-    readmes = {name: "Created by Christophe Lesur" for name in ("README.md", "README.fr.md")}
-    project = {"authors": [{"name": "Christophe Lesur"}]}
-    if surface == "package":
-        project["authors"] = []
-    else:
-        readmes[surface] = "Created by the project team"
+def test_creator_credit_guard_rejects_removed_attribution() -> None:
+    _assert_creator_credit({"authors": [{"name": "Christophe Lesur"}]})
     with pytest.raises(AssertionError, match="missing creator credit"):
-        _assert_creator_credit(readmes, project)
+        _assert_creator_credit({"authors": []})
 
 
 def _assert_documented_long_tools_exist(text: str, tool_names: set[str]) -> None:

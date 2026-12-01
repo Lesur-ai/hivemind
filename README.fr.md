@@ -1567,17 +1567,8 @@ comportements critiques sans imposer une parité ligne à ligne.
 
 ## 📄 Licence
 
-Apache License 2.0
-
----
-
-## 👤 Origine
-
-Hivemind et ses moteurs mémoire d'origine ont été créés par
-**Christophe Lesur**. Les releases publiques doivent conserver cette
-paternité du code. Le projet est publié sous licence Apache-2.0 ; les composants
-tiers conservent leurs attributions et licences propres dans
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+Apache License 2.0. Les composants tiers conservent leurs attributions et
+licences propres dans [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 > L'identité de release publique est enregistrée dans [`VERSION`](VERSION) et
 > le [`CHANGELOG.md`](CHANGELOG.md) public : le projet est publié sous le nom
