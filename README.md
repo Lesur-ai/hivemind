@@ -15,10 +15,12 @@ Agents notice what others are doing, inherit what others have learned, and
 understand complex projects together.
 
 [![protocol](https://img.shields.io/badge/protocol-MCP-00A7C7?style=flat-square)](#what-hivemind-is)
-[![version](https://img.shields.io/badge/version-1.7.0-9CA3AF?style=flat-square)](docs/product/releases/index.md)
+[![version](https://img.shields.io/badge/version-1.7.0-9CA3AF?style=flat-square)](https://docs.hivemind.lesur.ai/releases/)
 [![CI](https://github.com/Lesur-ai/hivemind/actions/workflows/ci.yml/badge.svg)](https://github.com/Lesur-ai/hivemind/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-Apache--2.0-111827?style=flat-square)](#license)
 [![python](https://img.shields.io/badge/python-3.14-F59E0B?style=flat-square)](#i-want-to-try-it-on-my-computer)
+
+Documentation · [docs.hivemind.lesur.ai](https://docs.hivemind.lesur.ai/)
 
 Français · [README.fr.md](README.fr.md)
 
@@ -93,7 +95,7 @@ agent working for the team reads it there. Members of your Claude
 organisation connect with Claude Auto-connect.
 
 Follow one of these stories step by step in the
-[tutorial](docs/product/tutorials/share-a-decision.md).
+[tutorial](https://docs.hivemind.lesur.ai/tutorials/share-a-decision/).
 
 ---
 
@@ -171,9 +173,9 @@ http_headers = { "X-Hivemind-Agent" = "codex" }
 
 Short notes work without a model. For summaries and `long` memory, set your
 chat and embedding models in `.env` before you start the stack, as
-[Choose inference providers](docs/product/install/inference-providers.md)
+[Choose inference providers](https://docs.hivemind.lesur.ai/install/inference-providers/)
 explains. The
-[local quickstart](docs/product/start/quickstart-local.md) has the checks, a
+[local quickstart](https://docs.hivemind.lesur.ai/start/quickstart-local/) has the checks, a
 first note from the command line, what works without a provider, how to stop
 and remove everything, and troubleshooting. Every setting of this profile is
 in [Local mode](docs/LOCAL_MODE.md).
@@ -195,8 +197,8 @@ A server for a team uses HTTPS, an external S3-compatible bucket for memory,
 sign-in for people (local accounts and an OpenID Connect identity provider
 declared in the server's connections file) and, for hosted assistants, the
 OAuth connector. Follow
-[Install in production](docs/product/install/production.md), then the
-[production checklist](docs/product/install/production-checklist.md) before
+[Install in production](https://docs.hivemind.lesur.ai/install/production/), then the
+[production checklist](https://docs.hivemind.lesur.ai/install/production-checklist/) before
 handing the instance over. A 1.6 deployment upgrades with the
 [1.6 to 1.7 upgrade guide](docs/UPGRADE_1_6_TO_1_7.md).
 
@@ -206,14 +208,14 @@ handing the instance over. A 1.6 deployment upgrades with the
 
 | Need | Start here |
 | --- | --- |
-| The product documentation, by reader | [docs/product](docs/product/index.md) |
-| Connect an assistant | [Connect](docs/product/connect/index.md) · [Agent memory setup](docs/AGENT_MEMORY_SETUP.md) |
-| Use an instance someone else runs | [User guide](docs/product/use/index.md) |
-| What Hivemind is for | [Why Hivemind](docs/product/why/index.md) |
+| The product documentation, by reader | [docs.hivemind.lesur.ai](https://docs.hivemind.lesur.ai/) |
+| Connect an assistant | [Connect](https://docs.hivemind.lesur.ai/connect/) · [Agent memory setup](docs/AGENT_MEMORY_SETUP.md) |
+| Use an instance someone else runs | [User guide](https://docs.hivemind.lesur.ai/use/) |
+| What Hivemind is for | [Why Hivemind](https://docs.hivemind.lesur.ai/why/) |
 | Configure chat and embedding providers | [Inference providers](docs/INFERENCE_PROVIDER_PROFILES.md) |
-| Run and recover an instance | [Operate](docs/product/operate/index.md) · [Deployment guide](docs/DEPLOYMENT.md) |
-| Releases, upgrades and known limits | [Releases](docs/product/releases/index.md) · [Hivemind 1.7](docs/product/releases/1.7.md) |
-| Tools and permissions | [MCP tools](docs/product/reference/tools.md) · [Permissions](docs/product/reference/permissions.md) |
+| Run and recover an instance | [Operate](https://docs.hivemind.lesur.ai/operate/) · [Deployment guide](docs/DEPLOYMENT.md) |
+| Releases, upgrades and known limits | [Releases](https://docs.hivemind.lesur.ai/releases/) · [Hivemind 1.7](https://docs.hivemind.lesur.ai/releases/1.7/) |
+| Tools and permissions | [MCP tools](https://docs.hivemind.lesur.ai/reference/tools/) · [Permissions](https://docs.hivemind.lesur.ai/reference/permissions/) |
 | Architecture | [Positioning](docs/POSITIONING.md) · [Architecture contracts](docs/ARCHITECTURE_CONTRACTS.md) |
 | Security model | [Security](docs/SECURITY.md) |
 | Questions and help | [FAQ](FAQ.md) · [Support](SUPPORT.md) |
