@@ -107,7 +107,7 @@ Follow one of these stories step by step in the
 | Claude.ai, Claude Desktop and ChatGPT connectors through OAuth | | Production upgrades without service interruption |
 | Claude Auto-connect for Claude Team and Enterprise organisations | | Live Portal updates pushed by the server |
 | Local profile on one computer: SQLite storage, no S3, no sign-in | | Backup and restore with Plakar |
-| Team server: local accounts, OpenID Connect sign-in, rights per space for people, groups and agents | | |
+| Team server: local accounts, OpenID Connect sign-in, rights per space for people, groups and agents | | Connection of MCP clients through the organisation's identity provider (MCP Enterprise-Managed Authorization) |
 | Personal spaces and publication to shared spaces | | |
 | Portal: spaces, notes, summaries, documents, jobs and access | | |
 | S3-compatible object storage and shared-space backups from the Portal | | |
