@@ -14,7 +14,7 @@ repo_name: Lesur-ai/hivemind
 edit_uri: ""
 docs_dir: docs/product
 site_dir: site
-copyright: Apache License 2.0 · Hivemind and its original memory engines were created by Christophe Lesur.
+copyright: Apache License 2.0
 strict: true
 use_directory_urls: true
 exclude_docs: |
