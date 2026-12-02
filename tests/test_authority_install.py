@@ -411,23 +411,26 @@ def test_off_to_on_reports_and_audits_common_spaces_without_active_grants(tmp_pa
     result = json.loads(capsys.readouterr().out)
     assert result['ungranted_spaces'] == ['alpha', 'zeta']
     with store._session():
-        detail = json.loads(store._db.execute("SELECT detail FROM audit_events WHERE action='authority.auth_mode' ORDER BY seq DESC LIMIT 1").fetchone()[0])
+        transition = store._db.execute("SELECT detail, at_utc FROM audit_events WHERE action='authority.auth_mode' ORDER BY seq DESC LIMIT 1").fetchone()
+    detail = json.loads(transition[0])
     assert detail == {'ungranted_spaces_count': 2, 'ungranted_spaces_digest': sha256(encode(['alpha', 'zeta'])).hexdigest()}
     assert store.verify_audit() and len(store.read(TENANT, lambda q: q.scan('grants'))) == 2
     import asyncio
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta
     from hivemind_authority.export import AuditExporter
     from tests.test_authority_audit import Sink
+    # #3279: the CLI stamps the transition with the real clock. Prune one day after it left the
+    # default 90-day window, so that only the latest-transition pin keeps it, on any run date.
+    pruned_at = datetime.fromisoformat(transition[1]) + timedelta(days=91)
+    now = pruned_at.isoformat(timespec='microseconds').replace('+00:00', 'Z')
     async def checkpoint():
         exporter = AuditExporter(store, Sink())
         await exporter.export(shutdown=True)
-        at = '2027-03-02T00:00:00.000000Z'
         return await exporter.prune(replace(audit(), event_id='00000000-0000-0000-0000-000000000105',
-            at_utc=at, action='audit.prune'), now=datetime(2027, 3, 2, tzinfo=timezone.utc))
+            at_utc=now, action='audit.prune'), now=pruned_at)
     assert asyncio.run(checkpoint()).retained_receipts
     authority_main(['auth-mode', *backend, '--mode', 'on', '--confirm-core-stopped', '--resume-report'])
     assert json.loads(capsys.readouterr().out)['ungranted_spaces'] == ['alpha', 'zeta']
-    now = '2027-03-02T00:00:00.000000Z'
     store.transact(TENANT, store.store_version,
         replace(audit(), event_id='00000000-0000-0000-0000-000000000104', at_utc=now, action='fixture.grant'),
         lambda tx: tx.put('grants', dict(grant_id='00000000-0000-0000-0000-000000000010', tenant_id=TENANT,
