@@ -231,8 +231,6 @@ request. Report a suspected vulnerability privately, as described in
 Apache License 2.0. See [LICENSE](LICENSE) and
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-Hivemind and its original memory engines were created by **Christophe Lesur**.
-
 ---
 
 *A second brain for you, a meta-brain for your teams.*
