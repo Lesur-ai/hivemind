@@ -1555,6 +1555,7 @@ comportements critiques sans imposer une parité ligne à ligne.
 
 | Besoin | Point de départ |
 | --- | --- |
+| Lire la documentation du produit | [docs.hivemind.lesur.ai](https://docs.hivemind.lesur.ai/) (en anglais) ; le [guide utilisateur](https://docs.hivemind.lesur.ai/fr/use/) y est aussi en français |
 | Évaluer ou installer Hivemind | Ce README, puis [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) |
 | Connecter un agent | [`docs/AGENT_MEMORY_SETUP.md`](docs/AGENT_MEMORY_SETUP.md), puis le guide [Codex](CODEX_INTEGRATION.fr.md) ou [Claude Code](CLAUDE_CODE_INTEGRATION.fr.md) |
 | Comprendre les outils et permissions | [`docs/MCP_TOOLS_SPEC.md`](docs/MCP_TOOLS_SPEC.md), [`docs/TOOL_EXPOSURE.md`](docs/TOOL_EXPOSURE.md) et [`scripts/README.fr.md`](scripts/README.fr.md) |
