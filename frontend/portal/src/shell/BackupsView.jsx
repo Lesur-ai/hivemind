@@ -267,7 +267,7 @@ export function MaintenanceEntry({ view }) {
   // A token session needs a manage tier; a signed-in session's rights are per space and shown in Settings.
   const canMaintain = view.identity?.auth_mode === 'browser' || ['manage', 'admin'].some(tier => view.identity?.permissions?.includes(tier));
   return <section className="hm-backups" aria-labelledby="maintenance-title" data-maintenance-entry="">
-    <header className="hm-backups-heading"><div><p className="hm-backups-muted">Operator tools</p><h1 id="maintenance-title">Maintenance</h1>
+    <header className="hm-backups-heading"><div><p className="hm-backups-muted">Platform Ops</p><h1 id="maintenance-title">Maintenance</h1>
       <p>Maintenance runs inside each space, in its Settings. Choose a space to open it; nothing runs until you start an action there.</p></div>
       <Button variant="secondary" onClick={() => void load()}><Icon icon={ArrowClockwiseIcon} />Refresh</Button></header>
     {error ? <Banner title="Couldn't load spaces" status="danger" announce>{error} Nothing was changed.</Banner> : null}

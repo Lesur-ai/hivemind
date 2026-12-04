@@ -223,7 +223,8 @@ setup access into a signed-in deployment operator with a password and an
 authenticator.
 
 1. Open `https://hivemind.example.org/` and choose
-   **First time here? Set up your account**.
+   **First time here? Set up your account**. The installer's setup access goes
+   there.
 2. Paste the setup access from the installer into **Setup access**, then
    choose your password in **New password** and **Repeat the password**
    (12 to 1024 characters).
@@ -239,9 +240,11 @@ If the setup access expired or was lost, issue a new one offline as shown in
 ### 8. Admit your colleagues
 
 Protected actions ask you to confirm with your password and an authenticator
-code (**Confirm it is you**).
+code (**Confirm it is you**). Once confirmed, the **Identity confirmed**
+message names the action to choose again and the time until which Hivemind
+will not ask again on this session.
 
-1. Open **Operator tools**, **Identity & Groups**, tab **Users**, and select
+1. Open **Platform Ops**, **Users & Groups**, tab **Users**, and select
    **Create local user**.
 2. Enter the colleague's **Email** and confirm. The user is created with no
    rights.
@@ -249,10 +252,9 @@ code (**Confirm it is you**).
    to that person through a private channel, and tick
    **I have handed it over**. It works once and expires in 24 hours.
 4. The colleague opens the server, chooses
-   **First time here? Set up your account**, and completes the same setup as
-   in step 7. Until then the Users list shows **Local setup pending**; a lost
-   or expired setup access is replaced from that user's drawer with
-   **Replace setup access…**.
+   **First time here? Set up your account**, and completes the same setup as in step 7. Until then the Users
+   list shows **Local setup pending**; a lost or expired setup access is
+   replaced from that user's drawer with **Replace setup access…**.
 5. Repeat for each colleague.
 6. Name a second operator, so the server does not depend on you alone. Once
    that colleague's account is active, open their user drawer and choose
@@ -270,7 +272,7 @@ step 8 first.
 2. Enter a **Display name** and a **Space ID**, written `<space-id>` below
    (lowercase letters, digits and single hyphens, up to 64 characters), then
    finish the dialog. You receive **Manage** on it as its creator.
-3. Open **Operator tools**, **Memory Operations**, and open `<space-id>`.
+3. Open **Platform Ops**, **Memory Operations**, and open `<space-id>`.
 4. In its **Access** section, select **Grant access…**.
 5. Choose **User** as **Recipient type**, the colleague as **Recipient**,
    **Read + write** as **Access level**, and enter a
@@ -291,7 +293,7 @@ The full grant reference, including groups and projects, is in
 Each agent gets its own identity and credential; never share one between
 agents, and never use your own operator session or credential for agent work.
 
-1. In **Identity & Groups**, tab **Agents and credentials**, select
+1. In **Users & Groups**, tab **Agents and credentials**, select
    **Create agent**.
 2. Enter an **Agent name**, for example `<agent-a>`, keep **Association** on
    **Standalone — no user**, choose `<space-id>` as **Resource** and
@@ -381,7 +383,7 @@ curl -fsS https://hivemind.example.org/health
 HTTP 200 means the service answers through TLS.
 
 **Human sign-in.** Sign out, then sign in with your email, password and a code
-from your authenticator. In **Identity & Groups**, tab **Users**, every
+from your authenticator. In **Users & Groups**, tab **Users**, every
 colleague who finished setup shows **Local password + TOTP** under
 **Sign-in methods**; you and your second operator show **Deployment operator**
 in the user drawer.
@@ -391,7 +393,7 @@ in the user drawer.
 `auth_type: auth17`, a `client_name` that is the agent's UUID, not its display
 name, and `allowed_spaces` listing the spaces it can read, here `<space-id>`.
 Compare `client_name` with the **Agent ID** in the agent's details under
-**Identity & Groups**, tab **Agents and credentials**. Its `permissions` list
+**Users & Groups**, tab **Agents and credentials**. Its `permissions` list
 is empty: that legacy field does not describe native grants, so it proves
 neither read and write nor the absence of manage. Check the rights in the
 Portal instead: in the **Credentials** list, open the agent's credential; its

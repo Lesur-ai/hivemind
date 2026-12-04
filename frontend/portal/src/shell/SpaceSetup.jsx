@@ -2,7 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Badge, Banner, Button, Card, Checkbox, CodeBlock, Field, Input, Radio, RadioGroup, Select, Textarea } from '@lesur-ai/hivemind-ui';
 import { Marketplace } from './OntologyView.jsx';
 import { request, spaceAccessActions, spaceAccessLevels } from './browserAccess.js';
-import { ManageAccessNotice } from './space-primitives.jsx';
+import { ManageAccessNotice, RecommendedBadge } from './space-primitives.jsx';
 export { ManageAccessNotice } from './space-primitives.jsx';
 
 // Public RULES snapshot at ac5db5874fd1cf438a50614d4c039daa2b391620.
@@ -81,7 +81,6 @@ export function RulesSetup({ draft, update, limit }) {
 
 // #2134: one explanation wherever an agent can receive a Manage space grant. It carries no link
 // while the product documentation is unpublished (#1688): the explanation is complete in place.
-const option = (value, label) => ({ value, label });
 const format = value => Number.isSafeInteger(value) ? value.toLocaleString() : 'unavailable';
 export const accessLevelLabel = level => spaceAccessLevels.find(option => option.value === level)?.label;
 const rank = level => spaceAccessLevels.findIndex(option => option.value === level);
@@ -94,19 +93,50 @@ export function inheritedAccess(recipient, recipients) {
   return `${spaceAccessLevels[level].label} via ${groups.filter(group => rank(group.level) === level).map(group => group.name).join(', ')}`;
 }
 
+// #3362: the opening read gates the whole Create space dialog, so it has a deadline: the bound
+// the Portal's other reads that hold a screen back use. The settings read has none.
+const OPENING_READ_DEADLINE_MS = 8000;
+
 export function useSpaceSetupOptions(space, enabled) {
   const [state, setState] = useState(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => {
     if (!enabled) return;
-    const abort = new AbortController();
-    request(`space-setup?${new URLSearchParams({ space })}`, undefined, abort.signal).then(
+    const abort = new AbortController(), expiry = new AbortController();
+    // Expiry aborts the request, which then fails like a refused one and can answer nothing later.
+    const deadline = space ? undefined : setTimeout(() => expiry.abort(), OPENING_READ_DEADLINE_MS);
+    // #3314: without a space id the read is the space-less agent inventory the wizard
+    // opens with; the settings read keyed by the typed space id stays the other caller.
+    request(space ? `space-setup?${new URLSearchParams({ space })}` : 'space-setup', undefined,
+      AbortSignal.any([abort.signal, expiry.signal])).then(
       options => { if (!abort.signal.aborted) setState({ space, retry, options }); },
       () => { if (!abort.signal.aborted) setState({ space, retry, error: true }); },
     );
-    return () => abort.abort();
+    return () => { clearTimeout(deadline); abort.abort(); };
   }, [enabled, space, retry]);
   return { ...(state?.space === space && state.retry === retry ? state : {}), retry: () => setRetry(retry + 1) };
+}
+
+// #3313: one radio per option, each with its plain-language explanation (announced with the option). The
+// instance default is the recommended option and the preselected one; it carries the shared marker.
+const choice = (value, label, description, recommended = false) => <Radio key={value} value={value}
+  label={recommended ? <>{label} <RecommendedBadge /></> : label} description={description} />;
+const noteCount = threshold => Number.isSafeInteger(threshold) ? `${format(threshold)} new notes` : 'the number of new notes set for this instance';
+// 35000 → "35 KB (35,000 bytes)": a unit a new user reads, with the exact bytes beside it. Decimal kilobytes.
+const sizeLabel = bytes => !Number.isSafeInteger(bytes) ? 'unavailable' : bytes < 1000 ? `${format(bytes)} bytes`
+  : `${(bytes / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 })} KB (${format(bytes)} bytes)`;
+const sizeShort = bytes => Number.isSafeInteger(bytes) && bytes >= 1000
+  ? `${(bytes / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 })} KB` : Number.isSafeInteger(bytes) ? `${format(bytes)} bytes` : 'the size set for this instance';
+
+// The three memory lines of "Review space settings", in the words of the two steps above.
+export function memoryReview({ shortThreshold, midThreshold, archive, options }) {
+  const notes = shortThreshold === 'default' ? options?.short_threshold : shortThreshold;
+  const bytes = midThreshold === 'default' ? options?.mid_file_threshold_bytes : midThreshold;
+  return [
+    ['Automatic consolidation', shortThreshold === 0 || notes === 0 ? 'Off' : `After ${noteCount(notes)}`],
+    ['Compaction target per file', sizeLabel(bytes)],
+    ['Ingestion into long-term memory', archive === 'off' ? 'Off' : options?.mid_archive_eligibility === 'eligible' ? 'On' : 'Paused by instance policy'],
+  ];
 }
 
 export function MemorySetup({ step, draft, update, state }) {
@@ -117,31 +147,41 @@ export function MemorySetup({ step, draft, update, state }) {
     </Banner>
     : <p role="status">Loading instance settings…</p>;
   if (step === 2) return <div className="hm-spaces-create-fields">
-    <Field label="Automatic consolidation" description="Eligible SHORT notes trigger consolidation into MID. Automatic runs may use inference capacity.">
-      <Select value={draft.shortMode} onValueChange={shortMode => update({ shortMode })} options={[
-        option('default', `Instance default · ${format(options.short_threshold)} notes`),
-        option('custom', 'At a custom note count'), option('off', 'Off · manual consolidation only'),
-      ]} />
-    </Field>
+    <RadioGroup className="hm-memory-choice" label="Automatic consolidation" value={draft.shortMode} onValueChange={shortMode => update({ shortMode })}
+      description="Hivemind regularly organizes new notes into this space's memory files. Each run uses your AI model.">
+      {options.short_threshold === 0
+        // An instance threshold of 0 switches automatic consolidation off: the default must not promise a run.
+        ? choice('default', 'Instance default · Off', 'Automatic consolidation is off for this instance: notes stay as they are until someone starts a consolidation by hand.', true)
+        : choice('default', `Instance default · ${format(options.short_threshold)} notes`,
+          `Runs after ${noteCount(options.short_threshold)}. The setting chosen for this instance.`, true)}
+      {choice('custom', 'At a custom note count',
+        'Runs after the number of notes you choose. A lower number keeps memory fresher and uses the model more often.')}
+      {choice('off', 'Off · manual consolidation only', 'Notes stay as they are until someone starts a consolidation by hand.')}
+    </RadioGroup>
     {draft.shortMode === 'custom' && <Field label="Eligible notes" required>
       <Input type="number" min={1} step={1} value={draft.short} onChange={event => update({ short: event.target.value })} />
     </Field>}
   </div>;
   const eligible = options.mid_archive_eligibility === 'eligible';
   return <div className="hm-spaces-create-fields">
-    <Field label="Compaction target per file" description="MID files larger than this target can be compacted.">
-      <Select value={draft.midMode} onValueChange={midMode => update({ midMode })} options={[
-        option('default', `Instance default · ${format(options.mid_file_threshold_bytes)} bytes`), option('custom', 'Custom size'),
-      ]} />
-    </Field>
+    <RadioGroup className="hm-memory-choice" label="Compaction target per file" value={draft.midMode} onValueChange={midMode => update({ midMode })}
+      description="When a memory file grows past this size, Hivemind can shorten it and keep the earlier content.">
+      {choice('default', `Instance default · ${sizeLabel(options.mid_file_threshold_bytes)}`,
+        `Files larger than ${sizeShort(options.mid_file_threshold_bytes)} can be compacted. The setting chosen for this instance.`, true)}
+      {choice('custom', 'Custom size',
+        'Choose the size, in bytes, above which a file can be compacted. A smaller size keeps files short and allows compaction more often.')}
+    </RadioGroup>
     {draft.midMode === 'custom' && <Field label="Target size in UTF-8 bytes" required>
       <Input type="number" min={1} step={1} value={draft.mid} onChange={event => update({ mid: event.target.value })} />
     </Field>}
-    <Field label="Automatic ingestion into LONG" description="LONG indexes verified captures retained by MID compaction.">
-      <Select value={draft.archive} onValueChange={archive => update({ archive })} options={[
-        option('default', `Instance default · ${eligible ? 'On' : 'Off'}`), option('on', 'On'), option('off', 'Off'),
-      ]} />
-    </Field>
+    <RadioGroup className="hm-memory-choice" label="Automatic ingestion into LONG" value={draft.archive} onValueChange={archive => update({ archive })}
+      description="Content removed from memory files by compaction is added to this space's long-term searchable memory.">
+      {choice('default', `Instance default · ${eligible ? 'On' : 'Off'}`, eligible
+        ? 'Removed content is added automatically. The setting chosen for this instance.'
+        : 'Nothing is added automatically at the moment. The setting chosen for this instance.', true)}
+      {choice('on', 'On', 'Removed content is added automatically after each compaction.')}
+      {choice('off', 'Off', 'Removed content is not added to long-term memory automatically.')}
+    </RadioGroup>
     {!eligible && draft.archive !== 'off' && <Banner status="information" title="Automatic ingestion is paused for this space">
       {options.mid_archive_eligibility === 'not_allowlisted' ? 'This space is outside the instance allowlist.' : 'The instance has paused automatic ingestion.'}
     </Banner>}

@@ -1,5 +1,5 @@
 /** Issue #1458 delivered a deployment-wide Operations page in Operator tools; #2118 retired it. Operations are read
- * in each space's Activity tab, Operator tools are for operator sessions only, and an old Operations link never shows
+ * in each space's Activity tab, Platform Ops is for operator sessions only, and an old Operations link never shows
  * a deployment-wide view. Real Portal bundle, answered with the delivered read payloads
  * (tests/dashboard_698_payloads.py). Nothing here is a production measure. */
 
@@ -15,7 +15,7 @@ const goto = (page, hash) => page.evaluate(next => { location.hash = next; }, ha
 const noGlobalOperations = page => expect(page.locator('#dashOperations, [data-operation-row]'), 'no deployment-wide operation list').toHaveCount(0);
 const operationReads = state => state.tool('space_activity_operations');
 
-// ═══════════════ 1. Operator tools follow the operator capability ═══════════════
+// ═══════════════ 1. Platform Ops follows the operator capability ═══════════════
 
 for (const [label, options, links] of [
     ['a settled administrator', {}, OPERATOR],
@@ -24,7 +24,7 @@ for (const [label, options, links] of [
     ['a settled read-only session', { permissions: ['read'] }, []],
     ['a settled local deployment', { local: true, permissions: ['read'] }, []],
 ]) {
-    test(`2118 ${label}: Operator tools entries`, async ({ page }) => {
+    test(`2118 ${label}: Platform Ops entries`, async ({ page }) => {
         await page.setViewportSize({ width: 1440, height: 900 });
         await open(page, { ...options, hash: '#/dashboard' });
         await expect(page.locator('h1')).toHaveText('Home');
@@ -34,7 +34,7 @@ for (const [label, options, links] of [
     });
 }
 
-test('2118 the mobile navigation of a manage session lists no Operator tools', async ({ page }) => {
+test('2118 the mobile navigation of a manage session lists no Platform Ops', async ({ page }) => {
     test.skip(!REACT_ENTRY, 'The navigation drawer belongs to the React shell');
     await page.setViewportSize({ width: 390, height: 844 });
     await open(page, { permissions: ['read', 'write', 'manage'], hash: '#/dashboard' });
@@ -64,7 +64,7 @@ test('2118 a direct Operator link waits for a settled identity and never mounts 
     const state = await open(page, { hash: '#/operator/configuration', whoami: () => gate });
     await expect.poll(() => state.tool('system_whoami').length).toBe(1);
     await goto(page, '#/operator/maintenance');
-    await expect(page.locator('#content')).toContainText('Operator tools open once your access is confirmed.');
+    await expect(page.locator('#content')).toContainText('Platform Ops open once your access is confirmed.');
     expect(state.tool('admin_configuration'), 'no Configuration read while unresolved').toEqual([]);
     await expect(page.locator('h1', { hasText: /Configuration|Maintenance/ })).toHaveCount(0);
     release();
@@ -74,7 +74,7 @@ test('2118 a direct Operator link waits for a settled identity and never mounts 
     const failed = await context.newPage();
     const other = await open(failed, { hash: '#/operator/configuration', whoami: async () => ({ client_name: '' }) });
     await expect.poll(() => other.tool('system_whoami').length).toBe(1);
-    await expect(failed.locator('#content')).toContainText('Operator tools open once your access is confirmed.');
+    await expect(failed.locator('#content')).toContainText('Platform Ops open once your access is confirmed.');
     expect(other.tool('admin_configuration'), 'no Configuration read after a failed identity').toEqual([]);
     expect(await operatorLinks(failed)).toEqual([]);
     await failed.close();
@@ -92,7 +92,7 @@ test('2118 signing out wipes every operator entry', async ({ page }) => {
 
 // ═══════════════ 2. Direct links and old bookmarks ═══════════════
 
-test('2118 #/operator and the Operator tools routes open for an operator only', async ({ page, context }) => {
+test('2118 #/operator and the Platform Ops routes open for an operator only', async ({ page, context }) => {
     await open(page, { hash: '#/operator' });
     await expect.poll(() => hashOf(page)).toBe('#/operator/configuration');
     await goto(page, '#/operator/maintenance');

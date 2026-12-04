@@ -386,6 +386,7 @@ Plusieurs templates de rules sont fournis dans le dossier `RULES/` du repo :
 | `RULES/product.management.memory.bank.md` | Équipe produit (vision, portfolio, personas, features) |
 | `RULES/medical.memory.bank.md`            | Organisation non clinique de notes de santé ; vérification humaine requise |
 | `RULES/presales.memory.bank.md`           | Avant-vente, qualification de prospect, RFP           |
+| `RULES/customer.support.memory.bank.md` | Support client et relation utilisateurs dans un seul space : comptes, parties prenantes, canaux, engagements |
 | `RULES/book.memory.bank.md`               | Écriture de livre / projet éditorial                  |
 
 Vous pouvez aussi utiliser le workflow de spaces de la console Admin

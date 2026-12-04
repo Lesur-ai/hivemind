@@ -337,7 +337,7 @@ test('the space maintenance route focuses the one maintenance surface', async ({
 });
 
 test('global Maintenance only chooses a space and mutates nothing before that choice', async ({ page }) => {
-  // The global entry is an operator-tools page of manage/admin token sessions (a signed-in
+  // The global entry is a Platform Ops page of manage/admin token sessions (a signed-in
   // session is routed elsewhere, as before); each space's own rights still apply in Settings.
   const s = await open(page, ['manage', 'read', 'write'], { session: { status: 'ok', client_name: 'ops-lesur', auth_type: 'token', permissions: ['read', 'write', 'manage', 'admin'] } });
   await expect(page.locator('#sidebarOperatorGroup a[data-nav="maintenance"]')).toHaveAttribute('href', '#/operator/maintenance');
@@ -345,6 +345,7 @@ test('global Maintenance only chooses a space and mutates nothing before that ch
   await page.evaluate(() => { location.hash = '#/operator/maintenance'; });
   const entry = page.locator('[data-maintenance-entry]');
   await expect(entry.getByRole('heading', { name: 'Maintenance', exact: true })).toBeVisible();
+  await expect(entry.getByText('Platform Ops', { exact: true })).toBeVisible();
   await expect(entry).toContainText('Choose a space to open it; nothing runs until you start an action there.');
   const choose = entry.getByRole('button', { name: 'Open maintenance', exact: true });
   await expect(choose).toBeDisabled();
@@ -384,7 +385,7 @@ for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) for (const
   });
 }
 
-// #2118: Operator tools open for an operator session only. A token session without manage rights is not
+// #2118: Platform Ops opens for an operator session only. A token session without manage rights is not
 // an operator: the global Maintenance entry is never drawn for it and offers no choice; it lands on Home.
 test('global Maintenance is not offered to a session without manage rights', async ({ page }) => {
   await open(page, ['read', 'write'], { session: { status: 'ok', client_name: 'writer', auth_type: 'token', permissions: ['read', 'write'] } });

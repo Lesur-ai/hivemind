@@ -31,7 +31,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "cryptography>=50.0.0",   # Ed25519 ; 50.0.0 corrige CVE-2026-69247.
     # Conserve aussi le fix GHSA-537c-gmf6-5ccf.
-    "authlib==1.9.1",
+    "authlib==1.9.9",
     "joserfc==1.7.7",
     "argon2-cffi==25.1.0",
     "pyotp==2.10.0",

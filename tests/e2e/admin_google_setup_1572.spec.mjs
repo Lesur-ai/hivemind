@@ -8,6 +8,7 @@ import path from 'node:path';
 import { test, expect } from '@playwright/test';
 import { ORIGIN, ROOT, routePortal } from './fixtures/portal-634.mjs';
 import { smallTouchTargets } from './fixtures/portal-entry.mjs';
+import { noOperatorSetup } from './fixtures/single-login-1593.mjs';
 
 const ENTRY = fs.readFileSync(path.join(ROOT, 'src/live_mem/static/admin-react.html'), 'utf8');
 const EVIDENCE = path.join(ROOT, '.artifacts/google-1572');
@@ -25,7 +26,7 @@ const session = (extra = {}) => ({ user_id: id(2), email: 'owner@example.org', e
   connection_id: id(6), operator_available: false, ...extra });
 
 async function harness(page, theme, initial = {}) {
-  const state = { providers: [], providersStatus: 200, session: null, access: emptyAccess(), install: null,
+  const state = { providers: [], providersStatus: 200, setupOpen: true, session: null, access: emptyAccess(), install: null,
     calls: { context: [], install: [], login: [] }, ...initial };
   await routePortal(page);
   await page.route(`${ORIGIN}/`, route => route.fulfill({ contentType: 'text/html', body: ENTRY }));
@@ -49,6 +50,7 @@ async function harness(page, theme, initial = {}) {
     const body = route.request().method() === 'POST' ? route.request().postDataJSON() : null;
     if (endpoint === 'providers') return state.providersStatus === 200
       ? route.fulfill({ json: { providers: state.providers } }) : route.fulfill({ status: state.providersStatus, json: { error: 'auth_runtime_state' } });
+    if (endpoint === 'first-operator') return route.fulfill({ json: { open: state.setupOpen } });
     if (endpoint === 'session') return state.session ? route.fulfill({ json: state.session }) : route.fulfill({ status: 403, json: { error: 'browser_auth_refused' } });
     if (endpoint === 'access') return route.fulfill({ json: state.access });
     if (endpoint === 'login') { state.calls.login.push(body); return route.fulfill({ json: { redirect: `${ORIGIN}/` } }); }
@@ -82,27 +84,33 @@ for (const viewport of views) for (const theme of ['light', 'dark']) {
     fs.mkdirSync(EVIDENCE, { recursive: true });
     const state = await harness(page, theme);
     await page.goto(`${ORIGIN}/`);
-    // #2641: with no provider configured, the open First-time setup points the operator to the
-    // connections file instead of offering a setup form whose submission is refused by design.
-    await expect(page.getByRole('button', { name: 'First-time setup', exact: true })).toHaveAttribute('aria-expanded', 'true');
+    // #3323: the card has nothing for the operator, with no provider as with one.
+    await expect(page.getByRole('form', { name: 'Sign in with email' })).toBeVisible();
+    await noOperatorSetup(page);
+    await expect(page.getByText(PROVIDER_NOTE, { exact: true })).toHaveCount(0);
+    await noHorizontalScroll(page); await touchTargets(page);
+    await page.screenshot({ path: path.join(EVIDENCE, `sign-in-${viewport.width}-${theme}.png`), fullPage: true });
+    // #2641: on its own page the setup points the operator to the connections file instead of offering a setup
+    // form whose submission is refused by design.
+    await page.goto(`${ORIGIN}/#/first-operator`);
+    await expect(page.getByRole('heading', { name: 'Assign the first operator', level: 1 })).toBeVisible();
     await expect(page.getByText(PROVIDER_NOTE, { exact: true })).toBeVisible();
     // The note is the DS information Banner, not metadata-sized muted text (dashboard-reference gate 2.1).
-    await expect(page.locator('#loginOverlay [data-slot="banner"][data-status="information"]', { hasText: PROVIDER_NOTE })).toBeVisible();
+    await expect(page.locator('[data-slot="banner"][data-status="information"]', { hasText: PROVIDER_NOTE })).toBeVisible();
     // Kept from the removed install case: an empty provider list offers no provider button.
     await expect(page.getByRole('button', { name: /^Continue with/ })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Set up Google sign-in', exact: true })).toHaveCount(0);
     await expect(page.getByRole('form', { name: 'Set up Google sign-in' })).toHaveCount(0);
     await expect(page.getByLabel('Google client file (JSON)')).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Assign the first operator', exact: true })).toBeVisible();
+    await expect(page.getByRole('form', { name: 'Assign the first operator' })).toBeVisible();
     await noHorizontalScroll(page); await touchTargets(page);
-    // The setup trigger keeps its whole 44px region: the note below it does not take the lower edge (#2641 gate 2.2).
-    expect(await smallTouchTargets(page, '#loginOverlay [data-slot="collapsible-trigger"]')).toEqual([]);
     await page.screenshot({ path: path.join(EVIDENCE, `setup-${viewport.width}-${theme}.png`), fullPage: true });
     // The retired install routes are never called, not even to read their context.
     expect(state.calls).toMatchObject({ context: [], install: [] });
 
     state.providers = [{ connection_id: id(6), issuer: 'https://accounts.google.com' }];
     state.session = session(); state.access = emptyAccess();
+    await page.goto(`${ORIGIN}/`);
     await page.reload();
     // #1593/#1682: the Portal opens from the session; the person's account is a routed screen of its navigation.
     await expect(page.locator('#loginOverlay')).toHaveClass(/hidden/);
@@ -120,12 +128,17 @@ test('a provider list failure stays visible with a retry, then recovers', async 
   const state = await harness(page, 'light', { providersStatus: 500 });
   await page.goto(`${ORIGIN}/`);
   await expect(page.getByText('Single sign-on status unavailable')).toBeVisible();
+  // #3323: the one state with no way to sign in on the page shows no operator instructions at all.
+  await expect(page.getByRole('form', { name: 'Sign in with email' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^Continue with/ })).toHaveCount(0);
+  await noOperatorSetup(page);
   // The official portal proof meets this exact state (no identity API) and audits 44px targets.
   await touchTargets(page);
   await noHorizontalScroll(page);
   state.providersStatus = 200; state.providers = [{ connection_id: id(6), issuer: 'https://accounts.google.com' }];
   await page.getByRole('button', { name: 'Retry', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Continue with Google', exact: true })).toBeVisible();
+  await noOperatorSetup(page);
 });
 
 test('the intended Portal route survives sign-in once and is not reused', async ({ page }) => {

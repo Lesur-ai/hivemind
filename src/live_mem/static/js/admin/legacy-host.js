@@ -247,9 +247,9 @@ function identityIsOperator(identity = _currentIdentity) {
 
 // Global views a read-only session may open, and the Space tabs it keeps.
 // #2118: Operations and Backups now live in each space (Activity, Settings › Backups);
-// a read-only session keeps no Operator-tools destination.
+// a read-only session keeps no Platform Ops destination.
 const READ_ONLY_VIEWS = new Set(['dashboard', 'spaces', 'space-detail', 'analytics']);
-// Operator tools (#2118): deployment-wide destinations opened by an operator session only.
+// Platform Ops (#2118): deployment-wide destinations opened by an operator session only.
 const OPERATOR_VIEWS = new Set(['configuration', 'operator']);
 // Operator screens a signed-in browser session opens once it is a deployment
 // operator (#1618). Their handlers answer on the session's live capability.
@@ -274,11 +274,11 @@ function _readOnlyRedirect(matched) {
         document.dispatchEvent(new CustomEvent('portal:local-unavailable'));
         return '#/spaces';
     }
-    // #2118: an Operator-tools destination opens for an operator session only. A
+    // #2118: a Platform Ops destination opens for an operator session only. A
     // settled session without the capability (manage, write and read included) lands
     // on Home before any view reads; the server still decides every call.
     if (OPERATOR_VIEWS.has(matched.view) && _identitySettled() && !identityIsOperator()) return '#/dashboard';
-    // #1682: Account is the signed-in person's own screen; Identity & Groups is the
+    // #1682: Account is the signed-in person's own screen; Users & Groups is the
     // operator's, and so are Tenants (#2189) and Memory Operations (#2195). Presentation only: the server decides each call.
     // Legacy token administration is removed (#1740): a token session has none of them.
     const browserSession = _currentIdentity.auth_mode === 'browser';
@@ -414,7 +414,7 @@ const MOVED_LONG_PANELS = Object.freeze({ documents: '', jobs: '/jobs' });
 // #1682: sub-routes of the two native identity screens. `tokens` (Legacy tokens) is
 // routed to the Access view and never reaches the native Identity screen.
 const ACCOUNT_TABS = ['personal', 'agents', 'security', 'groups', 'projects'];
-// #2189: Identity & Groups. Tenants left this list: they are their own Operator-tools screen, and the
+// #2189: Users & Groups. Tenants left this list: they are their own Platform Ops screen, and the
 // former `#/identity/tenants` address opens it. `projects` is only a former address now (#2195): it is
 // matched so that it opens Memory Operations for an operator and Account's own tab for anyone else.
 const IDENTITY_TABS = ['users', 'agents', 'groups', 'providers', 'claude-auto-connect', 'projects'];
@@ -476,7 +476,7 @@ function _matchRoute(hash) {
         }
     }
     if (raw === '/audit') return { view: 'audit', params: {}, raw };
-    // #1682: Account and Identity & access are routed screens of the shell. #1740
+    // #1682: Account and Users & Groups are routed screens of the shell. #1740
     // removed the legacy token screen: `#/access` and `#/identity/tokens` are unknown.
     if (raw === '/account/claude-auto-connect') {
         return { view: null, params: {}, raw, normalize: '#/identity/claude-auto-connect' };
@@ -679,15 +679,15 @@ const AdminRouter = (() => {
             }
         }
 
-        // #2118: an Operator-tools view never mounts on an unresolved identity, while the
+        // #2118: a Platform Ops view never mounts on an unresolved identity, while the
         // boot answer is pending or after it failed. Its renderer and reads stay idle; the
         // dispatch that follows a settled identity mounts it or sends the session Home.
         if (OPERATOR_VIEWS.has(matched.view) && !_identitySettled()) {
             current = matched;
             HivemindLegacyHost.beginRoute({ releaseDialog: false });
             const heldEl = document.getElementById('content');
-            if (heldEl && !HivemindLegacyHost.routeFailure.show(heldEl, 'Checking access', 'Operator tools open once your access is confirmed.')) {
-                heldEl.innerHTML = stateUnavailable('Operator tools open once your access is confirmed.');
+            if (heldEl && !HivemindLegacyHost.routeFailure.show(heldEl, 'Checking access', 'Platform Ops open once your access is confirmed.')) {
+                heldEl.innerHTML = stateUnavailable('Platform Ops open once your access is confirmed.');
             }
             return;
         }
@@ -1813,7 +1813,7 @@ const HivemindLegacyHost = (() => {
     const backupsView = presentationSurface();
     // #1874: the global Maintenance route publishes only its choose-space container.
     const maintenanceView = presentationSurface();
-    // #1682: Account and Identity & access. Their native client owns every read and
+    // #1682: Account and Users & Groups. Their native client owns every read and
     // action; the route only publishes the empty container it renders into.
     const identityView = presentationSurface();
     // #1482: Audit. views-audit.js keeps the request, the identity gate, the

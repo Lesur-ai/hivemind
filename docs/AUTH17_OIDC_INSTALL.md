@@ -54,12 +54,13 @@ The React Portal at `/` includes the provider sign-in panel. The legacy shell
 entry is retired; a leftover `HIVEMIND_PORTAL_SHELL` setting logs a warning and
 still serves the React Portal.
 
-**Provider setup (1.7.0).** The Portal has no provider setup form. On the
-sign-in panel, **First-time setup** says that sign-in providers are configured
-by the deployment operator in the OIDC connections file, and offers **Assign
-the first operator**. Configure providers in
-[`AUTH_OIDC_CONNECTIONS_FILE`](AUTH17_OIDC_CONNECTIONS_FILE.md) and record them
-with the offline [`oidc provision`](AUTH17_OIDC_CONNECTIONS_FILE.md#provisioning)
+**Provider setup (1.7.0).** The Portal has no provider setup form, and the
+sign-in panel shows nothing for the deployment operator. The operator's own page,
+`/#/first-operator` (no session needed), says that sign-in providers are
+configured by the deployment operator in the OIDC connections file, and offers
+**Assign the first operator** while no person holds the deployment operator
+capability. Configure providers in [`AUTH_OIDC_CONNECTIONS_FILE`](AUTH17_OIDC_CONNECTIONS_FILE.md)
+and record them with the offline [`oidc provision`](AUTH17_OIDC_CONNECTIONS_FILE.md#provisioning)
 command.
 
 **Standard profile.** The profile is a deployment setting, not a field of the

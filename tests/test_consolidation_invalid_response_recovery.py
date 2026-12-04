@@ -320,6 +320,8 @@ def _estimated_tokens(messages) -> int:
 # keeps an unknown category, and the same original prompt can then succeed.
 async def test_window_exhausted_by_the_corrective_prompt_is_not_permanent_and_a_fresh_run_succeeds(monkeypatch):
     storage, notes, service = _setup(monkeypatch)
+    # A fixed input fence (#3281) keeps "the unchanged original prompt" exact.
+    monkeypatch.setattr("live_mem.core.consolidator._new_prompt_fence", lambda: "f" * 32)
     before = dict(storage.objects)
     service._context_window = 8_000
     # A parsed plan that leaves note 2 without a disposition: a model form

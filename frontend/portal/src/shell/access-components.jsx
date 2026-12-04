@@ -4,7 +4,7 @@ import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from '@lesur-ai/hivemind-ui';
 
-// Shared by Identity & Groups, Tenants and Space › Access (#2124): moved unchanged from IdentityAccess.jsx.
+// Shared by Users & Groups, Tenants and Space › Access (#2124): moved unchanged from IdentityAccess.jsx.
 const keyOf = row => row.agent_id || row.user_id || row.group_id || row.project_id || row.service_account_id;
 
 // One table composition for every tab: the key columns stay in the row; technical IDs and secondary

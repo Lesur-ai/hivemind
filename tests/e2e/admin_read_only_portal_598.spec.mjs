@@ -168,12 +168,12 @@ async function expectReadOnlyChrome(page, inNavigation = async () => {}) {
 }
 
 const noOperatorGroup = page => REACT_ENTRY
-    ? expect(page.locator('#sidebarOperatorGroup'), 'no Operator tools group').toHaveCount(0)
+    ? expect(page.locator('#sidebarOperatorGroup'), 'no Platform Ops group').toHaveCount(0)
     : expect(page.locator('#sidebarOperatorGroup')).toHaveJSProperty('hidden', true);
 
 async function expectReadOnlyNavigation(page) {
     await expect.poll(() => page.locator('#sidebarNav a[data-nav]').evaluateAll(links => links.map(link => link.dataset.nav))).toEqual(['dashboard', 'spaces', 'analytics']);
-    // #2118: a read-only session is not an operator: no Operator-tools group at all.
+    // #2118: a read-only session is not an operator: no Platform Ops group at all.
     // (not `toBeVisible`: the closed drawer of a narrow layout hides the whole rail.)
     await noOperatorGroup(page);
     await expect.poll(() => page.locator('#sidebarNavOperator a[data-nav]').evaluateAll(links => links.map(link => link.dataset.nav))).toEqual([]);
@@ -414,7 +414,7 @@ test('a forged deep link to an unauthorized space shows the server refusal and n
     await expectNoForbiddenTraffic(state);
 });
 
-test('write tokens keep the write Portal without Operator tools (#2118)', async ({ page }) => {
+test('write tokens keep the write Portal without Platform Ops (#2118)', async ({ page }) => {
     const state = await servePortal(page, { permissions: WRITER, scope: ['alpha'] });
     await page.goto(`${ORIGIN}/#/dashboard`);
     await expect(page.locator('#content h1')).toHaveText('Home');

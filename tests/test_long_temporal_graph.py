@@ -851,7 +851,7 @@ async def test_real_neo4j_pipeline_replace_and_cancellation_follow_published_gen
     memory = "t04p-" + uuid.uuid4().hex[:8]
     sessions = iter([0, 1, 1])
 
-    async def completion(messages):
+    async def completion(messages, *, response_schema, **validation_options):
         body = response(ExtractionSource(TEXT, markdown=True), next(sessions))
         body["entities"] = [{"name": "Mira", "type": "Device"}, {"name": "Pip", "type": "Device"}]
         return SimpleNamespace(text=json.dumps(body))

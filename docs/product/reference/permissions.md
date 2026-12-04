@@ -96,7 +96,7 @@ for the owner in [Your personal space](../use/personal-space.md).
 
 A deployment operator administers the deployment. The first operator is
 assigned during first-time setup; later ones are granted the role by an
-operator under **Identity & Groups → Users**. The role applies across the
+operator under **Users & Groups → Users**. The role applies across the
 deployment and takes effect after the person signs in again.
 
 An operator can:
@@ -169,7 +169,7 @@ After an upgrade, review the imported credentials, starting with the system
 operator agents. The import report lists them under `imported_operators`
 (see [Upgrade](../operate/upgrade.md#upgrade-from-16-to-17)). A deployment
 operator acts on each of them under
-**Identity & Groups → Agents and credentials**:
+**Users & Groups → Agents and credentials**:
 
 - **To end its access**, suspend the agent (**Suspend agent…**). Suspension
   also stops work the agent queued before, such as a consolidation it

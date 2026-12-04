@@ -1645,7 +1645,7 @@ async def test_strict_planner_reaches_both_provider_shapes_only_through_chatrequ
         async def complete(self, request):
             requests.append(request)
             return ChatResult(
-                text="condensed facts",
+                text='{"text":"condensed facts"}',
                 configured_model=f"{provider_shape}-test-model",
                 model_evidence="configured_only",
                 finish_reason="stop",
@@ -1685,7 +1685,7 @@ async def test_strict_planner_preserves_reasoning_budget_through_chatrequest(
         async def complete(self, request):
             requests.append(request)
             return ChatResult(
-                text="condensed facts",
+                text='{"text":"condensed facts"}',
                 configured_model=f"{provider_shape}-test-model",
                 model_evidence="configured_only",
                 finish_reason="stop",
@@ -2255,7 +2255,7 @@ async def test_complete_chat_forwards_explicit_retry_policy_to_chat_request(
         async def complete(self, request):
             captured["request"] = request
             return ChatResult(
-                text="{}",
+                text='{"text":"ok"}',
                 configured_model="test-model",
                 model_evidence="configured_only",
                 finish_reason="stop",
@@ -2486,7 +2486,7 @@ async def test_compaction_correction_reaches_real_chatrequest_boundary(monkeypat
             requests.append(request)
             if len(requests) == 1:
                 raise _recovery_provider_error()
-            return _recovery_response("condensed facts")
+            return _recovery_response('{"text":"condensed facts"}')
 
     class Runtime:
         def chat_provider(self):
@@ -2534,7 +2534,7 @@ async def test_complete_chat_reports_tokens_to_the_space_at_work(
         async def complete(self, request):
             if outcome == "raised":
                 raise RuntimeError("provider down")
-            return ChatResult(text="{}", configured_model="test-model",
+            return ChatResult(text='{"text":"ok"}', configured_model="test-model",
                               model_evidence="configured_only", finish_reason="stop", **usage)
 
     monkeypatch.setattr(inference_runtime, "get_inference_runtime",

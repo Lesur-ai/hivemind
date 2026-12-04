@@ -20,7 +20,7 @@
 # Keep these input families in scripts/ci_product_admission.py::scopes so
 # Portal-only changes exercise this contract in PR container admission.
 # Only static assets leave this stage; native Node avoids cross-build emulation.
-FROM --platform=$BUILDPLATFORM node:26.12.1-bookworm-slim@sha256:28147155d47dc31abe0a46e0d12b59b2fb3d0a2dcc5dc65fce76a074180b16fe AS portal-build
+FROM --platform=$BUILDPLATFORM node:26.13.1-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS portal-build
 WORKDIR /app
 COPY frontend/portal/ frontend/portal/
 COPY third_party/hivemind-ui/ third_party/hivemind-ui/

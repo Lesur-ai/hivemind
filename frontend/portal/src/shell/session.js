@@ -34,17 +34,17 @@ const NAV_PRIMARY = [
 ];
 const NAV_MESH = { name: 'mesh', label: 'Mesh', href: '#/mesh' };
 const NAV_ANALYTICS = { name: 'analytics', label: 'Analytics', href: '#/analytics' };
-// Routed shell screens (#1682). Account is the signed-in person's own screen; Identity & Groups
+// Routed shell screens (#1682). Account is the signed-in person's own screen; Users & Groups
 // is the operator's (users, agents, groups, identity providers), Tenants is the operator's own item
 // (#2189) and so is Memory Operations, where the operator also manages projects (#2195). Legacy token
 // administration is removed (#1740). What each shows is decided by current rights.
 const NAV_ACCOUNT = { name: 'account', label: 'Account', href: '#/account' };
-const NAV_IDENTITY = { name: 'identity', label: 'Identity & Groups', href: '#/identity' };
+const NAV_IDENTITY = { name: 'identity', label: 'Users & Groups', href: '#/identity' };
 const NAV_TENANTS = { name: 'tenants', label: 'Tenants', href: '#/operator/tenants' };
 // #2195: the tenant's spaces with their operations, direct access and operational settings, never their content.
 const NAV_MEMORY = { name: 'memory-operations', label: 'Memory Operations', href: '#/operator/memory' };
 // #2118: Operations and Backups belong to a space (its Activity tab and Settings › Backups);
-// the Operator tools keep the deployment-wide destinations only.
+// Platform Ops keeps the deployment-wide destinations only.
 const NAV_OPERATOR = [
   { name: 'configuration', label: 'Configuration', href: '#/operator/configuration' },
   { name: 'maintenance', label: 'Maintenance', href: '#/operator/maintenance' },
@@ -82,7 +82,7 @@ let state = {
   // Spaces list and Space Detail regions published by their controllers (#1197 recovery).
   spacesView: null,
   spaceBase: null, breadcrumb: null,
-  // Account, Identity & Groups and Tenants (#1682, #2189): the container the native client renders into.
+  // Account, Users & Groups and Tenants (#1682, #2189): the container the native client renders into.
   identityView: null,
   // Audit model published by its controller (#1482); dropped on navigation and session end.
   auditView: null,
@@ -141,7 +141,7 @@ const isOperator = identity => typeof legacy.identityIsOperator === 'function' &
 
 // Same visibility rules as buildSidebar(): until the identity settles only the
 // entries every session keeps are listed, so no session shows operator
-// navigation, even transiently (§17.8). Once settled, the Operator tools are
+// navigation, even transiently (§17.8). Once settled, Platform Ops is
 // listed for an operator session only (#2118); every other session has none.
 export function navigation(current = state) {
   const settled = current.sidebarReady && !!(current.identity?.client_name || current.identity?.caller_kind === 'local_declared');
@@ -159,7 +159,7 @@ export function navigation(current = state) {
     primary: restricted
       ? [...NAV_PRIMARY.filter(item => readOnlyViews.has(item.name) || operatorScreens.has(item.name)), ...(current.meshVisible && canOperateMesh(current.identity) ? [NAV_MESH] : []), NAV_ANALYTICS, ...(isBrowserSession(current.identity) ? [NAV_ACCOUNT] : [])]
       : [...NAV_PRIMARY, ...(current.meshVisible ? [NAV_MESH] : []), NAV_ANALYTICS],
-    // The access entries sit with the operator tools, for a signed-in operator only (#1740, #2189, #2195).
+    // The access entries sit in Platform Ops, for a signed-in operator only (#1740, #2189, #2195).
     operator: !isOperator(current.identity) ? []
       : [...NAV_OPERATOR.filter(item => !restricted || operatorScreens.has(item.name)), ...(browserOperator ? [NAV_IDENTITY, NAV_TENANTS, NAV_MEMORY] : [])],
   };

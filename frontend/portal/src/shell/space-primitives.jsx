@@ -1,11 +1,15 @@
 import React from 'react';
-import { Avatar, Banner, Lozenge, Spinner } from '@lesur-ai/hivemind-ui';
+import { Avatar, Badge, Banner, Lozenge, Spinner } from '@lesur-ai/hivemind-ui';
 
 // #1621: stylesheet-free helpers shared by the Spaces screens and the Space
 // partition. Importing SpacesView.jsx from space-base moves space.css into the
 // shell-space chunk, whose CSS the bundle emits before shell.css; the equal-
 // specificity refinements of space.css then lose to the shell base.
 export const text = value => value == null ? '' : String(value);
+
+// #3313: the one marker for the option a wizard step recommends (the Ontology cards and the
+// instance default of the Consolidation and Compaction steps), so every step paints it the same way.
+export const RecommendedBadge = () => <Badge>Recommended</Badge>;
 
 export function Loading({ children }) {
   return <div className="hm-space-loading" role="status"><Spinner label="Loading" />{children}</div>;
@@ -25,7 +29,7 @@ export function SpaceAccess({ actions }) {
   return spaceAccessLevel(actions) === 'read' ? <Lozenge status="neutral">Read only</Lozenge> : null;
 }
 
-// A person or an agent as the Portal shows one (DS Avatar and name). Shared by Spaces, Identity & Groups and Space › Access.
+// A person or an agent as the Portal shows one (DS Avatar and name). Shared by Spaces, Users & Groups and Space › Access.
 export function SpacePerson({ name }) {
   return <span className="hm-spaces-owner"><Avatar name={name} size="sm" decorative />{name}</span>;
 }

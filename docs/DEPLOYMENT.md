@@ -395,7 +395,7 @@ entrypoint to Hivemind — the Hivemind container publishes no host port):
    [Portal identity and access](AUTH17_PORTAL_ACCESS.md). The minted token is
    for MCP clients and the CLI; it does not open the Portal. The Portal lands on
    the **Dashboard**, with **Spaces**, **Space Detail**, **Consolidation**,
-   **Audit**, **Access**, and **Operator tools** (Configuration, Maintenance) in the
+   **Audit**, **Access**, and **Platform Ops** (Configuration, Maintenance) in the
    sidebar. Open a space and
    choose Supervisor or TV from its header to monitor live activity.
 3. Create your first space with `space_create` using the admin token (or a
@@ -822,11 +822,20 @@ no opt-in `long` profile and no disabled-state release path.
   A slow, stale, or restarting embedded runtime never affects bank
   correctness.
 
+### LONG documentary observations
+
+New documentary imports automatically use the existing extraction chat profile to
+derive observations with literal supporting quotes. This adds inference work at
+import time. The ordinary document remains searchable when a supplement fails.
+Upgrading does not backfill old documents. Operators can disable the supplement
+with `DOCUMENTARY_OBSERVATIONS=false`; the default requires no configuration.
+Archive captures do not request this extraction.
+
 ### LONG temporal occurrences (experimental)
 
 `TEMPORAL_OCCURRENCE_EXTRACTION` (default `false`) controls whether LONG
 ingestion also asks the extraction model for source-anchored temporal
-occurrences. Off, the extraction request is identical to 1.6.2 and temporal
+occurrences. When disabled, the extraction schema requests only ordinary facts. Temporal
 fields a model returns unasked are discarded and counted
 (`temporal_output_discarded` in the service log), never validated or stored.
 Either way each new document keeps its exact extracted text, and every passage

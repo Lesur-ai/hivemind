@@ -190,6 +190,28 @@ class TestNoDirectProviderSdkConstruction:
         ]
         assert offenders == []
 
+    @pytest.mark.parametrize("package", [_CORE_PKG, _GM_PKG, _SHARED_PKG], ids=["core", "graph", "verification"])
+    def test_product_chat_calls_always_supply_a_response_schema(self, package):
+        found = []
+        for relative, tree in _module_trees(package):
+            for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+                name = call.func.attr if isinstance(call.func, ast.Attribute) else getattr(call.func, "id", None)
+                if name != "ChatRequest":
+                    continue
+                found.append(relative)
+                assert any(keyword.arg == "response_schema_json" and not (
+                    isinstance(keyword.value, ast.Constant) and keyword.value.value is None
+                ) for keyword in call.keywords), f"{relative}:{call.lineno}"
+        # The shared package's only chat producer is not exported, so the
+        # public tree has none to check there. The overlay source exists only
+        # in the source tree and identifies it (see
+        # test_public_ci_overlay_builds_no_image); the source tree keeps the
+        # non-vacuity requirement for all three packages.
+        exported_without_producer = (
+            package == _SHARED_PKG and not (_REPO_ROOT / "release/public-overlay").is_dir()
+        )
+        assert found or exported_without_producer, f"No product chat producer checked in {package}"
+
     def test_the_registered_adapters_are_the_only_construction_seam(self):
         """Non-vacuity: the guards above would also pass on a repository that
         simply has no provider integration. The shared package must still be
@@ -252,10 +274,11 @@ class TestSharedProfileResolution:
         settings = Settings(_env_file=None)
         monkeypatch.setattr(extractor, "get_settings", lambda: settings)
         with gm_inference_runtime(chat=make_chat_profile(max_output_tokens=32768)) as runtime:
-            complete = AsyncMock()
+            from types import SimpleNamespace
+            complete = AsyncMock(return_value=SimpleNamespace(text='{"text":"ok"}', finish_reason="stop"))
             monkeypatch.setattr(runtime.chat_provider(), "complete", complete)
             service = extractor.ExtractorService()
-            await service._complete([{"role": "user", "content": "Extract a sourced fact."}])
+            assert await service.generate_answer("Extract a sourced fact.") == "ok"
             request = complete.call_args.args[0]
             assert request.timeout_seconds == expected
             assert service._chat_profile.max_output_tokens == 32768
@@ -2371,7 +2394,7 @@ class TestConsolidatorFailsClosed:
             async def complete(self, request):
                 captured["max_output_tokens"] = request.max_output_tokens
                 from hivemind_inference.records import ChatResult
-                return ChatResult(text="synthetic response", configured_model="synthetic",
+                return ChatResult(text='{"text":"synthetic response"}', configured_model="synthetic",
                                   model_evidence="configured_only", finish_reason="stop")
 
         class _Runtime:

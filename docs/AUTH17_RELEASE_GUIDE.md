@@ -125,11 +125,13 @@ showing an error.
 
 **Administrative limits.**
 
-- The Portal access inventory is unpaginated and refuses responses above
-  450,000 JSON bytes (`503 control_capacity`); use the operator native surface
-  for larger deployments.
-- OAuth transient rows (codes, families, tokens) are not swept yet; plan
-  registry capacity before activation.
+- The Portal access inventory is bounded to 450,000 JSON bytes. Above that
+  bound it leaves out the derived rights lists and returns its grants in pages;
+  it is refused (`503 control_capacity`) only when it exceeds the bound without
+  any grant.
+- Expired OAuth access credentials are deleted by daily housekeeping. OAuth
+  codes, families and refresh grants are not swept yet; plan registry capacity
+  before activation.
 - A fresh installation creates a pending first owner whose one-use local
   setup code is valid for 24 hours. Complete the owner's local enrollment and
   first sign-in before relying on an identity provider, or an IdP outage can
@@ -156,7 +158,7 @@ When someone leaves, an operator must act in Hivemind:
    turned each token with an email into an agent owned by that user, so
    suspending the user removes those agents' access. A token without an email
    became a standalone system agent: suspend it explicitly under
-   **Identity & Groups → Agents and credentials** (**Suspend agent…**).
+   **Users & Groups → Agents and credentials** (**Suspend agent…**).
    Suspension also stops work the agent already queued. Revoking its
    credential with `record_revoke` and `record_kind: "credential"` on
    `POST /api/auth17/native/reductions` only refuses new requests made with

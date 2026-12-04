@@ -22,8 +22,9 @@ async function prepare(page, { operator = true } = {}) {
   const state = await serveSpace(page, { origin: ORIGIN, permissions: ['read'] });
   state.present = false; state.nativeCalls = []; state.nativeHeaders = []; state.nameCalls = [];
   state.setupCalls = []; state.grantCalls = []; state.recipients = []; state.lists = []; state.listRefusals = 0;
+  state.flowGate = null; state.flowFailure = false;
   await page.context().addCookies([{ name: '__Host-hivemind_csrf', value: 'synthetic-csrf', url: ORIGIN, secure: true, sameSite: 'Lax' }]);
-  await page.route(`${ORIGIN}/api/auth17/browser/**`, route => {
+  await page.route(`${ORIGIN}/api/auth17/browser/**`, async route => {
     const url = new URL(route.request().url());
     const endpoint = url.pathname.split('/browser/')[1];
     if (endpoint === 'session') return route.fulfill({ json: { ...session(operator), display_name: 'Camille Durand' } });
@@ -38,8 +39,10 @@ async function prepare(page, { operator = true } = {}) {
     if (endpoint === 'providers') return route.fulfill({ json: { providers: [] } });
     if (endpoint === 'space-setup') {
       const query = url.searchParams.get('q');
-      return route.fulfill({ json: query === null ? { agents: state.agents || [], short_threshold: 20,
-        mid_file_threshold_bytes: 35000, mid_archive_eligibility: 'eligible' } :
+      if (url.search === '' && state.flowFailure) return route.fulfill({ status: 500, json: {} });
+      if (url.search === '' && state.flowGate) await state.flowGate; // #3314: holds the wizard's opening flow read
+      return route.fulfill({ json: query === null ? { agents: state.agents || [], short_threshold: state.shortThreshold ?? 20,
+        mid_file_threshold_bytes: 35000, mid_archive_eligibility: state.archiveEligibility || 'eligible' } :
         { recipients: state.recipients.filter(row => row.name.toLowerCase().includes(query.toLowerCase())), has_more: false } });
     }
     if (endpoint === 'access/actions') {
@@ -202,7 +205,14 @@ const openDialog = async (page, opener) => {
   return dialog;
 };
 const fillCreate = async (dialog, id = 'billing-api') => dialog.getByRole('textbox', { name: 'Space ID' }).fill(id);
-const nextStep = dialog => dialog.getByRole('button', { name: 'Continue', exact: true }).click();
+const nextStep = async dialog => {
+  // #3314: a settled step re-render (gating lift or step switch) can replace the button node between
+  // two clicks; wait for the enabled button of the current step before clicking it.
+  const button = dialog.getByRole('button', { name: 'Continue', exact: true });
+  await expect(button).toBeVisible();
+  await expect(button).toBeEnabled();
+  await button.click();
+};
 const advanceToOntology = async dialog => {
   await nextStep(dialog);
   await dialog.getByRole('button', { name: 'Use instance default', exact: true }).click();
@@ -228,7 +238,7 @@ test('the header and the empty state open the same dialog, which closes and reop
     const dialog = await openDialog(page, opener);
     await expect(page.getByRole('dialog')).toHaveCount(1);
     await expect(dialog.getByRole('textbox', { name: 'Display name' })).toBeFocused();
-    await expect(dialog.getByText('Step 1 of 7')).toBeVisible();
+    await expect(dialog.getByText('Step 1 of 6')).toBeVisible();
     // #2810 (supersedes #2074): the wizard has no Owner label field.
     await expect(dialog.getByLabel('Owner label')).toHaveCount(0);
     await expect(dialog.getByRole('button', { name: 'Optional owner label' })).toHaveCount(0);
@@ -271,6 +281,9 @@ for (const width of [1280, 390]) test(`wizard applies selected marketplace rules
   state.agents = [{ id: id(33), kind: 'agent', name: 'Codex' }, { id: id(34), kind: 'agent', name: 'Research assistant' }];
   await page.goto(`${ORIGIN}/#/spaces`);
   const dialog = await openDialog(page, page.getByRole('button', { name: 'Create space', exact: true }).first());
+  // #3314: with an eligible agent the wizard keeps its seven steps and the My agents step.
+  await expect(dialog.getByText('Step 1 of 7')).toBeVisible();
+  await expect(dialog.locator('[aria-label="Setup steps"]')).toContainText('My agents');
   await fillCreate(dialog);
   await nextStep(dialog);
   // #2134: the instance default and custom rules come first, on screen without scrolling the catalogue;
@@ -288,15 +301,12 @@ for (const width of [1280, 390]) test(`wizard applies selected marketplace rules
   await expect(dialog.getByRole('heading', { name: 'Standard', exact: true })).toBeVisible();
   await dialog.getByRole('button', { name: 'Use this template' }).click();
   await nextStep(dialog);
-  await dialog.getByRole('combobox', { name: 'Automatic consolidation' }).click();
-  await page.getByRole('option', { name: 'At a custom note count' }).click();
+  await dialog.getByRole('radio', { name: 'At a custom note count' }).click();
   await dialog.getByRole('spinbutton', { name: 'Eligible notes' }).fill('42');
   await nextStep(dialog);
-  await dialog.getByRole('combobox', { name: 'Compaction target per file' }).click();
-  await page.getByRole('option', { name: 'Custom size' }).click();
+  await dialog.getByRole('radio', { name: 'Custom size' }).click();
   await dialog.getByRole('spinbutton', { name: 'Target size in UTF-8 bytes' }).fill('38000');
-  await dialog.getByRole('combobox', { name: 'Automatic ingestion into LONG' }).click();
-  await page.getByRole('option', { name: 'Off', exact: true }).click();
+  await dialog.getByRole('radio', { name: 'Off', exact: true }).click();
   await nextStep(dialog);
   await dialog.getByRole('button', { name: 'Browse models' }).click();
   await dialog.getByRole('button', { name: 'View details for Software development' }).click();
@@ -368,6 +378,279 @@ for (const width of [1280, 390]) test(`wizard applies selected marketplace rules
   expect(state.grantCalls[4]).toEqual(state.grantCalls[2]);
   expect(state.grantCalls).toHaveLength(5);
 });
+
+// #3314: with no eligible agent the wizard has no My agents step and no disabled options, and the
+// access step says where to grant agent access later. The flow decision is read once per opening,
+// so the step total never changes during one pass.
+for (const theme of ['light', 'dark']) for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
+  test(`zero-agent wizard drops the My agents step and explains where to grant access later, ${width} ${theme}`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await page.addInitScript(theme => localStorage.setItem('hivemind.portal.theme', theme), theme);
+    const state = await prepare(page);
+    state.flowGate = new Promise(resolve => { state.releaseFlow = resolve; });
+    await page.goto(`${ORIGIN}/#/spaces`);
+    const create = await openDialog(page, page.getByRole('button', { name: 'Create space', exact: true }).first());
+    // R1-F1: while the flow read settles, the loading state hides the steps and fields and blocks Continue.
+    await expect(create.getByText('Loading space setup…')).toBeVisible();
+    await expect(create.locator('[aria-label="Setup steps"]')).toBeHidden();
+    await expect(create.locator('.hm-spaces-create-fields')).toBeHidden();
+    await expect(create.getByRole('button', { name: 'Continue', exact: true })).toBeDisabled();
+    if (width === 1440 && theme === 'light') {
+      fs.mkdirSync(OUT, { recursive: true });
+      await page.evaluate(() => document.fonts.ready);
+      await page.screenshot({ path: path.join(OUT, 'wizard-zero-loading-1440.png'), animations: 'disabled' });
+    }
+    state.releaseFlow();
+    await expect(create.getByText('Step 1 of 6')).toBeVisible();
+    await expect(create.locator('[aria-label="Setup steps"]')).not.toContainText('My agents');
+    // R1-F1: the disabled agent options are not merely unvisited, they are absent from the whole wizard.
+    // (The "Start from" radios of the Details step are the only radios a zero-agent dialog keeps.)
+    await expect(create.getByRole('radio', { name: 'All eligible agents · 0' })).toHaveCount(0);
+    await expect(create.getByRole('radio', { name: 'Selected agents' })).toHaveCount(0);
+    await fillCreate(create);
+    await advanceToOntology(create);
+    await nextStep(create);
+    await expect(create.getByText('Step 6 of 6')).toBeVisible();
+    await expect(create.locator('p.hm-shell-muted', { hasText: 'No agents connected yet' })).toBeVisible();
+    await create.getByRole('button', { name: 'Review space settings' }).click();
+    await expect(create.getByLabel('Space settings')).toContainText('Agent access');
+    await capture(page, `wizard-zero-access-${width}`);
+    await create.getByRole('button', { name: 'Create space', exact: true }).click();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    expect(state.nativeCalls.map(call => call.tool)).toEqual(['space_create']);
+    expect(state.grantCalls).toEqual([]);
+  });
+}
+
+test('an unreadable setup inventory keeps the seven-step wizard with the disabled agent options', async ({ page }) => {
+  const state = await prepare(page);
+  state.flowFailure = true;
+  await page.goto(`${ORIGIN}/#/spaces`);
+  const create = await openDialog(page, page.getByRole('button', { name: 'Create space', exact: true }).first());
+  await expect(create.getByText('Step 1 of 7')).toBeVisible();
+  await expect(create.locator('[aria-label="Setup steps"]')).toContainText('My agents');
+  await fillCreate(create);
+  await advanceToOntology(create);
+  await nextStep(create);
+  await expect(create.getByText('Step 6 of 7')).toBeVisible();
+  await expect(create.getByRole('radio', { name: 'All eligible agents · 0' })).toBeDisabled();
+  await expect(create.getByRole('radio', { name: 'Selected agents' })).toBeDisabled();
+});
+
+// #3362: the opening read gates the whole dialog, so it has a deadline: a read that never answers gives way to the
+// unreadable-inventory wizard. The spec's hold keeps the read pending and the page clock is controlled: no real wait.
+const OPENING_READ = `${ORIGIN}/api/auth17/browser/space-setup`;
+async function openWithHeldRead(page) {
+  await page.clock.install();
+  const state = await prepare(page);
+  state.flowGate = new Promise(resolve => { state.releaseFlow = resolve; });
+  state.openingReads = []; state.cancelledReads = [];
+  page.on('request', request => { if (request.url() === OPENING_READ) state.openingReads.push(request); });
+  page.on('requestfailed', request => { if (request.url() === OPENING_READ) state.cancelledReads.push(request); });
+  await page.goto(`${ORIGIN}/#/spaces`);
+  const opener = page.getByRole('button', { name: 'Create space', exact: true }).first();
+  const dialog = await openDialog(page, opener);
+  await expect(dialog.getByText('Loading space setup…')).toBeVisible();
+  await expect.poll(() => state.openingReads.length).toBe(1);
+  return { state, dialog, opener };
+}
+
+test('an opening inventory read that never answers gives way to the seven-step wizard with the archive and import choices', async ({ page }) => {
+  const { state, dialog } = await openWithHeldRead(page);
+  // Still waiting short of the 8 s deadline.
+  await page.clock.fastForward(6_000);
+  await expect(dialog.getByText('Loading space setup…')).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Continue', exact: true })).toBeDisabled();
+  expect(state.cancelledReads).toHaveLength(0);
+  await page.clock.fastForward(2_000);
+  await expect(dialog.getByText('Step 1 of 7')).toBeVisible();
+  await expect(dialog.getByText('Loading space setup…')).toHaveCount(0);
+  await expect(dialog.locator('[aria-label="Setup steps"]')).toContainText('My agents');
+  await expect(dialog.getByRole('button', { name: 'Continue', exact: true })).toBeEnabled();
+  await expect(dialog.getByRole('textbox', { name: 'Display name' })).toBeFocused();
+  await expect.poll(() => state.cancelledReads.length).toBe(1);
+  // The two choices that never needed the inventory are reachable.
+  const startFrom = dialog.getByRole('radiogroup', { name: 'Start from' });
+  await startFrom.getByRole('radio', { name: 'A complete archive' }).click();
+  await expect(dialog.getByRole('textbox', { name: 'Original space ID', exact: true })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Import archive', exact: true })).toBeVisible();
+  await startFrom.getByRole('radio', { name: 'Archive import status' }).click();
+  await expect(dialog.getByRole('button', { name: 'Find import', exact: true })).toBeVisible();
+  await startFrom.getByRole('radio', { name: 'An empty space' }).click();
+  await fillCreate(dialog);
+  await nextStep(dialog);
+  await expect(dialog.getByText('Step 2 of 7')).toBeVisible();
+  // Released late (no agent: it would make six steps), the read changes neither the step count nor the visible step.
+  state.releaseFlow();
+  await expect(dialog.getByText('Step 2 of 7')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Use instance default', exact: true }).click();
+  await nextStep(dialog);
+  await expect(dialog.getByText('Step 3 of 7')).toBeVisible();
+  await expect(dialog.locator('[aria-label="Setup steps"]')).toContainText('My agents');
+  expect(state.openingReads).toHaveLength(1);
+});
+
+test('an opening inventory read answered before the deadline decides the flow for good', async ({ page }) => {
+  const { state, dialog } = await openWithHeldRead(page);
+  await page.clock.fastForward(6_000);
+  state.releaseFlow();
+  await expect(dialog.getByText('Step 1 of 6')).toBeVisible();
+  await page.clock.fastForward(60_000);
+  await expect(dialog.getByText('Step 1 of 6')).toBeVisible();
+  expect(state.cancelledReads).toHaveLength(0);
+});
+
+test('closing the dialog before the deadline cancels the opening read and the next opening has its own', async ({ page }) => {
+  const { state, dialog, opener } = await openWithHeldRead(page);
+  await page.clock.fastForward(5_000);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect.poll(() => state.cancelledReads.length).toBe(1);
+  const again = await openDialog(page, opener);
+  await expect.poll(() => state.openingReads.length).toBe(2);
+  // Past the first opening's deadline, short of the second's: still loading.
+  await page.clock.fastForward(5_000);
+  await expect(again.getByText('Loading space setup…')).toBeVisible();
+  expect(state.cancelledReads).toHaveLength(1);
+  await page.clock.fastForward(3_000);
+  await expect(again.getByText('Step 1 of 7')).toBeVisible();
+});
+
+// #3313: the Consolidation and Compaction steps mark the instance default and explain every option in plain words.
+const UNEXPLAINED = /\bSHORT\b|\bMID\b|inference capacity|verified captures/;
+const toRulesStep = async (page, dialog) => {
+  await fillCreate(dialog);
+  await nextStep(dialog);
+  await dialog.getByRole('button', { name: 'Use instance default', exact: true }).click();
+  await nextStep(dialog);
+  // #3314: the zero-agent flow decision (step list and its total) settles with the opening read.
+  await expect(dialog.locator('p.hm-shell-muted', { hasText: /^Step \d+ of \d+$/ })).toBeVisible();
+};
+async function expectMarkedAndExplained(group, [fallback, ...others]) {
+  // Exactly one option carries the Recommended marker: the instance default, preselected when the step opens.
+  await expect(group.getByText('Recommended', { exact: true })).toHaveCount(1);
+  const preselected = group.getByRole('radio', { name: fallback[0] });
+  await expect(preselected).toBeChecked();
+  await expect(preselected).toHaveAccessibleName(/Recommended/);
+  for (const [optionName, optionExplanation] of [fallback, ...others]) {
+    const radio = group.getByRole('radio', { name: optionName });
+    await expect(radio).toHaveCount(1);
+    // Each explanation is announced with its option and is visible without any pointer.
+    await expect(radio).toHaveAccessibleDescription(new RegExp(optionExplanation.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    await expect(group.getByText(optionExplanation)).toBeVisible();
+  }
+  await expect(group.getByText('Recommended', { exact: true })).toBeVisible();
+}
+
+test('the Consolidation and Compaction steps mark the instance default Recommended and explain each option', async ({ page }) => {
+  const state = await prepare(page);
+  await page.goto(`${ORIGIN}/#/spaces`);
+  const dialog = await openDialog(page, page.getByRole('button', { name: 'Create space', exact: true }).first());
+  await toRulesStep(page, dialog);
+  // Step 3: Consolidation. The fixture's instance default is 20 notes.
+  await expect(dialog.getByRole('heading', { name: 'Consolidation', exact: true })).toBeVisible();
+  const consolidation = dialog.getByRole('radiogroup', { name: 'Automatic consolidation' });
+  await expect(consolidation).toHaveAccessibleDescription(/Hivemind regularly organizes new notes into this space's memory files\. Each run uses your AI model\./);
+  await expectMarkedAndExplained(consolidation, [
+    [/^Instance default · 20 notes/, 'Runs after 20 new notes. The setting chosen for this instance.'],
+    ['At a custom note count', 'Runs after the number of notes you choose. A lower number keeps memory fresher and uses the model more often.'],
+    [/^Off · manual consolidation only/, 'Notes stay as they are until someone starts a consolidation by hand.'],
+  ]);
+  expect(await dialog.innerText()).not.toMatch(UNEXPLAINED);
+  // The choice stays reachable with the keyboard alone, and the custom count field follows the custom option.
+  await consolidation.getByRole('radio', { name: /^Instance default/ }).focus();
+  await page.keyboard.press('ArrowDown');
+  await expect(consolidation.getByRole('radio', { name: 'At a custom note count' })).toBeChecked();
+  await expect(dialog.getByRole('spinbutton', { name: 'Eligible notes' })).toBeVisible();
+  await consolidation.getByRole('radio', { name: /^Instance default/ }).click();
+  await expect(dialog.getByRole('spinbutton', { name: 'Eligible notes' })).toHaveCount(0);
+  await nextStep(dialog);
+  // Step 4: Compaction, in a unit a new user reads, with the exact bytes beside it.
+  await expect(dialog.getByRole('heading', { name: 'Compaction', exact: true })).toBeVisible();
+  const compaction = dialog.getByRole('radiogroup', { name: 'Compaction target per file' });
+  await expect(compaction).toHaveAccessibleDescription(/When a memory file grows past this size, Hivemind can shorten it and keep the earlier content\./);
+  await expectMarkedAndExplained(compaction, [
+    [/^Instance default · 35 KB \(35,000 bytes\)/, 'Files larger than 35 KB can be compacted. The setting chosen for this instance.'],
+    ['Custom size', 'Choose the size, in bytes, above which a file can be compacted. A smaller size keeps files short and allows compaction more often.'],
+  ]);
+  const ingestion = dialog.getByRole('radiogroup', { name: 'Automatic ingestion into LONG' });
+  await expect(ingestion).toHaveAccessibleDescription(/long-term searchable memory/);
+  await expectMarkedAndExplained(ingestion, [
+    [/^Instance default · On/, 'Removed content is added automatically. The setting chosen for this instance.'],
+    [/^On$/, 'Removed content is added automatically after each compaction.'],
+    [/^Off$/, 'Removed content is not added to long-term memory automatically.'],
+  ]);
+  const text = (await dialog.innerText()).replace('Automatic ingestion into LONG', '');
+  expect(text).not.toMatch(UNEXPLAINED);
+  expect(text).not.toMatch(/\bLONG\b/);
+  // The wizard cannot see whether the instance runs automatic compaction (MID_AUTO_COMPACT), so no option promises it.
+  expect(text).not.toMatch(/are compacted once|Hivemind shortens it/);
+  await compaction.getByRole('radio', { name: 'Custom size' }).click();
+  await expect(dialog.getByRole('spinbutton', { name: 'Target size in UTF-8 bytes' })).toBeVisible();
+  await compaction.getByRole('radio', { name: /^Instance default/ }).click();
+  // #3314: the review lines use the same plain words and the unit beside the bytes; the wizard
+// runs six steps here, so walk every remaining Continue instead of counting them.
+  while (await dialog.getByRole('button', { name: 'Continue', exact: true }).isVisible().catch(() => false)) await nextStep(dialog);
+  // R1-F2: the walk loop keeps the step-count check of the counted version.
+  await expect(dialog.getByText('Step 6 of 6')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Review space settings' }).click();
+  const review = dialog.getByLabel('Space settings');
+  await expect(review).toContainText('Automatic consolidation');
+  await expect(review).toContainText('After 20 new notes');
+  await expect(review).toContainText('Compaction target per file');
+  await expect(review).toContainText('35 KB (35,000 bytes)');
+  await expect(review).toContainText('Ingestion into long-term memory');
+  expect(await review.innerText()).not.toMatch(/SHORT|MID|LONG|bytes per file|eligible notes/);
+  expect(state.nativeCalls).toEqual([]);
+});
+
+test('an instance default of 0 notes reads as Off in the option and the review, and still submits the default', async ({ page }) => {
+  const state = await prepare(page);
+  state.shortThreshold = 0;
+  await page.goto(`${ORIGIN}/#/spaces`);
+  const dialog = await openDialog(page, page.getByRole('button', { name: 'Create space', exact: true }).first());
+  await toRulesStep(page, dialog);
+  const consolidation = dialog.getByRole('radiogroup', { name: 'Automatic consolidation' });
+  const preselected = consolidation.getByRole('radio', { name: /^Instance default · Off/ });
+  await expect(preselected).toBeChecked();
+  await expect(preselected).toHaveAccessibleName(/Recommended/);
+  await expect(preselected).toHaveAccessibleDescription(/Automatic consolidation is off for this instance: notes stay as they are until someone starts a consolidation by hand\./);
+  expect(await consolidation.innerText()).not.toMatch(/\b0 (new )?notes/);
+  // #3314: the zero-agent wizard runs six steps; walk every remaining Continue instead of counting.
+  while (await dialog.getByRole('button', { name: 'Continue', exact: true }).isVisible().catch(() => false)) await nextStep(dialog);
+  // R1-F2: the walk loop keeps the step-count check of the counted version.
+  await expect(dialog.getByText('Step 6 of 6')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Review space settings' }).click();
+  const review = dialog.getByLabel('Space settings');
+  await expect(review).toContainText('Automatic consolidation');
+  expect(await review.innerText()).not.toMatch(/After 0|0 new notes/);
+  await expect(review.getByText('Off', { exact: true }).first()).toBeVisible();
+  await sendCreate(dialog);
+  await expect(dialog).toHaveCount(0);
+  // The inherited default is still submitted as the default value, not as a number or as Off.
+  expect(state.setupCalls.map(call => call.arguments.threshold)).toEqual(['default']);
+});
+
+for (const [eligibility, reason] of [['not_allowlisted', 'This space is outside the instance allowlist.'],
+    ['paused', 'The instance has paused automatic ingestion.']]) {
+  test(`automatic ingestion paused (${eligibility}) keeps its banner unless ingestion is turned Off`, async ({ page }) => {
+    const state = await prepare(page);
+    state.archiveEligibility = eligibility;
+    await page.goto(`${ORIGIN}/#/spaces`);
+    const dialog = await openDialog(page, page.getByRole('button', { name: 'Create space', exact: true }).first());
+    await toRulesStep(page, dialog);
+    await nextStep(dialog);
+    const banner = dialog.getByText('Automatic ingestion is paused for this space', { exact: true });
+    await expect(banner).toBeVisible();
+    await expect(dialog).toContainText(reason);
+    const ingestion = dialog.getByRole('radiogroup', { name: 'Automatic ingestion into LONG' });
+    await expect(ingestion.getByRole('radio', { name: /^Instance default · Off/ })).toBeChecked();
+    await ingestion.getByRole('radio', { name: /^On$/ }).click();
+    await expect(banner).toBeVisible();
+    await ingestion.getByRole('radio', { name: /^Off$/ }).click();
+    await expect(banner).toHaveCount(0);
+  });
+}
 
 test('an invalid or duplicate Space ID stays in the dialog with its values', async ({ page }) => {
   const state = await prepare(page);
@@ -505,8 +788,13 @@ test('a step-up refusal opens its prompt over the dialog, which keeps its values
   await expect(prompt).toHaveCount(0);
   await expect(dialog).toBeVisible();
   await expect(dialog).toContainText('Confirm your identity to continue. Nothing was changed.');
-  await dialog.getByRole('button', { name: 'Back', exact: true }).click();
-  for (let i = 0; i < 5; i++) await dialog.getByRole('button', { name: 'Back', exact: true }).click();
+  // #3314: Back walks back to the Details step; the zero-agent wizard's last step sits at position 5.
+  const back = dialog.getByRole('button', { name: 'Back', exact: true });
+  for (let i = 0; i < 6 && await back.isVisible().catch(() => false); i++) {
+    await expect(back).toBeEnabled();
+    await back.click();
+  }
+  await expect(dialog.locator('p.hm-shell-muted', { hasText: 'Step 1 of 6' })).toBeVisible();
   await expect(dialog.getByRole('textbox', { name: 'Description' })).toHaveValue('kept');
   expect(state.nativeCalls).toHaveLength(1);
   await page.keyboard.press('Escape');
@@ -528,7 +816,25 @@ for (const theme of ['light', 'dark']) for (const [width, height] of [[1440, 900
     await dialog.getByRole('textbox', { name: 'Description' }).fill('Team memory');
     await page.waitForFunction(() => document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity));
     await capture(page, `${width}-${theme}-create-disclosed`);
-    await advanceToOntology(dialog);
+    // #3313: the Consolidation and Compaction steps, with their Recommended markers and explanations.
+    await nextStep(dialog);
+    await dialog.getByRole('button', { name: 'Use instance default', exact: true }).click();
+    await nextStep(dialog);
+    await expect(dialog.getByRole('radiogroup').getByText('Recommended', { exact: true })).toHaveCount(1);
+    await capture(page, `${width}-${theme}-create-consolidation`);
+    expect(await smallTouchTargets(page, '[role="dialog"] .hm-memory-choice label:has([role="radio"])', { chrome: true }), 'consolidation option 44px regions').toEqual([]);
+    await nextStep(dialog);
+    await expect(dialog.getByRole('radiogroup').getByText('Recommended', { exact: true })).toHaveCount(2);
+    await capture(page, `${width}-${theme}-create-compaction`);
+    // #3313: the marker is the Ontology step's badge: same DS element, classes and paint.
+    const paint = badge => badge.evaluate(node => { const c = getComputedStyle(node);
+      return { slot: node.dataset.slot, classes: node.className, font: c.fontSize + c.fontWeight, background: c.backgroundColor,
+        color: c.color, radius: c.borderTopLeftRadius, padding: c.paddingLeft + c.paddingTop }; });
+    const stepMarker = await paint(dialog.getByRole('radiogroup').getByText('Recommended', { exact: true }).first());
+    expect(await smallTouchTargets(page, '[role="dialog"] .hm-memory-choice label:has([role="radio"])', { chrome: true }), 'compaction option 44px regions').toEqual([]);
+    await nextStep(dialog);
+    await expect(dialog.locator('#csOntologySetup').getByText('Recommended', { exact: true })).toBeVisible();
+    expect(await paint(dialog.locator('#csOntologySetup').getByText('Recommended', { exact: true })), 'same marker as the Ontology step').toEqual(stepMarker);
     // #2878: the seven-step list of a browser session (hidden below 640px) keeps each reachable step's 44px region.
     expect(await smallTouchTargets(page, '[aria-label="Setup steps"] button:not([disabled])', { chrome: true }), 'step 44px regions').toEqual([]);
     await dialog.locator('[data-action="spaces-ontology-browse"]').click();

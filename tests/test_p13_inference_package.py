@@ -116,6 +116,7 @@ EXPECTED_PUBLIC_MODULES = {
     # Core-Graph framing of one LONG namespace for complete archives on the
     # SQLite profile (#2914); shared by both services like the codec above.
     "space_archive_frames.py",
+    "text_envelope.py",
 }
 PRIVATE_OVERLAY_MODULES = {
     "certification.py",

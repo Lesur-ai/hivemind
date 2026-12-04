@@ -35,7 +35,8 @@ The Portal is in English. This guide quotes its labels exactly as they appear.
 ### With a Hivemind account, the first time
 
 1. Open the Portal address and select **First time here? Set up your
-   account**.
+   account**. Your setup access goes there. The page has nothing else to open: the
+   person who deployed the server has their own page for their own setup.
 2. Paste the setup access in **Setup access**, exactly as you received it.
 3. Choose your password in **New password** (12 characters or more) and type
    it again in **Repeat the password**. Only you know it: your administrator

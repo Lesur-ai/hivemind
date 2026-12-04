@@ -14,7 +14,7 @@ apart, and none of them implies another:
 
 | Role | Where it comes from | What it opens in the Portal |
 | --- | --- | --- |
-| Deployment operator | An explicit operator grant on the account | **Operator tools**: Identity & Groups, Tenants, Memory Operations, Configuration, Audit |
+| Deployment operator | An explicit operator grant on the account | **Platform Ops**: Users & Groups, Tenants, Memory Operations, Configuration, Audit |
 | Tenant member or manager | Membership of a tenant | The spaces, groups and agents of that tenant |
 | Space access: **Read**, **Read + write** or **Manage** | A grant on the space, on its project, or through a group | The space's tabs and actions |
 | Agent owner | An agent linked to your account | **Account → Agents** for that agent |
@@ -34,7 +34,11 @@ apart, and none of them implies another:
 Protected changes (operator grants, memberships, access grants and
 reductions) ask you to confirm your identity again in the same session. The
 Portal shows **Confirm it is you**: enter your password and authenticator code
-for a local account, or continue with your identity provider. The confirmation
+for a local account, or continue with your identity provider. When the
+confirmation succeeds, the Portal shows **Identity confirmed**: the message
+names the action you can now complete, tells you to close it and choose the
+action again (nothing was submitted for you), and states the time until which
+Hivemind will not ask again on this session. The confirmation
 lasts 15 minutes by default and ends at sign-out or server restart. Without it,
 the change is refused with `step_up_required`.
 
@@ -53,7 +57,7 @@ Accounts that sign in through an identity provider are created at their first
 sign-in; their providers are configured in the server's connections file, not
 in the Portal (see [OpenID Connect sign-in](../install/oidc.md)).
 
-1. Open **Identity & Groups → Users**.
+1. Open **Users & Groups → Users**.
 2. Select **Create local user** and enter the person's email.
 3. Copy the one-use setup access from **Hand over this setup access** and send
    it to the person privately. It is shown once and expires after 24 hours.
@@ -78,7 +82,7 @@ first sign-in without an operator activation step.
 Requires: deployment operator. You cannot reset or disable your own local
 access from the list.
 
-Open **Identity & Groups → Users**, then the user's row actions:
+Open **Users & Groups → Users**, then the user's row actions:
 
 - **Add local sign-in**: adds a password and authenticator to a user who has
   none, including an account imported from 1.6 or one whose setup access was
@@ -113,7 +117,7 @@ end-user guide tells people this in
 
 Requires: deployment operator.
 
-1. Open **Identity & Groups → Users** and open the user.
+1. Open **Users & Groups → Users** and open the user.
 2. Select **Edit email** to change the address. The user keeps the same ID and
    sign-in bindings. Verify the address before saving: for an account still
    pending, it may be the address its first identity-provider sign-in uses.
@@ -135,7 +139,7 @@ screen can create another tenant. Tenants share the deployment's storage and
 secrets: use one deployment per organization. See
 [Hivemind 1.7](../releases/1.7.md#known-limits).
 
-1. Open **Tenants** in the Operator tools.
+1. Open **Tenants** in Platform Ops.
 2. Select **Create tenant** and enter a name. You become its first manager; it
    starts with no spaces and no other members.
 3. Open a tenant to see its state and ID, **Rename tenant…** it, or
@@ -156,7 +160,7 @@ Requires: deployment operator to create or delete a group. A space or project
 manager who is not an operator can change the local members of a group whose
 whole access they already cover, from **Account → Groups**.
 
-1. Open **Identity & Groups → Groups** and select **Create local group**, with
+1. Open **Users & Groups → Groups** and select **Create local group**, with
    a name and a purpose.
 2. Open the group. Under **Members**, select **Add member**, choose **User** or
    **Agent**, and give a purpose.
@@ -193,7 +197,7 @@ rights.
 **An agent for someone else, or a standalone agent.** Requires: deployment
 operator.
 
-1. Open **Identity & Groups → Agents and credentials** and select
+1. Open **Users & Groups → Agents and credentials** and select
    **Create agent**.
 2. Keep **Standalone — no user** or associate the agent with an active user of
    the tenant. You may grant one space or project at creation; other grants
@@ -208,7 +212,7 @@ To connect a client with the token, see [Connect a client](../connect/index.md).
 ### Change, rotate or remove an agent
 
 Requires: the agent's owner (**Account → Agents → Manage**) or a deployment
-operator (**Identity & Groups → Agents and credentials**).
+operator (**Users & Groups → Agents and credentials**).
 
 - **Space access** lists the agent's grants. Use **Add space** or a row's
   actions to add, change or remove a direct grant; the level must be within
@@ -220,6 +224,8 @@ operator (**Identity & Groups → Agents and credentials**).
 - To rotate a token, issue the replacement, verify the client works with it,
   then revoke the old one (**Revoke API token…** or **Revoke credential…**).
   Rotation is not atomic.
+- The credential lists show only credentials that can still be used: a
+  revoked or expired credential leaves the list at the next refresh.
 - **Change association** (operator) invalidates the agent's existing
   credentials and grants; fresh approval and credentials are required.
 - **Suspend agent…** (operator) denies new access and its credentials. The
@@ -276,7 +282,7 @@ The removal dialog in the Portal says that every owned agent is suspended; the
 Claude Auto-connect agent is the exception described here.
 
 **Suspend user.** Requires: deployment operator; not available on your own
-account. Open the user in **Identity & Groups → Users** and select
+account. Open the user in **Users & Groups → Users** and select
 **Suspend user…**. Their sessions and linked agents lose access; their personal
 space and stored data are retained. Standalone agents are not affected.
 
@@ -300,7 +306,7 @@ reduction stays visible and is never retried automatically.
 
 ## Verify
 
-- **Identity & Groups → Users**: the user's status (**Pending**, **Active**,
+- **Users & Groups → Users**: the user's status (**Pending**, **Active**,
   **Suspended** or **Deleted**) and **Sign-in methods** match what you did.
   Open the user to see their current access.
 - **Account → Granted rights** (for the person themselves) lists the rights at
@@ -308,7 +314,7 @@ reduction stays visible and is never retried automatically.
 - **Account → Active agent credentials** lists unexpired, unrevoked
   credentials of active agents.
 - **Tenants**: the tenant's **Members** no longer list a removed person.
-- **Audit** (Operator tools) shows the recent events of this Core process. It
+- **Audit** (Platform Ops) shows the recent events of this Core process. It
   is an in-memory list cleared by a restart, not a permanent history.
 
 ## Troubleshoot
@@ -316,12 +322,12 @@ reduction stays visible and is never retried automatically.
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `step_up_required` on a protected change | The identity confirmation expired | Confirm your identity again when the Portal asks, then retry |
-| A new operator does not see Operator tools | The promotion applies only to a fresh session | Sign out and sign in again |
+| A new operator does not see Platform Ops | The promotion applies only to a fresh session | Sign out and sign in again |
 | **Not changed** with a stale or refused message | Someone changed the record meanwhile | Close, reopen the record and retry on its current state |
 | **Unconfirmed operation** after a change | The response was lost | Check the current state before acting; the Portal never resends automatically |
 | A grant removal or member removal stays pending | Admitted work under the old rights is still draining | Wait and refresh; nothing is retried automatically |
 | An operator is refused on a space's content | The operator role carries no content access | Grant yourself access through the ordinary grant path; it is audited |
-| The access inventory answers `control_capacity` | The complete inventory is limited to about 450 KB of data | Use the native operator interface for a larger deployment; inventory paging is not delivered in 1.7.0 |
+| **Users & Groups** shows "Large access inventory" | The inventory exceeds about 450 KB of data: computed rights are left out and grants are loaded in pages | Nothing to repair; read a right from the space's **Access** tab; revoke unused grants and credentials or delete unused agents to shorten it |
 
 ## Not in 1.7.0
 

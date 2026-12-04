@@ -41,10 +41,13 @@ def test_email_verified_requires_attestation_for_selected_email(exchange, attest
     assert result['email'] == ('other@example.org' if attestation in ('other-source', 'other-object') else 'user@example.org')
 
 
+@pytest.mark.parametrize('display', ['unmapped', 'unusable'])
 @pytest.mark.parametrize('change', ['signature','nonce','issuer','audience','expiry','email_false','email_number','userinfo_subject','config_digest','remote_key_header'])
-def test_forged_or_wrong_claims_never_produce_a_verified_identity(exchange,change):
+def test_forged_or_wrong_claims_never_produce_a_verified_identity(exchange,change,display):
     from live_mem.core.auth_oidc_verifier import verified
     connection,key,claims,proof=exchange;header={'alg':'RS256','kid':'key1'}
+    # #3310: an unusable mapped display name never relaxes these refusals.
+    if display=='unusable':connection=with_display_name(connection,key,claims,proof,'id_token','/name','')
     if change=='signature':key=jwk.RSAKey.generate_key(2048,parameters={'kid':'key1'})
     elif change=='nonce':claims['nonce']='foreign'
     elif change=='issuer':claims['iss']='https://foreign.example'
@@ -165,11 +168,14 @@ async def test_unselected_oidc_extension_numbers_are_finite_json_not_registry_sc
         assert await verifier.get('https://id.example/userinfo')=={'sub':'exact_subject','ignored':1.5}
     finally:await verifier.close()
 
+@pytest.mark.parametrize('display', ['unmapped', 'unusable'])
 @pytest.mark.parametrize('field', ['email','email_verified','sub'])
-def test_expected_missing_claims_use_fixed_refusal(exchange,field):
+def test_expected_missing_claims_use_fixed_refusal(exchange,field,display):
     from live_mem.core.auth_oidc_verifier import verified
     from live_mem.core.auth_oidc_transport import FetchRefusal
     connection,key,claims,proof=exchange
+    # #3310: an unusable mapped display name never relaxes these refusals.
+    if display=='unusable':connection=with_display_name(connection,key,claims,proof,'userinfo','/name','no-userinfo')
     claims.pop(field)
     proof['id_token']=jwt.encode({'alg':'RS256','kid':'key1'},claims,key)
     with pytest.raises(FetchRefusal,match='^oidc_network_refused$'):
@@ -278,3 +284,98 @@ def test_google_workspace_restriction_requires_the_signed_hosted_domain(exchange
     if allowed:assert verified(connection,proof)['subject']==claims['sub']
     else:
         with pytest.raises(FetchRefusal):verified(connection,proof)
+
+
+def remap(connection, proof, **claims_policy):
+    """Return the connection with a changed claim policy and rebind the proof to it."""
+    from dataclasses import replace
+    from live_mem.core.auth_oidc_secrets import encoded
+    connection = replace(connection, claims=replace(connection.claims, **claims_policy))
+    proof['connection_sha256'] = hashlib.sha256(encoded(asdict(connection))).hexdigest()
+    return connection
+
+
+UNUSABLE_DISPLAY_NAMES = {
+    'absent_id_token': ('id_token', '/name', None),
+    'absent_userinfo': ('userinfo', '/name', None),
+    'userinfo_missing': ('userinfo', '/name', 'no-userinfo'),
+    'through_non_object': ('id_token', '/profile/name', 'Camille'),
+    'number': ('id_token', '/name', 7),
+    'boolean': ('id_token', '/name', True),
+    'list': ('id_token', '/name', ['Camille']),
+    'object': ('id_token', '/name', {'given': 'Camille'}),
+    'empty': ('id_token', '/name', ''),
+    'whitespace': ('userinfo', '/name', ' \t '),
+    'too_long': ('id_token', '/name', 'x' * 257),
+    'bell': ('id_token', '/name', 'Cam\x07ille'),
+    'newline': ('userinfo', '/name', 'Camille\nDurand'),
+    'delete': ('id_token', '/name', 'Camille\x7f'),
+}
+
+
+def with_display_name(connection, key, claims, proof, source, pointer, value):
+    """Map claims.display_name and place value (None: absent) where the selector reads it."""
+    from hivemind_identity.directory_values import ClaimSelector
+    connection = remap(connection, proof, display_name=ClaimSelector(source, pointer))
+    if value == 'no-userinfo':
+        proof['userinfo'] = None
+        return connection
+    if source == 'userinfo':
+        proof['userinfo'] = {'sub': claims['sub']} | ({} if value is None else {'name': value})
+    else:
+        if pointer == '/profile/name':
+            claims['profile'] = value
+        elif value is not None:
+            claims['name'] = value
+        proof['id_token'] = jwt.encode({'alg': 'RS256', 'kid': 'key1'}, claims, key)
+    return connection
+
+
+@pytest.mark.parametrize('case', list(UNUSABLE_DISPLAY_NAMES))
+def test_mapped_display_name_without_a_usable_value_still_verifies(exchange, case):
+    """#3310: a name is display-only; an absent or unusable mapped value is no name, never a refusal."""
+    from live_mem.core.auth_oidc_verifier import verified
+    connection, key, claims, proof = exchange
+    connection = with_display_name(connection, key, claims, proof, *UNUSABLE_DISPLAY_NAMES[case])
+    assert verified(connection, proof) == dict(issuer=connection.issuer, subject='exact_subject',
+        email='user@example.org', display_name=None, email_verified=True)
+
+
+@pytest.mark.parametrize('source,value', [('id_token', 'Camille Durand'), ('userinfo', 'Camille Durand'),
+                                          ('id_token', ' é' + 'x' * 254)])
+def test_mapped_usable_display_name_is_returned_unchanged(exchange, source, value):
+    from live_mem.core.auth_oidc_verifier import verified
+    connection, key, claims, proof = exchange
+    connection = with_display_name(connection, key, claims, proof, source, '/name', value)
+    assert len(value) <= 256
+    assert verified(connection, proof)['display_name'] == value
+
+
+@pytest.mark.parametrize('check', ['email_userinfo', 'attestation_userinfo', 'required_userinfo',
+                                   'required_value', 'google_hd_userinfo'])
+def test_unusable_display_name_does_not_relax_other_checks(exchange, check):
+    """#3310: the best-effort name never masks a missing UserInfo or a failed check another selector needs."""
+    from hivemind_identity.directory_values import (ClaimRestriction, ClaimSelector, TokenIssuerRule,
+                                                    VerifiedEmailAttestation)
+    from live_mem.core.auth_oidc_transport import FetchRefusal
+    from live_mem.core.auth_oidc_verifier import verified
+    connection, key, claims, proof = exchange
+    if check == 'google_hd_userinfo':
+        from dataclasses import replace
+        connection = replace(connection, issuer='https://accounts.google.com', configured_token_issuers=(
+            TokenIssuerRule('https://accounts.google.com', 'discovery_exact', None),))
+        claims.update(iss=connection.issuer, hd='example.org')
+    connection = with_display_name(connection, key, claims, proof, 'userinfo', '/name', 'no-userinfo')
+    change = dict(
+        email_userinfo=dict(email=ClaimSelector('userinfo', '/email')),
+        attestation_userinfo=dict(email_attestation=VerifiedEmailAttestation(
+            'verified_claim', ClaimSelector('userinfo', '/email_verified'), 'boolean_true')),
+        required_userinfo=dict(required_claims=(ClaimRestriction(ClaimSelector('userinfo', '/groups'), ('staff',)),)),
+        required_value=dict(required_claims=(ClaimRestriction(ClaimSelector('id_token', '/email'), ('other@example.org',)),)),
+        google_hd_userinfo=dict(required_claims=(ClaimRestriction(ClaimSelector('userinfo', '/hd'), ('example.org',)),)),
+    )[check]
+    connection = remap(connection, proof, **change)
+    proof['id_token'] = jwt.encode({'alg': 'RS256', 'kid': 'key1'}, claims, key)
+    with pytest.raises(FetchRefusal) as refused:
+        verified(connection, proof)
+    assert refused.value.reason == 'proof_invalid'

@@ -22,7 +22,7 @@ options, chosen by the operator of the instance.
     **Manage → Issue API token** and choose 1, 7, 30, 90 or 365 days, or a
     custom whole number from 1 to 365. The `hm_…` token is shown once; it acts
     with the agent's current grants. An operator can instead issue a
-    credential for a standalone agent in **Identity & Groups → Agents and
+    credential for a standalone agent in **Users & Groups → Agents and
     credentials → Issue credential**, with an optional UTC expiry (one day by
     default, seven days at most); see
     [Identity and access](../administer/identity-access.md#create-an-agent-and-issue-its-credential).
@@ -86,7 +86,7 @@ field does not describe 1.7 grants, so it proves neither read and write nor
 the absence of manage. Check the rights in the Portal instead: the agent's
 **Space access** under **Account → Agents**, or, for an operator, the
 credential's **Effective rights** under
-**Identity & Groups → Agents and credentials**. Ask Codex to call
+**Users & Groups → Agents and credentials**. Ask Codex to call
 `space_rules`, `mid_read_all` and `short_read` on that space next.
 
 If memory bank writes such as `mid_consolidate` fail with

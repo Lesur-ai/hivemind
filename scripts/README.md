@@ -1,7 +1,7 @@
 # 🖥️ Hivemind CLI, Shell & Tests
 
 > Scriptable CLI, interactive shell, and operational test scripts for Hivemind
-> `1.7.0`.
+> `1.7.1`.
 
 🇫🇷 [Version française](README.fr.md)
 
@@ -27,7 +27,7 @@ export MCP_TOKEN=your_secret_token      # Authentication token
 | Surface          | Exposes                                         | Notes                                                                                       |
 | ---------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | `mcp_cli.py`     | **Direct MCP commands and a combined memory status view**                    | Click commands + interactive shell. This README is the reference list.                       |
-| Web `/`     | Curated workflows via `POST /api/tool` proxy   | Authenticated web console (HttpOnly cookie). Sections: Dashboard, Spaces, Space Detail, Consolidation, Audit, Access, and Operator tools (Backups, Maintenance). |
+| Web `/`     | Curated workflows via `POST /api/tool` proxy   | Authenticated web console (HttpOnly cookie). Sections: Dashboard, Spaces, Space Detail, Consolidation, Audit, Access, and Platform Ops (Backups, Maintenance). |
 | Web `/live`      | Read-only viewer of spaces / live notes / bank  | Uses dedicated REST endpoints (`/api/spaces`, `/api/live/<id>`, `/api/bank/<id>`), NOT MCP. |
 
 The MCP server's frozen fixture is the canonical tool surface. The CLI exposes
@@ -426,4 +426,4 @@ scripts/
 
 ---
 
-*Hivemind CLI — 1.7.0*
+*Hivemind CLI — 1.7.1*

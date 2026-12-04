@@ -97,6 +97,76 @@ def prune_claude_credentials(store, at):
             cursor[0] = following
 
 
+def current_oauth_credentials(q, at):
+    """Access credentials of the refresh grants still in use: not consumed, not revoked, not expired at ``at``.
+
+    Revocation by access token and a durable job's admission resolve an OAuth
+    credential through the refresh grant that names it, so the one a live
+    connection would present next is kept even after it has expired (#3290).
+    """
+    return frozenset(
+        grant['resulting_credential_id']
+        for tenant in q.scan('tenants') for grant in q.scoped(tenant['tenant_id']).scan('oauth_grants')
+        if grant['kind'] == 'refresh' and grant['resulting_credential_id'] is not None
+        and grant['consumed_at'] is None and grant['revoked_at'] is None and at < grant['expires_at'])
+
+
+def prune_oauth_credentials(store, at):
+    """Drain expired generic OAuth access credentials in bounded transactions at a fixed cutoff (#3290).
+
+    Every token refresh leaves the previous access credential behind. A row is
+    deleted only when it is an OAuth credential past ``not_after`` that no
+    queued or running job names (#2925) and that no refresh grant still in use
+    points to. The refresh grants stay for replay detection: only their
+    pointer to a deleted credential is cleared, in the same transaction. The
+    cursor moves past kept rows, as for Claude rows.
+    """
+    from .protocol import Audit
+    cursor = [('', '')]
+
+    def kept(q):
+        return job_credentials(q) | current_oauth_credentials(q, at)
+
+    def candidates(q):
+        page = q.expired_oauth_credentials(at, after=cursor[0])
+        keep = kept(q)
+        return q.store_version, (page, tuple((tenant, credential) for tenant, credential, _ in page
+                                             if credential not in keep))
+
+    def prune(tx, selected):
+        # Read again in the deleting transaction: a job admitted or a grant issued since keeps its row.
+        keep = kept(tx)
+        selected = [(tenant, credential) for tenant, credential in selected if credential not in keep]
+        for tenant in sorted({tenant for tenant, _ in selected}):
+            q = tx.scoped(tenant)
+            # Positive evidence only, on each row as it is now.
+            doomed = set()
+            for credential_id in (credential for owner, credential in selected if owner == tenant):
+                row = q.get('credentials', (credential_id,))
+                if (row is not None and row['kind'] == 'oauth' and row['not_after'] is not None
+                        and row['not_after'] <= at and q.get('claude_access', (credential_id,)) is None):
+                    doomed.add(credential_id)
+            for grant in q.scan('oauth_grants'):
+                if grant['resulting_credential_id'] in doomed:
+                    q.put('oauth_grants', dict(grant) | {'resulting_credential_id': None})
+            for credential_id in sorted(doomed):
+                q.delete('credentials', (credential_id,))
+
+    deployment = store.deployment_id
+    while True:
+        version, (page, selected) = store.read(None, candidates)
+        if not page:
+            return
+        if selected:
+            audit = Audit(str(uuid4()), at, 'system', deployment, 'system', deployment,
+                          'oauth_credential_prune', 'deployment', deployment, 'success')
+            store.transact(None, version, audit, lambda tx: prune(tx, selected))
+        following = (page[-1][2], page[-1][1])
+        if following <= cursor[0]:
+            return  # A page that does not move the cursor would be read forever.
+        cursor[0] = following
+
+
 async def _settle(tasks, stop=None):
     try:
         return await asyncio.shield(tasks)
@@ -225,6 +295,7 @@ class AuthorityJobs:
         await prune_command_receipts(self.store, now)
         if getattr(self.store, 'dialect', None) in ('sqlite', 'postgres'):
             await _settle(asyncio.create_task(asyncio.to_thread(prune_claude_credentials, self.store, at)))
+            await _settle(asyncio.create_task(asyncio.to_thread(prune_oauth_credentials, self.store, at)))
 
     async def reconcile(self):
         if self._mesh_reconcile is not None:

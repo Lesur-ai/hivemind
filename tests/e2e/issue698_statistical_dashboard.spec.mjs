@@ -423,7 +423,7 @@ test('698 a read-only scoped session sees only its scope and no write or instanc
     await page.screenshot({ path: path.join(PROOF, 'dashboard-read-only-scoped.png'), fullPage: true });
     expect(state.calls.filter(call => FORBIDDEN_TOOLS.includes(call.tool))).toEqual([]);
     // #2118: the operation list of the retired Operations page is read in each space's Activity; a read-only
-    // session has no Operator tools (operations_1458) and so no service diagnostics.
+    // session has no Platform Ops (operations_1458) and so no service diagnostics.
 });
 
 // #2118: the service diagnostics moved from the retired Operations page to Configuration › Overview.

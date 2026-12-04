@@ -47,7 +47,8 @@ def product(graph_env, monkeypatch):
     graph, backend, _ = graph_env
     state = SimpleNamespace(
         calls=[], events=[], stored={}, vectors={}, graph_docs={}, extractions=[],
-        fail_d2=False, invalid_labels=False, require_frozen=False, pause_first_extraction=False,
+        structured_catalogue=True, fail_d2=False, invalid_labels=False, require_frozen=False,
+        pause_first_extraction=False,
         extraction_entered=asyncio.Event(), extraction_release=asyncio.Event(),
     )
     manager = ontology.OntologyManager(str(
@@ -188,11 +189,29 @@ def product(graph_env, monkeypatch):
                 packet = None
             if isinstance(packet, dict) and "schema" in packet:
                 assert request.retry_policy == "none"
-                assert request.reasoning_effort == "low"
+                assert request.reasoning_effort == runtime.config.chat.reasoning_effort
                 data = packet["data"]
                 if "candidate_assertions" in data:
                     phase = "d2" if "existing_ontology" in data else "d1"
                     state.calls.append(phase)
+                    if state.structured_catalogue:
+                        schema = json.loads(request.response_schema_json)
+                        fields = {"entity_types", "relation_types"}
+                        if phase == "d2":
+                            fields.add("mode")
+                            assert schema["properties"]["mode"] == {"type": "string", "enum": ["complete"]}
+                        assert schema["type"] == "object" and schema["additionalProperties"] is False
+                        assert set(schema["properties"]) == set(schema["required"]) == fields
+                        for field in ("entity_types", "relation_types"):
+                            array = schema["properties"][field]
+                            assert array["type"] == "array"
+                            assert array["items"] == {
+                                "type": "object", "additionalProperties": False,
+                                "properties": {"name": {"type": "string"}, "description": {"type": "string"}},
+                                "required": ["name", "description"],
+                            }
+                    else:
+                        assert request.response_schema_json is None
                     if phase == "d2" and state.fail_d2:
                         raise InferenceError(category="unavailable", role="chat",
                             provider_id="openai-compatible", adapter_id="openai-compatible",
@@ -205,6 +224,7 @@ def product(graph_env, monkeypatch):
                     if phase == "d2":
                         payload["mode"] = "complete"
                 else:
+                    assert "assertions" in json.loads(request.response_schema_json)["properties"]
                     state.calls.append("open_extract")
                     if state.pause_first_extraction and state.calls == ["open_extract"]:
                         state.extraction_entered.set()
@@ -215,6 +235,11 @@ def product(graph_env, monkeypatch):
                         "evidence": [{"passage_id": p["passage_id"]}],
                     } for p in data["passages"]]}
             else:
+                shape = json.loads(request.response_schema_json)
+                fields = {"entities", "relations"}
+                if "TEMPORAL CONTRACT" in request.messages[1].content:
+                    fields.update({"occurrences", "temporal_schema_version"})
+                assert fields <= shape["properties"].keys()
                 state.calls.append("document_extract")
                 frozen = await graph.load_automatic_ontology("test")
                 entity = (yaml.safe_load(frozen["ontology_yaml"])["entity_types"][0]["name"]
@@ -226,6 +251,8 @@ def product(graph_env, monkeypatch):
                     "relations": [{"from_entity": "Instrument", "to_entity": "Temperature", "type": "RELATED_TO"}],
                     "summary": "Instrument measures temperature.", "key_topics": ["Measurement"],
                 }
+                for row in payload["entities"] + payload["relations"]:
+                    row["description"] = None
                 payload = temporal_unknown_payload(payload, request.messages[1].content)
             return ChatResult(text=json.dumps(payload), configured_model="synthetic-chat",
                 model_evidence="configured_only", finish_reason="stop",
@@ -250,6 +277,7 @@ def product(graph_env, monkeypatch):
 
     queue = ingest_queue.IngestQueueService()
     state.queue, state.server, state.graph, state.backend = queue, server, graph, backend
+    state.runtime = runtime
     monkeypatch.setattr(ingest_queue, "get_ingest_queue", lambda: state.queue)
     yield state
     current_auth.reset(token)
@@ -339,12 +367,18 @@ async def test_chosen_yaml_reaches_pipeline_without_any_calibration(product):
         assert row.occurrences[0].event_time.status == "unknown"
 
 
-@pytest.mark.parametrize('authority', ['legacy', 'browser', 'browser-push', 'browser-checkpoint-lost', 'browser-freeze-lost',
+@pytest.mark.parametrize('authority', ['legacy', 'legacy-cloud-temple', 'browser', 'browser-push', 'browser-checkpoint-lost', 'browser-freeze-lost',
                                           'agent', 'agent-checkpoint-lost', 'agent-freeze-lost',
                                           'agent-document-lost', 'browser-document-lost'])
 async def test_automatic_batch_freezes_once_before_document_ingestion(product, monkeypatch, authority):
     tickets = []
     ticket_errors = []
+    if authority == 'legacy-cloud-temple':
+        product.runtime.config.chat = make_chat_profile(
+            provider_id='cloud-temple', endpoint='https://api.ai.cloud-temple.com/v1',
+        )
+        product.structured_catalogue = True
+        authority = 'legacy'
     if authority != 'legacy':
         from mcp_memory.auth import native_reader
         from mcp_memory.auth.context import current_auth
@@ -417,6 +451,8 @@ async def test_automatic_batch_freezes_once_before_document_ingestion(product, m
     assert product.events.count("freeze") == 1
     frozen = await product.graph.load_automatic_ontology("test")
     assert set(frozen["checkpoint"]) == {"profile_sha256", "diagnostics"}
+    attempts = frozen["checkpoint"]["diagnostics"]["usage"]["attempts"]
+    assert sum("response_schema_sha256" in attempt for attempt in attempts) == 14
     assert "Instrument 0 measures" not in json.dumps(frozen)
     assert [x["name"] for x in yaml.safe_load(frozen["ontology_yaml"])["entity_types"]] == ["Sensor"]
     assert len(product.graph_docs) == len(product.vectors) == 12
@@ -602,6 +638,12 @@ async def test_real_invalid_ingestion_job_pauses_archive_after_three_cycles(prod
                     'relations': [{'from_entity': 'Instrument',
                                    'to_entity': 'PRIVATE_UNRESOLVED_ENDPOINT' if unresolved[0] else 'Temperature',
                                    'type': 'RELATED_TO'}]}
+            if "withdrawn" in json.loads(request.response_schema_json)["properties"]:
+                body = {"entities": [], "relations": [], "withdrawn": []}
+            else:
+                body.update(summary=None, key_topics=[])
+                for row in body["entities"] + body["relations"]:
+                    row["description"] = None
             return ChatResult(text=json.dumps(body), configured_model='synthetic-chat',
                               model_evidence='configured_only', finish_reason='stop')
         monkeypatch.setattr(provider, 'complete', missing_endpoint)

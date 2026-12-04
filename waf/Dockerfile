@@ -6,19 +6,19 @@
 # 2. Image finale caddy:2-alpine avec le binaire custom
 # =============================================================================
 
-# Immutable supply-chain inputs, verified 2026-10-26: official Caddy v2.11.7
+# Immutable supply-chain inputs, verified 2026-12-03: official Caddy v2.11.9
 # multi-architecture indexes, Coraza Caddy v2.5.0 and the tested rate-limit
 # commit. Keep image digests and plugin commits pinned when updating.
 
 # Stage 1 : Build Caddy avec plugins
-FROM caddy:2.11.7-builder@sha256:c2fc374fd352439d76e1777b28d97d9f6d9c1dd86116db9227460374d46097d5 AS builder
+FROM caddy:2.11.9-builder@sha256:cda07fe9d82728c7ac44d844306d435e98131423dc7b114f05a8a8ecfff94707 AS builder
 
 RUN xcaddy build \
     --with github.com/corazawaf/coraza-caddy/v2@55c03d45dc552b6bbb493908d1af5d8969e864e0 \
     --with github.com/mholt/caddy-ratelimit@5625512f24f6f59d6f64fb3aafe5eecff0b286db
 
 # Stage 2 : Image finale
-FROM caddy:2.11.7-alpine@sha256:eb4d35b7452d1ab6171fbdbe8d9275b2301dad6dad92115d91e19fb9b24d510f
+FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
 
 # Copier le binaire Caddy custom (avec Coraza + Rate Limit)
 COPY --from=builder /usr/bin/caddy /usr/bin/caddy

@@ -438,12 +438,12 @@ function queryRoutesKeepTheirScopeInTheFragment() {
         assert.equal(route.raw, hash.slice(1));
     }
     for (const hash of ['#/analytics/', '#/analyticsx', '#/analytics/x', '#/Analytics']) assert.equal(match(hash).view, null, `${hash} is still unknown`);
-    // Read-only sessions keep their read views; no Operator tool is one of them.
+    // Read-only sessions keep their read views; no Platform Ops view is one of them.
     assert.deepEqual([...h.session.readOnlyViews].sort(), ['analytics', 'dashboard', 'space-detail', 'spaces']);
     assert.equal(h.session.readOnlyViews.has('operator'), false);
     assert.equal(h.session.readOnlyViews.has('configuration'), false);
 
-    // #2118: Operator tools open for operators only, whatever the space rights; a bookmark of a
+    // #2118: Platform Ops opens for operators only, whatever the space rights; a bookmark of a
     // retired page never mounts a global view.
     const dispatchAs = (identity, hash) => { h.session.setIdentity(identity); h.api.location.hash = hash; h.session.dispatch(); return h.api.location.hash; };
     const admin = { client_name: 'Alice', permissions: ['admin'] }, reader = { client_name: 'Reader', permissions: ['read'] };
@@ -517,7 +517,7 @@ function queryRoutesKeepTheirScopeInTheFragment() {
     assert.equal(h2.api.history.replaced.length, 1, 'an identical replacement is also a no-op');
 }
 
-// #1458: the Operator-tools group follows the settled session, entry by entry.
+// #1458: the Platform Ops group follows the settled session, entry by entry.
 function navigationFollowsTheSessionState() {
     const navOf = h => [...h.elements.sidebarNavOperator.innerHTML.matchAll(/data-nav="([^"]+)"/g)].map(match => match[1]);
     const primaryOf = h => [...h.elements.sidebarNav.innerHTML.matchAll(/data-nav="([^"]+)"/g)].map(match => match[1]);
@@ -547,7 +547,7 @@ function navigationFollowsTheSessionState() {
     assert.deepEqual(primaryOf(reader), ['dashboard', 'spaces', 'analytics']);
     const writer = createHarness(); settle(writer, admin);
     assert.equal(primaryOf(writer).at(-1), 'analytics');
-    // Local deployment: a local declaration is not a deployment operator, so no Operator tools (#2118).
+    // Local deployment: a local declaration is not a deployment operator, so no Platform Ops (#2118).
     const local = createHarness();
     local.session.observeDeployment({ headers: { get: name => name === 'X-Hivemind-Mode' ? 'off' : '1' } });
     settle(local, { client_name: 'Local', caller_kind: 'local_declared', permissions: ['admin'] });

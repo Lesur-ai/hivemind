@@ -9,7 +9,7 @@ import {
 import { CreatedBy, Loading, spaceAccessLevel, text } from './space-primitives.jsx';
 export { SpacePerson } from './space-primitives.jsx';
 import { OntologyCreation } from './OntologyView.jsx';
-import { AccessSetup, accessLevelLabel, AgentSetup, inheritedAccess, MemorySetup, RulesSetup, useSpaceSetupOptions, writeSpaceSetupGrant } from './SpaceSetup.jsx';
+import { AccessSetup, accessLevelLabel, AgentSetup, inheritedAccess, memoryReview, MemorySetup, RulesSetup, useSpaceSetupOptions, writeSpaceSetupGrant } from './SpaceSetup.jsx';
 import { uuid4 } from './requestId.js';
 import { ArchiveImport, BackupRestore } from './BackupsView.jsx';
 
@@ -456,6 +456,9 @@ function ontologyLabel(ontology) {
 }
 
 const creationSteps = ['Details', 'Rules', 'Consolidation', 'Compaction', 'Ontology', 'My agents', 'Access'];
+// #3314: one sentence, shown on the Access step and in the review summary when the
+// wizard runs without the My agents step.
+const noAgentsYet = 'No agents connected yet. Once you connect one, you can give it access from the space’s Access tab.';
 const positiveInteger = value => /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0;
 const suggestedSlug = name => name.normalize('NFKD').replace(/\p{Mark}/gu, '').toLowerCase()
   .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 64).replace(/-$/, '');
@@ -476,7 +479,22 @@ function CreateSpaceForm({ view, create }) {
   const archive = alternate === 'archive';
   const idInput = useRef(null), nameInput = useRef(null), region = useRef(null), previous = useRef(null), heading = useRef(null);
   const pending = create.phase === 'pending' || importing, recovery = create.recovery;
-  const steps = alternate ? [0] : create.browser ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 4];
+  // #3314: the zero-agent flow decision is read once per opening, from the space-less
+  // setup inventory, and frozen: the step total never changes during one pass. An
+  // unreadable inventory keeps today's seven-step flow.
+  const setupForm = create.browser && !create.created && !create.recovery && !alternate;
+  const [agentFlow, setAgentFlow] = useState(null); // null while unknown, then 'zero', 'some' or 'unreadable'
+  // R1-F3: once the pass's decision is frozen, a later re-entry into the setup form (Start from
+  // switched away and back) must not fetch the inventory again.
+  const flow = useSpaceSetupOptions('', setupForm && agentFlow === null);
+  useEffect(() => {
+    if (agentFlow || !setupForm) return;
+    if (flow.options) setAgentFlow(flow.options.agents.length ? 'some' : 'zero');
+    else if (flow.error) setAgentFlow('unreadable');
+  }, [agentFlow, setupForm, flow.options, flow.error]);
+  const zeroAgents = agentFlow === 'zero';
+  const gating = setupForm && agentFlow === null;
+  const steps = alternate ? [0] : create.browser ? zeroAgents ? [0, 1, 2, 3, 4, 6] : [0, 1, 2, 3, 4, 5, 6] : [0, 1, 4];
   const step = steps[position];
   const last = position === steps.length - 1;
   const update = patch => { setValidation(''); setValues(current => ({ ...current, ...patch })); };
@@ -508,16 +526,17 @@ function CreateSpaceForm({ view, create }) {
   }, []);
   useEffect(() => { if (create.idError) { setPosition(0); idInput.current?.focus(); } }, [create.idError]);
   useLayoutEffect(() => {
+    if (gating) return;
     if (position > 0) heading.current?.focus();
     else (alternate ? idInput : nameInput).current?.focus();
-  }, [position, alternate]);
+  }, [position, alternate, gating]);
   useEffect(() => {
     if (create.phase === 'recovery' || create.phase === 'created') region.current?.focus();
   }, [create.phase]);
   const back = () => { setValidation(''); setPosition(position - 1); };
   const submit = event => {
     event.preventDefault();
-    if (pending || blocked) return;
+    if (pending || blocked || gating) return;
     if (step === 0 && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(values.spaceId.trim())) {
       setValidation('Use lowercase letters, digits and single hyphens.'); idInput.current?.focus(); return;
     }
@@ -566,7 +585,7 @@ function CreateSpaceForm({ view, create }) {
         : <Button variant="primary" disabled aria-disabled="true">Admin recovery required</Button>}</>
     : <><DialogClose disabled={pending}>Cancel</DialogClose>
       {position > 0 && <Button type="button" disabled={pending} onClick={back}>Back</Button>}
-      <Button variant="primary" type="submit" form="hmCreateSpace" disabled={pending || !!blocked}>
+      <Button variant="primary" type="submit" form="hmCreateSpace" disabled={pending || !!blocked || gating}>
         {pending ? 'Creating…' : last ? 'Create space' : 'Continue'}</Button></>;
   const theme = document.documentElement.getAttribute('data-hm-theme') || undefined;
   return <Dialog open title="Create space" size="lg"
@@ -595,13 +614,14 @@ function CreateSpaceForm({ view, create }) {
             onBusy={setImporting} onState={setImported} InputControl={HitInput} />}
       </div>
     </div> : <form ref={region} id="hmCreateSpace" className="hm-spaces-create hm-space-setup" noValidate onSubmit={submit} aria-busy={pending || undefined}>
-      <ol aria-label="Setup steps" className="hm-space-setup-steps">
+      {gating && <p className="hm-shell-muted" role="status">Loading space setup…</p>}
+      <ol aria-label="Setup steps" className="hm-space-setup-steps" hidden={gating || undefined}>
         {steps.map((number, index) => <li key={number} aria-current={index === position ? 'step' : undefined}>
           <Button type="button" variant={index === position ? 'secondary' : 'ghost'} size="sm" disabled={pending || index > position}
             onClick={() => { setValidation(''); setPosition(index); }}>{index + 1}. {creationSteps[number]}</Button>
         </li>)}
       </ol>
-      <div className="hm-spaces-create-fields" inert={pending || undefined}>
+      <div className="hm-spaces-create-fields" inert={pending || undefined} hidden={gating || undefined}>
         <p className="hm-shell-muted">Step {position + 1} of {steps.length}</p>
         <h2 ref={heading} tabIndex={-1}>{creationSteps[step]}</h2>
         {step === 0 && <>
@@ -627,16 +647,15 @@ function CreateSpaceForm({ view, create }) {
         {step === 5 && <AgentSetup draft={values} update={update} agents={agents} />}
         {step === 6 && <>
           <AccessSetup recipients={values.recipients} onChange={recipients => update({ recipients })} />
+          {zeroAgents && <p className="hm-shell-muted">{noAgentsYet}</p>}
           <Collapsible title="Review space settings">
             <dl className="hm-spaces-create-attempt" aria-label="Space settings">
               {[
                 ['Space ID', values.spaceId], ['Display name', values.displayName.trim() || values.spaceId],
-                ['Rules', values.rule], ['SHORT → MID', shortThreshold === 0 ? 'Off'
-                  : `${shortThreshold === 'default' ? settings.options?.short_threshold : shortThreshold} eligible notes`],
-                ['Compaction', `${midThreshold === 'default' ? settings.options?.mid_file_threshold_bytes : midThreshold} bytes per file`],
-                ['LONG ingestion', values.archive === 'off' ? 'Off' : settings.options?.mid_archive_eligibility === 'eligible'
-                  ? 'On' : 'Paused by instance policy'],
+                ['Rules', values.rule],
+                ...memoryReview({ shortThreshold, midThreshold, archive: values.archive, options: settings.options }),
                 ['Ontology', ontologyLabel(ontology)],
+                ...(zeroAgents ? [['Agent access', noAgentsYet]] : []),
                 ...selectedGrants.map(grant => {
                   const inherited = inheritedAccess(grant, selectedGrants);
                   return [grant.name, `${accessLevelLabel(grant.level)}${inherited ? ` · Effective: ${inherited}` : ''}`];

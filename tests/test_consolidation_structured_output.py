@@ -38,11 +38,12 @@ def test_invalid_schema_request_is_rejected(invalid):
         request(response_schema_json=invalid)
 
 
-async def test_schema_reaches_wire_without_changing_other_request_fields():
+@pytest.mark.parametrize("provider", ["openai-compatible", "openai", "gemini"])
+async def test_schema_reaches_wire_without_changing_other_request_fields(provider):
     schema = {"type": "object", "properties": {"ok": {"type": "boolean"}},
               "required": ["ok"], "additionalProperties": False}
     async with InferenceEmulator() as emulator:
-        await complete_with(openai_chat_profile(emulator.v1_url),
+        await complete_with(openai_chat_profile(emulator.v1_url, provider=provider),
                             request(response_schema_json=json.dumps(schema), retry_policy="none"))
     assert len(emulator.requests) == 1
     body = emulator.requests[0]["json"]
@@ -52,7 +53,7 @@ async def test_schema_reaches_wire_without_changing_other_request_fields():
         },
     }
     assert body["model"] == "emulated-chat-model"
-    assert body["max_tokens"] == 128
+    assert body["max_completion_tokens" if provider == "openai" else "max_tokens"] == 128
 
 
 async def test_plain_request_keeps_existing_wire_contract():
@@ -101,11 +102,11 @@ async def test_anthropic_schema_refusal_never_retries_without_constraint():
 
 
 @pytest.mark.parametrize("identity", ["openai-compatible", "anthropic", "cloud-temple", "openai"])
-async def test_normal_initial_and_correction_are_constrained_but_merge_is_plain(monkeypatch, identity):
+async def test_normal_correction_and_markdown_merge_all_require_their_schema(monkeypatch, identity):
     calls = []
     async def complete(item):
         calls.append(item)
-        return ChatResult(text='{"file_edits":[],"discarded_notes":[],"synthesis":"ok"}',
+        return ChatResult(text='{"text":"## Notes"}' if len(calls)==3 else '{"file_edits":[],"discarded_notes":[],"synthesis":"ok"}',
                           configured_model="qwen3.8:27b", model_evidence="configured_only", finish_reason="stop")
     profile = (anthropic_chat_profile("http://127.0.0.1:1") if identity == "anthropic"
                else openai_chat_profile("http://127.0.0.1:1/v1", provider=identity))
@@ -119,10 +120,11 @@ async def test_normal_initial_and_correction_are_constrained_but_merge_is_plain(
     messages = [{"role": "user", "content": "Return the normal plan."}]
     await service._call_llm(messages)
     await service._call_llm(core._corrective_messages(messages, None, None, "invalid_normal_consolidation_json"))
-    await service._complete_chat(messages, 500)
-    assert (calls[0].response_schema_json is not None) == (identity in {"openai-compatible", "anthropic"})
+    merged = await service._complete_chat(messages, 500)
+    assert calls[0].response_schema_json is not None
     assert calls[1].response_schema_json == calls[0].response_schema_json
-    assert calls[2].response_schema_json is None
+    assert merged.text == "## Notes"
+    assert json.loads(calls[2].response_schema_json)["required"] == ["text"]
     assert calls[0].retry_policy == calls[1].retry_policy == "none"
     assert messages == [{"role": "user", "content": "Return the normal plan."}]
 

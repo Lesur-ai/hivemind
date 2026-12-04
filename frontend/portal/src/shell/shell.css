@@ -169,7 +169,7 @@ html[data-hm-bootstrap="react-shell"] [data-base-ui-portal] { color:var(--hm-col
 @media (max-width: 22rem) { .hm-shell-login-panel { padding: var(--hm-space-200); } }
 .hm-shell-login-title { margin:0; font:var(--hm-font-heading-large-weight) var(--hm-font-heading-large-size)/var(--hm-font-heading-large-line-height) var(--hm-font-heading-large-family); letter-spacing:var(--hm-font-heading-large-letter-spacing); color:var(--hm-color-text-default); }
 .hm-identity-access { display: grid; gap: var(--hm-space-200); min-width: 0; }
-/* #1665 step-up prompt: same rhythm as Identity & Groups; the action button keeps its own width. */
+/* #1665 step-up prompt: same rhythm as Users & Groups; the action button keeps its own width. */
 .hm-step-up { display: grid; gap: var(--hm-space-200); justify-items: start; min-width: 0; }
 .hm-step-up > form, .hm-step-up > p, .hm-step-up > [role="alert"] { justify-self: stretch; }
 .hm-identity-heading { display: flex; justify-content: space-between; align-items: start; gap: var(--hm-space-150); flex-wrap: wrap; }
@@ -185,9 +185,9 @@ html[data-hm-bootstrap="react-shell"] [data-base-ui-portal] { color:var(--hm-col
 .hm-identity-form form { display: grid; gap: var(--hm-space-150); }
 .hm-identity-content { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; font-family: var(--hm-font-code-family); color: var(--hm-color-text-default); background: var(--hm-elevation-surface-sunken); padding: var(--hm-space-150); }
 .hm-shell-login-form { display: grid; gap: var(--hm-space-150); }
-/* #2641: the First-time setup trigger (33px) extends its pointer region to 44px, 5.5px below its box, while its
-   panel starts 4px under it; this keeps the first content (the provider Banner) out of that region. */
-.hm-first-time-setup { padding-block-start: var(--hm-space-050); }
+/* #3329: the grant result takes the focus when its button goes; the ring follows the Banner corners. */
+.hm-operator-outcome { border-radius: var(--hm-radius-xlarge); scroll-margin-block: var(--hm-space-100); }
+.hm-operator-outcome:focus-visible { outline: var(--hm-focus-ring-width) solid var(--hm-color-border-focused); outline-offset: var(--hm-focus-ring-offset); }
 /* The sign-in card's legacy token entry still folds under .hm-identity-form above.
    Local sign-in (#1598): action rows, the authenticator QR and recovery codes use existing tokens only. */
 .hm-local-links { display: flex; flex-wrap: wrap; gap: var(--hm-space-100); }
@@ -208,19 +208,20 @@ html[data-hm-bootstrap="react-shell"] [data-base-ui-portal] { color:var(--hm-col
    the chrome, the login surface and the sidebar Drawer (a body portal) keep
    the catalogue paint and 32/40px control sizes; only a transparent pseudo
    element extends each pointer region to 44px. Zero specificity, so DS
-   positioning classes still apply. Legacy islands keep their own geometry. */
+   positioning classes still apply. Legacy islands keep their own geometry. The
+   first-operator page (#3323) has the sign-in card's input regions. */
 :where(.hm-shell-topbar, #loginOverlay, .hm-cli-login, [data-slot="sidebar"], [data-slot="drawer-popup"]) :where(button, a),
-:where(#portalAutoControl label, #loginOverlay [data-slot="input-control"]) { position: relative; }
+:where(#portalAutoControl label, #loginOverlay [data-slot="input-control"], .hm-first-operator-page [data-slot="input-control"]) { position: relative; }
 :where(.hm-shell-topbar, #loginOverlay, .hm-cli-login, [data-slot="sidebar"], [data-slot="drawer-popup"]) :where(button, a)::after,
-:where(#portalAutoControl label, #loginOverlay [data-slot="input-control"])::after {
+:where(#portalAutoControl label, #loginOverlay [data-slot="input-control"], .hm-first-operator-page [data-slot="input-control"])::after {
   content: ""; position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%);
   width: 100%; height: 100%; min-width: 44px; min-height: 44px;
 }
 /* The label's and the input's larger targets stay behind the checkbox and the
    input themselves, so both still receive direct pointer interaction. The
    input band focuses its input (login panel pointer handler). */
-:where(#portalAutoControl label, #loginOverlay [data-slot="input-control"]) { isolation: isolate; }
-:where(#portalAutoControl label, #loginOverlay [data-slot="input-control"])::after { z-index: -1; }
+:where(#portalAutoControl label, #loginOverlay [data-slot="input-control"], .hm-first-operator-page [data-slot="input-control"]) { isolation: isolate; }
+:where(#portalAutoControl label, #loginOverlay [data-slot="input-control"], .hm-first-operator-page [data-slot="input-control"])::after { z-index: -1; }
 .hm-shell-controls > button { margin-block: var(--hm-space-075); }
 /* Phones (#1966): the manual actions and the data time share one line; auto-refresh, its interval and the theme form a
    secondary line. Only the order of non-focusable text and a wrap point change: focus order stays the DOM order. */

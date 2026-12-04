@@ -17,14 +17,14 @@ import './memory-operations.css';
 // Memory Operations (#2195, ACCESS-7): the operator's view of every space of the selected tenant, grouped by project, with
 // its operation failures, its direct access and the three operational settings an operator may change without a grant
 // (#2196), and the operator's management of projects: create one, open it for its access, attach a space to it (Guillaume,
-// 2026-11-10: this screen is the only place where projects are changed; Identity & Groups no longer has "Projects and rights").
+// 2026-11-10: this screen is the only place where projects are changed; Users & Groups no longer has "Projects and rights").
 // It reads only content-free routes: the operator read (#2194: identifiers, closed values, counters, the closed category code
 // of the last failure), the access inventory the screen already holds (names), and the instance defaults of space setup.
 // Nothing here reads a note, a bank file, a rule or an error text, and nothing links to one: the only way out is the space's
 // own page, where the ordinary space rights apply. Writes are the routes "Projects and rights" used (grants, grant_remove,
 // projects, space_project_rebind) and the operator settings route (#2196). Design source: the mockup Guillaume validated on
 // 2026-11-10 (DESIGN/hivemind/plans/PLAN-2195-memory-operations/); the project drawer, project creation and the attach control
-// are derived from the group drawer of Identity & Groups.
+// are derived from the group drawer of Users & Groups.
 
 const PERIODS = [['24h', '24 h', '24 hours'], ['7d', '7 days', '7 days'], ['30d', '30 days', '30 days']];
 const KINDS = [['consolidation', 'Consolidation'], ['compaction', 'Compaction'], ['ingestion', 'Ingestion']];
@@ -369,7 +369,7 @@ export function MemoryOperationsPanel({ access, disabled, refreshKey, change, st
   const formSnap = kind => (dialog?.kind === kind ? dialog : dialogShown?.kind === kind ? dialogShown : null)?.snap ?? snapshot(space);
 
   const stale = read.state === 'ready' && outcome.as_of && now - Date.parse(outcome.as_of) > STALE_MS;
-  const header = <ConfigHeader eyebrow="Operator tools" title="Memory Operations"
+  const header = <ConfigHeader eyebrow="Platform Ops" title="Memory Operations"
     description="Space health, storage and activity across this tenant." />;
   const periods = <ToggleGroup aria-label="Period" disabled={read.state === 'loading'} value={[period]} onValueChange={values => { if (values.length) setPeriod(values[0]); }}>
       {PERIODS.map(([value, text]) => <ToggleGroupItem key={value} value={value}>{text}</ToggleGroupItem>)}
@@ -616,7 +616,7 @@ export function MemoryOperationsPanel({ access, disabled, refreshKey, change, st
       {confirmHost('space')}
     </Drawer>
 
-    {/* The project drawer, derived from the group drawer of Identity & Groups (#2190, #2263): the access the project gives,
+    {/* The project drawer, derived from the group drawer of Users & Groups (#2190, #2263): the access the project gives,
         with Grant access… and Remove…, then its spaces. Not drawn by the validated mockup. */}
     <Drawer open={projectOpen} title={project?.name ?? ''} closeLabel="Close project drawer"
       description={project ? `Project · ${projectSpaces.length ? plural(projectSpaces.length, 'space') : 'no space'}` : ''}

@@ -338,6 +338,13 @@ class Settings(BaseSettings):
     # environment text so `null`, an empty value or malformed JSON is refused
     # instead of silently becoming the unrestricted default.
     mid_auto_archive_spaces: Annotated[list[str] | None, NoDecode] = None
+    # One budget for all the LONG calls a capture makes in one projector pass.
+    # It bounds those calls, not the pass: the pass holds the space's lifecycle
+    # lock from its first read to its last write. The default stays at the
+    # historical 60 seconds. A deployment whose LONG calls are slow raises it:
+    # a capture that cannot finish its calls within the budget fails every
+    # pass and never projects. A manual retry keeps its own fixed 60 seconds.
+    mid_archive_projection_timeout_seconds: int = 60
 
     @classmethod
     def settings_customise_sources(cls, settings_cls, init_settings, env_settings,
@@ -607,6 +614,12 @@ class Settings(BaseSettings):
         if self.response_max_bytes < 1024:
             errors.append(
                 f"RESPONSE_MAX_BYTES={self.response_max_bytes} too low (min 1024)"
+            )
+
+        if not 60 <= self.mid_archive_projection_timeout_seconds <= 3600:
+            errors.append(
+                "MID_ARCHIVE_PROJECTION_TIMEOUT_SECONDS="
+                f"{self.mid_archive_projection_timeout_seconds} out of range [60, 3600]"
             )
 
         if not 1 <= self.short_trash_retention_days <= 3650:

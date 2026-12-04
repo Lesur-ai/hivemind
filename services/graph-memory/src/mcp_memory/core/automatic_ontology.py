@@ -165,12 +165,13 @@ class AutomaticOntologyBatch:
                 phase = "construction"
                 provider = runtime.chat_provider()
 
-                async def complete(messages):
+                async def complete(messages, response_schema_json):
                     # A completed call must reach the constructor's checkpoint;
                     # observe cancellation only before the next provider call.
                     check_cancel()
                     return await provider.complete(ChatRequest(
                         messages=messages,
+                        response_schema_json=response_schema_json,
                         timeout_seconds=get_settings().extraction_timeout_seconds,
                         reasoning_effort=profile.reasoning_effort,
                         retry_policy="none",

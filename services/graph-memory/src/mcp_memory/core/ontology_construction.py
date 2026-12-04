@@ -22,6 +22,7 @@ import unicodedata
 import jsonschema
 import yaml
 
+from .ingest_schemas import parse_json, portable
 from hivemind_inference.errors import InferenceError
 from hivemind_inference.records import ChatMessage, ChatResult
 from .ontology_validator import (
@@ -216,6 +217,17 @@ def _catalogue_wire_schema(replacing=False):
         schema["properties"]["mode"] = {"const": "complete"}
         schema["required"].append("mode")
     return schema
+
+
+def _catalogue_response_schema(replacing: bool) -> dict:
+    # Use the portable provider subset. The prompt and local validator retain
+    # the complete catalogue rules.
+    row = _object({"name": {"type": "string"}, "description": {"type": "string"}})
+    properties = {kind: {"type": "array", "items": row}
+                  for kind in ("entity_types", "relation_types")}
+    if replacing:
+        properties["mode"] = {"type": "string", "enum": ["complete"]}
+    return _object(properties)
 
 
 def _catalogue_schema_reason(error):
@@ -418,21 +430,13 @@ def _parse(raw):
             fenced = re.fullmatch(r".*?```json\r?\n(.*)", raw, re.DOTALL)
         if fenced:
             raw = fenced[1]
-    def pairs(items):
-        out = {}
-        for key, value in items:
-            if key in out:
-                raise ValueError
-            out[key] = value
-        return out
-    def invalid(_):
-        raise ValueError
-    return json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid)
+    return parse_json(raw)
+
 
 
 async def construct_ontology(
     documents: list[dict], *, checkpoint: dict,
-    complete: Callable[[tuple[ChatMessage, ...]], Awaitable[ChatResult]],
+    complete: Callable[[tuple[ChatMessage, ...], str | None], Awaitable[ChatResult]],
     save_checkpoint: Callable[[dict], Awaitable[None]], input_budget_bytes: int,
 ) -> dict:
     """Return catalogue, digest, selection and passive usage; never activate it.
@@ -441,6 +445,8 @@ async def construct_ontology(
     Each successful call is reused by its exact input and revalidated. Reusing a
     checkpoint with changed sources, instructions or input allowance is rejected.
     Provider configuration identity is the caller's checkpoint binding duty.
+    Every new attempt binds the response schema in its receipt. Old admissions
+    keep their original receipts and must pass the same semantic validation.
     """
     if type(input_budget_bytes) is not int or input_budget_bytes <= 0 or not isinstance(checkpoint, dict):
         raise OntologyConstructionError("invalid_construction_input")
@@ -516,6 +522,12 @@ async def construct_ontology(
                 "output_framing_sha256": _digest(OUTPUT_FRAMING),
                 "catalogue_transport_sha256": _digest(catalogue_transport),
                 "validation_diagnostics_sha256": _digest([CORRECTION_DIAGNOSTIC, sorted(VALIDATION_REASONS)])}
+    initial_response_schema = _catalogue_response_schema(False)
+    replacement_response_schema = _catalogue_response_schema(True)
+    assertion_response_schema = portable(_REFERENCE_SCHEMA)
+    bindings["catalogue_response_schema_sha256"] = _digest([initial_response_schema, replacement_response_schema])
+    bindings["assertion_response_schema_sha256"] = _digest(assertion_response_schema)
+    bindings["structured_response_framing_sha256"] = _digest("bare-json-v1")
     for name, expected in bindings.items():
         if name in checkpoint and checkpoint[name] != expected:
             raise OntologyConstructionError("checkpoint_binding_mismatch")
@@ -533,7 +545,7 @@ async def construct_ontology(
         error.detail = detail | error.detail
         return error
 
-    async def invoke(instruction, data, schema, validate, *, phase, wire=None):
+    async def invoke(instruction, data, schema, validate, *, phase, response_schema, wire=None):
         messages = _messages(instruction, data, schema)
         key = _digest([{"role": m.role, "content": m.content} for m in messages])
         if key in checkpoint["calls"]:
@@ -551,6 +563,7 @@ async def construct_ontology(
         if key in checkpoint["splits"]:
             # Only provider output truncations are persisted in this list.
             raise _Split("physical_output_limit")
+        response_schema_json = _json(response_schema)
         corrected, rejected = False, None
         for attempt in range(4):
             if attempt:
@@ -560,10 +573,15 @@ async def construct_ontology(
             request = _messages(wire_instruction + correction, data, wire_schema)
             if _message_bytes(request) > input_budget_bytes:
                 raise _Split("physical_input_limit")
-            receipt = {"request_sha256": _digest([{"role": m.role, "content": m.content} for m in request]),
+            request_messages = [{"role": m.role, "content": m.content} for m in request]
+            fingerprinted_request = {
+                "messages": request_messages, "response_schema": response_schema,
+            }
+            receipt = {"request_sha256": _digest(fingerprinted_request),
                        "logical_call_sha256": key, "input_tokens": None, "output_tokens": None,
                        "total_tokens": None, "cost_eur": None, "status": "interrupted",
                        "elapsed_seconds": 0.0}
+            receipt["response_schema_sha256"] = _text_sha(response_schema_json)
             if corrected:
                 # The single correction answers exactly this recorded rejection.
                 receipt["correction_of"] = rejected
@@ -574,7 +592,7 @@ async def construct_ontology(
             payload, value, failure, split, retry = None, None, None, False, False
             try:
                 try:
-                    response = await complete(request)
+                    response = await complete(request, response_schema_json)
                 except InferenceError:
                     raise
                 except Exception:
@@ -594,7 +612,7 @@ async def construct_ontology(
                 else:
                     try:
                         try:
-                            payload = _parse(response.text)
+                            payload = parse_json(response.text)
                         except (ValueError, TypeError):
                             raise OntologyConstructionError("invalid_output", rejection_reason="malformed_json",
                                                             validation_reason="malformed_json") from None
@@ -654,7 +672,8 @@ async def construct_ontology(
         try:
             return await invoke(EXTRACT, data, _EXTRACTION_SCHEMA, lambda p: _validate_facts(p, units),
                                 phase="extraction",
-                                wire=(EXTRACT_REFERENCES, _REFERENCE_SCHEMA, lambda p: _restore_references(p, units)))
+                                wire=(EXTRACT_REFERENCES, _REFERENCE_SCHEMA, lambda p: _restore_references(p, units)),
+                                response_schema=assertion_response_schema)
         except _Split as exc:
             if len(units) < 2:
                 raise OntologyConstructionError(str(exc), detail={"phase": "extraction"}) from None
@@ -707,7 +726,8 @@ async def construct_ontology(
                 replacing = current is not None
                 current = await invoke(instruction, data, schema, lambda p: _validate_catalogue(p, replacing),
                                        phase="catalogue", wire=(instruction + CATALOGUE_RULES,
-                                           _catalogue_wire_schema(replacing), lambda p: _validate_catalogue(p, replacing)))
+                                           _catalogue_wire_schema(replacing), lambda p: _validate_catalogue(p, replacing)),
+                                       response_schema=replacement_response_schema if replacing else initial_response_schema)
             except _Split as exc:
                 if len(batch) == 1:
                     raise OntologyConstructionError(str(exc), detail={"phase": "catalogue"}) from None

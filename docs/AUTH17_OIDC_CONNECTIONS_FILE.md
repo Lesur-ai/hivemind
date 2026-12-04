@@ -117,6 +117,10 @@ the same types; nothing is defaulted:
 - `claims`: `email`, optional `display_name`, `email_attestation`,
   `required_claims`.
 
+A mapped `display_name` claim is optional at each sign-in and never refuses
+it: when the provider sends no usable name, the person signs in and the
+account keeps its current name, or stays unnamed.
+
 `AUTH_OIDC_CONNECTIONS_FILE` is refused with `HIVEMIND_AUTH=off`. The
 standard-SSO profile stays in `AUTH_OIDC_STANDARD_SSO_CONNECTIONS`.
 
@@ -125,7 +129,7 @@ standard-SSO profile stays in `AUTH_OIDC_STANDARD_SSO_CONNECTIONS`.
 To enable first-time OIDC sign-in for a pending installed or imported user,
 assign them to the connection you trust to verify their address. Use the
 store's existing user ID. The installer returns it as `owner_id`. An operator
-can also find it in the user's details under **Identity & Groups → Users**.
+can also find it in the user's details under **Users & Groups → Users**.
 For a new import where you still need the IDs, follow the
 [local enrollment and Portal inventory steps](UPGRADE_1_6_TO_1_7.md#find-imported-user-ids-in-the-portal)
 before adding the assignments.

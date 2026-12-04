@@ -26,7 +26,8 @@ needs to be installed. There is no local/OIDC mode switch.
 2. If that user does not already hold `deployment_operator`, grant it
    explicitly with `POST /api/auth17/native/deployment-grants`, sending a
    client-generated UUID as `parent_request_id` and reusing it on retry, or
-   with the Portal's *Assign the first operator* form. Account creation, email
+   with the *Assign the first operator* form of the Portal's `/#/first-operator`
+   page. Account creation, email
    matching and login never grant operator authority.
 3. The person calls `local/enroll` with `access` and their own password, installs
    the returned TOTP provisioning URI in one authenticator, and confirms a code

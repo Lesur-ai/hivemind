@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -20,7 +21,7 @@ from tests.test_p13_inference_adapters import openai_chat_profile as chat_profil
 class ResponseCache:
     """Cache by actual wire messages, including invalid responses, like the incident."""
 
-    def __init__(self, storage, *, fail_fresh=2, echo_nonce=False):
+    def __init__(self, storage, *, fail_fresh=2, echo_nonce=False, echo_fence=False):
         self.storage = storage
         self.before = dict(storage.objects)
         self.entries = {}
@@ -28,6 +29,7 @@ class ResponseCache:
         self.hits = []
         self.fail_fresh = fail_fresh
         self.echo_nonce = echo_nonce
+        self.echo_fence = echo_fence
 
     async def request(self, *args, **kwargs):
         body = copy.deepcopy(kwargs["json_body"])
@@ -43,7 +45,14 @@ class ResponseCache:
                 content = "- fresh fact"
                 if self.echo_nonce:
                     content += body["messages"][-1]["content"].split("nonce=", 1)[1].strip()
-                result = _body(json.dumps(_plan([_edit([1, 2], content=content)])))
+                if self.echo_fence:
+                    # #3281: the fence around untrusted inputs, named by rule 21.
+                    content += re.search(r"fence value of this request is ([0-9a-f]+)\.",
+                                         body["messages"][1]["content"]).group(1)
+                schema = body["response_format"]["json_schema"]["schema"]
+                answer = ({"text": content} if schema["required"] == ["text"]
+                          else _plan([_edit([1, 2], content=content)]))
+                result = _body(json.dumps(answer))
             self.entries[key] = result
         assert self.storage.objects == self.before, "no writes before a usable result"
         return 200, {"x-cache": "hit" if hit else "miss"}, self.entries[key]
@@ -61,6 +70,8 @@ def _bind(monkeypatch, service, gateway):
 
 async def test_failed_job_then_same_job_generates_fresh_and_preserves_failed_state(monkeypatch):
     storage, notes, service = _setup(monkeypatch)
+    # A fixed input fence (#3281) keeps the request metadata the only change.
+    monkeypatch.setattr("live_mem.core.consolidator._new_prompt_fence", lambda: "f" * 32)
     gateway = ResponseCache(storage)
     provider = _bind(monkeypatch, service, gateway)
     try:
@@ -85,9 +96,11 @@ async def test_failed_job_then_same_job_generates_fresh_and_preserves_failed_sta
     assert "invalid_normal_provider_response" in correction_wire["messages"][-1]["content"]
 
 
-async def test_nonce_recopied_into_valid_plan_never_reaches_bank_or_deletes_notes(monkeypatch):
+@pytest.mark.parametrize("echo", ["request_nonce", "input_fence"])
+async def test_nonce_recopied_into_valid_plan_never_reaches_bank_or_deletes_notes(monkeypatch, echo):
     storage, notes, service = _setup(monkeypatch)
-    gateway = ResponseCache(storage, fail_fresh=0, echo_nonce=True)
+    gateway = ResponseCache(storage, fail_fresh=0, echo_nonce=echo == "request_nonce",
+                            echo_fence=echo == "input_fence")
     provider = _bind(monkeypatch, service, gateway)
     try:
         result = await service.consolidate(SPACE, enforce_cooldown=False)

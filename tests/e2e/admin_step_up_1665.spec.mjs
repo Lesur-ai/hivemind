@@ -89,7 +89,7 @@ async function harness(page, method, theme = 'light', users = [user(2, 'ada@exam
 async function openUsers(page) {
   const menu = page.getByRole('button', { name: 'Menu', exact: true }).first();
   if (await page.evaluate(() => innerWidth < 1024) && await menu.getAttribute('aria-expanded') !== 'true') await menu.click();
-  await page.getByRole('link', { name: 'Identity & Groups', exact: true }).click();
+  await page.getByRole('link', { name: 'Users & Groups', exact: true }).click();
   await page.getByRole('tab', { name: 'Users', exact: true }).click();
 }
 // #1740: Create local user is a DS dialog opened from the Users section; it stays open on a refusal. The
@@ -125,8 +125,9 @@ test('local session: one prompt, password and code on the same session, no repla
   await prompt(page).getByRole('button', { name: 'Continue', exact: true }).click();
   await prompt(page).getByRole('textbox', { name: 'Authenticator code' }).fill('123456');
   await prompt(page).getByRole('button', { name: 'Continue', exact: true }).click();
-  await expect(confirmed(page).getByText(/Close this message to continue where you left off/)).toBeVisible();
-  await expect(confirmed(page).getByText(/Confirmed until/)).toBeVisible();
+  await expect(confirmed(page).getByText('You can now change a local account.')).toBeVisible();
+  await expect(confirmed(page).getByText(/Close this message and choose the action again: nothing was submitted for you/)).toBeVisible();
+  await expect(confirmed(page).getByText(`before ${new Date(START + WINDOW_MS).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`)).toBeVisible();
   // Confirmation used the session's own method and never re-sent the refused action.
   expect(state.posts.map(post => post.endpoint)).toEqual(['local/accounts', 'local/start', 'local/start', 'local/finish']);
   expect(state.posts[1].body).toEqual({ email: 'ada@example.org', password: 'not the password', operation: 'stepup' });
@@ -199,8 +200,9 @@ test('OIDC session: provider round trip keeps the entered form and waits for exp
   await page.evaluate(() => { window.open = window.openProviderForTest; });
   await provider.click();
   await expect(confirmed(page)).toBeVisible();
-  await expect(confirmed(page).getByText(/Close this message to continue where you left off/)).toBeVisible();
-  await expect(confirmed(page).getByText(`until ${new Date(START + WINDOW_MS).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`)).toBeVisible();
+  await expect(confirmed(page).getByText('You can now change a local account.')).toBeVisible();
+  await expect(confirmed(page).getByText(/Close this message and choose the action again: nothing was submitted for you/)).toBeVisible();
+  await expect(confirmed(page).getByText(`before ${new Date(START + WINDOW_MS).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`)).toBeVisible();
   // One refused attempt and the step-up start: nothing replayed after the round trip.
   expect(state.posts.map(post => post.endpoint)).toEqual(['local/accounts', 'step-up']);
   expect(await page.evaluate(() => sessionStorage.getItem('hivemind.portal.step-up'))).toBeNull();
@@ -302,6 +304,43 @@ for (const returned of ['matching', 'another flow', 'rotated session', 'missing 
     await page.reload();
     await expect(page.getByRole('button', { name: 'Create agent', exact: true })).toBeEnabled();
     expect(state.posts.filter(post => post.endpoint === 'access/actions')).toHaveLength(returned === 'matching' ? 2 : 1);
+  });
+}
+
+// #3324: one wording for the confirmed message, whether the confirmation completed in this dialog or the
+// Portal consumed a full-page return on load: it names the action, says what to do next and explains the time.
+test('confirmed message after a full-page return names the action, the next step and the time', async ({ page }) => {
+  const state = await harness(page, 'oidc');
+  state.until = state.now + WINDOW_MS;
+  // A pending record as a Portal version that left the original tab would have saved it.
+  await page.addInitScript(pending => sessionStorage.setItem('hivemind.portal.step-up', JSON.stringify(pending)),
+    { user_id: id(2), session_id: id(4), tenant_id: id(3), at: START, action: 'accounts', flow_id: id(41), destination: '' });
+  await page.goto(`${ORIGIN}/?step_up_return=${id(41)}`);
+  await expect(confirmed(page)).toBeVisible();
+  await expect(confirmed(page).getByText('You can now change a local account.')).toBeVisible();
+  await expect(confirmed(page).getByText(/Close this message and choose the action again: nothing was submitted for you/)).toBeVisible();
+  await expect(confirmed(page).getByText(`Hivemind will not ask again on this session before ${new Date(state.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`)).toBeVisible();
+  // The one-use return is consumed: the pending record and the URL marker are gone.
+  expect(await page.evaluate(() => sessionStorage.getItem('hivemind.portal.step-up'))).toBeNull();
+  expect(page.url()).not.toContain('step_up_return');
+});
+
+for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) for (const theme of ['light', 'dark']) {
+  test(`design evidence: confirmed dialog ${width} ${theme}`, async ({ page }) => {
+    fs.mkdirSync(EVIDENCE, { recursive: true });
+    await page.setViewportSize({ width, height });
+    await harness(page, 'local', theme);
+    await page.goto(`${ORIGIN}/`);
+    await openUsers(page);
+    await createLocalUser(page, 'new@example.org');
+    await expect(prompt(page)).toBeVisible();
+    await prompt(page).getByLabel('Current password').fill(PASSWORD);
+    await prompt(page).getByRole('button', { name: 'Continue', exact: true }).click();
+    await prompt(page).getByRole('textbox', { name: 'Authenticator code' }).fill('123456');
+    await prompt(page).getByRole('button', { name: 'Continue', exact: true }).click();
+    await expect(confirmed(page)).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+    await page.screenshot({ path: path.join(EVIDENCE, `confirmed-local-${width}-${theme}.png`), animations: 'disabled' });
   });
 }
 

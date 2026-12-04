@@ -126,9 +126,9 @@
     "probe.html": "28e881dd33cee1f264244ff49b7a094296449f09b88bc63e55cdf7822de7d2dc",
     "shell-react.js": "3100440259dfc5a4f26c8222b6aa86fa968860ca84d3a8b19af40f3ff0a21e6f",
     "shell-runtime.js": "2629f2ad3cb75a57d98de697127f5af7d777ef572bbcdfa6e3ce8f438cd4527e",
-    "shell-space.js": "9d49c273ec3297bb76ec9d7eb460d5889a051efe95f84a4da251b40d124e905d",
+    "shell-space.js": "e579751bcd8a43277fccab9f7974988026852f3b37d269cdf932aa0ad9729933",
     "shell-ui.js": "e2abd7bd4f6b8ea22219346d48d61f35c63e73d3d1883fee2b35a0f21e065aa9",
-    "shell.css": "054ffbe83b15c883d2e44e3a7f932c57aea0d79b89e6642e28ad6b878206117c",
-    "shell.js": "c8063c2ecab90bda9fe5cd6d0d3f4ab4485930adc33b80268f16009627d1eecc"
+    "shell.css": "9774e6159f61521035b95b194e22406e7c259bbeccb70c30a33c9b33d2749c0c",
+    "shell.js": "df71d01afe75ff5d691ae9cecc81c5f6fcc730dca50c4c5de8d82c478e8e7610"
   }
 }

@@ -421,7 +421,7 @@ async def test_transient_retry_policy_reaches_actual_provider_request(monkeypatc
     service._transient_retries = 3
     requests = []
     class Provider:
-        profile = SimpleNamespace(provider_id="openai-compatible")
+        profile = SimpleNamespace(provider_id="openai-compatible", adapter_id="openai-compatible")
         async def complete(self, request):
             requests.append(request)
             if len(requests) == 1:

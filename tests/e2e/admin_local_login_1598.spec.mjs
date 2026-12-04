@@ -96,11 +96,11 @@ async function harness(page, initial = {}) {
 }
 
 // Below 1024px the navigation is a drawer: open it like a person would before using its entries.
-// #1682: Account (the person's own security) and Identity & Groups (the operator's Users) are routed screens.
+// #1682: Account (the person's own security) and Users & Groups (the operator's Users) are routed screens.
 async function openIdentity(page, screen = 'identity') {
   const menu = page.getByRole('button', { name: 'Menu', exact: true }).first();
   if (await page.evaluate(() => innerWidth < 1024) && await menu.getAttribute('aria-expanded') !== 'true') await menu.click();
-  await page.getByRole('link', { name: screen === 'identity' ? 'Identity & Groups' : 'Account', exact: true }).click();
+  await page.getByRole('link', { name: screen === 'identity' ? 'Users & Groups' : 'Account', exact: true }).click();
   if (screen === 'account') await page.getByRole('tab', { name: 'Security', exact: true }).click();
 }
 const overlayHidden = page => expect(page.locator('#loginOverlay')).toHaveClass(/hidden/);
@@ -172,7 +172,7 @@ for (const failure of ['a failed session read', 'an interrupted Portal boot']) {
     await page.goto(`${ORIGIN}/#/dashboard`);
     await reachesPortal(page);
     await expect(page.getByText('Operator access is ready', { exact: true })).toBeVisible();
-    await expect(page.getByRole('link', { name: 'Identity & Groups', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('link', { name: 'Users & Groups', exact: true })).toHaveCount(0);
     await page.evaluate(() => { window.__samePortalDocument = true; });
 
     state.session = null;
@@ -203,7 +203,7 @@ for (const failure of ['a failed session read', 'an interrupted Portal boot']) {
     await retry.press('Enter');
     await overlayHidden(page);
     await expect(page.locator('#identityPage')).toContainText('ada@example.org');
-    await expect(page.getByRole('link', { name: 'Identity & Groups', exact: true })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Users & Groups', exact: true })).toBeVisible();
     await expect(page.getByText('Operator access is ready', { exact: true })).toHaveCount(0);
     await expect(page).toHaveURL(/#\/account$/);
     await expect(page.locator('#content')).toBeFocused();

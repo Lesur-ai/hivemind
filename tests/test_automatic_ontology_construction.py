@@ -45,10 +45,12 @@ def string_values(value):
 class Provider:
     def __init__(self):
         self.requests = []
+        self.response_schemas = []
 
-    async def __call__(self, messages):
+    async def __call__(self, messages, response_schema_json=None):
         packet = json.loads(messages[1].content)
         self.requests.append(packet)
+        self.response_schemas.append(response_schema_json)
         data = packet["data"]
         if "candidate_assertions" in data:
             value = catalogue("Revised" if "existing_ontology" in data else "Initial")
@@ -93,10 +95,23 @@ async def test_virgin_corpus_d1_d2_replace_and_resume_without_inference():
     assert second["data"]["existing_ontology"] == catalogue("Initial")
     assert "FULL effective catalogue" in second["instruction"]
     assert "Do not include RELATED_TO; it is supplied by the runtime." in second["instruction"]
+    receipts = actual["usage"]["attempts"]
+    for packet, schema_json, receipt in zip(
+            provider.requests, provider.response_schemas, receipts, strict=True):
+        messages = core._messages(packet["instruction"], packet["data"], packet["schema"])
+        fingerprinted = [{"role": m.role, "content": m.content} for m in messages]
+        assert receipt["response_schema_sha256"] == sha256(schema_json.encode()).hexdigest()
+        response_schema = json.loads(schema_json)
+        if "passages" in packet["data"]:
+            row = response_schema["properties"]["assertions"]["items"]
+            assert set(row["required"]) == {"subject","object","predicate","polarity","condition","evidence"}
+            assert row["properties"]["evidence"]["items"]["required"] == ["passage_id"]
+        fingerprinted = {"messages": fingerprinted, "response_schema": response_schema}
+        assert receipt["request_sha256"] == core._digest(fingerprinted)
     assert actual["usage"]["total_tokens"] == 210
     assert actual["usage"]["cost_eur"] is None
     assert actual["catalogue_sha256"] == core._digest(actual["catalogue"])
-    async def forbidden(_):
+    async def forbidden(_, _response_schema_json):
         raise AssertionError("an admitted call was replayed")
     resumed = await construct(list(reversed(docs)), forbidden, deepcopy(saved.latest), Saved())
     assert resumed == actual
@@ -117,21 +132,24 @@ async def test_small_corpus_uses_available_passage_once_without_fake_d2():
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
 @pytest.mark.parametrize("indent", [None, 2])
-async def test_whole_json_fence_preserves_construction_and_resume(newline, indent):
+async def test_fenced_reply_requires_bare_json_correction_before_admission(newline, indent):
     docs = [document(f"{i}.md", f"Actor {i} knows Bob.") for i in range(9)]
     direct = await construct(docs)
     provider, state = Provider(), {}
-    async def fenced(messages):
-        response = await provider(messages)
+    async def fenced(messages, response_schema_json):
+        response = await provider(messages, response_schema_json)
         payload = json.dumps(json.loads(response.text), indent=indent).replace("\n", newline)
+        if len(provider.requests) > 1:
+            return response
         return replace(response, text=f" \t{newline}```json{newline}{payload}{newline}```{newline} ")
     actual = await construct(docs, fenced, state)
     assert actual["catalogue"] == direct["catalogue"] == catalogue("Revised")
     assert actual["catalogue_sha256"] == direct["catalogue_sha256"]
-    assert len(provider.requests) == len(state["calls"]) == 11
-    assert all(row["status"] == "admitted" for row in state["attempts"])
+    assert len(provider.requests) == 12 and len(state["calls"]) == 11
+    assert state["attempts"][0]["rejection_reason"] == "malformed_json"
+    assert all(row["status"] == "admitted" for row in state["attempts"][1:])
     assert all(isinstance(row["payload"], dict) for row in state["calls"].values())
-    async def forbidden(_):
+    async def forbidden(_, _response_schema_json):
         raise AssertionError("an admitted fenced response was replayed")
     assert await construct(docs, forbidden, deepcopy(state)) == actual
 
@@ -152,19 +170,19 @@ def test_json_fence_rejects_other_envelopes_and_invalid_json(raw):
 
 
 @pytest.mark.parametrize("failure", ["schema", "evidence"])
-async def test_json_fence_cannot_admit_invalid_extraction(failure, monkeypatch):
+async def test_structured_json_cannot_admit_invalid_extraction(failure, monkeypatch):
     provider, state = Provider(), {}
     async def no_wait(_):
         pass
     monkeypatch.setattr(core.asyncio, "sleep", no_wait)
-    async def invalid(messages):
-        response = await provider(messages)
+    async def invalid(messages, response_schema_json):
+        response = await provider(messages, response_schema_json)
         payload = json.loads(response.text)
         if failure == "schema":
             payload["assertions"] = "invalid"
         else:
             payload["assertions"][0]["evidence"][0]["passage_id"] = "unknown"
-        return replace(response, text="```json\n" + json.dumps(payload) + "\n```")
+        return replace(response, text=json.dumps(payload))
     with pytest.raises(core.OntologyConstructionError, match="^invalid_output$"):
         await construct([document("a.md", "A claim.")], invalid, state)
     assert len(provider.requests) == 2
@@ -198,10 +216,10 @@ async def test_checkpoint_rejects_changed_corpus_and_corrupt_admitted_payload():
 async def test_resume_after_catalogue_failure_keeps_all_admitted_extractions(monkeypatch):
     docs = [document(f"{i}.md", f"Actor {i} knows Bob.") for i in range(3)]
     good, saved, state = Provider(), Saved(), {}
-    async def interrupt(messages):
+    async def interrupt(messages, response_schema_json):
         if "candidate_assertions" in json.loads(messages[1].content)["data"]:
             raise asyncio.CancelledError()
-        return await good(messages)
+        return await good(messages, response_schema_json)
     with pytest.raises(asyncio.CancelledError):
         await construct(docs, interrupt, state, saved)
     after = Provider()
@@ -217,14 +235,14 @@ async def test_retry_only_known_transient_errors_with_248_backoff(monkeypatch):
         sleeps.append(seconds)
     monkeypatch.setattr(core.asyncio, "sleep", sleep)
     good = Provider()
-    async def transient(messages):
+    async def transient(messages, response_schema_json):
         nonlocal calls
         calls += 1
         if calls <= 3:
             raise InferenceError(category="rate_limited", role="chat",
                                  provider_id="openai-compatible", adapter_id="openai-compatible",
                                  retryable=True, correlation_id="test")
-        return await good(messages)
+        return await good(messages, response_schema_json)
     actual = await construct([document("a.md", "A claim.")], transient)
     assert sleeps == [2, 4, 8]
     assert len(actual["usage"]["attempts"]) == 5
@@ -232,7 +250,7 @@ async def test_retry_only_known_transient_errors_with_248_backoff(monkeypatch):
 
 async def test_auth_failure_is_not_retried_and_never_falls_back():
     calls, saved = 0, Saved()
-    async def denied(_):
+    async def denied(_, _response_schema_json):
         nonlocal calls
         calls += 1
         # Write-ahead (#1094): the attempt is durable before the provider call.
@@ -260,7 +278,7 @@ async def test_invalid_reference_gets_one_correction_then_explicit_failure(monke
     async def no_wait(_):
         pass
     monkeypatch.setattr(core.asyncio, 'sleep', no_wait)
-    async def fabricated(messages):
+    async def fabricated(messages, response_schema_json):
         nonlocal calls
         calls += 1
         packet = json.loads(messages[1].content)
@@ -294,7 +312,7 @@ async def test_input_budget_and_length_split_without_truncation_or_success_repla
     docs = [document(f"s/{i}.md", f"Unique assertion {i}: " + chr(65 + i) * 200) for i in range(12)]
     provider, state, saved = Provider(), {}, Saved()
     oversize = []
-    async def bounded(messages):
+    async def bounded(messages, response_schema_json):
         size = len(core._json([{"role": m.role, "content": m.content} for m in messages]).encode())
         assert size <= 9000
         data = json.loads(messages[1].content)["data"]
@@ -302,20 +320,20 @@ async def test_input_budget_and_length_split_without_truncation_or_success_repla
             oversize.append(data)
             return ChatResult(text="", configured_model="synthetic", model_evidence="configured_only",
                               finish_reason="length")
-        return await provider(messages)
+        return await provider(messages, response_schema_json)
     actual = await construct(docs, bounded, state, saved, budget=9000)
     all_ids = [row["id"] for request in provider.requests
                for row in request["data"].get("candidate_assertions", [])]
     assert len(all_ids) == len(set(all_ids)) == 12
     assert actual["catalogue"] == catalogue("Revised")
     assert oversize
-    async def forbidden(_):
+    async def forbidden(_, _response_schema_json):
         raise AssertionError("a completed or split request was replayed")
     assert await construct(docs, forbidden, deepcopy(saved.latest), budget=9000) == actual
 
 
 async def test_unsplittable_input_is_explicit_without_provider_call():
-    async def forbidden(_):
+    async def forbidden(_, _response_schema_json):
         raise AssertionError("oversized request reached provider")
     with pytest.raises(core.OntologyConstructionError, match="physical_input_limit"):
         await construct([document("a.md", "A claim.")], forbidden, budget=10)
@@ -324,9 +342,9 @@ async def test_unsplittable_input_is_explicit_without_provider_call():
 async def test_new_catalogue_batches_fit_actual_wire_and_bind_sizing():
     docs = [document(f'{i}.md', f'Actor {i} knows ' + 'a fact ' * 35 + '.') for i in range(8)]
     state, provider = {}, Provider()
-    async def bounded(messages):
+    async def bounded(messages, response_schema_json):
         assert core._message_bytes(messages) <= 6800
-        return await provider(messages)
+        return await provider(messages, response_schema_json)
     await construct(docs, bounded, state, budget=6800)
     packets = [packet for packet in provider.requests if 'candidate_assertions' in packet['data']]
     # Wire sizing uses the remaining capacity: canonical sizing fragmented
@@ -334,7 +352,7 @@ async def test_new_catalogue_batches_fit_actual_wire_and_bind_sizing():
     assert [len(packet['data']['candidate_assertions']) for packet in packets] == [2, 3, 3]
     ids = [row['id'] for packet in packets for row in packet['data']['candidate_assertions']]
     assert len(ids) == len(set(ids)) == 8
-    async def forbidden(_):
+    async def forbidden(_, _response_schema_json):
         raise AssertionError('changed sizing reached inference')
     for marker in (None, 'invalid'):
         tampered = deepcopy(state)
@@ -360,10 +378,10 @@ async def test_failed_checkpoint_write_cannot_admit_in_memory_result():
 async def test_interrupted_d2_reuses_d1_and_its_extractions():
     docs = [document(f"{i}.md", f"Statement {i}.") for i in range(12)]
     provider, saved = Provider(), Saved()
-    async def stop_at_d2(messages):
+    async def stop_at_d2(messages, response_schema_json):
         if "existing_ontology" in json.loads(messages[1].content)["data"]:
             raise asyncio.CancelledError()
-        return await provider(messages)
+        return await provider(messages, response_schema_json)
     with pytest.raises(asyncio.CancelledError):
         await construct(docs, stop_at_d2, saved=saved)
     assert len(provider.requests) == 13
@@ -384,7 +402,7 @@ async def test_retry_bounds_survive_error_category_hints(monkeypatch, category, 
     async def no_wait(_):
         pass
     monkeypatch.setattr(core.asyncio, "sleep", no_wait)
-    async def fail(_):
+    async def fail(_, _response_schema_json):
         nonlocal calls
         calls += 1
         raise InferenceError(category=category, role="chat", provider_id="openai-compatible",
@@ -403,11 +421,11 @@ async def test_correction_changes_only_instruction_and_counts_both_responses(mon
     async def no_wait(_):
         pass
     monkeypatch.setattr(core.asyncio, "sleep", no_wait)
-    async def once_invalid(messages):
+    async def once_invalid(messages, response_schema_json):
         requests.append(json.loads(messages[1].content))
         if len(requests) == 1:
             return result({"assertions": "invalid"})
-        return await provider(messages)
+        return await provider(messages, response_schema_json)
     actual = await construct([document("a.md", "A claim.")], once_invalid)
     assert requests[0]["data"] == requests[1]["data"]
     assert requests[0]["schema"] == requests[1]["schema"]
@@ -421,6 +439,7 @@ async def test_correction_changes_only_instruction_and_counts_both_responses(mon
 
 
 @pytest.mark.parametrize("bad", [
+    pytest.param(json.dumps(catalogue()) + "\ntrailing data", id="valid-json-then-trailing-data"),
     {"entity_types": [{"name": "Other", "description": "Catchall"}], "relation_types": catalogue()["relation_types"]},
     {"entity_types": [{"name": "Actor", "description": "A"}, {"name": "actor", "description": "B"}],
      "relation_types": catalogue()["relation_types"]},
@@ -434,19 +453,27 @@ async def test_invalid_catalogue_never_freezes(bad, monkeypatch):
         pass
     monkeypatch.setattr(core.asyncio, "sleep", no_wait)
     provider, state = Provider(), {}
-    async def fail(messages):
+    async def fail(messages, response_schema_json):
         if "candidate_assertions" in json.loads(messages[1].content)["data"]:
-            return result(bad)
-        return await provider(messages)
+            assert response_schema_json is not None
+            response = result(bad)
+            return replace(response, text=bad) if isinstance(bad, str) else response
+        return await provider(messages, response_schema_json)
     with pytest.raises(core.OntologyConstructionError, match="invalid_output") as failure:
         await construct([document("a.md", "A claim.")], fail, state)
     assert "frozen" not in state
     assert failure.value.detail["phase"] == "catalogue"
+    if isinstance(bad, str):
+        assert failure.value.rejection_reason == "malformed_json"
+        first, correction = state["attempts"][-2:]
+        assert first["response_schema_sha256"] == correction["response_schema_sha256"]
+        assert correction["correction_of"]["request_sha256"] == first["request_sha256"]
+        assert correction["request_sha256"] != first["request_sha256"]
 
 
 async def test_provider_exception_message_is_not_exposed_or_persisted():
     state = {}
-    async def unsafe(_):
+    async def unsafe(_, _response_schema_json):
         raise RuntimeError("private source and provider token")
     with pytest.raises(core.OntologyConstructionError) as error:
         await construct([document("a.md", "A claim.")], unsafe, state)
@@ -460,7 +487,7 @@ async def test_provider_exception_message_is_not_exposed_or_persisted():
     [document("a.md", "one"), document("a.md", "two")],
 ])
 async def test_invalid_documents_fail_before_provider(bad):
-    async def forbidden(_):
+    async def forbidden(_, _response_schema_json):
         raise AssertionError("invalid corpus reached provider")
     with pytest.raises(core.OntologyConstructionError):
         await construct(bad, forbidden)
@@ -487,7 +514,7 @@ async def test_corrupt_attempts_rejected_before_resumed_inference(change):
     else:
         state["attempts"][0] = "private malformed row"
     calls = []
-    async def forbidden(messages):
+    async def forbidden(messages, response_schema_json):
         calls.append(messages)
         raise AssertionError("corrupt attempts reached provider")
     with pytest.raises(core.OntologyConstructionError, match="^checkpoint_attempts_invalid$"):
@@ -498,17 +525,17 @@ async def test_corrupt_attempts_rejected_before_resumed_inference(change):
 @pytest.mark.parametrize("phase", ["extraction", "catalogue"])
 async def test_unsplittable_output_limit_survives_resume_without_provider(phase):
     docs, state, provider = [document("a.md", "A claim.")], {}, Provider()
-    async def truncated(messages):
+    async def truncated(messages, response_schema_json):
         is_catalogue = "candidate_assertions" in json.loads(messages[1].content)["data"]
         if is_catalogue == (phase == "catalogue"):
             return ChatResult(text="", configured_model="synthetic", model_evidence="configured_only",
                               finish_reason="length")
-        return await provider(messages)
+        return await provider(messages, response_schema_json)
     with pytest.raises(core.OntologyConstructionError, match="^physical_output_limit$"):
         await construct(docs, truncated, state)
-    assert state["splits"]
+    assert state["splits"] and "frozen" not in state
     calls = []
-    async def forbidden(messages):
+    async def forbidden(messages, response_schema_json):
         calls.append(messages)
         raise AssertionError("saved output truncation was replayed")
     with pytest.raises(core.OntologyConstructionError, match="^physical_output_limit$"):
@@ -521,8 +548,8 @@ async def test_empty_condition_is_corrected_once_then_rejected(monkeypatch):
     async def no_wait(_):
         pass
     monkeypatch.setattr(core.asyncio, "sleep", no_wait)
-    async def empty_condition(messages):
-        response = await provider(messages)
+    async def empty_condition(messages, response_schema_json):
+        response = await provider(messages, response_schema_json)
         payload = json.loads(response.text)
         if "assertions" in payload:
             payload["assertions"][0]["condition"] = ""
@@ -545,12 +572,12 @@ async def test_catalogue_wire_contract_matches_engine_identifiers_and_limits(mon
     async def no_wait(_):
         pass
     monkeypatch.setattr(core.asyncio, 'sleep', no_wait)
-    async def complete(messages):
+    async def complete(messages, response_schema_json):
         packet = json.loads(messages[1].content)
         if 'candidate_assertions' in packet['data']:
             packets.append(packet)
             return result(catalogue('Life-Event'))
-        return await provider(messages)
+        return await provider(messages, response_schema_json)
     actual = await construct([document('a.md', 'Alice knows Bob.')], complete)
     assert actual['catalogue'] == catalogue('Life-Event')
     schema = packets[0]['schema']
@@ -613,9 +640,14 @@ async def test_historical_checkpoint_upgrades_without_replaying_or_rekeying_admi
     assert state['attempts'][:len(before['attempts'])] == before['attempts']
     assert all(state['calls'][key] == value for key, value in before['calls'].items())
     assert re.fullmatch('[a-f0-9]{64}', state['catalogue_transport_sha256'])
+    assert re.fullmatch('[a-f0-9]{64}', state['catalogue_response_schema_sha256'])
+    assert re.fullmatch('[a-f0-9]{64}', state['assertion_response_schema_sha256'])
+    if admissions == 'extraction':
+        assert state['attempts'][-1]['response_schema_sha256'] == sha256(
+            provider.response_schemas[0].encode()).hexdigest()
     corrupt = deepcopy(fixture['checkpoint'])
     next(iter(corrupt['calls'].values()))['payload']['assertions'][0]['subject'] = 'tampered'
-    async def forbidden(_):
+    async def forbidden(_, _response_schema_json):
         raise AssertionError('corrupt legacy admission reached inference')
     with pytest.raises(core.OntologyConstructionError, match='checkpoint_admitted_output_invalid'):
         await construct(fixture['documents'], forbidden, corrupt, budget=budget)
@@ -626,13 +658,13 @@ async def test_private_rejected_outputs_are_bounded_verified_and_not_returned(mo
     async def no_wait(_):
         pass
     monkeypatch.setattr(core.asyncio, 'sleep', no_wait)
-    async def rejected(messages):
+    async def rejected(messages, response_schema_json):
         if 'candidate_assertions' in json.loads(messages[1].content)['data']:
             response = result(catalogue('bad name'), correlation_id=f'attempt-{len(replies)}')
             response = replace(response, text=response.text.replace('A named actor.', f'PRIVATE-CANARY-{len(replies)}'))
             replies.append(response)
             return response
-        return await provider(messages)
+        return await provider(messages, response_schema_json)
     docs = [document('a.md', 'Alice knows Bob.')]
     for _ in range(2):
         with pytest.raises(core.OntologyConstructionError, match='invalid_output'):
@@ -641,7 +673,7 @@ async def test_private_rejected_outputs_are_bounded_verified_and_not_returned(mo
     assert len(private) == 2
     assert [row['text'] for row in private] == [reply.text for reply in replies[-2:]]
     assert all(sha256(row['text'].encode()).hexdigest() == row['response_sha256'] for row in private)
-    async def forbidden(_):
+    async def forbidden(_, _response_schema_json):
         raise AssertionError('tampered private evidence reached inference')
     for field, value in [('text', 'tampered'), ('request_sha256', '0' * 64)]:
         bad = deepcopy(state)
@@ -729,7 +761,7 @@ async def test_reference_quotes_are_canonical_in_checkpoint_and_resume_without_i
     for entry in extraction_snapshots:
         assert entry["payload"]["assertions"][0]["evidence"][0]["quote"] == docs[0]["text"]
         assert entry["payload_sha256"] == core._digest(entry["payload"])
-    async def forbidden(_):
+    async def forbidden(_, _response_schema_json):
         raise AssertionError("an admitted canonical response was replayed")
     resumed_state = deepcopy(saved.latest)
     assert await construct(docs, forbidden, resumed_state) == actual

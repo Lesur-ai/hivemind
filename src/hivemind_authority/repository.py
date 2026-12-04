@@ -232,6 +232,23 @@ def expired_claude_rows(view, at, *, after=('', '')):
     return tuple(row[0] for row in replays), tuple((row[0], row[1], row[2]) for row in access)
 
 
+def expired_oauth_credentials(view, at, *, after=('', '')):
+    """One page of expired generic OAuth access credentials past ``after`` = (not_after, credential_id) (#3290).
+
+    A Claude access row belongs to ``expired_claude_rows``. The page is ordered
+    by its cursor so that a caller keeping some rows can move past them.
+    """
+    if (view.scope is not None or not view.active[0] or at is None or not canonical_utc(at)
+            or type(after) is not tuple or len(after) != 2 or any(type(value) is not str for value in after)):
+        raise StoreError('scope')
+    rows = view.store._db.execute(
+        "SELECT c.tenant_id,c.credential_id,c.not_after FROM credentials c WHERE c.kind='oauth' "
+        'AND c.not_after IS NOT NULL AND c.not_after<=? AND (c.not_after>? OR c.not_after=? AND c.credential_id>?) '
+        'AND NOT EXISTS (SELECT 1 FROM claude_access a WHERE a.credential_id=c.credential_id) '
+        'ORDER BY c.not_after,c.credential_id LIMIT 512', (at, after[0], after[0], after[1]))
+    return tuple((row[0], row[1], row[2]) for row in rows)
+
+
 def claude_replay_clock(view):
     if view.scope is not None or not view.active[0]:
         raise StoreError('scope')
@@ -661,6 +678,7 @@ class _Queries:
 
     claude_trust_candidates = claude_trust_candidates
     expired_claude_rows = expired_claude_rows
+    expired_oauth_credentials = expired_oauth_credentials
     claude_replay_clock = claude_replay_clock
     claude_members_by_email = claude_members_by_email
     claude_user_by_email = claude_user_by_email

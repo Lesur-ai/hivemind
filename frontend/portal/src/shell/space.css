@@ -169,6 +169,9 @@ html:is([data-hm-screen="spaces"], [data-hm-screen="backups"]:has(#backupsPage))
 .hm-spaces-batch { display: grid; gap: var(--hm-space-200); min-width: 0; }
 .hm-spaces-create, .hm-spaces-create-fields { display: grid; gap: var(--hm-space-200); min-width: 0; }
 .hm-spaces-create-fields[hidden], .hm-spaces-create > [hidden] { display: none; }
+/* #3313: the label owns the 44px pointer region of each option of the Consolidation and Compaction steps (the DS radio is 16px). */
+.hm-memory-choice label:has(> [data-slot="radio"]) { min-height: 44px; min-width: 44px; align-items: center; }
+.hm-memory-choice label > [data-slot="radio"] { margin-block-start: 0; }
 .hm-spaces-create p { margin: 0; }
 /* The ontology island sits on the dialog's own surface, not on a second one. */
 .hm-spaces-create .hm-ontology { background: transparent; }

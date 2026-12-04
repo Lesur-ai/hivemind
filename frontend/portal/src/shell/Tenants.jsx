@@ -498,7 +498,7 @@ export function reloadTenantChoices() {
   // Never while a switch is pending: the session cookie may be rotating, and the page reloads anyway.
   if (key && !tenantSwitch.pending) loadTenantChoices(key);
 }
-// The access screens (Account, Identity & Groups, Tenants) read the choices again when they mount and on each refresh.
+// The access screens (Account, Users & Groups, Tenants) read the choices again when they mount and on each refresh.
 export function useTenantChoicesRefresh(revision) {
   useEffect(() => { reloadTenantChoices(); }, [revision]);
 }

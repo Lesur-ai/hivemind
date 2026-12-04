@@ -75,6 +75,7 @@ export function StepUpDialog({ identity }) {
     setPrompt(null); setError(''); setBusy(false);
   };
   const action = label(prompt.action);
+  const named = LABELS[prompt.action];
 
   async function provider() {
     if (attempt.current) return;
@@ -122,6 +123,11 @@ export function StepUpDialog({ identity }) {
   const done = stage === 'confirmed' || stage === 'returned';
   const interrupted = stage === 'interrupted';
   const finished = done || interrupted;
+  // One message for both confirmed stages: what the person can do now, what to do next, whether anything
+  // was submitted for them, and what the confirmation time means.
+  const doneMessage = `${named ? `You can now ${named.charAt(0).toLowerCase()}${named.slice(1)}.` : 'You can now continue.'} `
+    + 'Close this message and choose the action again: nothing was submitted for you.'
+    + (confirmedUntil(until) ? ` Hivemind will not ask again on this session before ${confirmedUntil(until)}.` : '');
   return <Dialog open onOpenChange={value => { if (!value && !busy) close(); }}
     title={prompt.agentFailed ? 'Creation not resumed' : interrupted ? 'Identity not confirmed' : done ? 'Identity confirmed' : 'Confirm it is you'}
     description={finished ? undefined : `${action} needs a recent confirmation of your identity on this session.`}
@@ -129,9 +135,7 @@ export function StepUpDialog({ identity }) {
     <div className="hm-step-up" data-step-up-stage={stage}>
       {prompt.agentFailed ? <p role="status">The agent was not created. Open Create agent to try again.</p>
         : interrupted ? <p role="status">Nothing was submitted. Choose the action again to confirm your identity.</p>
-        : done ? <p role="status">{`Confirmed${confirmedUntil(until) ? ` until ${confirmedUntil(until)}` : ''}. `}
-        {stage === 'returned' ? `Choose “${action}” again to continue: nothing was submitted for you.`
-          : 'Close this message to continue where you left off.'}</p>
+        : done ? <p role="status">{doneMessage}</p>
         : <p className="hm-shell-muted">Nothing was changed. Your rights stay the same; this only confirms that you are still the person
           signed in. {prompt.resumeAgent && method === 'oidc' ? 'The Portal will finish creating the agent when you return.' : 'You can then continue where you left off.'}</p>}
       {error && <Banner status="danger" title="Not confirmed" announce>{error}</Banner>}

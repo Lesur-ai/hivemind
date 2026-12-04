@@ -1,4 +1,5 @@
 import React from 'react';
+import { RecommendedBadge } from './space-primitives.jsx';
 import { Badge, Button, Card, CodeBlock, Collapsible, Field, Input, Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@lesur-ai/hivemind-ui';
 
 const action = (name, extra = {}) => ({ 'data-action': `spaces-ontology-${name}`, ...extra });
@@ -56,7 +57,7 @@ export function OntologyCreation({ view, theme }) {
       {!view.catalog?.length ? <p role="status">{view.error ? 'No models could be loaded. Automatic setup remains available.' : 'Loading model library…'}</p> : null}
     </Marketplace> : view.selected === 'auto' ? <div className="hm-ontology-modes" aria-label="Ontology choice">
       <Card title="Automatic" description="Let the first documents define the right concepts and relationships."
-        action={<Badge>Recommended</Badge>} className="hm-ontology-mode"
+        action={<RecommendedBadge />} className="hm-ontology-mode"
         footer={<><span className="hm-shell-muted">Calculated once, then reused.</span><Button id="csOntologyAutomatic" variant="primary" aria-pressed="true"
           {...action('select', { 'data-name': 'auto' })}>Selected</Button></>} />
       <Card title="Start from a model" description="Choose an existing domain model and make it private to this space."

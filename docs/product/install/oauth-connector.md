@@ -244,7 +244,7 @@ member's current grants, re-checked on every request.
   revoked or expired.
 - **Operator revocation**: an operator closes a family through the native
   reductions route with `record_kind` `oauth_grant`, or revokes the resulting
-  credential in **Identity & Groups → Agents and credentials**, where it
+  credential in **Users & Groups → Agents and credentials**, where it
   appears as **OAuth connection** followed by the end of its ID. The client
   then receives `401` and asks the member to sign in again.
 - **Replay**: a refresh token used twice revokes its whole family.

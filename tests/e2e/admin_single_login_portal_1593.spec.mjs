@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test, expect } from '@playwright/test';
 import { ORIGIN, ROOT } from './fixtures/portal-634.mjs';
-import { GOOGLE, access, future, harness, id, navLink, noHorizontalScroll, operator, overlayHidden, session, settle, toolCalls, views } from './fixtures/single-login-1593.mjs';
+import { GOOGLE, access, future, harness, id, navLink, noHorizontalScroll, noOperatorSetup, operator, overlayHidden, session, settle, toolCalls, views } from './fixtures/single-login-1593.mjs';
 import { serveMemoryOperations } from './fixtures/memory-operations.mjs';
 
 const EVIDENCE = path.join(ROOT, '.artifacts/single-login-1593');
@@ -22,16 +22,16 @@ test('a pending session read never hides the available Google button, nor shows 
   const button = page.getByRole('button', { name: 'Continue with Google', exact: true });
   await expect(button).toBeVisible();
   await expect(button).toBeEnabled();
-  // The session answer is still held: not a confirmed absence, so no first-time setup or bootstrap yet.
+  // The session answer is still held: not a confirmed absence, so no operator setup or bootstrap yet.
   await expect(page.getByRole('form', { name: 'Set up Google sign-in' })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Assign the first operator', exact: true })).toHaveCount(0);
   // Provider startup reads memory-only routes: no tool call, no storage-backed listing.
   expect(state.requests.filter(request => request.endsWith('/api/tool'))).toEqual([]);
-  await expect(page.getByRole('button', { name: 'First-time setup', exact: true })).toHaveCount(0);
+  await noOperatorSetup(page);
   release();
-  // #1682: both setup affordances sit behind the one First-time setup entry.
-  await page.getByRole('button', { name: 'First-time setup', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Assign the first operator', exact: true })).toBeVisible();
+  // #1682, #3323: the card holds sign-in only. The operator's setup is not on it, before or after the session answers.
+  await expect(page.getByRole('form', { name: 'Sign in with email' })).toBeVisible();
+  await noOperatorSetup(page);
   await expect(button).toBeVisible();
 });
 
@@ -86,8 +86,8 @@ test('user-only and user-plus-operator sessions show their own capabilities, wit
   await expect(page.getByRole('button', { name: 'Add user', exact: true })).toHaveCount(0);
   await (await navLink(page, 'Spaces')).click();
   await expect(page.locator('#identityBlock').getByText('User', { exact: true })).toBeVisible();
-  // #1682: a user sees Account only; Identity & Groups is the operator's entry.
-  await expect(page.getByRole('link', { name: 'Identity & Groups', exact: true })).toHaveCount(0);
+  // #1682: a user sees Account only; Users & Groups is the operator's entry.
+  await expect(page.getByRole('link', { name: 'Users & Groups', exact: true })).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Tenants', exact: true })).toHaveCount(0);
   await (await navLink(page, 'Account')).click();
   await expect(page.locator('#identityPage').getByRole('heading', { name: 'Account', exact: true })).toBeVisible();
@@ -111,7 +111,7 @@ test('user-only and user-plus-operator sessions show their own capabilities, wit
   // Consolidation has no native session path yet: its operator action is not offered.
   await expect(page.getByRole('button', { name: 'Consolidate stale', exact: true })).toHaveCount(0);
   await (await navLink(page, 'Spaces')).click();
-  await (await navLink(page, 'Identity & Groups')).click();
+  await (await navLink(page, 'Users & Groups')).click();
   await expect(page.locator('#identityPage').getByText('Deployment operator session')).toBeVisible();
   await page.evaluate(() => showToast('ok', 'Identity notice'));
   await expect(page.locator('[data-slot="toast-title"]')).toHaveText('Identity notice');

@@ -236,6 +236,14 @@ async def test_each_session_passage_returns_with_its_own_anchor_and_proof(journe
     assert journey.extractor._complete.await_count == 1
 
 
+async def test_unavailable_embedding_keeps_graph_search_and_signals_failed_passage_read(journey):
+    journey.embedder.embed_query_result = AsyncMock(side_effect=TimeoutError("private endpoint"))
+    result = await query(journey)
+    assert result["status"] == "ok" and result["rag_unavailable"] is True
+    assert "entities" in result and result["rag_chunks"] == []
+    assert "private endpoint" not in json.dumps(result)
+
+
 async def test_embedding_input_and_ranking_are_unchanged_by_the_annotation(journey, tmp_path):
     from mcp_memory.core.vector_store import VectorStoreService
     await ingest(journey.world, journey.extractor)
@@ -588,7 +596,7 @@ PROMPT_1_6_2 = {
 def recording(replies):
     seen = []
 
-    async def complete(messages):
+    async def complete(messages, *, response_schema, **validation_options):
         seen.append(copy.deepcopy(messages))  # the extractor appends its correction turn in place
         return SimpleNamespace(text=replies[len(seen) - 1])
     return seen, complete
@@ -1026,3 +1034,397 @@ async def test_partial_batch_failure_rolls_back_candidate_vectors_and_preserves_
     assert await journey.world.get_active_doc_ids(MEMORY) == [old_doc]
     after = await journey.store.export_collection(MEMORY)
     assert after['points'] == old_bundle['points']
+
+
+async def test_new_document_observations_default_and_invalid_reply_keeps_original(journey, monkeypatch):
+    import base64
+    from contextlib import asynccontextmanager
+    from mcp_memory.config import Settings
+    from mcp_memory.core import inference_runtime, storage
+    from mcp_memory.core.documentary_notes import SCHEMA
+    from mcp_memory.core.graph import GraphService
+    from live_mem.core.graph_answer import _sources
+
+    monkeypatch.delenv("DOCUMENTARY_OBSERVATIONS", raising=False)
+    settings = Settings(_env_file=None)
+    journey.settings.extraction_max_text_length = settings.extraction_max_text_length
+    journey.settings.documentary_observations = settings.documentary_observations
+    assert settings.documentary_observations is True
+    with monkeypatch.context() as override:
+        override.setenv("DOCUMENTARY_OBSERVATIONS", "false")
+        assert Settings(_env_file=None).documentary_observations is False
+    journey.settings.temporal_occurrence_extraction = False
+    monkeypatch.setattr(journey.server, "settings", settings)
+    monkeypatch.setattr(journey.server, "check_write_permission", lambda: None)
+    world = journey.world
+    monkeypatch.setattr(world, "get_document_by_hash", AsyncMock(return_value=None), raising=False)
+    monkeypatch.setattr(world, "get_memory", AsyncMock(return_value=SimpleNamespace(ontology=YAML)))
+    async def bounded_read(memory, doc_id, record, max_bytes, deadline):
+        content = (await world.read_extracted_text(memory, doc_id, record)).encode()
+        if len(content) > max_bytes:
+            from mcp_memory.core.temporal import LegacySourceError
+            raise LegacySourceError("read_limit", bytes_read=max_bytes)
+        return content
+    monkeypatch.setattr(world, "read_context_text", bounded_read, raising=False)
+    monkeypatch.setattr(storage, "get_storage_service", lambda: world)
+    journey.extractor._complete = AsyncMock(return_value=SimpleNamespace(text=payload()))
+
+    quotes = ["Ada: I chose Excel.", "Lee: I suggest YNAB.", "Ada: I now choose Mint."]
+    dates = ["May 2", "May 3", "May 4"]
+    rows = [dict(note=q, quote=q, attribution=q.split(":")[0], date=d) for q, d in zip(quotes, dates)]
+    documents = [[0, 1], [1], [0, 2], []]
+    provider = SimpleNamespace(profile=SimpleNamespace(configured_model="test", max_output_tokens=4096),
+                               complete=AsyncMock(side_effect=[
+                                   SimpleNamespace(text=json.dumps({"observations": [rows[i] for i in ids]})
+                                                   if ids else "invalid", finish_reason="stop")
+                                   for ids in documents]))
+    monkeypatch.setattr(inference_runtime, "get_inference_runtime", lambda: SimpleNamespace(chat_provider=lambda: provider))
+
+    # Substitute only Neo4j/S3 transports. Run the product graph reader, vector
+    # search, strict extraction and answer source assembly over the imported bytes.
+    graph = object.__new__(GraphService)
+
+    @asynccontextmanager
+    async def session(*, source_effect):
+        assert not source_effect
+        def respond(cypher, args):
+            assert "memory_id:$memory" in cypher and "ingestion_status:'succeeded'" in cypher
+            return [dict(doc_id=k, filename=d["filename"], source_path=d["source_path"], sha256=d["doc_hash"],
+                         notes=json.dumps(d.get("documentary_notes")), source_record=json.dumps(d["extracted_text"]))
+                    for k, d in world.documents.items() if k in args["ids"] and d["memory_id"] == args["memory"]]
+        async def run(cypher, **params):
+            result = AsyncMock()
+            result.__aiter__.return_value = respond(cypher, params)
+            return result
+        yield SimpleNamespace(run=run)
+
+    graph.session = session
+    monkeypatch.setattr(world, "documentary_observations", graph.documentary_observations, raising=False)
+    orig_meta = world.get_documents_meta
+
+    async def meta(memory_id, ids):
+        return {k: {**v, "sha256": world.documents[k]["doc_hash"]}
+                for k, v in (await orig_meta(memory_id, ids)).items()}
+    monkeypatch.setattr(world, "get_documents_meta", meta)
+    ids = []
+    for n, selected in enumerate(documents):
+        passage = "\n".join(f"{dates[i]}. {quotes[i]}" for i in selected) or "No decision was recorded."
+        result = await journey.server.memory_ingest(memory_id=MEMORY, filename=f"decision-{n}.txt",
+                            source_path=f"decision-{n}.txt", content_base64=base64.b64encode(passage.encode()).decode())
+        assert result["status"] == "ok", result
+        ids.append(result["document_id"])
+        doc = world.documents[ids[-1]]
+        assert world.texts[ids[-1]] == passage
+        record = doc["documentary_notes"]
+        assert record["text_sha256"] == hashlib.sha256(passage.encode()).hexdigest()
+        assert record["incomplete_sections"] == int(not selected)
+        assert [row["quote"] for row in record["notes"]] == [quotes[i] for i in selected]
+    complete = await graph.documentary_observations(MEMORY, "Excel", [ids[0]])
+    assert not complete["index_partial"] and len(complete["observations"]) == 1
+    row = complete["observations"][0]
+    assert row["doc_id"] == ids[0] and not ({"source_path", "filename", "sha256", "text_sha256"} & row.keys())
+    assert set(complete["sources"]) == {ids[0]}
+    assert set(complete["sources"][ids[0]]) == {"sha256", "text_sha256"}
+    assert provider.complete.await_count == len(documents)
+    assert all(call.args[0].response_schema_json == SCHEMA for call in provider.complete.await_args_list)
+    search = await journey.server.memory_query(memory_id=MEMORY, query="Excel Mint YNAB decision", limit=8)
+    assert search["status"] == "ok", search
+    assert {row["doc_id"] for row in search["rag_chunks"]} == set(ids)
+    assert search["documentary_observations"]["index_partial"]
+    sources = _sources(search, "document")
+    block = search["documentary_observations"]
+    for bad in ({}, {ids[0]: {"sha256": "0"*64, "text_sha256": "0"*64}}):
+        broken = {**search, "documentary_observations": {**block, "sources": bad}}
+        assert not any(s.get("observation") for s in _sources(broken, "document"))
+    assert {s["document_id"] for s in sources if not s.get("observation")} == set(ids)
+    for doc_id, selected in zip(ids, documents):
+        evidence = [s["observation_evidence"] for s in sources if s.get("observation") and s["document_id"] == doc_id]
+        assert {e["quote"] for e in evidence} == {quotes[i] for i in selected}
+        for e in evidence:
+            assert world.texts[doc_id][e["start"]:e["end"]] == e["quote"]
+            assert world.texts[doc_id].startswith(e["attribution"], e["attribution_start"])
+            assert world.texts[doc_id].startswith(e["date"], e["date_start"])
+
+    # Exercise the public answer path, including the origin of its citation
+    # numbers after fitting raw document and archive passages before hints.
+    from live_mem.core import graph_answer
+    async def scoped(space_id, question, *, limit, scope, **kwargs):
+        if scope == "document":
+            return {**search, "space_id": space_id, "scope": scope, "memory_id": MEMORY}
+        return {"status": "ok", "space_id": space_id, "scope": scope, "memory_id": "archive",
+                "rag_chunks": [{"doc_id": "archive", "filename": "old.txt", "text": "Other source."}]}
+    engine = SimpleNamespace(query=AsyncMock(side_effect=scoped), answer_graph=AsyncMock(return_value={}))
+    async def reply(request):
+        wire = json.loads(request.messages[1].content)["excerpts"]
+        cited = next(r for r in wire if r.get("source_attribution") == "Ada")
+        assert cited["text"] in quotes and cited["source_date"] in dates
+        assert cited["search_hint_not_evidence"] in quotes
+        return SimpleNamespace(finish_reason="stop", text=json.dumps({"text":"Excel","citations":[cited["number"]]}))
+    reader = SimpleNamespace(profile=SimpleNamespace(context_window=64000, max_output_tokens=4096),
+                             complete=AsyncMock(side_effect=reply))
+    monkeypatch.setattr(graph_answer, "get_inference_runtime", lambda: SimpleNamespace(chat_provider=lambda: reader))
+    for scopes in (["document"], ["document", "mid_archive"]):
+        answer = await graph_answer.answer_question(engine, "space-a", "Excel", scopes, AsyncMock(return_value=None))
+        assert answer["answer"]["status"] == "ok"
+        corpus = next(c for c in answer["corpora"] if c["scope"] == "document")
+        sent = json.loads(reader.complete.await_args.args[0].messages[1].content)["excerpts"]
+        assert corpus["observations_index_partial"] is True
+        assert corpus["observations_supplied"] == len([r for r in sent if "search_hint_not_evidence" in r]) > 0
+        for row, source in zip(sent, answer["sources"], strict=True):
+            assert (row["number"], row["origin"], row["text"]) == (source["number"], source["scope"], source["passage"])
+        cited = answer["sources"][answer["answer"]["citations"][0]-1]
+        assert cited["observation"] and cited["observation_evidence"]["attribution"] == "Ada"
+        if len(scopes) == 2:
+            assert any(r["origin"] == "mid_archive" for r in sent)
+    # Legacy generation, bad quote, and mismatched hash cannot suppress the original.
+    from mcp_memory.core import chunk_render, temporal
+    with monkeypatch.context() as limit:
+        # Exact wire size: a full row fits, one less byte must exclude it.
+        size = len(json.dumps(complete))
+        limit.setattr(chunk_render, "BYTES_PER_RESPONSE", size)
+        assert await graph.documentary_observations(MEMORY, "Excel", [ids[0]]) == complete
+        limit.setattr(chunk_render, "BYTES_PER_RESPONSE", size - 1)
+        assert await graph.documentary_observations(MEMORY, "Excel", [ids[0]]) == {"observations": [], "index_partial": True}
+    for key in ("LEGACY_SECONDS", "LEGACY_SOURCE_BYTES"):
+        with monkeypatch.context() as limit:
+            limit.setattr(temporal, key, 0)
+            assert await graph.documentary_observations(MEMORY, "Excel", [ids[0]]) == {"observations": [], "index_partial": True}
+    # A legacy source_date may actually be an event date. Downgrade the
+    # metadata alone and keep the supported facts and the original source.
+    legacy = world.documents[ids[0]]["documentary_notes"]["notes"][0]
+    legacy.update(date="May 8", date_start=0)
+    downgraded = await graph.documentary_observations(MEMORY, "Excel", [ids[0]])
+    kept, = downgraded["observations"]
+    assert kept["date"] == "" and "date_start" not in kept and kept["quote"] == legacy["quote"]
+    del world.documents[ids[0]]["documentary_notes"]
+    mixed = await graph.documentary_observations(MEMORY, "Excel Mint YNAB decision", ids)
+    assert mixed["index_partial"] and {row["doc_id"] for row in mixed["observations"]} == {ids[1], ids[2]}
+    world.documents[ids[1]]["documentary_notes"]["notes"][0]["quote"] = "L" * len(quotes[1])
+    world.documents[ids[2]]["documentary_notes"]["text_sha256"] = "0" * 64
+    degraded = await journey.server.memory_query(memory_id=MEMORY, query="Excel Mint YNAB", limit=8)
+    assert degraded["documentary_observations"] == {"observations": [], "index_partial": True}
+    assert {s["document_id"] for s in _sources(degraded, "document")} == set(ids)
+    before = provider.complete.await_count
+    for provenance in ("mid_archive", "document"):
+        journey.settings.documentary_observations = provenance == "mid_archive"
+        extra = await journey.server.memory_ingest(memory_id=MEMORY, filename=provenance + ".txt",
+                            metadata={"provenance": provenance}, content_base64=base64.b64encode(b"extra").decode())
+        assert extra["status"] == "ok" and "documentary_notes" not in world.documents[extra["document_id"]]
+    assert provider.complete.await_count == before
+
+    # The optional extractor must propagate cancellation on a later section.
+    from mcp_memory.core import documentary_notes, ingest_pipeline
+    journey.settings.documentary_observations = True
+    cancelling = False
+    async def cancel_next_section(text, provider, *, max_chars, on_section):
+        nonlocal cancelling
+        await on_section(0, len(text))
+        cancelling = True
+        await on_section(1, len(text))
+        pytest.fail("the second section did not observe cancellation")
+    monkeypatch.setattr(documentary_notes, "extract_notes", cancel_next_section)
+    content = b"Another source document."
+    stopped = await ingest_pipeline.run_ingest_pipeline(
+        memory_id=MEMORY, content=content, filename="stop.txt",
+        doc_hash=hashlib.sha256(content).hexdigest(), ontology=YAML, cancel_check=lambda: cancelling)
+    assert stopped["status"] == "cancelled" and "documentary_observations" in stopped["message"]
+
+
+
+
+def test_attribution_needs_exact_evidence_and_unambiguous_quote():
+    from mcp_memory.core.documentary_notes import bind_notes
+    text = "May 2. Ada: I chose Excel.\nMay 3. Lee: I suggest YNAB."
+    rows = [
+        {
+            "note": "Ada chose Excel",
+            "quote": "I chose Excel.",
+            "attribution": "Ada:",
+            "date": "May 2",
+        }
+    ]
+    bound = bind_notes(text, rows)
+    assert len(bound) == 1
+    assert text[bound[0]["start"] : bound[0]["end"]] == "I chose Excel."
+    assert bound[0]["attribution"] == "Ada:"
+    assert not bind_notes(text, [{**rows[0], "quote": "I suggest YNAB."}])
+    dated = bind_notes(text, [{**rows[0], "quote": "May 2. Ada: I chose Excel."}])
+    assert dated[0]["attribution_start"] == text.index("Ada:")
+    assert not bind_notes(text, [{**rows[0], "quote": "invented"}])
+    assert not bind_notes(text + text, rows)
+    unknown = bind_notes(
+        text, [{**rows[0], "attribution": "unknown person", "date": "2027"}]
+    )
+    assert unknown == []
+    event = "May 2. Ada: I will move to Mint on May 4."
+    quote = "Ada: I will move to Mint on May 4."
+    observed, = bind_notes(event, [dict(note="Planned move", quote=quote, attribution="Ada", date="May 4")])
+    assert observed["date"] == "" and "date_start" not in observed
+    observed, = bind_notes(event, [dict(note="Planned move", quote=quote, attribution="Ada", date="May 2")])
+    assert observed["date"] == "May 2" and observed["date_start"] == 0
+    from mcp_memory.core.documentary_notes import verified_note
+    for prefix in ("May 2 — ", "May 2 ", "May 2. ", "May 2: "):
+        full = prefix + quote
+        row, = bind_notes(full, [dict(note="Planned move", quote=full, attribution="Ada", date="May 2")])
+        assert row["date"] == "May 2" and verified_note(full, row)
+    midline, = bind_notes("On May 4, " + quote, [dict(note="Planned move", quote=quote, attribution="Ada", date="May 4")])
+    assert not midline["date"] and verified_note("On May 4, " + quote, midline)
+    # A model-supplied prefix in the middle of prose cannot support a source date.
+    middle = "Example: May 2. " + quote
+    assert bind_notes(middle, [dict(note="Move", quote="May 2. " + quote, attribution="Ada", date="May 2")]) == []
+
+
+
+def test_notes_retain_source_and_fit_a_bound():
+    from mcp_memory.core.documentary_notes import bind_notes, select_notes
+    text = "Ada chose Excel."
+    notes = bind_notes(
+        text, [dict(note="Excel was selected", quote=text, attribution="", date="")]
+    )
+    docs = [
+        dict(
+            doc_id="abc",
+            filename="decisions.md",
+            source_path="decisions.md",
+            sha256="d" * 64,
+            text_sha256="b" * 64,
+            notes=notes,
+        )
+    ]
+    result = select_notes(docs, "What tool was selected?", max_notes=1)
+    assert len(select_notes([{**docs[0], "notes": notes * 120}], "selected")) == 96
+    assert len(result) == 1 and result[0]["doc_id"] == "abc"
+    assert result[0]["quote"] == text and result[0]["sha256"] == "d" * 64
+
+
+def test_sender_metadata_only_applies_to_the_adjacent_paragraph():
+    from mcp_memory.core.documentary_notes import bind_notes
+    body = '{"author":"Mae"}\n\nI choose Mint.\n\n{"author":"Lee"}\n\nI suggest Rose.'
+    item = dict(
+        note="Product suggestion", quote="I suggest Rose.", attribution="Mae", date=""
+    )
+    assert bind_notes(body, [item]) == []
+    (row,) = bind_notes(body, [{**item, "attribution": "Lee"}])
+    assert body[row["attribution_start"] : row["attribution_start"] + 3] == "Lee"
+    oversized = json.dumps({"role": "Lee", "extra": "x"*1100}) + "\n\nI suggest Rose."
+    assert not bind_notes(oversized, [{**item, "attribution": "Lee"}])
+
+
+
+def test_supplements_preserve_raw_budget_and_cannot_relabel_another_generation():
+    import json
+    from live_mem.core.graph_answer import _fit, _payload, _sources
+
+    chunk = dict(
+        doc_id="one", filename="one.txt", text="Raw original.", sha256="d" * 64
+    )
+    row = dict(
+        doc_id="one",
+        sha256=chunk["sha256"],
+        text_sha256="b" * 64,
+        note="source fact",
+        quote="hello",
+        start=0,
+        end=5,
+        attribution="",
+        date="",
+    )
+    result = {
+        "rag_chunks": [chunk],
+        "documentary_observations": {
+            "observations": [
+                row,
+                {**row, "sha256": "a" * 64},
+                {**row, "doc_id": "two"},
+                {**row, "attribution": "unanchored"},
+            ]
+        },
+    }
+    sources = [
+        {**s, "number": i} for i, s in enumerate(_sources(result, "document"), 1)
+    ]
+    assert len(sources) == 2 and sources[1]["passage"] == "hello"
+    assert len(_sources(result, "mid_archive")) == 1
+    for room in (
+        60,
+        120,
+        len(_payload("which?", sources)) - 1,
+        len(_payload("which?", sources)),
+    ):
+        raw = _fit("which?", sources[:1], room)
+        fitted = _fit("which?", sources, room)
+        if raw is None:
+            assert fitted is None
+        else:
+            assert fitted[:1] == raw
+            assert len(_payload("which?", fitted)) <= room
+            assert (len(fitted) == 2) == (room >= len(_payload("which?", sources)))
+
+async def test_observations_respect_the_existing_extraction_text_limit():
+    from mcp_memory.core.documentary_notes import extract_notes
+    provider = SimpleNamespace(profile=SimpleNamespace(configured_model="test", max_output_tokens=4096),
+                               complete=AsyncMock(return_value=SimpleNamespace(
+                                   text='{"observations":[]}', finish_reason="stop")))
+    result = await extract_notes("first and second", provider, max_chars=5)
+    assert provider.complete.await_args.args[0].messages[1].content == "first"
+    assert result["incomplete_sections"] == 1
+
+async def test_observation_offsets_survive_section_boundaries_and_date_prefixes():
+    from mcp_memory.core.documentary_notes import extract_notes, verified_note
+    quote = "Ada: I chose Excel."
+    source = "🥝é" * 5000 + "\n\nMay 23. " + quote + " " * 9000
+    row = dict(note="Excel", quote=quote, attribution="Ada", date="May 2")
+    provider = SimpleNamespace(profile=SimpleNamespace(configured_model="test", max_output_tokens=4096),
+                               complete=AsyncMock(side_effect=[
+                                    SimpleNamespace(text=json.dumps({"observations": rows}), finish_reason="stop")
+                                    for rows in ([], [row])]))
+    result = await extract_notes(source, provider, max_chars=len(source))
+    note, = result["notes"]
+    assert verified_note(source, note) and note["start"] == source.index(quote)
+    assert note["date"] == "" and result["incomplete_sections"] == 0
+    assert len(source[:note["start"]].encode()) > note["start"]
+
+
+async def test_observation_sections_share_deadline_stop_on_failure_and_honor_cancellation(journey, monkeypatch):
+    import asyncio
+    from mcp_memory.core.documentary_notes import extract_notes
+    from mcp_memory.core.ingest_pipeline import IngestCancelled
+    source = "a" * 48000
+    profile = SimpleNamespace(configured_model="test", max_output_tokens=4096)
+    ok = SimpleNamespace(text='{"observations":[]}', finish_reason="stop")
+    original, deadlines = asyncio.timeout_at, []
+    def record(deadline):
+        deadlines.append(deadline)
+        return original(deadline)
+    monkeypatch.setattr(asyncio, "timeout_at", record)
+    for failure in (TimeoutError(), SimpleNamespace(text=ok.text, finish_reason="length")):
+        provider = SimpleNamespace(profile=profile, complete=AsyncMock(side_effect=[ok, failure]))
+        progress = AsyncMock()
+        before = asyncio.get_running_loop().time()
+        out = await extract_notes(source, provider, max_chars=len(source), on_section=progress)
+        assert out["incomplete_sections"] > 0 and not out["notes"]
+        assert provider.complete.await_count == 2 and deadlines[-1] == deadlines[-2]
+        assert before + 119 <= deadlines[-1] <= asyncio.get_running_loop().time() + 120
+        assert [x.args for x in progress.await_args_list] == [(0, 48000), (16000, 48000)]
+    provider = SimpleNamespace(profile=profile, complete=AsyncMock(return_value=ok))
+    with pytest.raises(IngestCancelled):
+        await extract_notes(source, provider, max_chars=len(source), on_section=AsyncMock(side_effect=[None, IngestCancelled()]))
+    assert provider.complete.await_count == 1
+
+
+async def test_document_restore_preserves_valid_observation_record_only(journey):
+    from contextlib import asynccontextmanager
+    from mcp_memory.core.graph import GraphService
+    graph = object.__new__(GraphService)
+    @asynccontextmanager
+    async def session():
+        yield object()
+    graph.session = session
+    graph._run_consumed = AsyncMock()
+    valid = json.dumps({"notes": [], "incomplete_sections": 0, "text_sha256": "a" * 64})
+    docs = [{"id": str(i), "documentary_notes": value} for i, value in enumerate((valid, "bad", None))]
+    out = await graph._import_memory_page({"memory": {"id": MEMORY}, "documents": docs})
+    calls = [c for c in graph._run_consumed.await_args_list if "CREATE (d:Document" in c.args[1]]
+    assert out["documents"] == len(calls) == 3
+    assert all("documentary_notes: $documentary_notes" in c.args[1] for c in calls)
+    assert [c.kwargs["documentary_notes"] for c in calls] == [valid, None, None]

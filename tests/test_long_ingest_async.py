@@ -904,7 +904,7 @@ async def test_run_ingest_pipeline_safe_replace_candidate_staging_and_atomic_pro
                 "source_time": unknown, "event_time": unknown, "valid_time": None}]}
     mock_extractor = object.__new__(ExtractorService)
     source_text = "some text" if source_shape == "short" else "Converted paragraph, one line.\n" * 1400
-    async def completion(messages):
+    async def completion(messages, *, response_schema, **validation_options):
         packet = json.loads(messages[1]["content"].split("TEMPORAL_SOURCE_JSON\n", 1)[1])
         passage = next(p for p in packet["passages"] if p["in_slice"])
         row = body["occurrences"][0]
