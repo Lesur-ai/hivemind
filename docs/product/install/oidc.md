@@ -55,17 +55,17 @@ and rely on the session limits described in [Verify](#verify).
 - If you plan to let the installer's first owner, or accounts imported from
   1.6, sign in through OIDC: their user IDs. The installer prints the owner's
   ID as `owner_id`; an operator also finds every user ID under
-  **Operator tools → Identity & Groups → Users**.
+  **Platform Ops → Users & Groups → Users**.
 
 OIDC providers are configured in a file on the server, read once at startup.
-The Portal lists them under **Identity & Groups → Identity providers** but does
+The Portal lists them under **Users & Groups → Identity providers** but does
 not edit them.
 
-The Portal has no setup form for providers. Under **First-time setup**, the
-sign-in panel only says that sign-in providers are configured by the
-deployment operator in the OIDC connections file, next to **Assign the first
-operator**. Configure providers with the connections file and the
-`oidc provision` command below.
+The Portal has no setup form for providers, and the sign-in panel shows nothing
+for the person who deployed the server. Their own page, `https://<your server>/#/first-operator`,
+only says that sign-in providers are configured by the deployment operator in
+the OIDC connections file, next to **Assign the first operator**. Configure
+providers with the connections file and the `oidc provision` command below.
 
 ## Steps
 
@@ -340,9 +340,9 @@ back-channel logout: signing out of Hivemind ends the Hivemind session only.
    sign-in panel shows **Continue with** followed by your provider's name.
 2. Sign in with an account from an allowed domain. You return to the Portal,
    signed in, with no access to shared spaces yet.
-3. As an operator, open **Operator tools → Identity & Groups → Users**: the new
+3. As an operator, open **Platform Ops → Users & Groups → Users**: the new
    account is listed. Grant it access to the spaces it needs.
-4. Under **Identity & Groups → Identity providers**, the connection is listed
+4. Under **Users & Groups → Identity providers**, the connection is listed
    as active.
 5. Sign in with an account from a domain you did not allow. The sign-in ends
    on **This account cannot be used here**, and no account is created.
@@ -361,7 +361,7 @@ A person's user ID and provider link stay stable; the email is profile data.
 - **At sign-in.** When the provider returns a different verified email for an
   already linked account, Hivemind updates the account's email in the same
   transaction.
-- **By an operator.** In **Identity & Groups → Users**, open the user and
+- **By an operator.** In **Users & Groups → Users**, open the user and
   choose **Edit email**. A verified provider may update it again at the next
   sign-in. An address that another account already holds is refused. For a
   pending installed or imported account, verify the address first: someone
@@ -375,7 +375,7 @@ until the conflict is resolved. Nothing is changed or merged: both accounts,
 their email addresses, agents, credentials and grants stay as they were.
 To resolve it, either correct the person's address at the identity provider,
 or have an operator give the other account a different address with
-**Edit email** in **Identity & Groups → Users**, after checking which account
+**Edit email** in **Users & Groups → Users**, after checking which account
 should own the address. Then the person signs in again.
 
 An email change never moves agents, credentials, grants, the personal space or

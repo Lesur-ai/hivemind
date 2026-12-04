@@ -170,9 +170,10 @@ def test_main_prompt_is_english_and_preserves_source_material_verbatim() -> None
     assert "=== LIVE NOTES TO INTEGRATE (1 notes) ===" in user_prompt
     # The day written and the measured size travel with the inputs.
     assert "[agent=agent-a, category=decision, date=2026-08-01]" in user_prompt
-    assert "--- File: activeContext.md (" in user_prompt
-    assert " bytes) ---\n" in user_prompt
-    assert "--- End file: activeContext.md ---" in user_prompt
+    fence = messages[1]["fence_nonce"]
+    assert f"<<{fence} File: activeContext.md (" in user_prompt
+    assert " bytes)>>\n" in user_prompt
+    assert f"<<{fence} end File: activeContext.md>>" in user_prompt
     assert "SYNTHÈSE PRÉCÉDENTE" not in user_prompt
     assert "catégorie=decision" not in user_prompt
     assert "--- Fichier:" not in user_prompt
@@ -262,6 +263,6 @@ async def test_compaction_prompt_is_english() -> None:
         message["content"]
         for message in service._complete_chat.calls[0]["messages"]
     )
-    assert "Return concise English Markdown" in prompt
+    assert "Write concise English Markdown in the text field" in prompt
     assert "Fusionne les informations redondantes" not in prompt
     assert service._complete_chat.calls[0]["retry_policy"] == "none"

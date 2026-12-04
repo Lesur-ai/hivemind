@@ -9,22 +9,22 @@ CLI and do not open a Portal session.
 
 ## Where it lives
 
-Account, Identity & Groups, Tenants and Memory Operations are ordinary Portal screens, with the same chrome,
+Account, Users & Groups, Tenants and Memory Operations are ordinary Portal screens, with the same chrome,
 sidebar, theme and session handling as Spaces or Configuration (#1682). The sign-in
 card only signs in.
 
 | Screen | Route | Who sees it |
 | --- | --- | --- |
 | Account | `#/account` (`personal`, `agents`, `security`, and `groups` / `projects` for a delegated manager) | every signed-in browser session, in the primary navigation |
-| Identity & Groups | `#/identity` (`users`, `agents`, `groups`, `providers`, `claude-auto-connect`; the former `#/identity/projects` opens Memory Operations) | a deployment operator, in the Operator tools |
-| Tenants | `#/operator/tenants` (the former `#/identity/tenants` opens it) | a deployment operator, in the Operator tools |
-| Memory Operations | `#/operator/memory` (also the former `#/identity/projects`) | a deployment operator, in the Operator tools |
+| Users & Groups | `#/identity` (`users`, `agents`, `groups`, `providers`, `claude-auto-connect`; the former `#/identity/projects` opens Memory Operations) | a deployment operator, in Platform Ops |
+| Tenants | `#/operator/tenants` (the former `#/identity/tenants` opens it) | a deployment operator, in Platform Ops |
+| Memory Operations | `#/operator/memory` (also the former `#/identity/projects`) | a deployment operator, in Platform Ops |
 
 The **Claude Auto-connect** tab requires a deployment operator session with
 active membership in the selected tenant.
 
 Account holds your personal space and granted rights, your own agents and credentials
-(an operator manages all agents under Identity & Groups), Change email and local
+(an operator manages all agents under Users & Groups), Change email and local
 password, authenticator and recovery codes. A person without operator rights who
 opens an operator route lands on the nearest Account tab. Direct URLs, reload and
 back/forward work; a tab change keeps the open screen, so an unconfirmed request
@@ -58,9 +58,16 @@ not the role. The tenant's creator and the installation's first owner are record
 Claude Auto-connect join as `member`.
 
 Before anyone has signed in, the sign-in card offers local sign-in and the provider
-buttons, plus one **First-time setup** entry holding a
-pointer to the OIDC connections file and **Assign the first operator**. Sign out to
-reach it again: it is not shown to a signed-in person. A session the card still finds
+buttons, and nothing for the deployment operator. The person who deployed the server
+has their own page, `/#/first-operator`, which needs no session: it holds a pointer to
+the OIDC connections file and **Assign the first operator**. It offers that form only
+while no person holds the deployment operator capability: the page asks
+`GET /api/auth17/browser/first-operator`, which answers `{"open": true}` or
+`{"open": false}` and nothing else, when it loads and again after a grant. Once an
+operator exists the page shows a short message and a link back to sign-in, no form.
+The read is a hint for the page, not a control: the installation capability's routes,
+`user-lookups` and `deployment-grants`, are unchanged. If the answer cannot be read
+the page shows no form and offers a retry. A session the sign-in card still finds
 (a sign-out that could not be confirmed) offers only **Sign out**.
 
 ## Sign in and authority
@@ -84,7 +91,15 @@ The server records the creator once, at creation, as a reference: the
 signed-in account, or for an API credential the account it belonged to, or
 the standalone agent. The Spaces list column **Created by** and the space
 detail show that account's or agent's current name, never an e-mail address.
-An account without a display name shows **Unnamed account**. Personal spaces show **System** as creator and the user separately as owner. Other states:
+An account without a display name shows a name derived from its e-mail address
+(#3311): `jane.doe+test@example.org` shows **Jane Doe**. The part before the
+last `@` is cut at the first `+`, split on `.`, `_` and `-`, each piece gets a
+capital first letter and the pieces are joined with spaces. The domain and the
+full address are never shown, but **the part of a person's address before the
+`@` is therefore visible to every reader of the space, agents included**. The
+derived name is not stored: a name sent by the identity provider at sign-in, or
+set by an operator with **Edit name**, replaces it. **Unnamed account** remains
+for an account or agent with nothing usable. Personal spaces show **System** as creator and the user separately as owner. Other states:
 - **From legacy Owner field**: the free label kept from 1.6;
 - **Restored from an archive**: a restored or imported space, with its
   creator when the archive names an account of this deployment;
@@ -192,7 +207,7 @@ or address.
 
 ## Administration
 
-Under **Identity & Groups → Users**, an operator can create a local account,
+Under **Users & Groups → Users**, an operator can create a local account,
 inspect an account and its current access, edit its email, and grant or revoke
 the deployment operator role. The inventory is scoped to the selected tenant.
 An operator grant applies across the deployment. Only active accounts can
@@ -261,11 +276,46 @@ still decide every reported right. Spaces outside an exact credential ceiling
 cannot qualify and are skipped. These derived views never enter admission or
 persist across inventory calls.
 
-The complete access inventory is currently unpaginated and refuses responses
-above 450,000 JSON bytes with 503 `control_capacity`. This is an administrative
-projection limit, not loss of retained access state; use the operator native
-surface to inspect/manage a larger deployment. Inventory paging remains future
-work. Lower global response budgets must be sized consistently with this bound.
+The inventory lists only credentials that can still authenticate: a revoked
+credential, or one past its expiry, is not listed and gets no computed rights
+(#3290). Daily housekeeping deletes expired OAuth access credentials, which
+every token refresh otherwise leaves behind; it keeps one named by a queued or
+running job and the one of a connection's current refresh grant.
+
+An agent that is not active (suspended or deleted) stays listed, with an empty
+`effective_rights` list and none computed for its credentials: admission
+refuses it whatever grants it still holds.
+
+The Portal's whole-document reads share one bound: the application response
+ceiling (`RESPONSE_MAX_BYTES`, 524,288 by default) minus a margin of 74,288
+bytes, that is 450,000 JSON bytes by default. It follows a changed ceiling, so
+these reads never reach the ceiling's own truncation; the Portal treats a body
+that the ceiling truncated (`_truncated`, `X-Response-Truncated`) as a size
+refusal, never as data. Above that bound the inventory is reduced
+instead of refused, and the response says how in `partial`:
+
+```json
+"partial": {"cap_bytes": 450000, "reduced": [
+  {"collection": "agents", "reduction": "effective_rights_omitted"},
+  {"collection": "grants", "reduction": "paged", "returned": 1200, "total": 3100, "next": "<grant_id>"}]}
+```
+
+First the derived `effective_rights` lists of `credentials`, `memberships`,
+`agents`, `users` and `groups` are left out: the key is absent, never an empty
+list. If that is not enough, `grants` is returned in `grant_id` order up to the
+bound, and `GET /api/auth17/browser/access?grants_after=<grant_id>` returns the
+following page as `{"grants": [...], "grants_next": <grant_id or null>}`, under
+the same session admission and the same visibility rules. The Portal reads every
+page and shows a notice. One agent's left-out rights are read on demand with
+`GET /api/auth17/browser/access?agent_rights=<agent_id>`, which returns
+`{"agent_id": ..., "effective_rights": [...]}` as the inventory computes them,
+or 403 `control_authority` for an agent this session's inventory does not list;
+the agent drawer uses it, and keeps the spaces known from the agent's own
+grants listed if that read fails. A complete inventory carries no `partial` field. Only
+an inventory that exceeds the bound without any grant is still refused with 503
+`control_capacity`; this is a projection limit, not loss of retained access
+state. Each over-bound read logs one Core warning with the route, the byte size,
+the bound and the size of each list, without identifiers.
 
 Grant and membership reductions use the existing durable deny/drain/finalize
 workflow. Scoped human reductions require an independently configured phase
@@ -330,7 +380,9 @@ route accepts no other parameter and changes nothing. An ordinary member, an
 agent, an operator whose sign-in is pending (promotion not yet followed by a
 new sign-in) or whose standard-profile evidence is no longer current, gets 403
 `control_authority`; the check is repeated after the counters are read. The
-response is refused above 450,000 JSON bytes with 503 `control_capacity`.
+response is refused above the same bound with 503 `control_capacity`, and
+Core logs one warning with the route, the size and the bound. The Portal words
+this refusal as a size limit, not as an outage.
 
 An operator who needs to read a space's content still grants themselves a right
 on it, through the ordinary grant path: that grant is recorded by its own audit
@@ -424,9 +476,9 @@ before the restore makes it refuse with `backup_restore_target`.
 
 ### The Memory Operations screen (#2195)
 
-Memory Operations (`#/operator/memory`, Operator tools) is the Portal screen over the
+Memory Operations (`#/operator/memory`, Platform Ops) is the Portal screen over the
 two routes above, and the only place where an operator manages projects (Guillaume,
-2026-11-10; Identity & Groups no longer has a Projects and rights tab, and its former
+2026-11-10; Users & Groups no longer has a Projects and rights tab, and its former
 address opens this screen). It lists every space of the selected tenant by project, then the
 spaces in no project (personal spaces included). Each row shows the failures recorded
 over the selected 24 hours, 7 days or 30 days and the current incident count. Missing
@@ -457,7 +509,7 @@ project resource, `grant_remove`.
 A personal space shows its operations only: nothing to grant, remove, attach or change, and no
 way to its page. **Open space page** leads to a common space's own page, where the
 ordinary space rights apply. Every change goes through the same access action path,
-step-up confirmation and unconfirmed-request tracking as Identity & Groups.
+step-up confirmation and unconfirmed-request tracking as Users & Groups.
 
 ## Operator settings, diagnostics and legacy credential controls (#1618)
 
@@ -486,7 +538,7 @@ second login:
   `space_invite_token`) is not available to a session, and cannot work on a v3
   registry for any caller: the legacy token store refuses to read or write it.
   Its supported equivalent is this screen: users, agents, credentials, groups,
-  projects and grants. The Space Settings "Access" card opens **Identity & Groups**
+  projects and grants. The Space Settings "Access" card opens **Users & Groups**
   for an operator and **Account** otherwise. Managing an agent credential is an
   explicit action there, never a prerequisite to use the Portal. The legacy token
   screens (`#/access`, `#/identity/tokens`) were removed (#1740) and no Portal link

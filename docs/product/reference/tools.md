@@ -207,7 +207,7 @@ The Portal uses these read tools for its activity views.
 
 | Tool | Access | Purpose |
 | --- | --- | --- |
-| `admin_configuration` | Operator | Effective settings, secrets shown as present or absent only. Behind **Operator tools → Configuration**. |
+| `admin_configuration` | Operator | Effective settings, secrets shown as present or absent only. Behind **Platform Ops → Configuration**. |
 | `admin_audit_recent` | Operator | Recent in-process audit events since the last restart. Behind the Audit screen. |
 | `inference_self_test` | Operator | A bounded check that the chat and embedding providers answer. |
 | `admin_gc_notes` | Operator | Clean up orphaned notes older than a set age, by consolidating or deleting them. Destructive; dry run unless confirmed. On a 1.7 deployment, only the system operator agent imported from 1.6 can run it; Portal sessions cannot. |

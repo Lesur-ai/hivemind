@@ -138,6 +138,8 @@ class Settings(BaseSettings):
     # défaut : prompt identique à la 1.6.2 ; le texte extrait et le contexte
     # source des chunks restent conservés (origine `context_only`).
     temporal_occurrence_extraction: bool = False
+    # Derived evidence for new documentary imports; no backfill on upgrade.
+    documentary_observations: bool = True
 
     # =========================================================================
     # Embedding (compatibilité `.env` legacy uniquement — la taille de vecteur

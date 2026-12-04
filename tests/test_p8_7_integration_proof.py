@@ -133,10 +133,10 @@ _RETIRED_DISCLAIMER_FR = "implémentation héritée, pas la surface produit cibl
 # The shipped admin console information architecture (P8 IA). These labels must
 # appear in the README console description — English and French.
 _SHIPPED_CONSOLE_LABELS = (
-    "Dashboard", "Spaces", "Consolidation", "Audit", "Access", "Operator tools",
+    "Dashboard", "Spaces", "Consolidation", "Audit", "Access", "Platform Ops",
 )
 _SHIPPED_CONSOLE_LABELS_FR = (
-    "Dashboard", "Spaces", "Consolidation", "Audit", "Access", "Outils opérateur",
+    "Dashboard", "Spaces", "Consolidation", "Audit", "Access", "Platform Ops",
 )
 
 
@@ -198,7 +198,7 @@ def test_readme_console_section_matches_shipped_console() -> None:
     assert not missing_fr, (
         "README.fr.md Hivemind Portal section is missing shipped "
         f"IA label(s): {missing_fr}. Elle doit décrire Dashboard, Spaces, "
-        "Space Detail, Consolidation, Audit, Access et Outils opérateur."
+        "Space Detail, Consolidation, Audit, Access et Platform Ops."
     )
 
 

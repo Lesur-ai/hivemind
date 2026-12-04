@@ -34,6 +34,17 @@ Hivemind can start in a degraded state without a provider. Authenticated
 A partial role, a mixed configuration or an unknown inference variable also
 causes startup to fail before any provider network access.
 
+### Chat model requirement
+
+Choose a chat model and endpoint that enforce JSON Schema structured output.
+Hivemind sends a schema for every generation, including corrections and readiness
+probes. OpenAI-compatible endpoints must support strict `response_format`; native
+Anthropic endpoints must support `output_config.format`. If an endpoint refuses
+a schema, the operation reports the failure and keeps its source data. The
+readiness probe checks the text envelope; each operation validates its own
+schema and its source references. An accepted HTTP request alone does not prove
+that a gateway constrained generation.
+
 ### Supported profiles
 
 The [provider profiles reference](https://github.com/Lesur-ai/hivemind/blob/main/docs/INFERENCE_PROVIDER_PROFILES.md#exact-profiles)
@@ -190,7 +201,7 @@ Hivemind never rewrites or deletes vectors automatically.
     under your cost policy.
 
     1. Sign in to the Portal at `https://hivemind.example.org` as a
-        deployment operator. **Operator tools** must show **Configuration**.
+        deployment operator. **Platform Ops** must show **Configuration**.
     2. In that same tab, open the browser's developer console and run this
         request. Your browser may first ask you to allow pasting.
 

@@ -505,6 +505,15 @@ def store_human_operator(q, user_id, tenant_id=None):
                     for t in q.scan('tenants')))
 
 
+def store_first_operator_open(q):
+    """Whether no person holds a usable deployment operator capability (#3323).
+
+    The one fact the first-operator page may ask anonymously. It uses the predicate that decides who can reach
+    administration, so a grant nobody can use (revoked, user not active, no active membership) leaves it open.
+    """
+    return not any(store_human_operator(q, grant['user_id']) for grant in q.scan('operator_grants'))
+
+
 def protect_last_operator(q, principal_kind, principal_id, tenant_id=None):
     """Preserve an active human or imported system operator."""
     grant = q.get('operator_grants', (principal_id,)) if principal_kind == 'user' else None

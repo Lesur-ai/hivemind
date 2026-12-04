@@ -1,6 +1,6 @@
 /** Dashboard (#698, STATS-5): the interactive statistical Dashboard of EPIC #692.
  * One controller, two destinations (#1458). Mode `dashboard` is the analytical page: the
- * summary only. Mode `operations` is the Operator-tools page: one bounded cycle per
+ * summary only. Mode `operations` is the Platform Ops page: one bounded cycle per
  * refresh of `space_activity_summary` and `space_activity_operations` (contract §7, §9.3:
  * two analytics calls), plus, only while the summary reports active consolidations, one
  * operations lookup of their spaces and one `bank_consolidation_queues` read for the live
@@ -75,7 +75,7 @@
         return true;
     }
 
-    // Identity and access shortcuts open the native administration. A Google/OIDC browser session
+    // Users & Groups shortcuts open the native administration. A Google/OIDC browser session
     // (#1593) has the read API tier, so its operator capability decides; token sessions keep manage.
     function _canIdentity(identity) {
         return identity && identity.auth_mode === 'browser'

@@ -273,7 +273,7 @@ after later writes is not a rollback and can lose or orphan state.
       will use OIDC to their connection under `pending_user_connections`. The
       connection must allow the domain of that user's verified address;
     - for people who will use local sign-in, a deployment operator chooses
-      **Add local sign-in** on their row in **Identity & Groups → Users** and
+      **Add local sign-in** on their row in **Users & Groups → Users** and
       hands over the one-time setup access privately. Without any operator
       able to sign in yet, keep Core stopped and issue an offline setup code
       for one imported deployment operator:
@@ -407,7 +407,7 @@ connection.
 ## Verify
 
 - The MCP `system_about` result reports `authority_source: store`.
-- An operator signs in to the Portal, and **Identity & Groups → Users** shows
+- An operator signs in to the Portal, and **Users & Groups → Users** shows
   the imported users and agents you expected from the report.
 - An imported 1.6 bearer still works for MCP: imported secret hashes, expiry
   and revocation are preserved.
@@ -434,7 +434,7 @@ connection.
   captures to long memory, and `global_pause`, `not_allowlisted` or
   `space_disabled` for the others.
 - The people still to sign in are the report's `pending_users`, and
-  **Identity & Groups → Users** shows each account's status. The offline
+  **Users & Groups → Users** shows each account's status. The offline
   `pending-users` command lists only accounts **Pending** for at least 90
   days, and deletes none, so it prints nothing in the first 90 days:
 
@@ -454,7 +454,7 @@ Then review the access the import created:
   role itself and Read, Read + write and Manage on every common space of its
   tenant, including spaces created later, and on no personal space. No grant
   on a space carries this access, so it cannot be reduced space by space.
-  Under **Identity & Groups → Agents and credentials**, suspend the agent to
+  Under **Users & Groups → Agents and credentials**, suspend the agent to
   end it: suspension also stops work the agent already queued, which
   revoking its credential alone does not. To keep a client working, issue a
   new credential for the agent and revoke the imported one, or move the

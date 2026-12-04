@@ -581,6 +581,27 @@ async def run_ingest_pipeline(
             from .temporal import extracted_text_record
             await _storage().put_extracted_text(memory_id, doc_id, extraction.source_text)
             text_record = extracted_text_record(extraction.text_provenance, memory_id, doc_id)
+        note_record = None
+        if (getattr(settings, "documentary_observations", False) is True and text_record is not None
+                and (metadata or {}).get("provenance") != "mid_archive"):
+            try:
+                from .documentary_notes import extract_notes
+                from .inference_runtime import get_inference_runtime
+                async def note_progress(position, limit):
+                    _check_cancel("documentary_observations")
+                    await _report("llm_extract", 60, f"Documentary observations: {position}/{limit} characters")
+
+                note_record = await extract_notes(
+                    text, get_inference_runtime().chat_provider(), max_chars=settings.extraction_max_text_length,
+                    on_section=note_progress,
+                )
+                note_record["text_sha256"] = source_context.text_sha256
+            except IngestCancelled:
+                raise
+            except Exception as exc:
+                print(f"[Ingest] Optional observations unavailable ({type(exc).__name__})", file=sys.stderr)
+                # This secondary extraction must preserve the indexed source.
+                note_record = None
         chunks_stored = 0
         EMBED_BATCH_SIZE = 5
         chunks = []
@@ -661,6 +682,7 @@ async def run_ingest_pipeline(
             ingestion_status="running",
             last_ingest_job_id=last_ingest_job_id,
             **({"extracted_text": text_record} if text_record is not None else {}),
+            **({"documentary_notes": note_record} if note_record is not None else {}),
         )
         graph_result = await _graph().add_entities_and_relations(
             memory_id=memory_id, doc_id=doc_id, extraction=extraction

@@ -8,7 +8,7 @@ is the default Portal entry: it owns the login, session and navigation of
 `admin-api.js`.
 
 Local builds support Node 24.22.0 / npm 11.19.1. The pinned Docker build uses
-Node 26.12.1 / npm 11.20.0. Both must reproduce the same frozen output:
+Node 26.13.1 / npm 11.20.0. Both must reproduce the same frozen output:
 
 ```sh
 npm ci --ignore-scripts --no-audit

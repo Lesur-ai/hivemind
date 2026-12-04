@@ -1,4 +1,4 @@
-/* #1682: Account (`#/account[/tab]`) and Identity & Groups (`#/identity[/tab]`); #2189 adds
+/* #1682: Account (`#/account[/tab]`) and Users & Groups (`#/identity[/tab]`); #2189 adds
  * Tenants (`#/operator/tenants`) and #2195 Memory Operations (`#/operator/memory`). All are routed screens of the React shell. The native browser-session client
  * in the shell owns every read and action (/api/auth17/browser/*); this module
  * only hands it the empty container of the current route and withdraws it when
@@ -24,8 +24,8 @@
 
     AdminViews.register('account', render('account'));
     AdminViews.register('identity', render('identity'));
-    // #2189: Tenants is its own Operator-tools screen; it has no tabs.
+    // #2189: Tenants is its own Platform Ops screen; it has no tabs.
     AdminViews.register('tenants', render('tenants'));
-    // #2195: Memory Operations, an Operator-tools screen without tabs, served by the same access client.
+    // #2195: Memory Operations, a Platform Ops screen without tabs, served by the same access client.
     AdminViews.register('memory-operations', render('memory'));
 })();

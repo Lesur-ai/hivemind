@@ -57,6 +57,16 @@ export async function harness(page, theme = 'light', initial = {}) {
 
 export const toolCalls = (state, name) => state.portal.calls.filter(call => call.tool === name);
 export const overlayHidden = page => expect(page.locator('#loginOverlay')).toHaveClass(/hidden/);
+// #3323: the sign-in card has nothing meant for the person who deployed the server: no section, note, form or link.
+export async function noOperatorSetup(page) {
+  const card = page.locator('#loginOverlay');
+  await expect(card.getByRole('button', { name: /First-time setup|Platform Ops|Deployment operator setup|Assign the first operator/ })).toHaveCount(0);
+  await expect(card.locator('[data-slot="collapsible-trigger"]')).toHaveCount(0);
+  await expect(card.locator('a[href*="first-operator"]')).toHaveCount(0);
+  await expect(card.getByLabel('Bootstrap credential')).toHaveCount(0);
+  await expect(card.getByRole('form', { name: 'Assign the first operator' })).toHaveCount(0);
+  await expect(card).not.toContainText(/First-time setup|Platform Ops|Deployment operator setup|Provider setup|OIDC connections file|bootstrap|first operator/i);
+}
 export const noHorizontalScroll = async page => expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
 
 export async function navLink(page, name) {

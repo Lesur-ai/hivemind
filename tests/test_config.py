@@ -250,6 +250,23 @@ class TestCompactionValidation:
         assert _make_settings(bank_file_max_size=1).bank_file_max_size == 1
 
 
+class TestArchiveProjectionValidation:
+    def test_projection_deadline_defaults_to_one_minute(self, monkeypatch):
+        monkeypatch.delenv("MID_ARCHIVE_PROJECTION_TIMEOUT_SECONDS", raising=False)
+        assert Settings.model_fields["mid_archive_projection_timeout_seconds"].default == 60
+        assert _make_settings().mid_archive_projection_timeout_seconds == 60
+
+    @pytest.mark.parametrize("seconds", (60, 900, 3600))
+    def test_projection_deadline_accepts_its_range(self, seconds):
+        settings = _make_settings(mid_archive_projection_timeout_seconds=seconds)
+        assert settings.mid_archive_projection_timeout_seconds == seconds
+
+    @pytest.mark.parametrize("seconds", (0, 59, 3601))
+    def test_projection_deadline_refuses_a_value_outside_its_range(self, seconds):
+        with pytest.raises(ValueError, match="MID_ARCHIVE_PROJECTION_TIMEOUT_SECONDS"):
+            _make_settings(mid_archive_projection_timeout_seconds=seconds)
+
+
 class TestTemperatureValidation:
     def test_temperature_out_of_range(self):
         with pytest.raises(ValueError, match="LLMAAS_TEMPERATURE"):

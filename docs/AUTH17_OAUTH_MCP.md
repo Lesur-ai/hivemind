@@ -449,7 +449,7 @@ not established by this evidence.
    connector. Open **Managed authorization**, choose **Claude-issued** and
    copy the issuer URL for the organization.
 3. Sign in to Hivemind as a deployment operator with active membership in
-   the intended tenant, select it, and open **Operator tools → Identity &
+   the intended tenant, select it, and open **Platform Ops → Users &
    Groups → Claude Auto-connect**. Enter the issuer URL and confirm your
    identity when prompted. Copy **Tenant ID** to the Claude setup so the
    assertion names the intended tenant.

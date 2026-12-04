@@ -104,7 +104,7 @@ function Access({ section, session }) {
       <TableHead>Client</TableHead><TableHead>Can</TableHead><TableHead>Expires</TableHead></TableRow></TableHeader><TableBody>{data.rows.map((row, index) => <TableRow key={index}>
         <TableCell>{row.name}</TableCell><TableCell><span className="hm-space-settings-perms">{row.permissions.map(p => <Badge key={p} color={p === 'admin' ? 'purple' : 'gray'}>{p}</Badge>)}{row.allSpaces ? <span className="hm-space-settings-muted">all spaces</span> : null}</span></TableCell>
         <TableCell>{row.expiresAt ? window.fmtTimestamp(row.expiresAt).text : 'Never'}</TableCell></TableRow>)}</TableBody></Table> : <p className="hm-space-settings-muted">No active token grants access to this space.</p>}</State>}
-    {can ? <p className="hm-space-settings-muted">Token administration, revocation and purge are no longer available in the Portal. A signed-in operator manages who may use this space in Identity & Groups.</p> : null}
+    {can ? <p className="hm-space-settings-muted">Token administration, revocation and purge are no longer available in the Portal. A signed-in operator manages who may use this space in Users & Groups.</p> : null}
   </Card>;
 }
 

@@ -15,7 +15,7 @@ Agents notice what others are doing, inherit what others have learned, and
 understand complex projects together.
 
 [![protocol](https://img.shields.io/badge/protocol-MCP-00A7C7?style=flat-square)](#what-hivemind-is)
-[![version](https://img.shields.io/badge/version-1.7.0-9CA3AF?style=flat-square)](https://docs.hivemind.lesur.ai/releases/)
+[![version](https://img.shields.io/badge/version-1.7.1-9CA3AF?style=flat-square)](https://docs.hivemind.lesur.ai/releases/)
 [![CI](https://github.com/Lesur-ai/hivemind/actions/workflows/ci.yml/badge.svg)](https://github.com/Lesur-ai/hivemind/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-Apache--2.0-111827?style=flat-square)](#license)
 [![python](https://img.shields.io/badge/python-3.14-F59E0B?style=flat-square)](#i-want-to-try-it-on-my-computer)
@@ -26,36 +26,40 @@ Français · [README.fr.md](README.fr.md)
 
 </div>
 
+<p align="center">
+  <img src="assets/readme/personal-space-overview.webp" width="820" alt="The Overview of a personal space in the Hivemind Portal: recent notes from several assistants, counts for the three memory levels, consolidation and the knowledge graph.">
+</p>
+
 ---
 
 ## What Hivemind is
 
+Hivemind gives your AI assistants and agents a memory that lasts beyond the
+conversation. They know your projects, your habits, what you decided three
+weeks ago and why. You stop explaining everything again, and each new
+conversation starts where the last one ended. That memory is your **second
+brain**.
+
+Your team needs part of what you know: the answer a customer was given, the
+reason a supplier was dropped, the procedure only one person had in mind.
+With Hivemind each person keeps a private memory and chooses what to share
+from it. What the members share adds up to the team's **meta-brain**, its
+collective memory, and every teammate's assistant reads it.
+
 Hivemind is a memory and context layer for AI agents. It does two things:
 
-- **Coordination.** Agents driven by Claude, ChatGPT, Mistral, Qwen or other
-  models connect to Hivemind through the
+- **Coordination.** Assistants and agents driven by Claude, ChatGPT, Mistral,
+  Qwen or other models connect to the same memory through the
   [Model Context Protocol](https://modelcontextprotocol.io/) (MCP). They write
   down what they learn and decide, and read what the others left, whatever
   their vendor.
-- **Long context.** Hivemind ingests your document collections and builds
-  connected knowledge from them: the entities and relations they mention, and
-  their passages indexed by meaning. Every agent searches it in its own words
-  for the context it needs.
+- **Long context.** Hivemind ingests your document collections, such as
+  specifications, contracts or policies, and connects what they say: the
+  entities and relations they mention, and their passages indexed by meaning.
+  Every agent searches them in its own words for the context it needs.
 
-The memory runs on a machine you control.
-
-Memory is kept in **spaces**, one per project, team or person. Each space has
-three levels:
-
-| Level | In plain words | Needs a language model |
-| --- | --- | --- |
-| `short` | Notes agents write as they work: observations, decisions with their reason, questions, todos. | No |
-| `mid` | An organised Markdown summary that Hivemind writes from those notes, for the next session to read. | Yes, a chat model |
-| `long` | Connected knowledge built from the documents you ingest and from the summaries, so agents find context by meaning. | Yes, chat and embedding models |
-
-Hivemind uses the chat and embedding models you choose, from frontier models
-to open-source models you run on your own hardware with Ollama or any
-OpenAI-compatible server.
+The memory runs on a machine you control. When you change assistant, the new
+one connects to the same memory.
 
 ---
 
@@ -72,36 +76,60 @@ OpenAI-compatible server.
 - **See what your agents did.** The Portal shows each space's notes, summary,
   documents and activity.
 
+The [tutorial](https://docs.hivemind.lesur.ai/tutorials/share-a-decision/) hands a decision
+from one agent to another, step by step.
+
+<p align="center">
+  <img src="assets/readme/oauth-consent.webp" width="420" alt="The Hivemind consent page for connecting ChatGPT: the name of the new agent and a checkbox for each space the assistant may use.">
+</p>
+
+<p align="center"><em>When you connect an assistant, you tick the spaces it may use.</em></p>
+
 ---
 
-## Three short stories
+## Who reads what
 
-**A second brain.** On Monday you and your agent settle how invoices are
-numbered, and why. The agent writes the decision down. On Thursday a new
-session on the same project reads the summary first and starts from that
-decision. For a detail of the accounting standard you ingested last month, it
-searches in its own words and gets the relevant passage.
+- **Your personal space is private.** You and the agents you allow read it.
+  Nobody else can be invited into it, and operators see that it exists with
+  no view of its content.
+  [Your personal space](https://docs.hivemind.lesur.ai/use/personal-space/)
+  gives the complete rules.
+- **A shared space has rights.** Each person, group and agent gets
+  **Read**, **Read + write** or **Manage** on it.
+- **You choose what each assistant sees.** Each of your agents has its own
+  right on each space you use.
+- **Operators manage access, not content.** The operator role covers
+  accounts, groups and rights and gives no right on the content of spaces.
+  Each change they make is recorded in the audit log.
 
-**Agents from different vendors working together.** Claude Code refactors the
-billing module and notes what it changed. Codex, asked to review, reads those
-notes in the same space before it opens a file, and records its findings
-there. Each note carries the name of the agent that wrote it.
+<p align="center">
+  <img src="assets/readme/account-agents.webp" width="820" alt="The Account, Agents page of the Hivemind Portal: one agent's panel with its right on each space and its tokens.">
+</p>
 
-**A team meta-brain.** Your team runs one Hivemind server. People sign in with
-a local account or through your identity provider. Each person, group and agent
-has access to the spaces they need. A colleague publishes a client decision
-from their personal space, a manager of the team space approves it, and every
-agent working for the team reads it there. Members of your Claude
-organisation connect with Claude Auto-connect.
+<p align="center"><em>In your account, each agent has its own right on each space and its own tokens.</em></p>
 
-Follow one of these stories step by step in the
-[tutorial](https://docs.hivemind.lesur.ai/tutorials/share-a-decision/).
+---
+
+## How memory is organised
+
+Memory is kept in **spaces**, one per project, team or person. Each space has
+three levels:
+
+| Level | In plain words | Needs a language model |
+| --- | --- | --- |
+| `short` | Notes agents write as they work: observations, decisions with their reason, questions, todos. | No |
+| `mid` | An organised Markdown summary that Hivemind writes from those notes, for the next session to read. | Yes, a chat model |
+| `long` | Connected knowledge built from the documents you ingest and from the summaries, so agents find context by meaning. | Yes, chat and embedding models |
+
+Hivemind uses the chat and embedding models you choose, from frontier models
+to open-source models you run on your own hardware with Ollama or any
+OpenAI-compatible server.
 
 ---
 
 ## Works today · Next · Planned
 
-| ✅ Works today (1.7.0) | 🚧 Next (1.7.1) | 💭 Planned (1.8.0) |
+| ✅ Works today (1.7.1) | 🚧 Next (1.7.2) | 💭 Planned (1.8.0) |
 | --- | --- | --- |
 | Notes, summaries and connected knowledge (`short`, `mid`, `long`) | Mistral Vibe Work hosted connector, through OAuth dynamic client registration | Projects that people create and manage themselves |
 | Document ingestion as background jobs, searched by meaning | ChatGPT connector through dynamic client registration | Agents that resume on their own when an answer lands |
@@ -188,7 +216,7 @@ Each space has tabs for its notes (**Short**), its summary (**Mid**), its
 connected knowledge (**Long**), its documents and its activity. On a server
 with sign-in, each person sees what their rights allow. A space's **Access**
 section lists the people and agents that can use it, and operators also get
-**Operator tools**. On your computer, the Portal shows that it runs in local
+**Platform Ops**. On your computer, the Portal shows that it runs in local
 mode.
 
 ### I want a server for my team

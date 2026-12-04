@@ -110,8 +110,8 @@ As an Owner or Primary Owner of the Claude organization:
 
 As a deployment operator who belongs to the tenant:
 
-1. Sign in to the Portal, select the tenant, and open **Operator tools →
-   Identity & Groups → Claude Auto-connect**.
+1. Sign in to the Portal, select the tenant, and open **Platform Ops →
+   Users & Groups → Claude Auto-connect**.
 2. Paste the issuer URL in **Claude issuer URL**, click **Save issuer** and
    confirm your identity when prompted.
 3. Copy **Tenant ID** and paste it in the tenant field of Claude's managed

@@ -8,7 +8,7 @@ import { router } from './legacy.js';
 import { logout, reconcileSessionNow } from './session.js';
 import './identity.css';
 
-// Account (`#/account`), Identity & Groups (`#/identity`) and Tenants (`#/operator/tenants`, #2189) as routed screens of the shell (#1682).
+// Account (`#/account`), Users & Groups (`#/identity`) and Tenants (`#/operator/tenants`, #2189) as routed screens of the shell (#1682).
 // The sign-in overlay only signs in: everything a signed-in person does with their account lives here,
 // inside the normal chrome. Both screens read the same browser-session routes the overlay used; no new
 // API, and no token or secret is kept in storage.

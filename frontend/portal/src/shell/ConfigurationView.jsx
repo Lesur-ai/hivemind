@@ -162,7 +162,7 @@ export function ConfigurationView({ view }) {
     const control = event.target.closest('[data-slot="input-control"]');
     if (control && event.target === control) { event.preventDefault(); control.querySelector('input')?.focus(); }
   }}>
-    <ConfigHeader eyebrow="Operator tools" title="Configuration"
+    <ConfigHeader eyebrow="Platform Ops" title="Configuration"
       description="Understand the running instance. Prepare global changes or save supported space overrides."
       actions={<Button variant="secondary" onClick={view.onRefresh} disabled={view.busy} focusableWhenDisabled>Refresh</Button>} />
     <RequiredSettings data={view.scope === 'global' ? view.data : null} />

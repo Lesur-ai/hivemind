@@ -95,6 +95,7 @@ test('lazy authorized reads, safe projection, effective definition and dry-run m
   // #1874: the retired token console is explained, never linked or remapped to agent revocation.
   const access = page.locator('[data-settings-section="access"]');
   await expect(access).toContainText('Token administration, revocation and purge are no longer available in the Portal.');
+  await expect(access).toContainText('A signed-in operator manages who may use this space in Users & Groups.');
   await expect(page.locator('[data-space-settings] a[href="#/access"], [data-space-settings] a[href="#/identity/tokens"]')).toHaveCount(0);
   await expect(access.getByRole('link')).toHaveCount(0);
   // #2121: no ontology card, control, dialog or focus target remains in Settings.

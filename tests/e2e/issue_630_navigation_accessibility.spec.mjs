@@ -13,9 +13,9 @@ const CAPTURE_DIR_OVERRIDE = process.env.ISSUE_630_CAPTURE_DIR;
 // reachable from the sign-in screen.
 // #1459: the Dashboard entry is named Home and Analytics is the last primary
 // entry of a settled session.
-// #1740: legacy token administration is removed, so this token session has no Identity & Groups
+// #1740: legacy token administration is removed, so this token session has no Users & Groups
 // entry (a signed-in operator's is proven by admin_identity_routes_1682); the rollback shell keeps Access.
-// #2118: Operations and Backups live in each space; Operator tools are for operator sessions only.
+// #2118: Operations and Backups live in each space; Platform Ops is for operator sessions only.
 const NAV_NAMES = REACT_ENTRY ? [
     'Home', 'Spaces', 'Consolidation', 'Audit', 'Analytics',
     'Configuration', 'Maintenance',
@@ -238,7 +238,7 @@ test('issue #630 names every shell navigation link and preserves keyboard, route
     await nonAdminPage.setViewportSize({ width: 390, height: 844 });
     await nonAdminPage.goto(`${ORIGIN}/#/spaces`);
     await nonAdminPage.getByRole('button', { name: 'Menu', exact: true }).click(); // #781 menu band
-    // #2118: a write session is not an operator: no Operator tools, on a phone too.
+    // #2118: a write session is not an operator: no Platform Ops, on a phone too.
     await expectNavigationNames(nonAdminPage, { mesh: false, operator: false });
     for (const name of ['configuration', 'operations', 'backups', 'maintenance']) await expect(nonAdminPage.locator(`#sidebar a[data-nav="${name}"]`)).toHaveCount(0);
     await nonAdminPage.close();

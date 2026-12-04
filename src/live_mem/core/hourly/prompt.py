@@ -49,21 +49,22 @@ SYSTEM = (
     "include links, and use a number only when a cited note contains it."
 )
 
+# The provider enforces the closed shape. validate() enforces length, counts and source support.
 RESPONSE_SCHEMA = json.dumps({
     "type": "object",
     "additionalProperties": False,
     "required": ["title", "sentences"],
     "properties": {
-        "title": {"type": "string", "maxLength": TITLE_CHARS},
+        "title": {"type": "string"},
         "sentences": {
-            "type": "array", "minItems": 1, "maxItems": 2,
+            "type": "array",
             "items": {
                 "type": "object", "additionalProperties": False,
                 "required": ["text", "state", "sources"],
                 "properties": {
-                    "text": {"type": "string", "maxLength": SENTENCE_CHARS},
+                    "text": {"type": "string"},
                     "state": {"type": "string", "enum": list(STATES)},
-                    "sources": {"type": "array", "minItems": 1, "items": {"type": "integer"}},
+                    "sources": {"type": "array", "items": {"type": "integer"}},
                 },
             },
         },

@@ -1,4 +1,4 @@
-/* Account, Identity & Groups and Tenants (#1682, #1740). Layout only: the DS owns typography, surfaces, controls
+/* Account, Users & Groups and Tenants (#1682, #1740). Layout only: the DS owns typography, surfaces, controls
    and semantic colors. The screens reuse the Configuration composition (ConfigHeader, ConfigSection) and
    take the Dashboard's island surface (see PortalShell DS_SCREENS). */
 .hm-identity-access { max-width: 1600px; margin-inline: auto; width: 100%; padding-block: var(--hm-space-100) var(--hm-space-400); gap: var(--hm-space-300); color: var(--hm-color-text-default); font-family: var(--hm-font-body-family); font-size: var(--hm-font-body-large-size); line-height: var(--hm-font-body-large-line-height); }

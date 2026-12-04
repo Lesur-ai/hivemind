@@ -88,8 +88,73 @@ class _InventoryQueries:
                      for row in index.get((*subject, *resource), ()))
 
 
-def store_inventory(store, secret, now, *, issuer=None, audience=None, runtime=None):
-    """Project a session's visible resources from its selected tenant only."""
+# Lists the inventory derives from grants for display; no Portal action reads them (#3290).
+INVENTORY_DERIVED_RIGHTS = ('credentials', 'memberships', 'agents', 'users', 'groups')
+
+
+def _json_bytes(value):
+    import json
+    return len(json.dumps(value).encode())
+
+
+def _grant_prefix(rows, budget):
+    """How many leading rows fit in ``budget`` bytes of a JSON list (default separators)."""
+    used, count = 2, 0
+    for row in rows:
+        used += _json_bytes(row) + (2 if count else 0)
+        if used > budget:
+            break
+        count += 1
+    return count
+
+
+def grants_page(grants, after, budget):
+    """One keyset page of an inventory's grants past ``after``, cut to ``budget`` bytes (#3290)."""
+    rows = sorted((row for row in grants if row['grant_id'] > after), key=lambda row: row['grant_id'])
+    # Reserve the envelope: both keys, a cursor as long as any identifier here, and separators.
+    count = _grant_prefix(rows, budget - 256)
+    if rows and not count:
+        from .control_errors import ControlError
+        raise ControlError('control_capacity')
+    return dict(grants=rows[:count], grants_next=rows[count - 1]['grant_id'] if count < len(rows) else None)
+
+
+def fit_inventory(result, budget):
+    """Reduce an inventory over ``budget`` bytes and name each reduction; None when it cannot fit (#3290).
+
+    In order: the derived ``effective_rights`` lists are left out (the key is
+    absent, never an empty list that would read as "no access"), then ``grants``
+    is cut to the longest ``grant_id``-ordered prefix that fits, with the cursor
+    of the following page. Nothing else is removed, and ``result`` is not changed.
+    """
+    reduced = [dict(collection=name, reduction='effective_rights_omitted') for name in INVENTORY_DERIVED_RIGHTS]
+    fitted = {key: [{k: v for k, v in row.items() if k != 'effective_rights'} for row in value]
+              if key in INVENTORY_DERIVED_RIGHTS else value for key, value in result.items()}
+    fitted['partial'] = dict(cap_bytes=budget, reduced=reduced)
+    if _json_bytes(fitted) <= budget:
+        return fitted
+    grants = sorted(result['grants'], key=lambda row: row['grant_id'])
+    page = dict(collection='grants', reduction='paged', returned=len(grants), total=len(grants),
+                next=max((row['grant_id'] for row in grants), default=''))
+    fitted['partial'] = dict(cap_bytes=budget, reduced=reduced + [page])
+    # Measured with the widest marker this result can carry, so the final one always fits.
+    count = _grant_prefix(grants, budget - _json_bytes(dict(fitted, grants=[])) + 2)
+    fitted['grants'] = grants[:count]
+    page.update(returned=count, next=grants[count - 1]['grant_id'] if count else '')
+    return fitted if _json_bytes(fitted) <= budget else None
+
+
+def store_inventory(store, secret, now, *, issuer=None, audience=None, runtime=None, grants_only=False,
+                    agent_rights=None):
+    """Project a session's visible resources from its selected tenant only.
+
+    ``grants_only`` returns after the grant list, for a following grant page:
+    the same admission and the same filters, without the derived rights.
+    ``agent_rights`` names one agent and returns its derived rights alone, as
+    the inventory computes them, for a reader whose inventory came without
+    them (#3290); ``effective_rights`` is None for an agent this session's
+    inventory does not list.
+    """
     from .auth_browser import hashed
     from .auth_native import operator_grant_id
     from .auth_policy import store_admit, store_agent_actions, store_credential_rights, store_user_actions, store_project_actions, store_group_manageable
@@ -107,7 +172,7 @@ def store_inventory(store, secret, now, *, issuer=None, audience=None, runtime=N
             delegated_reductions_available=True, scopes={}, spaces=[], users=[], service_accounts=[], agents=[],
             credentials=[], groups=[], memberships=[], projects=[], space_projects=[], grants=[], providers=[], personal_spaces=[])
         if identity.tenant_id is None:
-            return result
+            return result if agent_rights is None else dict(agent_id=agent_rights, effective_rights=None)
         q = instance.scoped(identity.tenant_id)
         user = q.get('users', (identity.principal_id,))
         members = q.scan('group_members')
@@ -164,10 +229,17 @@ def store_inventory(store, secret, now, *, issuer=None, audience=None, runtime=N
             ((row['subject_kind'], row['subject_id']) in subjects and
              (row['scope_kind'] == 'space' and row['scope_id'] in visible or
               row['scope_kind'] == 'project' and row['scope_id'] in project_ids))]
+        if grants_only:
+            return dict(grants=result['grants'])
         result['space_projects'] = [dict(binding_id=row['binding_id'], space_id=row['space_id'],
             project_id=row['project_id'], status='active') for row in bindings]
+        # An agent that is not active is refused at admission, whatever grants it still holds: it has no
+        # effective right, so none is computed for it or for its credentials (#3290). Its row stays listed.
+        inactive_agents = {row['agent_id'] for row in agents if row['status'] != 'active'}
         def rights(kind, identifier):
             values = []
+            if kind == 'agent' and identifier in inactive_agents:
+                return values
             for project in result['projects']:
                 actions = store_project_actions(q, kind, identifier, project['project_id'])
                 if actions:
@@ -178,6 +250,9 @@ def store_inventory(store, secret, now, *, issuer=None, audience=None, runtime=N
                 if actions:
                     values.append(dict(resource_kind='space', resource_id=space_id, actions=sorted(actions)))
             return values
+        if agent_rights is not None:
+            listed = any(row['agent_id'] == agent_rights for row in agents)
+            return dict(agent_id=agent_rights, effective_rights=rights('agent', agent_rights) if listed else None)
         oidc = instance.scan('oidc_bindings')
         # A live one-use setup (unused, unrevoked, current: the liveness the operator's account change checks)
         # is reported as the word `setup` only: its identifier, expiry and secret never leave the store (#1939).
@@ -203,6 +278,8 @@ def store_inventory(store, secret, now, *, issuer=None, audience=None, runtime=N
         def credential_view(row):
             effective = []
             try:
+                if row['principal_id'] in inactive_agents:
+                    raise RuntimeRefusal('auth_runtime_authority')
                 principal = store_admit(instance, 'credential', row['secret_hash'], now, issuer=issuer, audience=audience)
                 credential_rights = store_credential_rights(instance, principal)
                 for space_id in visible:
@@ -214,7 +291,10 @@ def store_inventory(store, secret, now, *, issuer=None, audience=None, runtime=N
             return dict(credential_id=row['credential_id'], kind=row['kind'], principal_id=row['principal_id'],
                 expires_at_utc=row['not_after'], revoked_at_utc=row['revoked_at'], oauth_managed=row['kind'] == 'oauth',
                 description=row['description'], effective_rights=effective)
-        result['credentials'] = [credential_view(row) for row in q.scan('credentials') if row['principal_id'] in selected]
+        # #3290: a revoked or expired credential authenticates nothing (the admission's own predicate), so it is
+        # neither listed nor given rights. Expired OAuth access rows otherwise grow with every token refresh.
+        result['credentials'] = [credential_view(row) for row in q.scan('credentials') if row['principal_id'] in selected
+                                 and row['revoked_at'] is None and (row['not_after'] is None or now < row['not_after'])]
         result['providers'] = [dict(oidc_connection_id=row['connection_id'], display_name=row['issuer'],
             issuer=row['issuer'], status=row['status'], client_id=row['client_id']) for row in instance.scan('oidc_connections')
             if operator or row['connection_id'] == session['connection_id']]
@@ -532,7 +612,12 @@ async def operator_health_batch(runtime, secret, ids=None, *, after=None):
 
 
 def space_setup_options(runtime, secret, query, space_id):
-    """Only an operator who can create a space can query its setup inventory."""
+    """Only an operator who can create a space can query its setup inventory.
+
+    Called without a space context (no query parameters), the answer keeps its shape
+    and mid_archive_eligibility has no space to evaluate; the create-space wizard
+    reads only the agent inventory from that call (#3314).
+    """
     from ..config import get_settings
     from .auth_browser import hashed
     from .auth_policy import deny, store_admit, store_current_operator_grant

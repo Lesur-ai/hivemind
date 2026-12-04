@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-P8-4 (#142) source-contract pins — Consolidation view + Operator tools.
+P8-4 (#142) source-contract pins — Consolidation view + Platform Ops.
 
 Same technique as the ADM-01 pins in test_admin_console_security.py: read the
 shipped frontend source and assert the contract-critical invariants that a

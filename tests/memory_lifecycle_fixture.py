@@ -50,7 +50,9 @@ def synthetic_completion(record, counts):
     if '=== LIVE NOTES TO INTEGRATE' in user:
         counts['consolidation'] += 1
         section = user.split('=== LIVE NOTES TO INTEGRATE', 1)[1].split('=== CURRENT BANK FILES ===', 1)[0]
-        notes = re.findall(r'--- Note ([0-9]+)/[0-9]+ \[[^\n]+\] ---\n(.*?)(?=\n--- Note |\Z)', section, re.S)
+        # #3281: each note sits between server-written fence lines.
+        notes = [(index, body) for _, index, body in re.findall(
+            r'<<([0-9a-f]+) Note ([0-9]+)/[0-9]+ \[[^\n]+\]>>\n(.*?)\n<<\1 end Note \2/[0-9]+>>', section, re.S)]
         assert len(notes) == 2, 'This fixture requires actual two-note batches'
         payload = {'file_edits': [{'filename': 'facts.md', 'action': 'edit', 'operations': [{
             'type': 'append_to_section', 'heading': '## Status',
@@ -81,9 +83,11 @@ def synthetic_completion(record, counts):
             text = json.dumps(payload)
         elif 'structured information extraction' in messages[0]['content']:
             counts['document_extract'] += 1
-            payload = {'entities': [{'name': 'Beacon', 'type': 'Device'},
-                {'name': 'Backup 7.42.0', 'type': 'Device'}],
-                'relations': [{'from_entity': 'Beacon', 'to_entity': 'Backup 7.42.0', 'type': 'USES'}],
+            # #2881: the strict graph schema requires every key, description included.
+            payload = {'entities': [{'name': 'Beacon', 'type': 'Device', 'description': None},
+                {'name': 'Backup 7.42.0', 'type': 'Device', 'description': None}],
+                'relations': [{'from_entity': 'Beacon', 'to_entity': 'Backup 7.42.0', 'type': 'USES',
+                               'description': None}],
                 'summary': 'Beacon uses backup 7.42.0.', 'key_topics': ['Backup']}
             if 'TEMPORAL_SOURCE_JSON\n' in messages[1]['content']:
                 payload = temporal_unknown_payload(payload, messages[1]['content'])
@@ -95,6 +99,8 @@ def synthetic_completion(record, counts):
                     'The synthetic project verifies restoration checksums and retains dated operational evidence.')
             if 'nine recovery attempts' in user:
                 text += ' Since 2026-11-01 it permits nine recovery attempts; six was the earlier limit.'
+            # #2881: text generation answers in the provider text envelope.
+            text = json.dumps({'text': text})
     return {'body': openai_chat_payload(text, model='emulated-chat-model')}
 
 

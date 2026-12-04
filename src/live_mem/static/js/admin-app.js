@@ -150,7 +150,7 @@ const NAV_PRIMARY = [
 const NAV_MESH = { name: 'mesh', label: 'Mesh', href: '#/mesh' };
 const NAV_ANALYTICS = { name: 'analytics', label: 'Analytics', href: '#/analytics' };
 
-// #2118: Operations and Backups belong to a space; the Operator tools keep the
+// #2118: Operations and Backups belong to a space; Platform Ops keeps the
 // deployment-wide destinations, for an operator session only.
 const NAV_OPERATOR = [
     { name: 'configuration', label: 'Configuration', href: '#/operator/configuration' },
@@ -165,7 +165,7 @@ let _meshNavVisible = false;
 // Until the session identity is settled only the entries every session keeps
 // (Dashboard, Spaces) are painted, so a read-only session never shows
 // operator navigation, even transiently (§17.8). Once settled, only an operator
-// session lists the Operator tools (#2118).
+// session lists Platform Ops (#2118).
 let _sidebarReady = false;
 
 function _replaceNavList(list, html) {

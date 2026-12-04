@@ -69,7 +69,7 @@ async def test_valid_correction_does_not_change_catalogue(extractor, unresolved)
 async def test_empty_completion_can_be_corrected_without_empty_assistant(extractor, empty):
     from tests.test_automatic_ontology_state import YAML
     calls = 0
-    async def strict_provider(messages):
+    async def strict_provider(messages, *, response_schema, **validation_options):
         nonlocal calls
         calls += 1
         if any(message["role"] == "assistant" and not message["content"].strip() for message in messages):
@@ -189,8 +189,14 @@ async def test_complete_chunked_extraction_retains_every_chunk(extractor, monkey
         responses[1] = SimpleNamespace(text=json.dumps(body))
         responses.insert(2, SimpleNamespace(text=json.dumps({"entities": [], "relations": [], "withdrawn": ["Ghost"]})))
     seen = []
-    async def complete(messages):
+    async def complete(messages, *, response_schema, **validation_options):
         seen.append([dict(message) for message in messages])  # Snapshot: the list is reused.
+        fields = set(response_schema["required"])
+        if withdraw and len(seen) == 3:
+            assert fields == {"entities", "relations", "withdrawn"}
+            assert response_schema["properties"]["withdrawn"]["items"]["type"] == "string"
+        else:
+            assert fields == {"entities", "relations", "summary", "key_topics"}
         return responses[len(seen) - 1]
     extractor._complete = AsyncMock(side_effect=complete)
     progress = AsyncMock()

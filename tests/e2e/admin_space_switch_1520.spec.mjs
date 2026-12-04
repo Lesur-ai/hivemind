@@ -1909,7 +1909,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 768, height: 1024
       // each row's Actions name carries no identifier when no other row has the same name and type.
       await expectRecipientKinds(access, [accessKinds[0], accessKinds[1], latentUser, accessKinds[2]], ['Camille Durand (User)', 'Dominique Martin (User)', 'Research team (Group)']);
       // #2315: the grant detail under the privilege Badge is metadata: font.body.small and color.text.subtle, from the
-      // screen's own stylesheet rather than Identity & Groups' list rule.
+      // screen's own stylesheet rather than Users & Groups' list rule.
       const detail = access.locator('.hm-space-access-detail');
       await expect(detail).toHaveText(['No direct grant', 'Inherited: Read', 'Direct grant: Read + write', 'Inherited: Read', 'Direct grant: Read', 'Direct grant: Manage']);
       await expectTokens(detail, metadataTokens);

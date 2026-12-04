@@ -322,6 +322,7 @@ test(`design-system composition, keyboard order and draft placement ${viewport.n
     const root=page.locator('#configurationPage');
     await expect(root.locator('h1')).toHaveCount(1);
     await expect(root.getByRole('heading',{level:1})).toHaveText('Configuration');
+    await expect(root.locator('.hm-config-eyebrow')).toHaveText('Platform Ops');
     const filters=root.getByRole('group',{name:'Configuration filters',exact:true});
     const scope=filters.getByRole('combobox',{name:'Scope',exact:true});
     const search=filters.getByRole('textbox',{name:'Search settings',exact:true});

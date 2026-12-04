@@ -503,7 +503,7 @@ async def test_long_query_answer_synthesizes_only_selected_scoped_passages(scope
     citations = [6, len(scopes) * 8]
     answer = {"text": "One grounded answer", "citations": citations}
     provider = SimpleNamespace(
-        profile=SimpleNamespace(max_output_tokens=1000, context_window=16000),
+        profile=SimpleNamespace(max_output_tokens=32768, context_window=64000),
         complete=AsyncMock(return_value=SimpleNamespace(finish_reason="stop", text=json.dumps(answer))),
     )
     reset = _set_token(_token("reader", ["read"]))
@@ -529,7 +529,16 @@ async def test_long_query_answer_synthesizes_only_selected_scoped_passages(scope
         assert "answer_graph" not in result
     provider.complete.assert_awaited_once()
     request = provider.complete.call_args.args[0]
+    policy = request.messages[0].content
+    if scopes == ["document"]:
+        assert "Answer every part" in policy and "State exactly what is unknown" in policy
+        assert "unresolved conflict" in policy and "ingestion time" in policy
+        assert "empty text and an empty list" in policy and "cite an unrelated excerpt" in policy
+    else:
+        assert "If there is insufficient evidence" in policy and "Answer every part" not in policy
+    assert request.max_output_tokens == (16384 if scopes == ["document"] else 1000)
     assert request.retry_policy == "none"
+    assert set(json.loads(request.response_schema_json)["required"]) == {"text", "citations"}
     assert json.loads(request.messages[1].content) == {
         "question": "What changed?",
         "excerpts": [{"number": index * 8 + n, "origin": scope,
@@ -542,8 +551,10 @@ async def test_long_query_answer_synthesizes_only_selected_scoped_passages(scope
         for index, scope in enumerate(scopes) for n in range(1, 9)]
 
 
-@pytest.mark.parametrize("window", [64000, 3500])
-async def test_long_query_answer_flags_an_excerpt_shortened_to_its_bound(window):
+@pytest.mark.parametrize(("window", "limit", "expected"), [
+    (64000, 32768, 16384), (64000, 512, 512), (3500, 16384, None), (12000, 16384, None),
+])
+async def test_long_query_answer_flags_an_excerpt_shortened_to_its_bound(window, limit, expected):
     """#2140 R1-F1: the excerpt is LONG's rendered passage, bounded; a shortened one is
     partial, never silent (the far_header context case lives with the private bundle
     in test_long_chunk_annotation)."""
@@ -556,21 +567,28 @@ async def test_long_query_answer_flags_an_excerpt_shortened_to_its_bound(window)
         "source_documents": [{"id": "note", "filename": "note.md"}],
     }))
     provider = SimpleNamespace(
-        profile=SimpleNamespace(max_output_tokens=1000, context_window=window),
+        profile=SimpleNamespace(max_output_tokens=limit, context_window=window),
         complete=AsyncMock(return_value=SimpleNamespace(
             finish_reason="stop", text='{"text":"In early April 2022.","citations":[1]}')),
     )
     with patch("live_mem.core.graph_answer.get_inference_runtime",
                return_value=SimpleNamespace(chat_provider=lambda: provider)):
         result = await answer_question(engine, _SPACE, "When did Mira adopt Pip?", ["document"], AsyncMock(return_value=None))
-    (excerpt,) = json.loads(provider.complete.call_args.args[0].messages[1].content)["excerpts"]
+    request = provider.complete.call_args.args[0]
+    system, payload = (m.content for m in request.messages)
+    remaining = window - len(system) - len(request.response_schema_json) - len(payload) - 1
+    assert request.max_output_tokens == (expected if expected is not None else remaining)
+    assert request.max_output_tokens >= min(1000, limit)
+    if window == 12000:
+        assert 1000 < request.max_output_tokens < 16384
+    (excerpt,) = json.loads(payload)["excerpts"]
     (source,) = result["sources"]
     assert excerpt["text"] == source["passage"]
     assert chunk["text"].startswith(source["passage"])
     assert source["passage"].startswith(rendered)
-    assert excerpt["complete"] is source["complete"] is (window == 64000)
-    assert (source["passage"] == chunk["text"]) is (window == 64000)
-    assert result["corpora"] == [{"scope": "document", "status": "ok", "partial": window != 64000}]
+    assert excerpt["complete"] is source["complete"] is (window != 3500)
+    assert (source["passage"] == chunk["text"]) is (window != 3500)
+    assert result["corpora"] == [{"scope": "document", "status": "ok", "partial": window == 3500}]
 
 
 @pytest.mark.parametrize(("body", "window"), [("x", 16000), ("記", 131072), ("記", 2000)])
@@ -614,35 +632,48 @@ async def test_long_query_answer_fits_the_aggregate_prompt_to_the_provider_budge
                                  {"scope": "document", "status": "ok", "partial": True}]
 
 
-@pytest.mark.parametrize("failure", ["wrong_scope", "revoked_before", "revoked_after", "forged_citation"])
+@pytest.mark.parametrize("failure", ["wrong_scope", "empty", "partial_empty", "partial_irrelevant", "partial_supported", "failed_read", "vector_failure", "revoked_before", "revoked_after", "forged_citation"])
 async def test_long_query_answer_refuses_unproven_evidence_or_access(failure):
     from live_mem.core.graph_answer import answer_question
 
-    engine = SimpleNamespace(query=AsyncMock(return_value={
-        "status": "ok", "space_id": _SPACE,
+    engine = SimpleNamespace(answer_graph=AsyncMock(return_value={}), query=AsyncMock(return_value={
+        "status": "error" if failure == "failed_read" else "ok", "space_id": _SPACE,
+        "partial": failure.startswith("partial"),
+        "rag_unavailable": failure == "vector_failure",
         "scope": "mid_archive" if failure == "wrong_scope" else "document",
-        "rag_chunks": [{"doc_id": "doc", "filename": "report.md", "text": "Private evidence"}],
+        "rag_chunks": [] if failure in {"empty", "partial_empty"} else [{"doc_id": "doc", "filename": "report.md", "text": "Private evidence"}],
     }))
     denied = {"status": "error", "code": "access_denied"}
     authorize = AsyncMock(side_effect=[denied if failure == "revoked_before" else None,
-                                       denied if failure == "revoked_after" else None])
+                                       denied if failure == "revoked_after" else None, None])
     provider = SimpleNamespace(
         profile=SimpleNamespace(max_output_tokens=1000, context_window=16000),
         complete=AsyncMock(return_value=SimpleNamespace(
-            finish_reason="stop", text='{"text":"Answer","citations":[99]}')),
+            finish_reason="stop", text=({'partial_irrelevant': '{"text":"","citations":[]}',
+                                         'partial_supported': '{"text":"Answer","citations":[1]}'}.get(failure, '{"text":"Answer","citations":[99]}')))),
     )
     with patch("live_mem.core.graph_answer.get_inference_runtime",
                return_value=SimpleNamespace(chat_provider=lambda: provider)):
         result = await answer_question(engine, _SPACE, "What changed?", ["document"], authorize)
+    engine.query.assert_awaited_once_with(_SPACE, "What changed?", limit=8, scope="document")
     if failure.startswith("revoked"):
         assert result == denied
-    elif failure == "wrong_scope":
+    elif failure == "empty":
+        assert result["answer"] == {"status": "insufficient"}
+        assert result["corpora"] == [{"scope": "document", "status": "empty", "partial": False}]
+    elif failure.startswith("partial"):
+        assert result["answer"] == ({"status": "ok", "text": "Answer", "citations": [1]}
+                                     if failure == "partial_supported" else {"status": "insufficient"})
+        assert result["corpora"][0]["partial"] is True
+    elif failure in {"wrong_scope", "failed_read", "vector_failure"}:
+        assert result["answer"] == {"status": "unavailable"}
         assert result["sources"] == []
         assert result["corpora"] == [{"scope": "document", "status": "unavailable"}]
     else:
         assert result["answer"] == {"status": "unavailable"}
         assert result["sources"][0]["passage"] == "Private evidence"
-    assert provider.complete.await_count == int(failure in {"revoked_after", "forged_citation"})
+    assert engine.answer_graph.await_count == int(failure == "partial_supported")
+    assert provider.complete.await_count == int(failure in {"revoked_after", "forged_citation", "partial_irrelevant", "partial_supported"})
 
 
 # =============================================================================

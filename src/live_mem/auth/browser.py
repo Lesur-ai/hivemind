@@ -2,6 +2,8 @@
 from hivemind_authority.loader import offload_read
 
 import json
+import logging
+import re
 from hivemind_authority.protocol import StoreError
 from urllib.parse import urlsplit, parse_qsl
 from .browser_transport import header, origin, cookie
@@ -16,6 +18,77 @@ from ..core.auth_browser import hashed
 import hmac
 
 PREFIX = "/api/auth17/browser"
+# The Portal's whole-document reads are served through ResponseLimitMiddleware,
+# which replaces a body over RESPONSE_MAX_BYTES by {"_truncated": true} and keeps
+# status 200. Their one budget (#3290) is therefore that ceiling minus this
+# margin: 450 000 bytes at the default 512 KiB ceiling.
+RESPONSE_MARGIN = 74288
+
+
+def response_budget():
+    """Bytes one Portal read may take, measured as the default JSON encoding.
+
+    The body is sent in the compact encoding, never larger than the measured
+    one, so a read within the budget cannot be truncated by the middleware. A
+    ceiling configured below twice the margin leaves half of itself.
+    """
+    from ..config import get_settings
+    ceiling = get_settings().response_max_bytes
+    return max(ceiling - RESPONSE_MARGIN, ceiling // 2)
+
+
+def _json_bytes(value):
+    return len(json.dumps(value).encode())
+
+
+def bounded_response(route, result, reduce=None):
+    """Keep one Portal read within ``response_budget()``, and say so once when it is not.
+
+    ``reduce(result, budget)`` returns a smaller, explicitly marked result, or
+    None when it cannot; without it, or when it gives up, the read is refused
+    with ``control_capacity``. The warning names the route, byte sizes and the
+    result's own lower-case field names: every other part is summed as
+    ``other``, so no identifier and no value is logged.
+    """
+    budget = response_budget()
+    size = _json_bytes(result)
+    if size <= budget:
+        return result
+    reduced = reduce(result, budget) if reduce is not None else None
+    if reduced is not None and _json_bytes(reduced) > budget:
+        reduced = None  # A reduction that misses the budget is a refusal, never an oversized answer.
+    fields = {key: _json_bytes(value) for key, value in (result.items() if type(result) is dict else ())
+              if type(key) is str and re.fullmatch('[a-z_]{1,40}', key) and isinstance(value, (list, dict))}
+    fields['other'] = size - sum(fields.values())
+    logging.getLogger(__name__).warning(
+        'browser response over budget route=%s bytes=%d cap=%d outcome=%s sizes=%s', route, size, budget,
+        'refused' if reduced is None else 'reduced',
+        ','.join(f'{key}={count}' for key, count in sorted(fields.items(), key=lambda item: (-item[1], item[0]))))
+    if reduced is None:
+        raise ControlError('control_capacity')
+    return reduced
+
+
+def _access_query(scope):
+    """The single optional parameter of the access inventory, as (name, value), or None.
+
+    ``grants_after`` is a grant cursor: printable ASCII without spaces, empty
+    to start from the first grant. ``agent_rights`` is an agent identifier.
+    """
+    raw = scope.get('query_string', b'')
+    if not raw:
+        return None
+    try:
+        if len(raw) > 512:
+            raise ValueError
+        fields = parse_qsl(raw.decode('ascii'), keep_blank_values=True, strict_parsing=True, encoding='ascii',
+                           errors='strict', max_num_fields=1)
+    except (ValueError, UnicodeError):
+        raise ControlError('control_input') from None
+    shapes = {'grants_after': '[!-~]{0,128}', 'agent_rights': '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'}
+    if len(fields) != 1 or fields[0][0] not in shapes or not re.fullmatch(shapes[fields[0][0]], fields[0][1]):
+        raise ControlError('control_input')
+    return fields[0]
 COOKIE = "__Host-hivemind_session"
 CSRF = "__Host-hivemind_csrf"
 # Names of the retired #1571 operator overlay pair (#1592). They are never read;
@@ -98,6 +171,7 @@ ROUTES = tuple(
     PREFIX + s
     for s in (
         "/providers",
+        "/first-operator",
         "/login",
         "/session",
         "/rotate",
@@ -450,9 +524,7 @@ async def store_space_access_view(runtime, scope, receive, send):
         result = await _store_call(runtime.authority, space_access_view, runtime, secret, csrf, request['space_id'], session_id, query)
     except RuntimeRefusal:
         raise ControlError('control_authority') from None
-    if len(json.dumps(result).encode()) > 450000:
-        raise ControlError('control_capacity')
-    return await response(send, 200, result)
+    return await response(send, 200, bounded_response('access/space', result))
 
 
 # Portal grant actions, sorted, to the stored grant level.
@@ -907,7 +979,7 @@ class BrowserRouter:
         path = scope.get("path")
         if not public_browser(scope):
             return await response(send, 404, {"error": "auth_runtime_route"})
-        get = path in (PREFIX + "/providers", PREFIX + "/session", PREFIX + '/access', PREFIX + '/space-setup',
+        get = path in (PREFIX + "/providers", PREFIX + "/first-operator", PREFIX + "/session", PREFIX + '/access', PREFIX + '/space-setup',
                        PREFIX + '/access/agent-space', PREFIX + '/operations') or (
             path in (PREFIX + '/tenants', PREFIX + '/tenant', PREFIX + '/claude-auto-connect') and scope.get('method') == 'GET')
         if scope.get("method") != ("GET" if get else "POST"):
@@ -965,7 +1037,11 @@ class BrowserRouter:
                 if len(raw) > 1024:
                     raise ControlError('control_input')
                 parameters = parse_qs(raw.decode('ascii'), strict_parsing=True, keep_blank_values=True, errors='strict')
-                if set(parameters) == {'q'} and len(parameters['q']) == 1 and 2 <= len(parameters['q'][0].strip()) <= 100:
+                if not parameters:
+                    # #3314: the create-space wizard reads its agent inventory before any
+                    # space id exists; the space-less answer keeps the same shape.
+                    query, space_id = None, None
+                elif set(parameters) == {'q'} and len(parameters['q']) == 1 and 2 <= len(parameters['q'][0].strip()) <= 100:
                     query, space_id = parameters['q'][0].strip(), None
                 elif set(parameters) == {'space'} and len(parameters['space']) == 1 and SPACE_ID_REGEX.fullmatch(parameters['space'][0]):
                     query, space_id = None, parameters['space'][0]
@@ -1008,9 +1084,27 @@ class BrowserRouter:
                         result = await operator_memory_overview(runtime, cookie(scope, COOKIE), window, after)
                 except RuntimeRefusal:
                     raise ControlError('control_authority') from None
-                if len(json.dumps(result).encode()) > 450000:
-                    raise ControlError('control_capacity')
-                return await response(send, 200, result)
+                return await response(send, 200, bounded_response('operations', result))
+            if path == PREFIX + '/access':
+                from ..core.auth_portal import fit_inventory, grants_page, store_inventory
+                from ..core.auth_oidc_flows import _store_call
+                name, value = _access_query(scope) or (None, None)
+                oauth = getattr(runtime.native, 'oauth', None)
+                policy = None if oauth is None else oauth.policy
+                result = await _store_call(runtime.authority, store_inventory, runtime.authority, cookie(scope, COOKIE), runtime.clock(),
+                                         issuer=None if policy is None else policy.issuer,
+                                         audience=None if policy is None else policy.resource, runtime=runtime,
+                                         grants_only=name == 'grants_after',
+                                         agent_rights=value if name == 'agent_rights' else None)
+                if name == 'grants_after':
+                    # A following grant page (#3290) is cut to the budget by construction: it is not an incident.
+                    return await response(send, 200, grants_page(result['grants'], value, response_budget()))
+                if name == 'agent_rights':
+                    # One agent's derived rights, for a reader whose inventory came without them (#3290).
+                    if result['effective_rights'] is None:
+                        raise ControlError('control_authority')
+                    return await response(send, 200, bounded_response('access', result))
+                return await response(send, 200, bounded_response('access', result, fit_inventory))
             if scope.get("query_string"):
                 raise ControlError("control_input")
             if path == PREFIX + '/providers':
@@ -1023,6 +1117,12 @@ class BrowserRouter:
                              else dict(connection_id=row['connection_id'], issuer=row['issuer'], available=False)
                              for row, connection in provider_connections(rows, mapping, expected)]
                 return await response(send, 200, {'providers': providers})
+            if path == PREFIX + '/first-operator':
+                # One anonymous fact for the first-operator page (#3323), a hint and not a control: the installation
+                # capability's own routes are unchanged. No count, identity or time is ever returned.
+                from ..core.auth_oidc_flows import _store_call
+                from ..core.auth_policy import store_first_operator_open
+                return await response(send, 200, {'open': await _store_call(runtime.authority, runtime.authority.read, None, store_first_operator_open)})
             if path == PREFIX + '/login':
                 human = runtime.native.human
                 if human is None:
@@ -1114,17 +1214,6 @@ class BrowserRouter:
                 return await store_session_route(runtime, scope, receive, send, path)
             if path == PREFIX + '/session':
                 return await store_session_view(runtime, scope, send)
-            if path == PREFIX + '/access':
-                from ..core.auth_portal import store_inventory
-                from ..core.auth_oidc_flows import _store_call
-                oauth = getattr(runtime.native, 'oauth', None)
-                policy = None if oauth is None else oauth.policy
-                result = await _store_call(runtime.authority, store_inventory, runtime.authority, cookie(scope, COOKIE), runtime.clock(),
-                                         issuer=None if policy is None else policy.issuer,
-                                         audience=None if policy is None else policy.resource, runtime=runtime)
-                if len(json.dumps(result).encode()) > 450000:
-                    raise ControlError('control_capacity')
-                return await response(send, 200, result)
             if path == PREFIX + '/access/actions':
                 return await store_portal_action(runtime, scope, receive, send)
             if path == PREFIX + '/tenants':

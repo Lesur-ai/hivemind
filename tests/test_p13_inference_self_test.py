@@ -66,7 +66,7 @@ class _ChatProvider:
             await self.cancel_cleanup_release.wait()
             raise
         return ChatResult(
-            text=PLANTED_SECRET,
+            text=json.dumps({"text":PLANTED_SECRET}),
             configured_model=self.profile.configured_model,
             model_evidence="provider_reported",
             resolved_model=self.profile.configured_model,
@@ -203,7 +203,7 @@ async def test_incoherent_model_evidence_cannot_turn_provider_text_into_output()
     async def unsafe_complete(request):
         chat.requests.append(request)
         return ChatResult(
-            text=PLANTED_SECRET,
+            text=json.dumps({"text":PLANTED_SECRET}),
             configured_model=chat.profile.configured_model,
             model_evidence="provider_reported",
             resolved_model=PLANTED_SECRET,
@@ -606,7 +606,7 @@ async def test_readiness_budget_supports_reasoning_but_respects_profile(ceiling,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("text,finish", [("", "stop"), ("  \n", "stop"), ("OK", "length"), ("", "length"), ("OK", "other")])
+@pytest.mark.parametrize("text,finish", [("OK","stop"), ('{"text": "OK", "extra": 1}', "stop"), ("", "stop"), ("  \n", "stop"), ("OK", "length"), ("", "length"), ("OK", "other")])
 async def test_unusable_chat_result_is_not_ready_and_cache_does_not_retry(text, finish):
     runtime, chat, _ = _runtime()
     async def complete(request):

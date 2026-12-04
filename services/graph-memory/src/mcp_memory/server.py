@@ -1783,6 +1783,7 @@ async def memory_query(
         passage_warnings: list = []
         passages_incomplete = False
         annotated_rows: list = []  # parallel to rag_chunks: stored temporal annotation present
+        rag_unavailable = False
         selected_documents = 0  # reported only for capture_selection="latest"
 
         from .core.vector_store import (
@@ -1865,9 +1866,11 @@ async def memory_query(
         except InferenceError as error:
             if error.category == 'invalid_request':
                 return _embedding_request_failure(error)
-            print(f"⚠️ [Query] Vector RAG error: {error}", file=sys.stderr)
+            rag_unavailable = True
+            print(f"[Query] Vector retrieval unavailable ({error.category})", file=sys.stderr)
         except Exception as e:
-            print(f"⚠️ [Query] Vector RAG error: {e}", file=sys.stderr)
+            rag_unavailable = True
+            print(f"[Query] Vector retrieval unavailable ({type(e).__name__})", file=sys.stderr)
 
         # 3bis. Enrichissement source_path/repo_path par jointure graphe (rétroactif, pas de Qdrant)
         # meta est déjà alimentée par les docs du graphe (étape 2) : on ne complète QUE les
@@ -1913,15 +1916,28 @@ async def memory_query(
                 # ``indexed_text`` keeps the embedded string unchanged.
                 ch["text"] = render_text(ch)
 
+        # Read optional, verified observations without inference at query time.
+        observations = {}
+        if getattr(settings, "documentary_observations", False) is True and capture_selection == "all":
+            try:
+                ids = [row["doc_id"] for row in rag_chunks if row.get("doc_id") and row.get("provenance") != "mid_archive"]
+                from .core.temporal import LEGACY_SECONDS
+                async with asyncio.timeout(LEGACY_SECONDS):
+                    observations["documentary_observations"] = await get_graph().documentary_observations(memory_id, query, ids)
+            except Exception as exc:
+                print(f"[Query] Optional observations unavailable ({type(exc).__name__})", file=sys.stderr)
+                observations["documentary_observations"] = {"observations": [], "index_partial": True}
         # 4. Retourner les données structurées (PAS d'appel LLM)
         return {
             "status": "ok",
             "memory_id": memory_id,
             "query": query,
             "retrieval_mode": rag_mode,
+            **({"rag_unavailable": True} if rag_unavailable else {}),
             "capture_selection": capture_selection,
             **({"capture_selection_documents": selected_documents} if capture_selection == "latest" else {}),
             "entities": enriched_entities,
+            **observations,
             "rag_chunks": rag_chunks,
             **_merged_passage_status(legacy_reader.summary(), passages_incomplete, passage_warnings),
             "source_documents": enriched_sources,

@@ -141,7 +141,7 @@ function Navigation({ state }) {
       </div>
       {nav.operator.length ? <div id="sidebarOperatorGroup" className="hm-shell-nav">
         <div id="sidebarNavOperator" className="hm-shell-nav">
-          <SidebarGroup label="Operator tools">
+          <SidebarGroup label="Platform Ops">
             {nav.operator.map(item => <NavItem key={item.name} item={item} active={active === item.name} />)}
           </SidebarGroup>
         </div>

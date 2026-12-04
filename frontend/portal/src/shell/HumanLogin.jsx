@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Banner, Button, Collapsible, Spinner } from '@lesur-ai/hivemind-ui';
-import { FirstOperator } from './FirstOperator.jsx';
+import { Banner, Button, Spinner } from '@lesur-ai/hivemind-ui';
 import { LocalLogin } from './LocalLogin.jsx';
 import { providerName } from './googleSetup.js';
 import { rememberDestination } from './portalDestination.js';
@@ -47,8 +46,8 @@ export function HumanLogin({ onIdentity, onExclusiveChange, generation = 0 }) {
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(START_TIMEOUT_MS)]) });
     // Results of a replaced or unmounted effect are dropped: `controller` is aborted by its cleanup.
     const current = () => !controller.signal.aborted;
-    // A re-read keeps what is shown (an open First-time setup must not unmount); a retry after a
-    // failure shows the pending state again, and a replaced session is never shown while re-read.
+    // A re-read keeps what is shown; a retry after a failure shows the pending state again, and a replaced
+    // session is never shown while re-read.
     setProviders(previous => previous.state === 'failed' ? { state: 'pending', list: [] } : previous);
     if (seen.current !== generation) { seen.current = generation; setSession({ state: 'pending', value: null }); }
     void fetch(`${API}/providers`, options())
@@ -162,21 +161,8 @@ export function HumanLogin({ onIdentity, onExclusiveChange, generation = 0 }) {
         <Button type="submit" variant="primary" fullWidth disabled={pending || localBusy}>{pending ? <><Spinner decorative size="sm" /> Opening {providerName(item.issuer)}…</> : `Continue with ${providerName(item.issuer)}`}</Button>
       </form>)}
     </>}
-    {/* One link for everything that exists before the first sign-in: where sign-in providers come from
-        and the first operator by email (#1608). A session read still pending is not a settled "not signed
-        in", and the setup is mounted once the provider list is known: its default-open state is read at
-        mount. #2641: the guided Google setup (#1572) posted to /api/auth17/oidc/install, which the
-        authority store refuses by design (#1731: providers come from AUTH_OIDC_CONNECTIONS_FILE), so the
-        card names that file instead of offering a form that can only fail. It is the section's primary
-        information, so an information Banner (DS "Banner"), as the CLI sign-in page and Identity & Groups show their
-        standing notes, not the 12px muted text the DS keeps for metadata. */}
-    {!identity && settled && !localBusy && providers.state === 'ready'
-      && <Collapsible key="first-time-setup" title="First-time setup" defaultOpen={!providers.list.length}>
-        <div className="hm-shell-login-form hm-first-time-setup">
-          <Banner status="information" title="Provider setup">Sign-in providers are configured by the deployment operator in the OIDC connections file.</Banner>
-          <FirstOperator />
-        </div>
-      </Collapsible>}
+    {/* The deployment operator's setup is not part of this card (#3323): it has its own page, `#/first-operator`
+        (FirstOperatorPage.jsx), so a member never meets a form or a note meant for the person who deployed the server. */}
     {error && <Banner status="danger" title="Something went wrong" announce>{error}</Banner>}
   </section>;
 }

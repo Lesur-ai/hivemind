@@ -1,4 +1,4 @@
-// #1682 changed-UI evidence: Account (`#/account`) and Identity & Groups (`#/identity`) are routed
+// #1682 changed-UI evidence: Account (`#/account`) and Users & Groups (`#/identity`) are routed
 // screens of the Portal shell, on the real built bundle and the shared browser-session fake
 // (fixtures/single-login-1593.mjs). The sign-in card only signs in. The native identity client itself
 // (mutations, roles, one-time secrets) keeps its proof in admin_identity_access_713.spec.mjs.
@@ -8,7 +8,7 @@ import path from 'node:path';
 import { test, expect } from '@playwright/test';
 import { ORIGIN, ROOT, routePortal } from './fixtures/portal-634.mjs';
 import { REACT_ENTRY } from './fixtures/portal-entry.mjs';
-import { GOOGLE, access, harness, id, navLink, noHorizontalScroll, operator, overlayHidden, session, settle, views } from './fixtures/single-login-1593.mjs';
+import { GOOGLE, access, harness, id, navLink, noHorizontalScroll, noOperatorSetup, operator, overlayHidden, session, settle, views } from './fixtures/single-login-1593.mjs';
 import { smallTouchTargets } from './fixtures/portal-entry.mjs';
 import { closeUser, drawerActions, openUser, userDrawer, userRow, usersTable } from './fixtures/user-drawer.mjs';
 
@@ -245,7 +245,7 @@ async function inShell(page) {
 }
 
 for (const viewport of views) for (const theme of ['light', 'dark']) {
-  test(`Account and Identity & Groups render inside the shell ${viewport.width} ${theme}`, async ({ page }) => {
+  test(`Account and Users & Groups render inside the shell ${viewport.width} ${theme}`, async ({ page }) => {
     await page.setViewportSize(viewport);
     fs.mkdirSync(EVIDENCE, { recursive: true });
     const state = await harness(page, theme, { session: operator(), access: access(true) });
@@ -266,17 +266,22 @@ for (const viewport of views) for (const theme of ['light', 'dark']) {
     await noHorizontalScroll(page);
     await page.screenshot({ path: path.join(EVIDENCE, `account-security-${viewport.width}-${theme}.png`), fullPage: true, animations: 'disabled' });
 
-    // The operator entry sits with the operator tools and opens the operator's screen.
-    await (await navLink(page, 'Identity & Groups')).click();
+    // The operator entry sits in Platform Ops and opens the operator's screen.
+    // #3317: the section's name is the accessible name of the list that holds the entry.
+    const entry = await navLink(page, 'Users & Groups');
+    await expect(page.getByRole('list', { name: 'Platform Ops', exact: true }).getByRole('link', { name: 'Users & Groups', exact: true })).toBeVisible();
+    await entry.click();
     await expect.poll(() => hash(page)).toBe('#/identity');
     await inShell(page);
-    await expect(page.getByRole('heading', { name: 'Identity & Groups', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Users & Groups', exact: true })).toBeVisible();
+    await expect(page.locator('#identityPage .hm-config-eyebrow')).toHaveText('Platform Ops');
+    await expect(page.locator('#identityPage [data-slot="banner-title"]')).toHaveText('Users & Groups');
     await expect(page.getByText('Deployment operator session')).toBeVisible();
     await expect(page.getByRole('tab', { name: 'Users', exact: true })).toHaveAttribute('aria-selected', 'true');
     await settle(page);
     await noHorizontalScroll(page);
     await page.screenshot({ path: path.join(EVIDENCE, `identity-${viewport.width}-${theme}.png`), fullPage: true, animations: 'disabled' });
-    // #2189: four tabs of Identity & Groups, in this order. Tenants is not a tab any more: it has its own Operator-tools
+    // #2189: four tabs of Users & Groups, in this order. Tenants is not a tab any more: it has its own Platform Ops
     // item; nor is Projects and rights (#2195): the operator manages projects in Memory Operations.
     await expect(page.getByRole('tablist', { name: 'Identity administration', exact: true }).getByRole('tab'))
       .toHaveText(['Users', 'Agents and credentials', 'Groups', 'Identity providers']);
@@ -289,7 +294,7 @@ for (const viewport of views) for (const theme of ['light', 'dark']) {
     await settle(page);
     await noHorizontalScroll(page);
     await page.screenshot({ path: path.join(EVIDENCE, `identity-agents-${viewport.width}-${theme}.png`), fullPage: true, animations: 'disabled' });
-    // The Operator-tools group lists both items; Tenants opens its own screen without tabs.
+    // The Platform Ops group lists both items; Tenants opens its own screen without tabs.
     await (await navLink(page, 'Tenants')).click();
     await expect.poll(() => hash(page)).toBe('#/operator/tenants');
     await inShell(page);
@@ -304,6 +309,7 @@ for (const viewport of views) for (const theme of ['light', 'dark']) {
     await expect.poll(() => hash(page)).toBe('#/operator/memory');
     await inShell(page);
     await expect(page.getByRole('heading', { level: 1, name: 'Memory Operations', exact: true })).toBeVisible();
+    await expect(page.locator('#identityPage .hm-config-eyebrow')).toHaveText('Platform Ops');
     await expect(page.getByRole('table', { name: 'Spaces by project', exact: true })).toBeVisible();
     await settle(page);
     await noHorizontalScroll(page);
@@ -324,13 +330,13 @@ test('a promoted user sees a sign-in reminder while their current session remain
   await expect(reminder).toHaveCount(0);
   await page.keyboard.press('Tab');
   await expect(reminder).toBeVisible();
-  await expect(page.getByRole('link', { name: 'Identity & Groups', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Users & Groups', exact: true })).toHaveCount(0);
   await noHorizontalScroll(page);
   state.session = { ...operator(), session_id: id(31), operator_sign_in_required: false };
   state.access = access(true);
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
   await expect(reminder).toHaveCount(0);
-  await expect(await navLink(page, 'Identity & Groups')).toBeVisible();
+  await expect(await navLink(page, 'Users & Groups')).toBeVisible();
 });
 
 test('rights decide visibility: a user sees Account only, and the operator route sends them there', async ({ page }) => {
@@ -340,11 +346,11 @@ test('rights decide visibility: a user sees Account only, and the operator route
   await expect(page.locator('#dashPage')).toBeVisible();
   await navLink(page, 'Home');
   await expect(page.getByRole('link', { name: 'Account', exact: true })).toBeVisible();
-  await expect(page.getByRole('link', { name: 'Identity & Groups', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Users & Groups', exact: true })).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Tenants', exact: true })).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Memory Operations', exact: true })).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Access', exact: true })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Identity & Groups', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Users & Groups', exact: true })).toHaveCount(0);
   await page.evaluate(() => { location.hash = '#/identity/users'; });
   await expect.poll(() => hash(page)).toBe('#/account');
   await inShell(page);
@@ -385,7 +391,7 @@ test('a delegated group manager keeps their groups under Account, not under a se
   await expect(page.getByRole('tab', { name: 'Users', exact: true })).toHaveCount(0);
 });
 
-// #2189: Tenants is its own Operator-tools item at `#/operator/tenants`. The group lists Identity & Groups and Tenants
+// #2189: Tenants is its own Platform Ops item at `#/operator/tenants`. The group lists Users & Groups and Tenants
 // for an operator; the former tab address opens the new screen in place of its own history entry.
 test('#2189 Tenants is its own item; the former Tenants address opens it and browser Back keeps working', async ({ page }) => {
   await harness(page, 'light', { session: tenantOperator(), access: access(true) });
@@ -393,15 +399,15 @@ test('#2189 Tenants is its own item; the former Tenants address opens it and bro
   await page.goto(`${ORIGIN}/#/identity/users`);
   await inShell(page);
   // #2195: Memory Operations joins the group after Tenants.
-  await expect(page.locator('#sidebarNavOperator').getByRole('link')).toHaveText(['Configuration', 'Identity & Groups', 'Tenants', 'Memory Operations']);
-  await expect(page.getByRole('link', { name: 'Identity & Groups', exact: true })).toHaveAttribute('aria-current', 'page');
+  await expect(page.locator('#sidebarNavOperator').getByRole('link')).toHaveText(['Configuration', 'Users & Groups', 'Tenants', 'Memory Operations']);
+  await expect(page.getByRole('link', { name: 'Users & Groups', exact: true })).toHaveAttribute('aria-current', 'page');
   await page.evaluate(() => { location.hash = '#/identity/tenants'; });
   await expect.poll(() => hash(page)).toBe('#/operator/tenants');
   await expect(page.getByRole('heading', { level: 1, name: 'Tenants', exact: true })).toBeVisible();
   await expect(page.getByRole('table', { name: 'Tenants', exact: true })).toBeVisible();
   await expect(page.getByRole('tab')).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Tenants', exact: true })).toHaveAttribute('aria-current', 'page');
-  await expect(page.getByRole('link', { name: 'Identity & Groups', exact: true })).not.toHaveAttribute('aria-current', 'page');
+  await expect(page.getByRole('link', { name: 'Users & Groups', exact: true })).not.toHaveAttribute('aria-current', 'page');
   // The redirect replaced the old address: Back returns to the screen the person came from, then Forward to Tenants.
   await page.goBack();
   await expect.poll(() => hash(page)).toBe('#/identity/users');
@@ -418,7 +424,7 @@ test('#2189 Tenants is its own item; the former Tenants address opens it and bro
   await page.reload();
   await inShell(page);
   await expect(page.getByRole('heading', { level: 1, name: 'Tenants', exact: true })).toBeVisible();
-  // Tenants is not a tab any more: Identity & Groups no longer lists it,.
+  // Tenants is not a tab any more: Users & Groups no longer lists it,.
   await page.goto('about:blank');
   await page.goto(`${ORIGIN}/#/identity/users`);
   await inShell(page);
@@ -454,34 +460,27 @@ test('direct URL, reload and back/forward work on every sub-route, and a tab cha
   await expect(page.getByRole('button', { name: 'Create agent', exact: true })).toBeVisible();
 });
 
-test('the sign-in card only signs in: no identity screen, no return button, one First-time setup link', async ({ page }) => {
+test('the sign-in card only signs in: no identity screen, no return button, no operator setup', async ({ page }) => {
   await harness(page, 'light', { providers: [{ connection_id: '00000000-0000-4000-8000-000000000006', issuer: 'https://accounts.google.com' }] });
   await page.goto(`${ORIGIN}/`);
   const overlay = page.locator('#loginOverlay');
   await expect(page.getByRole('button', { name: 'Continue with Google', exact: true })).toBeVisible();
   await expect(overlay.getByRole('button', { name: 'Return to Home', exact: true })).toHaveCount(0);
   await expect(overlay.getByRole('heading', { name: 'Identity and access' })).toHaveCount(0);
-  await expect(overlay.getByRole('heading', { name: 'Identity & Groups' })).toHaveCount(0);
+  await expect(overlay.getByRole('heading', { name: 'Users & Groups' })).toHaveCount(0);
   await expect(overlay.getByRole('heading', { name: 'Tenants' })).toHaveCount(0);
   await expect(overlay.getByRole('tab')).toHaveCount(0);
   await expect(overlay.getByText('Signed in', { exact: true })).toHaveCount(0);
   // #3123: people sign in with their own account; the card has no agent-token field.
   await expect(page.getByLabel('Access token')).toHaveCount(0);
   await expect(overlay).not.toContainText(/access token|read-only token|legacy token/i);
-  // Where providers are configured and the first operator by email share one entry.
-  const setup = overlay.getByRole('button', { name: 'First-time setup', exact: true });
-  await expect(setup).toBeVisible();
-  await expect(overlay.getByRole('button', { name: 'Assign the first operator', exact: true })).toBeHidden();
-  await setup.click();
-  await expect(overlay.getByRole('button', { name: 'Assign the first operator', exact: true })).toBeVisible();
-  // #2641: the store-backed server retired the install route, so the entry names the connections file
-  // instead of offering the Google setup form.
-  await expect(overlay.getByText('Sign-in providers are configured by the deployment operator in the OIDC connections file.', { exact: true })).toBeVisible();
+  // #3323: where providers are configured and the first operator are not on the card; they have their own page.
+  await noOperatorSetup(page);
   await expect(overlay.getByRole('button', { name: 'Set up Google sign-in', exact: true })).toHaveCount(0);
 });
 
 for (const viewport of views) for (const theme of ['light', 'dark']) {
-  test(`the sign-in card holds sign-in and one First-time setup entry ${viewport.width} ${theme}`, async ({ page }) => {
+  test(`the sign-in card holds sign-in and nothing for the operator ${viewport.width} ${theme}`, async ({ page }) => {
     await page.setViewportSize(viewport);
     fs.mkdirSync(EVIDENCE, { recursive: true });
     await harness(page, theme, { providers: [GOOGLE] });
@@ -490,10 +489,7 @@ for (const viewport of views) for (const theme of ['light', 'dark']) {
     await expect(page.getByRole('button', { name: 'Continue with Google', exact: true })).toBeVisible();
     await noHorizontalScroll(page);
     await page.screenshot({ path: path.join(EVIDENCE, `sign-in-${viewport.width}-${theme}.png`), fullPage: true, animations: 'disabled' });
-    await overlay.getByRole('button', { name: 'First-time setup', exact: true }).click();
-    await expect(overlay.getByRole('button', { name: 'Assign the first operator', exact: true })).toBeVisible();
-    await noHorizontalScroll(page);
-    await page.screenshot({ path: path.join(EVIDENCE, `sign-in-first-time-setup-${viewport.width}-${theme}.png`), fullPage: true, animations: 'disabled' });
+    await noOperatorSetup(page);
   });
 }
 
@@ -536,7 +532,7 @@ test('a token administrator has no identity screen: #/access and #/identity/toke
   await expect(page.locator('#accessPageView')).toHaveCount(0);
   await expect(page.getByRole('tab', { name: 'Legacy tokens', exact: true })).toHaveCount(0);
   await navLink(page, 'Home');
-  await expect(page.getByRole('link', { name: 'Identity & Groups', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Users & Groups', exact: true })).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Access', exact: true })).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Tenants', exact: true })).toHaveCount(0);
   for (const target of ['#/identity', '#/identity/tokens', '#/identity/tenants', '#/operator/tenants', '#/account']) {
@@ -703,7 +699,7 @@ test('#1741 a pending email from the legacy session read raises no self-service 
   await expect(page.getByText(/differs from your account email/)).toHaveCount(0);
 });
 
-// ── #1740: Identity & Groups on the design system ──────────────────────────────────────────────
+// ── #1740: Users & Groups on the design system ──────────────────────────────────────────────
 // Realistic synthetic identities: several people with mixed sign-in methods, a standalone and a linked
 // agent, credentials, groups with memberships, projects with bindings and multiple grants, providers.
 const rights = (...pairs) => pairs.map(([resource_id, actions, resource_kind = 'space']) => ({ resource_kind, resource_id, actions }));
@@ -742,7 +738,7 @@ const tenantOperator = () => session({ operator_scope: 'deployment_operator', op
 const TENANT_TABS = [['users', 'Users'], ['agents', 'Agents and credentials'], ['groups', 'Groups'], ['providers', 'Identity providers']];
 // #2189: every operator screen of the access group. Tenants left the tabs: it is its own screen, without any. #2195: so
 // did Projects and rights: projects (with their spaces) are listed by Memory Operations, without tabs either.
-const OPERATOR_SCREENS = [...TENANT_TABS.map(([tab, label]) => [tab, label, `#/identity/${tab}`, 'Identity & Groups']),
+const OPERATOR_SCREENS = [...TENANT_TABS.map(([tab, label]) => [tab, label, `#/identity/${tab}`, 'Users & Groups']),
   ['tenants', null, '#/operator/tenants', 'Tenants'], ['memory', null, '#/operator/memory', 'Memory Operations']];
 const EMPTY_TITLES = { users: 'No users', groups: 'No groups', memory: 'No spaces', providers: 'No identity providers', agents: 'No agents', tenants: 'No tenants' };
 
@@ -777,7 +773,7 @@ async function openTenant(page, name) {
 const footerButtons = drawer => drawer.locator('[data-slot="drawer-footer"] button');
 
 for (const viewport of views) for (const theme of ['light', 'dark']) {
-  test(`#1740 every Identity & Groups tab and the Tenants screen populated and empty ${viewport.width} ${theme}`, async ({ page }) => {
+  test(`#1740 every Users & Groups tab and the Tenants screen populated and empty ${viewport.width} ${theme}`, async ({ page }) => {
     await page.setViewportSize(viewport);
     fs.mkdirSync(EVIDENCE, { recursive: true });
     const state = await harness(page, theme, { session: tenantOperator(), access: populated() });
@@ -1274,7 +1270,7 @@ test('#1740 an operator with several tenants switches from the sidebar menu; a s
   await serveSelection(page, choices, posts);
   await page.goto(`${ORIGIN}/#/identity/users`);
   await inShell(page);
-  // #2191: Identity & Groups (as Account and Tenants) has no switcher of its own any more.
+  // #2191: Users & Groups (as Account and Tenants) has no switcher of its own any more.
   await expect(page.getByRole('region', { name: 'Tenant', exact: true })).toHaveCount(0);
   const tenant = tenantMenu(page);
   await expect(tenant).toContainText('Lesur research');
@@ -1285,7 +1281,7 @@ test('#1740 an operator with several tenants switches from the sidebar menu; a s
   await serveSelection(page, [choices[0]], posts);
   await page.reload();
   await inShell(page);
-  await expect(page.getByRole('heading', { name: 'Identity & Groups', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Users & Groups', exact: true })).toBeVisible();
   // A single tenant is named, with nothing to choose.
   await expect(tenantMenu(page)).toContainText('Lesur research');
   await expect(tenantMenu(page).getByRole('button')).toHaveCount(0);
@@ -1547,15 +1543,15 @@ test('#1740 an uncertain tenant switch never releases the screen under the old t
     state.session = session({ operator_scope: 'deployment_operator', operator_available: true, tenant_id: id(202), tenant_name: 'Partner pilot' });
     return route.fulfill({ status: 200, contentType: 'application/json', body: '{"status":' });
   });
-  // History on both sides of the screen: Account, Identity & Groups, Account, then Back to Identity & Groups.
+  // History on both sides of the screen: Account, Users & Groups, Account, then Back to Users & Groups.
   await page.goto(`${ORIGIN}/#/account`);
   await inShell(page);
-  await (await navLink(page, 'Identity & Groups')).click();
+  await (await navLink(page, 'Users & Groups')).click();
   await expect.poll(() => hash(page)).toBe('#/identity');
   await (await navLink(page, 'Account')).click();
   await expect.poll(() => hash(page)).toBe('#/account');
   await page.evaluate(() => history.back());
-  await expect(page.getByRole('heading', { name: 'Identity & Groups', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Users & Groups', exact: true })).toBeVisible();
   const tenant = tenantMenu(page);
   await expect.poll(() => events).toEqual(['renewal sent']);
   // R6: a session reconciliation already reading when the switch starts answers only after the old session
@@ -1590,7 +1586,7 @@ test('#1740 an uncertain tenant switch never releases the screen under the old t
   await traverse(page, -2);
   await expect(page.getByText('The tenant switch is not finished')).toBeVisible();
   await expect.poll(() => hash(page)).toBe('#/identity');
-  await expect(page.getByRole('heading', { name: 'Identity & Groups', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Users & Groups', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Create local user', exact: true })).toBeDisabled();
   await expect(tenant.getByRole('button', { name: /Switching/ })).toBeDisabled();
   await overlayHidden(page);
@@ -1668,7 +1664,7 @@ for (const viewport of views) for (const theme of ['light', 'dark']) {
 // see Account only. Each screen's detailed states keep their own proofs (configuration_1390, the #1740 cases
 // above, admin_local_login_1598 and admin_step_up_1665); this is the integration journey across them.
 const CONFIGURATION = JSON.parse(fs.readFileSync(new URL('./fixtures/configuration-1390.json', import.meta.url)));
-test('#1741 assembled: shell, Configuration, Identity & Groups, Account, then ordinary and delegated visibility', async ({ page }) => {
+test('#1741 assembled: shell, Configuration, Users & Groups, Account, then ordinary and delegated visibility', async ({ page }) => {
   await page.setViewportSize(views[0]);
   fs.mkdirSync(EVIDENCE, { recursive: true });
   // A modal covers the viewport only, so it is captured without the full page.
@@ -1693,7 +1689,7 @@ test('#1741 assembled: shell, Configuration, Identity & Groups, Account, then or
     return route.fulfill({ json: body.route === 'credentials' ? { status: 'committed', credential_id: id(105), secret: 'hm_assembled_once' } : { status: 'committed' } });
   });
 
-  // The normal shell, then Configuration from the operator tools: a global draft is previewed, never applied.
+  // The normal shell, then Configuration from Platform Ops: a global draft is previewed, never applied.
   await page.goto(`${ORIGIN}/`);
   await overlayHidden(page);
   await expect(page.locator('#dashPage')).toBeVisible();
@@ -1708,9 +1704,9 @@ test('#1741 assembled: shell, Configuration, Identity & Groups, Account, then or
   expect(configuration.at(-1)).toEqual({ changes: { BANK_FILE_MAX_SIZE: 42000 } });
   await shot('1-configuration-draft');
 
-  // Identity & Groups: every operator tab and a one-time secret; then a grant in Memory Operations (#2195), where the
+  // Users & Groups: every operator tab and a one-time secret; then a grant in Memory Operations (#2195), where the
   // operator now grants space and project access.
-  await (await navLink(page, 'Identity & Groups')).click();
+  await (await navLink(page, 'Users & Groups')).click();
   await expect.poll(() => hash(page)).toBe('#/identity');
   await inShell(page);
   for (const [, label] of TENANT_TABS) {
@@ -1733,7 +1729,7 @@ test('#1741 assembled: shell, Configuration, Identity & Groups, Account, then or
   await expect(secret).toHaveCount(0);
   expect(await page.locator('input').evaluateAll(nodes => nodes.some(node => node.value === 'hm_assembled_once'))).toBe(false);
 
-  // Memory Operations, from the operator tools: a grant on a space, with its audit purpose (formerly under Projects and rights).
+  // Memory Operations, from Platform Ops: a grant on a space, with its audit purpose (formerly under Projects and rights).
   await serveMemoryOperations(page, { posts: actions });
   await (await navLink(page, 'Memory Operations')).click();
   await expect.poll(() => hash(page)).toBe('#/operator/memory');
@@ -1756,7 +1752,7 @@ test('#1741 assembled: shell, Configuration, Identity & Groups, Account, then or
   await page.keyboard.press('Escape');
   await expect(spaceDrawer).toHaveCount(0);
 
-  // Tenants, from the operator tools: its own screen, without tabs.
+  // Tenants, from Platform Ops: its own screen, without tabs.
   await (await navLink(page, 'Tenants')).click();
   await expect.poll(() => hash(page)).toBe('#/operator/tenants');
   await inShell(page);
@@ -1780,7 +1776,7 @@ test('#1741 assembled: shell, Configuration, Identity & Groups, Account, then or
     await page.goto('about:blank');
     await page.goto(`${ORIGIN}/#/operator/configuration`);
     await overlayHidden(page);
-    for (const name of ['Configuration', 'Identity & Groups', 'Tenants', 'Memory Operations']) await expect(page.getByRole('link', { name, exact: true })).toHaveCount(0);
+    for (const name of ['Configuration', 'Users & Groups', 'Tenants', 'Memory Operations']) await expect(page.getByRole('link', { name, exact: true })).toHaveCount(0);
     await page.goto(`${ORIGIN}/#/identity/projects`);
     await expect.poll(() => hash(page)).toMatch(/^#\/account/);
     await inShell(page);
@@ -1789,7 +1785,7 @@ test('#1741 assembled: shell, Configuration, Identity & Groups, Account, then or
   await shot('4-delegated-account');
 });
 
-// #2195 (ACCESS-7): Memory Operations, an Operator-tools screen at `#/operator/memory`. It lists every space of the
+// #2195 (ACCESS-7): Memory Operations, a Platform Ops screen at `#/operator/memory`. It lists every space of the
 // selected tenant by project, then the spaces in no project (personal spaces included), with their failures over a
 // period; a space opens a drawer with its operations, its direct access and three operational settings. No memory
 // content, no link to a note, a file or a search. Data: the synthetic operator read of fixtures/memory-operations.mjs.

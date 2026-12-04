@@ -1197,6 +1197,7 @@ class GraphService:
         last_ingest_job_id: Optional[str] = None,
         chunk_count: int = 0,
         extracted_text: Optional[Dict[str, Any]] = None,
+        documentary_notes: Optional[dict] = None,
     ) -> Document:
         """
         Ajoute un document au graphe avec métadonnées enrichies.
@@ -1256,7 +1257,8 @@ class GraphService:
                     chunk_count: $chunk_count
                 })
                 SET d.source_path = $source_path,
-                    d.extracted_text_json = $extracted_text_json
+                    d.extracted_text_json = $extracted_text_json,
+                    d.documentary_notes = $documentary_notes
                 RETURN d
                 """,
                 doc_id=doc_id,
@@ -1274,6 +1276,7 @@ class GraphService:
                 last_ingest_job_id=last_ingest_job_id,
                 chunk_count=chunk_count,
                 extracted_text_json=text_record_json,
+                documentary_notes=json.dumps(documentary_notes, ensure_ascii=False) if documentary_notes else None,
             )
 
             record = await result.single()
@@ -1368,6 +1371,95 @@ class GraphService:
             )
             record = await result.single()
             return bool(record and record["updated"] > 0)
+
+    async def documentary_observations(self, memory_id, question, doc_ids):
+        from time import monotonic
+        from .temporal import LEGACY_SECONDS, LEGACY_SOURCE_BYTES, LegacySourceError
+        from .chunk_render import BYTES_PER_RESPONSE
+        from .documentary_notes import readable_notes, select_notes, verified_note
+        from .storage import get_storage_service
+
+        if not doc_ids:
+            return {"observations": [], "index_partial": False}
+        documents = []
+        doc_ids = list(dict.fromkeys(doc_ids))
+        partial = len(doc_ids) > 24
+        async with self.session(source_effect=False) as session:
+            result = await session.run(
+                """MATCH (d:Document {memory_id:$memory,ingestion_status:'succeeded'})
+                WHERE d.id IN $ids
+                RETURN d.id AS doc_id,d.filename AS filename,d.source_path AS source_path,
+                       d.hash AS sha256,d.documentary_notes AS notes,d.extracted_text_json AS source_record""",
+                memory=memory_id, ids=doc_ids[:24])
+            records = [dict(row) async for row in result]
+        partial |= {row["doc_id"] for row in records} != set(doc_ids[:24])
+        refs = {}
+        for row in records:
+            record = readable_notes(row.pop("notes"))
+            if record is None:
+                partial = True
+                continue
+            refs[row["doc_id"]] = row.pop("source_record")
+            partial |= bool(record["incomplete_sections"])
+            documents.append({**row, "text_sha256": record["text_sha256"], "notes": record["notes"]})
+
+        # Rank before object I/O. Use the same time and byte limits as retained
+        # context; even a raw MCP client gets a bounded supplement.
+        candidates = select_notes(documents, question)
+        allowance = LEGACY_SOURCE_BYTES
+        deadline = monotonic() + LEGACY_SECONDS
+        verified = []
+        source_cache = {}
+        sources = {}
+        wire_bytes = len(json.dumps({"observations": [], "sources": {}, "index_partial": False}))
+        for item in candidates:
+            doc_id = item["doc_id"]
+            if monotonic() >= deadline:
+                partial = True
+                break
+            if doc_id not in source_cache:
+                source_cache[doc_id] = None
+                try:
+                    record = json.loads(refs[doc_id])
+                    if record["sha256"] != item["text_sha256"]:
+                        raise ValueError("different source generation")
+                    content = await get_storage_service().read_context_text(
+                        memory_id, doc_id, record, allowance, deadline)
+                    allowance -= len(content)
+                    source_cache[doc_id] = content.decode("utf-8")
+                except LegacySourceError as exc:
+                    allowance -= exc.bytes_read
+                    partial = True
+                    continue
+                except Exception as exc:
+                    print(f"[Query] Observation source unavailable ({type(exc).__name__})", file=sys.stderr)
+                    partial = True
+                    continue
+            source = source_cache[doc_id]
+            note = {k: item[k] for k in ("note", "quote", "attribution", "date", "start", "end",
+                    "attribution_start", "date_start") if k in item}
+            valid = source is not None and verified_note(source, note)
+            if not valid and source is not None and note.get("date"):
+                # Older notes may have treated an event date as the statement date.
+                # A verified quote remains usable without that optional metadata.
+                note = {**note, "date": ""}
+                note.pop("date_start", None)
+                valid = verified_note(source, note)
+            if not valid:
+                partial = True
+                continue
+            row = {**note, "doc_id": doc_id}
+            generation = {"sha256": item["sha256"], "text_sha256": item["text_sha256"]}
+            extra = len(json.dumps(row)) + (2 if verified else 0)
+            if doc_id not in sources:
+                extra += len(json.dumps({doc_id: generation})) - 2 + (2 if sources else 0)
+            if wire_bytes + extra > BYTES_PER_RESPONSE:
+                partial = True
+                break
+            wire_bytes += extra
+            sources[doc_id] = generation
+            verified.append(row)
+        return {"observations": verified, **({"sources": sources} if sources else {}), "index_partial": partial}
 
     async def get_document_by_source_path(self, memory_id: str, source_path: str) -> Optional[Dict[str, Any]]:
         """
@@ -3157,7 +3249,11 @@ class GraphService:
                 counters["memory"] = 1
             
             # 2. Recréer les Documents
+            from .documentary_notes import readable_notes
             for doc in data.get("documents", []):
+                notes = doc.get("documentary_notes")
+                if notes is not None and readable_notes(notes) is None:
+                    notes = None  # Optional derived data; every read rechecks the retained original.
                 await self._run_consumed(
                     session,
                     """
@@ -3173,9 +3269,11 @@ class GraphService:
                         source_modified_at: $source_modified_at,
                         size_bytes: $size_bytes,
                         text_length: $text_length,
-                        content_type: $content_type
+                        content_type: $content_type,
+                        documentary_notes: $documentary_notes
                     })
                     """,
+                    documentary_notes=notes,
                     id=doc["id"],
                     memory_id=memory_id,
                     uri=doc.get("uri", ""),

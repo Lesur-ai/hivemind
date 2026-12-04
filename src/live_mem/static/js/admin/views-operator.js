@@ -1,5 +1,5 @@
 /**
- * Operator tools view (P8-4, issue #142) — routes #/operator/backups and
+ * Platform Ops view (P8-4, issue #142) — routes #/operator/backups and
  * #/operator/maintenance, both dispatched here via params.tab.
  *
  * Backups (§4.6 B1–B5, §5.8.1): global inventory, single- and all-spaces

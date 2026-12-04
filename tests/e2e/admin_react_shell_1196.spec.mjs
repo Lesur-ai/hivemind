@@ -214,7 +214,7 @@ test('navigation follows the old shell rules for admin, read-only and unsettled 
     await expect.poll(() => navNames(page)).toEqual(['dashboard', 'spaces']);
     releaseWhoami();
     // #1740: legacy token administration is gone, so a token administrator has no Identity entry.
-    // #2118: Operations and Backups live in each space; Operator tools keep the deployment-wide destinations.
+    // #2118: Operations and Backups live in each space; Platform Ops keeps the deployment-wide destinations.
     await expect.poll(() => navNames(page)).toEqual(['dashboard', 'spaces', 'consolidation', 'audit', 'analytics', 'configuration', 'maintenance']);
     // #804 retired the manual check: an admin keeps only the shared health indicator.
     await expect(page.locator('#portalHealth')).toBeVisible();
@@ -246,11 +246,11 @@ test('a read-only session keeps Dashboard, Spaces and Analytics only, with the r
     await page.goto(`${ORIGIN}/#/operator/configuration`);
     await expect(page.locator('#identityBlock .identity-name')).toHaveText('qa-agent');
     await expect(page.locator('#portalReadOnlyBadge')).toContainText('Read only');
-    // #2118: a read-only session is not an operator: no Operator-tools entry at all.
+    // #2118: a read-only session is not an operator: no Platform Ops entry at all.
     await expect.poll(() => navNames(page)).toEqual(['dashboard', 'spaces', 'analytics']);
     await expect(page.locator('#sidebarNavOperator a')).toHaveCount(0);
     await expect(page.locator('#portalCheckServices')).toHaveCount(0);
-    // The host router sends a non-operator Home from every Operator tool...
+    // The host router sends a non-operator Home from every Platform Ops screen...
     await expect(page).toHaveURL(/#\/dashboard$/);
     // ...and from the bare Operator route.
     await page.evaluate(() => { location.hash = '#/operator'; });

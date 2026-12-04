@@ -14,6 +14,7 @@ import { MemoryOperationsPanel } from './MemoryOperations.jsx';
 import { ClaudeAutoConnect } from './ClaudeAutoConnect.jsx';
 import { announceStepUp, takeAgentContinuation } from './stepUp.js';
 import { readAgentSpace, request, spaceAccessActions as actions, spaceAccessLevels } from './browserAccess.js';
+import { partialNotice, readAccess, readAgentRights } from './accessInventory.js';
 export { request, csrf, writeCsrf, bindSessionCsrf, unbindSessionCsrf } from './browserAccess.js';
 import { uuid4 } from './requestId.js';
 import { ActionDialog, Records, nameProblem, useStagedOpen } from './access-components.jsx';
@@ -36,7 +37,12 @@ const agentGrantRoute = 'self.agents.space-grant';
 const spacePrivileges = spaceAccessLevels.map(item => item.value === 'manage' ? { ...item, label: 'Manage' } : item);
 const privilegeLabel = level => spacePrivileges.find(item => item.value === level)?.label || 'No access';
 
+// #3290: an inventory over the response budget arrives without its derived `effective_rights` lists (the key is
+// absent). The screen then says so where it would otherwise read "no access".
+const RIGHTS_OMITTED = 'Not shown: this inventory is too large to list rights here.';
+
 function SpaceAccessCounts({ agent }) {
+  if (!agent.effective_rights) return <span className="hm-identity-muted">{RIGHTS_OMITTED}</span>;
   const counts = { read: 0, write: 0, manage: 0 };
   for (const right of agent.effective_rights || []) {
     const level = right.resource_kind === 'space' && spaceAccessLevel(right.actions);
@@ -80,14 +86,27 @@ function ManagedAgentSpaces({ agent, view, revision, disabled, send, confirm }) 
   const pageSize = 6;
   const agentGrants = view.grants.filter(row => row.recipient_kind === 'agent' && row.recipient_id === agent.agent_id && row.status === 'active');
   const direct = new Map(agentGrants.filter(row => row.resource_kind === 'space').map(row => [row.resource_id, spaceAccessLevel(row.actions)]));
-  const effective = new Map((agent.effective_rights || []).filter(row => row.resource_kind === 'space')
+  // #3290: a reduced inventory carries no derived rights; this drawer then reads its agent's on demand. Until
+  // they arrive, and if that read fails, the spaces known from the agent's own grants stay listed with their actions.
+  const [onDemand, setOnDemand] = useState(null);
+  const omitted = !agent.effective_rights;
+  useEffect(() => {
+    setOnDemand(null);
+    if (!omitted) return undefined;
+    const controller = new AbortController();
+    void readAgentRights(agent.agent_id, controller.signal)
+      .then(rights => { if (!controller.signal.aborted) setOnDemand(rights); }).catch(() => {});
+    return () => controller.abort();
+  }, [agent.agent_id, omitted, view]);
+  const rights = agent.effective_rights || onDemand;
+  const effective = new Map((rights || []).filter(row => row.resource_kind === 'space')
     .map(row => [row.resource_id, spaceAccessLevel(row.actions)]));
   const projects = new Set(agentGrants.filter(row => row.resource_kind === 'project').map(row => row.resource_id));
   const inherited = new Set(view.space_projects.filter(row => projects.has(row.project_id)).map(row => row.space_id));
   const all = view.spaces.map(space => ({ ...space, direct: direct.get(space.space_id), effective: effective.get(space.space_id) }))
     .sort((a, b) => a.space_id.localeCompare(b.space_id));
   const available = all.filter(row => row.incarnation && canGrant(row, 'read') && !row.direct);
-  const rows = all.filter(row => row.direct || row.effective);
+  const rows = all.filter(row => row.direct || row.effective || (!rights && inherited.has(row.space_id)));
   const last = Math.max(0, Math.ceil(rows.length / pageSize) - 1);
   const currentPage = Math.min(page, last);
   const choices = (row, omit) => spacePrivileges.filter(item => item.value !== omit && canGrant(row, item.value));
@@ -111,9 +130,9 @@ function ManagedAgentSpaces({ agent, view, revision, disabled, send, confirm }) 
     <Records title="Agent space access" density="compact" rows={rows.slice(currentPage * pageSize, (currentPage + 1) * pageSize)}
       empty="No space access" label={row => row.space_id} columns={[
         ['Space', row => <AgentSpaceNotes key={`${row.space_id}:${row.incarnation}:${revision}`} agentId={agent.agent_id}
-          spaceId={row.space_id} readable={!!row.effective} />],
+          spaceId={row.space_id} readable={!!(rights ? row.effective : row.direct || inherited.has(row.space_id))} />],
         ['Privilege', row => <span className="hm-identity-list">
-          <span><Badge color={row.effective === 'manage' ? 'blue' : 'gray'}>{privilegeLabel(row.effective)}</Badge></span>
+          <span><Badge color={row.effective === 'manage' ? 'blue' : 'gray'}>{rights ? privilegeLabel(row.effective) : 'Not shown'}</Badge></span>
           {row.direct && row.direct !== row.effective && <small>Direct grant: {privilegeLabel(row.direct)}</small>}
           {inherited.has(row.space_id) && <small>Project grant</small>}
         </span>],
@@ -199,7 +218,8 @@ function RightLevel({ actions }) {
   return level ? <Badge color={level === 'manage' ? 'blue' : 'gray'}>{privilegeLabel(level)}</Badge> : actions.join(', ');
 }
 
-function Rights({ rows = [] }) {
+function Rights({ rows }) {
+  if (!rows) return RIGHTS_OMITTED;
   return rows.length ? <span className="hm-identity-list">{rows.map(row => <small key={`${row.resource_kind || 'space'}:${row.resource_id || row.space_id}`}>
     {row.resource_kind || 'space'}: {row.resource_id || row.space_id}: {row.actions.join(', ')}
   </small>)}</span> : 'No effective access';
@@ -386,19 +406,20 @@ function ManagedUser({ row, self, groups, status, disabled, localAccounts, edit,
             <TableCell><RightLevel actions={right.actions} /></TableCell>
           </TableRow>)}
         </TableBody></Table>
-      </div> : <EmptyState headingLevel={4} title="No effective access" />}
+      </div> : row.effective_rights ? <EmptyState headingLevel={4} title="No effective access" />
+        : <p className="hm-identity-muted">{RIGHTS_OMITTED}</p>}
       <p className="hm-identity-muted">Rights are changed from a group, a project or a space, not from this drawer.</p>
     </section>
   </div>;
 }
 
 // The routed screens of the shell (#1682, #2189) share this client. `scope` 'account' is the signed-in
-// person's own screen (`#/account/<tab>`); 'identity' is the operator's Identity & Groups (`#/identity/<tab>`);
+// person's own screen (`#/account/<tab>`); 'identity' is the operator's Users & Groups (`#/identity/<tab>`);
 // 'tenants' is the operator's Tenants screen (`#/operator/tenants`), which has no tabs, and so is 'memory', Memory Operations
 // (`#/operator/memory`, #2195). The route decides the
 // tab; `summary` and `securityPanel` are the Account-only regions the screen supplies.
 // `held`: an Account security step shows a one-time display; nothing may reload the screen meanwhile.
-export const SCREEN_TITLES = { account: 'Account', identity: 'Identity & Groups', tenants: 'Tenants', memory: 'Memory Operations' };
+export const SCREEN_TITLES = { account: 'Account', identity: 'Users & Groups', tenants: 'Tenants', memory: 'Memory Operations' };
 export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, identity, onExclusiveChange, held, onSignOut, unconfirmed, onUnconfirmedChange, onAccess }) {
   const [view, setView] = useState(null);
   const [error, setError] = useState('');
@@ -530,7 +551,7 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true); setPersonal(null);
-    void request('access', undefined, controller.signal).then(result => {
+    void readAccess(controller.signal).then(result => {
       if (!controller.signal.aborted) { setView(result); setLoading(false); onAccess?.(result); settleClaim('access', revision, true); }
     }).catch(failure => { if (!controller.signal.aborted) {
       settleClaim('access', revision, false);
@@ -749,7 +770,7 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
   const refresh = disabledNow => <Button disabled={disabledNow} onClick={() => { setError(''); setRevision(old => old + 1); }}>Refresh access</Button>;
   const title = SCREEN_TITLES[scope];
   const tenantsScreen = scope === 'tenants';
-  const header = <ConfigHeader eyebrow={account ? undefined : 'Operator tools'} title={title}
+  const header = <ConfigHeader eyebrow={account ? undefined : 'Platform Ops'} title={title}
     description={account ? 'Profile, access and sign-in settings' : tenantsScreen ? 'Deployment operator session. Tenants and their members.'
       : scope === 'memory' ? 'Operations, access and settings of every space in this tenant. Memory content is never shown here.'
       : 'Deployment operator session. People, agents, groups, identity providers and projects.'}
@@ -882,7 +903,7 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
   const tokenStatus = { Issued: 'success', Expired: 'warning', Revoked: 'neutral' };
   const credentialIdentityDetails = row => [['Credential ID', row.credential_id],
     ...(row.description ? [['Description', row.description]] : [])];
-  const credentialDetails = row => [...credentialIdentityDetails(row), ['Effective rights', row.effective_rights.length
+  const credentialDetails = row => [...credentialIdentityDetails(row), ['Effective rights', !row.effective_rights ? RIGHTS_OMITTED : row.effective_rights.length
     ? <span className="hm-identity-list">{row.effective_rights.map(r => <small key={r.space_id}>{r.space_id}: {r.actions.join(', ')}</small>)}</span> : 'No effective access']];
   const credentialMenu = row => row.oauth_managed && !operator ? 'Manage this OAuth connection in your MCP client'
     : !operator && !view.delegated_reductions_available ? 'Ask an operator to revoke: an independent phase worker is required'
@@ -930,7 +951,7 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
     ? [['personal', 'Personal space'], ['agents', 'Agents'], ['security', 'Security'],
       ...(showGroups ? [['groups', 'Groups']] : []), ...(showProjects ? [['projects', 'Projects and rights']] : [])]
     : tenantsScreen ? []
-    // #2195: the operator manages projects (creation, access, the spaces in them) in Memory Operations only; Identity & Groups
+    // #2195: the operator manages projects (creation, access, the spaces in them) in Memory Operations only; Users & Groups
     // no longer has "Projects and rights". A delegated manager keeps that tab under Account.
     : operator ? [['users', 'Users'], ['agents', 'Agents and credentials'], ['groups', 'Groups'], ['providers', 'Identity providers'], ...(claudeAdmin ? [['claude-auto-connect', 'Claude Auto-connect']] : [])] : [];
   const current = tabs.find(([value]) => value === tab)?.[0];
@@ -1048,7 +1069,8 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
   </Drawer>
   return <section className="hm-identity-access" aria-label={title}>
     {header}
-    {!account && <Banner status="information" title={tab === 'agents' ? 'Agent creation and grants' : 'Identity & Groups'}>Agent creation and resource grants are separate from credential issuance. New people are admitted by a configured provider, or created as local users by an operator in Users; this flow sends no invitation.</Banner>}
+    {!account && <Banner status="information" title={tab === 'agents' ? 'Agent creation and grants' : 'Users & Groups'}>Agent creation and resource grants are separate from credential issuance. New people are admitted by a configured provider, or created as local users by an operator in Users; this flow sends no invitation.</Banner>}
+    {partialNotice(view) && <Banner status="warning" title="Large access inventory">{partialNotice(view)}</Banner>}
     {summary}{!openAgent && !openGroup && !managedUser && status}{loading && <p role="status">Refreshing current access. Actions are temporarily unavailable.</p>}
     {/* A tab this person's rights do not offer returns to the screen's first one. */}
     {!current && <Redirect to={`#/${scope}`} />}
@@ -1083,7 +1105,8 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
           </>}
         </ConfigSection>
         <ConfigSection title="Granted rights" description="Rights assigned to your account at the last access check. Your current session or an agent credential may have fewer permissions.">
-          <Records title="Granted rights" empty="No granted rights" rows={view.users.find(row => row.user_id === view.user_id)?.effective_rights || []}
+          <Records title="Granted rights" empty={view.users.find(row => row.user_id === view.user_id)?.effective_rights ? 'No granted rights' : RIGHTS_OMITTED}
+            rows={view.users.find(row => row.user_id === view.user_id)?.effective_rights || []}
             columns={[['Resource', row => `${row.resource_kind || 'space'}: ${row.resource_id || row.space_id}`], ['Actions', row => row.actions.join(', ')]]} />
         </ConfigSection>
         <ConfigSection title="Active agent credentials" description="Unexpired credentials for your active agents, based on the last access check. Client connection status is unknown here. Each credential’s access is checked when used.">
@@ -1333,7 +1356,7 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
           <section className="hm-identity-stack" aria-label="Access given by this group">
             <h3>Access given by this group</h3>
             <p className="hm-identity-muted">Every member inherits this access, within the limits of their own current rights.</p>
-            {managedGroup.effective_rights?.length
+            {!managedGroup.effective_rights ? <p className="hm-identity-muted">{RIGHTS_OMITTED}</p> : managedGroup.effective_rights.length
               ? <AccessLevels title="Access given by this group" rights={managedGroup.effective_rights} resourceName={resourceName} />
               : <EmptyState headingLevel={4} title="No access given" description="Members get no access through this group until it is granted access to a space or a project." />}
           </section>
@@ -1357,7 +1380,7 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
             : <Records title="Group members" rows={groupMembers} empty="No members yet"
               label={row => `${name(row.member_kind, row.member_id)} in ${managedGroup.display_name}`} {...details} columns={[
                 ['Member', row => <GroupMember kind={row.member_kind} name={name(row.member_kind, row.member_id)} />], ['State', row => <Status value={row.status} />]]}
-              details={row => [['Membership ID', row.membership_id], ['Member current rights (all sources)', row.effective_rights?.length
+              details={row => [['Membership ID', row.membership_id], ['Member current rights (all sources)', !row.effective_rights ? RIGHTS_OMITTED : row.effective_rights.length
                 ? <AccessLevels title="Member current rights" rights={row.effective_rights} resourceName={resourceName} /> : 'No effective access']]}
               menu={row => canReduceMember(row) && row.status === 'active' ? [{ label: 'Remove membership…', danger: true, disabled, onClick: () => {
                 // Where focus goes once this row is removed (#2263): the row then in its place.

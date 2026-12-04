@@ -106,7 +106,7 @@ async def test_temporal_native_chunk_merge_keeps_two_sessions_and_replay(extract
         return result
     monkeypatch.setattr(extractor, '_parse_extraction', record_parse)
     outputs = []
-    async def complete(messages):
+    async def complete(messages, *, response_schema, **validation_options):
         # The source packet identifies exactly the passages available in this call.
         packet = json.loads(messages[1]["content"].split("TEMPORAL_SOURCE_JSON\n", 1)[1])
         text = "\n".join(p["quote"] for p in packet["passages"] if p["in_slice"])

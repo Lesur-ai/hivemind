@@ -655,7 +655,7 @@ async def test_long_timeout_releases_lifecycle_with_durable_pending(monkeypatch,
     if blocked_stage == 'poll':
         await worker.run_space(SPACE)
         now[0] += 60
-    monkeypatch.setattr(module, '_LONG_TIMEOUT_SECONDS', 0.03, raising=False)
+    monkeypatch.setattr(module, '_long_timeout_seconds', lambda: 0.03)
     entered, cancelled = asyncio.Event(), asyncio.Event()
     original_read = long.get_document
     reads = 0
@@ -701,7 +701,7 @@ async def test_long_calls_share_one_monotonic_capture_deadline(monkeypatch):
     storage, docs, key, long, now, worker = await setup_case()
     ticks, reads = [0.0], []
     monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: ticks[0]))
-    monkeypatch.setattr(module, '_LONG_TIMEOUT_SECONDS', 60.0, raising=False)
+    monkeypatch.setattr(module, '_long_timeout_seconds', lambda: 60.0)
     original_read, original_submit = long.get_document, long.ingest_async
     async def read(*args, **kwargs):
         reads.append('read')
@@ -719,10 +719,35 @@ async def test_long_calls_share_one_monotonic_capture_deadline(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_capture_deadline_is_the_operator_setting(monkeypatch):
+    from live_mem.config import get_settings
+    from live_mem.core import mid_archive_projection as module
+    storage, docs, key, long, now, worker = await setup_case()
+    assert module._long_timeout_seconds() == 60.0
+    ticks, reads = [0.0], []
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: ticks[0]))
+    # The 20-second reads and 45-second submission that exhaust the default
+    # budget (test above) fit in the one a deployment with slow LONG calls sets.
+    monkeypatch.setattr(get_settings(), 'mid_archive_projection_timeout_seconds', 120)
+    original_read, original_submit = long.get_document, long.ingest_async
+    async def read(*args, **kwargs):
+        reads.append('read')
+        ticks[0] += 20
+        return await original_read(*args, **kwargs)
+    async def submit(*args, **kwargs):
+        ticks[0] += 45
+        return await original_submit(*args, **kwargs)
+    long.get_document, long.ingest_async = read, submit
+    await worker.run_space(SPACE)
+    assert reads == ['read', 'read'] and len(long.submissions) == 1
+    assert await storage.get_json(key) is None  # Proven within the budget: nothing left pending.
+
+
+@pytest.mark.asyncio
 async def test_long_deadline_never_cancels_pending_storage_write(monkeypatch):
     from live_mem.core import mid_archive_projection as module
     storage, docs, key, long, now, worker = await setup_case()
-    monkeypatch.setattr(module, '_LONG_TIMEOUT_SECONDS', 0.02, raising=False)
+    monkeypatch.setattr(module, '_long_timeout_seconds', lambda: 0.02)
     entered, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
     original_put = storage.put_json
     calls = []

@@ -23,7 +23,7 @@ from datetime import datetime, timedelta
 from ..analytics.records import iso, parse_time, utc_now
 from . import records as rec
 from .capture import Capture, Source, capture_hour
-from .prompt import OutputRejected, build_messages, validate
+from .prompt import OutputRejected, RESPONSE_SCHEMA, build_messages, validate
 from .query import Unverifiable, resolve_sources
 from .store import load_hour, create
 
@@ -358,7 +358,7 @@ class HourlyWorker:
         request = ChatRequest(
             messages=tuple(ChatMessage(role=m["role"], content=m["content"]) for m in messages),
             timeout_seconds=REQUEST_TIMEOUT_SECONDS, max_output_tokens=budget,
-            correlation_id=nonce)
+            correlation_id=nonce, response_schema_json=RESPONSE_SCHEMA)
         from ..analytics.activity import observe_usage
         try:
             result = await provider.complete(request)

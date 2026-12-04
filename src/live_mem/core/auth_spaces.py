@@ -8,6 +8,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 import re
 
 from hivemind_authority.protocol import same_instant
+from .auth_native_values import normalize_display_name
 from .canonical_json import encode
 from .control_errors import ControlError
 
@@ -74,6 +75,17 @@ def creator_name(value):
     return value.strip()
 
 
+def email_derived_name(email):
+    """#3311: the label shown for an account without a name, from its e-mail's local part, else None.
+
+    A "+" tag and the domain are dropped, so the full address is never shown. Read-time only: never stored.
+    """
+    if type(email) is not str:
+        return None
+    local = email.strip().rpartition('@')[0].partition('+')[0]
+    return normalize_display_name(' '.join(part[0].upper() + part[1:] for part in re.split(r'[._-]', local) if part))
+
+
 def local_creator(caller):
     """Local mode: the declared caller's name as a ``creator`` key, else None (#2810)."""
     from hivemind_identity.local_mode_values import DEFAULT_DECLARATION
@@ -128,7 +140,9 @@ def _creator_name_of(q, reference):
     row = q.get('users' if reference['kind'] == 'user' else 'agents', (reference['id'],))
     if row is None:
         return None
-    return creator_name(row['display_name'] if reference['kind'] == 'user' else row['name']) or None
+    if reference['kind'] == 'user':
+        return creator_name(row['display_name']) or email_derived_name(row['email'])
+    return creator_name(row['name']) or None
 
 
 def space_creators(requests):
@@ -139,7 +153,8 @@ def space_creators(requests):
     reference to a member or agent of the space's tenant on this deployment
     counts. Otherwise the creation grant is read. An unambiguous active human
     operator may be returned as a default attribution, with separate provenance.
-    Names are current and never e-mail addresses. Output only.
+    Names are current and never e-mail addresses; an account without a display
+    name gets a label derived from its e-mail's local part (#3311). Output only.
     """
     from .auth_runtime import get_auth_runtime
     runtime = get_auth_runtime()

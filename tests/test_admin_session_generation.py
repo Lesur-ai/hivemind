@@ -85,7 +85,7 @@ def test_portal_service_probe_guards_are_mutation_proven(tmp_path, guard, replac
 
 
 @pytest.mark.parametrize("target,guard,replacement", [
-    # #2118 router: Operator tools are for operators only; the retired global pages never mount a view.
+    # #2118 router: Platform Ops is for operators only; the retired global pages never mount a view.
     ("host", "const READ_ONLY_VIEWS = new Set(['dashboard', 'spaces', 'space-detail', 'analytics']);", "const READ_ONLY_VIEWS = new Set(['dashboard', 'spaces', 'space-detail', 'analytics', 'operator']);"),
     ("host", "const OPERATOR_VIEWS = new Set(['configuration', 'operator']);", "const OPERATOR_VIEWS = new Set(['configuration']);"),
     ("host", "const OPERATOR_VIEWS = new Set(['configuration', 'operator']);", "const OPERATOR_VIEWS = new Set(['operator']);"),
@@ -111,7 +111,7 @@ def test_portal_service_probe_guards_are_mutation_proven(tmp_path, guard, replac
     # #1872/F7: direct inspector closing replaces, while filter changes still push.
     ("host", "            if (replace) history.replaceState(null, '', hash);\n", "            if (replace) history.pushState(null, '', hash);\n"),
     ("host", "            current = { ...current, raw: path };\n", ""),
-    # #2118 sidebar: Operator tools for settled operator sessions only, entry by entry.
+    # #2118 sidebar: Platform Ops for settled operator sessions only, entry by entry.
     ("app", "    { name: 'configuration', label: 'Configuration', href: '#/operator/configuration' },\n    { name: 'maintenance', label: 'Maintenance', href: '#/operator/maintenance' },",
      "    { name: 'maintenance', label: 'Maintenance', href: '#/operator/maintenance' },\n    { name: 'configuration', label: 'Configuration', href: '#/operator/configuration' },"),
     ("app", "    { name: 'maintenance', label: 'Maintenance', href: '#/operator/maintenance' },\n", "    { name: 'maintenance', label: 'Maintenance', href: '#/operator/maintenance' },\n    { name: 'backups', label: 'Backups', href: '#/operator/backups' },\n"),

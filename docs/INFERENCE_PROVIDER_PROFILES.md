@@ -113,33 +113,27 @@ completion. Tool-call responses and provider refusals retain their existing
 classification. A cache hit's reported usage must not be interpreted as fresh
 generation or billing evidence.
 
-### Structured normal consolidation output
+### Structured chat output
 
-Normal SHORT→MID consolidation requests a server-owned JSON Schema on the
-initial call and its single correction when the chat adapter exposes the
-`supports_response_schema` capability:
+Every Hivemind chat operation supplies its own JSON Schema, including retries
+that request a correction. The configured model and endpoint receive that schema
+through the selected adapter. OpenAI-compatible routes (including the named
+OpenAI, Cloud Temple and Gemini profiles) use `response_format` with
+`type: json_schema` and `strict: true`. Native Anthropic uses
+`output_config.format` with `type: json_schema`. An unsupported model or
+endpoint can refuse the request. Hivemind reports the failure and never
+reissues the request without its schema.
 
-- The generic `openai-compatible` profile sends `response_format: json_schema`
-  with `strict: true`. Legacy `LLMAAS_*` configuration resolves to this profile.
-- Native `anthropic` sends `output_config.format` with `type: json_schema`.
-  Its schema uses Anthropic's supported subset: non-empty text and positive
-  note indices remain mandatory local validation rules, since Anthropic does
-  not accept `minLength` or numeric `minimum` constraints.
+The consolidation plan, cited LONG answers, graph extractions and their temporal
+and endpoint repairs, automatic ontology construction, and hourly summaries each
+retain their domain checks. Compaction, deduplication, graph Q&A, and inference
+probes use a one-field object containing `text`. Callers receive the decoded
+text or Markdown. Content, citations, source support and permission checks still
+apply following generation.
 
-Both variants describe the existing operations and note dispositions, without
-bank text or dynamic target addresses. Other named profiles, including
-`cloud-temple` and `openai`, keep their existing generation mode. Compaction
-and text merging do not request the normal-plan schema. This capability is
-configured by the adapter; Hivemind does not probe endpoints or infer support
-from a successful HTTP response.
-
-The endpoint must support the requested schema. A refusal stops the batch
-without a silent free-form fallback and preserves its source notes. Acceptance
-by a gateway alone does not prove that it enforces the grammar. Strict parsing,
-completion and complete pre-write checks still decide whether the plan may be
-applied; structural conformance does not prove summary accuracy. The nonce,
-existing correction and transient-retry limits remain in effect. Native
-Anthropic effort settings are unchanged.
+New ontology construction attempts record the actual schema fingerprint.
+Resumption revalidates the original canonical admissions, preserving the
+receipts and identities of calls made before the upgrade.
 
 ## Strict migration from `LLMAAS_*`
 
@@ -310,10 +304,10 @@ the adapter never silently mutates or invents one.
 
 | Profile role | Sent fields | Boundary-rejected examples |
 | --- | --- | --- |
-| OpenAI chat | `model`, `messages`, `max_completion_tokens`, optional `reasoning_effort` | `top_p`, `stop`, `seed`, `tools`, `stream`, `n`, penalties |
-| Cloud Temple chat | `model`, `messages`, `max_tokens` | `max_completion_tokens`, `reasoning_effort`, `top_p`, `stop`, `seed`, `tools`, `stream`, `n`, penalties |
-| Gemini chat | `model`, `messages`, `max_tokens` | `max_completion_tokens`, `reasoning_effort`, `thinking`, `top_k`, `top_p`, `stop`, `seed`, `tools`, `stream`, `n`, penalties |
-| Native Anthropic chat | `model`, `messages`, `max_tokens`, conditional top-level `system`, conditional `output_config.format` | `max_completion_tokens`, `reasoning_effort`, `thinking`, `top_k`, `top_p`, tools, streaming, penalties |
+| OpenAI chat | `model`, `messages`, `max_completion_tokens`, `response_format`, optional `reasoning_effort` | `top_p`, `stop`, `seed`, `tools`, `stream`, `n`, penalties |
+| Cloud Temple chat | `model`, `messages`, `max_tokens`, `response_format` | `max_completion_tokens`, `reasoning_effort`, `top_p`, `stop`, `seed`, `tools`, `stream`, `n`, penalties |
+| Gemini chat | `model`, `messages`, `max_tokens`, `response_format` | `max_completion_tokens`, `reasoning_effort`, `thinking`, `top_k`, `top_p`, `stop`, `seed`, `tools`, `stream`, `n`, penalties |
+| Native Anthropic chat | `model`, `messages`, `max_tokens`, conditional top-level `system`, `output_config.format` | `max_completion_tokens`, `reasoning_effort`, `thinking`, `top_k`, `top_p`, tools, streaming, penalties |
 | All named embeddings | `model`, `input` | `dimensions`, `encoding_format`, `output_dimension`, `output_dtype`, `user` |
 
 The Gemini embedding profile additionally rejects `task_type`; it does not

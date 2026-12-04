@@ -54,6 +54,17 @@ def selected(selector,claims,userinfo):
     return value
 
 
+def display_name(selector,claims,userinfo):
+    """A mapped name is display-only and best-effort (#3310): absent or unusable is no name, never a refusal.
+
+    Only this lookup and its own text check are relaxed; every other selector keeps its own call.
+    """
+    try:
+        return text(selected(selector,claims,userinfo),256)
+    except (KeyError,TypeError,IdentityValidationError):
+        return None
+
+
 def verified(connection,proof,symmetric=None,*,fresh_since=None):
     try:
         return _verified(connection,proof,symmetric,fresh_since=fresh_since)
@@ -121,8 +132,7 @@ def _verified(connection,proof,symmetric=None,*,fresh_since=None):
     if any(selected(r.selector,claims,userinfo) not in r.permitted_values for r in policy.required_claims):
         raise FetchRefusal()
     email = selected(policy.email,claims,userinfo);text(email,4096)
-    display = selected(policy.display_name,claims,userinfo) if policy.display_name else None
-    if display is not None:text(display,256)
+    display = display_name(policy.display_name,claims,userinfo) if policy.display_name else None
     result = dict(issuer=claims['iss'],subject=claims['sub'],email=email,display_name=display,
                   email_verified=type(attestation) is VerifiedEmailAttestation
                   and attestation.selector.source == policy.email.source

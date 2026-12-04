@@ -13,7 +13,7 @@ Open `/` and sign in. During 1.7.x, `/admin` and `/admin/` redirect here.
 Each person sees the screens and actions their rights allow, and the server
 checks every call. The Portal covers the shipped operator
 workflow in seven areas: **Dashboard**, **Spaces**, **Space Detail**,
-**Consolidation**, **Audit**, **Access**, and **Operator tools**.
+**Consolidation**, **Audit**, **Access**, and **Platform Ops**.
 
 Use it to inspect memory, manage space access, follow consolidation jobs, work
 with backups, and run maintenance actions. A space's **Overview** follows the
@@ -42,7 +42,7 @@ to the screen) with their lifetime totals, then the statistics of their
 activity. Operations are listed in each space's **Activity** tab; the Home
 and Analytics drill-downs open the Activity of their space, and are offered
 only when that space is known. Administrators find the service diagnostics in
-**Operator tools → Configuration**. Empty states take one line.
+**Platform Ops → Configuration**. Empty states take one line.
 Auto-refresh keeps following those spaces while idle; new spaces appear after a
 manual refresh. Notes are read in each space's **Short** tab or in its **Live View**.
 
@@ -76,8 +76,8 @@ space: its **Danger zone** explains the path. Deployment operators restore a
 deleted space from **Create space → Start from → A backup of a deleted space**
 (find its backups by ID, choose one, type the ID), or import a complete archive
 from **Create space → Start from → A complete archive**; the wizard follows
-the import status. **Operator tools**
-(Configuration, Maintenance) are shown to deployment operators only; Manage on
+the import status. **Platform Ops**
+(Configuration, Maintenance) is shown to deployment operators only; Manage on
 a space does not grant them. Permission-dependent
 tabs remain hidden when unavailable; **Global audit** opens the instance audit.
 Older Space links continue to work. The top bar reads the shared Core service

@@ -240,19 +240,28 @@ async def test_off_schema_then_malformed_correction_is_rejected_then_resumed(env
     assert len(env.writes) == 3
 
 
-@pytest.mark.parametrize("failure, code, action", [
-    (lambda: error("auth"), "inference_auth", "correct_cause_then_resubmit_same_batch"),
-    (lambda: error("content_rejected"), "inference_content_rejected", None),
+@pytest.mark.parametrize("failure, code, action, phase", [
+    (lambda: error("auth"), "inference_auth", "correct_cause_then_resubmit_same_batch", "extraction"),
+    (lambda: error("content_rejected"), "inference_content_rejected", None, "extraction"),
     (lambda: text("", finish="other"), "inference_incomplete",
-     "correct_cause_then_resubmit_same_batch"),
+     "correct_cause_then_resubmit_same_batch", "extraction"),
+    pytest.param(lambda: error("content_rejected"), "inference_content_rejected", None,
+                 "catalogue", id="catalogue-refusal"),
 ])
-async def test_persistent_provider_failure_is_classified_and_never_retried(env, failure, code, action):
-    env.provider = Provider(lambda n, packet: failure())
+async def test_persistent_provider_failure_is_classified_and_never_retried(env, failure, code, action, phase):
+    def respond(n, packet):
+        is_catalogue = "candidate_assertions" in packet["data"]
+        if is_catalogue == (phase == "catalogue"):
+            return failure()
+        return text(json.dumps(answer(packet)))
+
+    env.provider = Provider(respond)
     jobs = await run(env)
     assert {job["error"] for job in jobs} == {code}
-    expect(preparation(jobs), code=code, phase="extraction", resumable=action is not None,
+    expect(preparation(jobs), code=code, phase=phase, resumable=action is not None,
            resume_action=action, logical_call_attempts=1)
-    assert len(env.provider.packets) == 1
+    assert len(env.provider.packets) == (len(DOCS) + 1 if phase == "catalogue" else 1)
+    assert env.graph.state["ontology_yaml"] is None and env.writes == []
 
 
 async def test_retry_bound_exhaustion_reports_cumulative_attempts(env, monkeypatch):

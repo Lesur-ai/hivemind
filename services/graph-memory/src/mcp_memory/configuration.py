@@ -89,6 +89,7 @@ LONG_FIELDS = {
     'llmaas_embedding_dimensions': spec('Legacy dimensions field', 'Inference', 'Compatibility only.', state='inactive'),
     'extraction_max_text_length': spec('Extraction input ceiling', 'LONG', 'Maximum text admitted for extraction.', unit='characters', kind='hard_limit'),
     'extraction_chunk_size': spec('Extraction batch', 'LONG', 'Text per extraction model request.', unit='characters/call', kind='batch'),
+    'documentary_observations': spec('Documentary observations', 'LONG', 'Extract cited observations on new documentary imports.', kind='switch'),
     'temporal_occurrence_extraction': spec('Temporal extraction', 'LONG', 'Experimental temporal occurrence extraction.', kind='switch'),
     'qdrant_url': spec('Qdrant origin', 'Storage', 'Deployment-owned endpoint; canonical Compose pins this key. This generator does not edit it.', origin_only=True, editable=False),
     'qdrant_collection_prefix': spec('Collection prefix', 'Storage', 'Prefix of vector collection names.'),

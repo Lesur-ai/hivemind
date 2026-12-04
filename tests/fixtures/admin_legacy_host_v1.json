@@ -773,7 +773,7 @@
       ]
     },
     {
-      "route": "#/identity[/users|agents|groups|providers|projects] (Identity & Groups, operator)",
+      "route": "#/identity[/users|agents|groups|providers|projects] (Users & Groups, operator)",
       "view": "identity",
       "samples": [
         "#/identity",

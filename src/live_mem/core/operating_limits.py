@@ -44,7 +44,7 @@ CORE_LIMITS = {
         'MAX_PERSONAL_BACKUPS': ('Personal backups', 'backups', 'retention'),
         'MAX_BACKUP_INVENTORY': ('Personal backup inventory', 'entries', 'capacity'),
     },
-    'live_mem.core.mid_archive_projection': {'_LONG_TIMEOUT_SECONDS': ('MID archive projection deadline', 'seconds', 'timeout')},
+    'live_mem.core.mid_archive_projection': {'_RETRY_TIMEOUT_SECONDS': ('MID archive manual retry deadline', 'seconds', 'timeout')},
     'live_mem.core.mid_archive': {'INFERENCE_RETRY_LIMIT': ('MID archive retries', 'attempts', 'retry')},
     'live_mem.core.graph_bridge': {
         '_GRAPH_VIEW_MAX_NODES': ('Graph view nodes', 'nodes/response', 'capacity'),

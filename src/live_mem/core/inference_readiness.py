@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from hivemind_inference.text_envelope import TEXT_RESPONSE_SCHEMA, read_text_envelope
 from hivemind_inference import (
     ChatMessage,
     ChatRequest,
@@ -48,7 +49,7 @@ _CHAT_MESSAGES = (
         role="system",
         content="This is a synthetic service readiness check.",
     ),
-    ChatMessage(role="user", content="Reply with OK."),
+    ChatMessage(role="user", content="Put OK in the text field."),
 )
 _EMBEDDING_INPUTS = ("synthetic hivemind readiness check",)
 
@@ -279,6 +280,7 @@ async def _test_chat(runtime: InferenceRuntime) -> SelfTestRoleEvidence:
         return _not_configured()
     request = ChatRequest(
         messages=_CHAT_MESSAGES,
+        response_schema_json=TEXT_RESPONSE_SCHEMA,
         timeout_seconds=SELF_TEST_ROLE_TIMEOUT_SECONDS,
         max_output_tokens=min(
             SELF_TEST_CHAT_MAX_OUTPUT_TOKENS,
@@ -292,9 +294,13 @@ async def _test_chat(runtime: InferenceRuntime) -> SelfTestRoleEvidence:
         raise
     except Exception as exc:  # noqa: BLE001 - outward evidence is normalized
         return _normalized_failure(profile, request, exc)
+    try:
+        structured_text = read_text_envelope(result.text) if type(result) is ChatResult else ""
+    except (TypeError, ValueError, RecursionError):
+        structured_text = ""
     if (
         type(result) is not ChatResult
-        or not result.text.strip()
+        or not structured_text
         or result.finish_reason != "stop"
         or result.correlation_id != request.correlation_id
         or result.configured_model != profile.configured_model

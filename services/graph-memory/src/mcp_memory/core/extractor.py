@@ -13,6 +13,10 @@ import json
 from typing import Optional, List
 
 from pydantic import ValidationError
+from jsonschema import Draft202012Validator
+from hivemind_inference.text_envelope import TEXT_RESPONSE_SCHEMA, read_text_envelope
+
+from .ingest_schemas import graph_schema, parse_json
 
 from hivemind_inference import InferenceError
 from hivemind_inference.certification_budget import (
@@ -80,6 +84,7 @@ class FrozenOntologyOutputError(ValueError):
         super().__init__(message)
         self.category = category
         self.finish_reason = None
+        self.completion = None
 
     def safe_payload(self) -> dict:
         # Closed vocabulary only: never serialize completion or exception text.
@@ -128,7 +133,8 @@ class ExtractorService:
         return None
 
     async def _complete(
-        self, messages: list[dict], *, max_output_tokens: int | None = None
+        self, messages: list[dict], *, response_schema: dict, max_output_tokens: int | None = None,
+        discard_temporal_output: bool = False, allow_format_correction: bool = False,
     ):
         """Requête chat normalisée vers l'adapter enregistré (P13-1C).
 
@@ -155,8 +161,38 @@ class ExtractorService:
             ),
             timeout_seconds=self._timeout,
             max_output_tokens=effective_max,
+            response_schema_json=json.dumps(response_schema),
         )
-        return await provider.complete(request)
+        result = await provider.complete(request)
+        category = "malformed_json"
+        try:
+            if result.finish_reason != "stop":
+                raise ValueError
+            value = parse_json(result.text)
+            category = "extraction_schema"
+            temporal_fields = ("temporal_schema_version", "occurrences")
+            if discard_temporal_output and isinstance(value, dict):
+                # Old gateways may add time metadata even though it was neither
+                # requested nor permitted. The domain parser counts and drops it
+                # from the original response; validate only the requested fields.
+                value = {key: item for key, item in value.items() if key not in temporal_fields}
+            violation = next(Draft202012Validator(response_schema).iter_errors(value), None)
+            if violation is not None:
+                if ("occurrences" in response_schema["properties"] and isinstance(value, dict)
+                        and ((violation.path and violation.path[0] in temporal_fields)
+                             or (not violation.path and violation.validator == "required"
+                                 and all(key in value for key in violation.validator_value
+                                         if key not in temporal_fields)))):
+                    category = "temporal_validation"
+                raise ValueError
+        except (TypeError, ValueError, RecursionError):
+            error = FrozenOntologyOutputError("Invalid extraction for frozen ontology", category=category)
+            error.finish_reason = result.finish_reason
+            # Preserve the bounded existing format correction, including its answer history.
+            if allow_format_correction:
+                error.completion = result
+            raise error from None
+        return result
 
     @redact_proxy_errors_async
     async def extract_from_text(
@@ -187,8 +223,7 @@ class ExtractorService:
                         "role": "user",
                         "content": prompt
                     }
-                ]
-                # Provider capabilities govern structured-output support.
+                ], response_schema=graph_schema(),
             )
 
             # Diagnostic à métadonnées SÛRES uniquement (ADR-0027) : ni le
@@ -445,7 +480,8 @@ class ExtractorService:
         declares stays (contradictory evidence never drops a relation).
         """
         from .ontology_construction import _parse
-        withdrawn = _parse((text or "").strip()).get("withdrawn")
+        payload = _parse((text or "").strip())
+        withdrawn = payload.get("withdrawn")
         if withdrawn is None:
             return set()  # Absent or null: no withdrawal.
         if type(withdrawn) is not list or any(type(name) is not str for name in withdrawn):
@@ -490,9 +526,17 @@ class ExtractorService:
         endpoint_corrections = 0
         format_corrected = False
         # Bounded by construction: each further call needs an unspent correction.
+        schema = graph_schema(temporal=source_slice is not None)
         while True:
-            chat_result = await self._complete(messages)
+            chat_result = None
             try:
+                if retained is not None:
+                    schema = graph_schema(repair=True)
+                chat_result = await self._complete(
+                    messages, response_schema=schema,
+                    discard_temporal_output=discard_temporal_output or retained is not None,
+                    allow_format_correction=not format_corrected and not endpoint_corrections,
+                )
                 if retained is not None:
                     complement = self._parse_extraction(
                         chat_result.text or "", known_entity_types=entity_types,
@@ -515,8 +559,12 @@ class ExtractorService:
                     )
             except ValueError as error:
                 if isinstance(error, FrozenOntologyOutputError):
-                    error.finish_reason = getattr(chat_result, "finish_reason", None)
-                if format_corrected or endpoint_corrections:
+                    if error.completion is not None:
+                        chat_result = error.completion
+                        error.completion = None
+                    if chat_result is not None:
+                        error.finish_reason = getattr(chat_result, "finish_reason", None)
+                if chat_result is None or format_corrected or endpoint_corrections:
                     raise
                 format_corrected = True
                 self._append_correction(messages, chat_result, (
@@ -1131,17 +1179,21 @@ class ExtractorService:
                 [
                     {
                         "role": "system",
-                        "content": "You are an expert assistant answering questions from a knowledge graph. Answer concisely and accurately."
+                        "content": "You are an expert assistant answering questions from a knowledge graph. Put your concise, accurate answer in the text field."
                     },
                     {
                         "role": "user",
                         "content": prompt
                     }
-                ]
+                ], response_schema=json.loads(TEXT_RESPONSE_SCHEMA),
             )
 
-            return chat_result.text or "No answer was generated."
+            return read_text_envelope(chat_result.text)
 
+        except (FrozenOntologyOutputError, ValueError, RecursionError):
+            raise ValueError("Invalid or incomplete structured graph answer") from None
+        except InferenceError as error:
+            raise RuntimeError(f"Graph answer unavailable ({error.category})") from None
         except Exception as e:
             # P12-3 R1 : chemin récupéré retourné au client — redaction
             # systématique (no-op sans secret proxy dans le message).

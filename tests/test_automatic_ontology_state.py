@@ -430,7 +430,7 @@ async def test_pipeline_actual_extractor_applies_frozen_vocabulary_before_graph(
     responses = []
     entity_patch = invalid in ('endpoint_once', 'endpoint_patch_extra', 'endpoint_patch_type', 'endpoint_patch_case', 'endpoint_patch_relation')
     missing_name = 'Unclassified' if entity_patch else 'Hivemind' if invalid == 'persisted_endpoint' else 'Undeclared'
-    async def completion(messages):
+    async def completion(messages, *, response_schema, **validation_options):
         body = deepcopy(provider_body)
         if invalid == 'endpoint_twice' or invalid in WITHDRAW_CASES:
             body['relations'][0]['to_entity'] = 'Undeclared'

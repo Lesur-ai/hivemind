@@ -185,6 +185,8 @@ async def test_summary_lineage_is_derived_and_note_text_is_never_stored():
     await worker.cycle()
     assert len(provider.requests) == 1
     request = provider.requests[0]
+    from live_mem.core.hourly.prompt import RESPONSE_SCHEMA
+    assert request.response_schema_json == RESPONSE_SCHEMA
     assert request.max_output_tokens == hw.OUTPUT_TOKENS and request.timeout_seconds == 60
     assert {k: v for k, v in storage.objects.items() if not k.startswith("_system/")} == before
     assert all("zeta-secret" not in v for v in hourly(storage).values())

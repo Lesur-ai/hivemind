@@ -79,7 +79,7 @@ authentication, for shared Project Mesh spaces, or for legacy token setups.
 
 Requires: deployment operator. No access to the space is needed.
 
-1. Open **Memory Operations** in the Operator tools and open the space.
+1. Open **Memory Operations** in Platform Ops and open the space.
 2. Under **Settings**, next to **Automatic consolidation**, select **Stop…**.
 3. Confirm in **Stop automatic consolidation?**.
 
@@ -231,7 +231,7 @@ Inside a space, with at least **Read**:
 - **Long** shows the long-term memory state, with an **Indexing diagnostic**
   when indexing fails.
 
-**Audit** (Operator tools) shows recent events of the running Core process
+**Audit** (Platform Ops) shows recent events of the running Core process
 only; it is cleared by a restart.
 
 ## Verify

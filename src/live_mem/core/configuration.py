@@ -69,6 +69,7 @@ CORE_FIELDS = {
     'mid_auto_compact': spec('Automatic MID compaction', 'Memory', 'One threshold-based pass after successful consolidation with processed notes; route guards remain.', kind='switch'),
     'mid_auto_archive': spec('Automatic LONG projection', 'Memory', 'Independent projection of retained MID captures; does not change commit authority.', kind='switch'),
     'mid_auto_archive_spaces': spec('LONG projection spaces', 'Memory', 'Exact space IDs admitted when automatic LONG projection is on. Unset admits every space; an empty list admits none. Excluded captures stay pending.'),
+    'mid_archive_projection_timeout_seconds': spec('LONG projection deadline', 'Memory', 'Budget for all LONG calls of one capture in one projector pass; a pass holds the space lifecycle lock while it runs, storage reads and writes included. A manual retry keeps its fixed 60 seconds.', unit='seconds/capture', kind='timeout'),
     'operational_directory': spec('Operational state directory', 'Storage', 'Private instance volume on a durable local filesystem, provisioned once by the explicit init service; startup-only.', editable=False),
     'analytics_enabled': spec('Portal analytics', 'Storage', 'Collection of derived instance-local activity history.', kind='switch'),
     'short_trash_retention_days': spec('SHORT trash retention', 'Memory', 'Restore window for SHORT notes consumed by consolidation, from trash entry; not secure erasure.', unit='days', kind='retention'),

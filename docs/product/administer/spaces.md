@@ -71,7 +71,7 @@ are made from one of three places, depending on your role.
 
 **As a deployment operator, for any person, group or agent of the tenant:**
 
-1. Open **Memory Operations** in the Operator tools.
+1. Open **Memory Operations** in Platform Ops.
 2. Open the space. Its drawer has three sections: **Operations**, **Access**
    and **Settings**.
 3. Under **Access**, select **Grant access…**, choose the **Recipient type**

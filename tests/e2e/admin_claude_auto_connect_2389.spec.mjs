@@ -40,8 +40,8 @@ for (const viewport of views) for (const theme of ['light', 'dark']) {
     await page.goto(`${ORIGIN}/#/account`);
     await expect(page.getByRole('tab', { name: 'Personal space' })).toBeVisible();
     await expect(page.getByRole('tab', { name: 'Claude Auto-connect' })).toHaveCount(0);
-    const identityLink = viewport.width < 1024 ? await navLink(page, 'Identity & Groups')
-      : page.locator('#sidebarNavOperator').getByRole('link', { name: 'Identity & Groups', exact: true });
+    const identityLink = viewport.width < 1024 ? await navLink(page, 'Users & Groups')
+      : page.locator('#sidebarNavOperator').getByRole('link', { name: 'Users & Groups', exact: true });
     await identityLink.click();
     await page.getByRole('tab', { name: 'Claude Auto-connect' }).click();
     await expect(page).toHaveURL(ORIGIN + '/' + SETTINGS_ROUTE);
@@ -195,7 +195,7 @@ for (const [role, browserSession, inventory, redirect, tab] of [
     await expect(page.getByRole('tab', { name: tab })).toBeVisible();
     await expect(page.getByRole('tab', { name: 'Claude Auto-connect' })).toHaveCount(0);
     if (!inventory.operator) {
-      await expect(page.getByRole('link', { name: 'Identity & Groups', exact: true })).toHaveCount(0);
+      await expect(page.getByRole('link', { name: 'Users & Groups', exact: true })).toHaveCount(0);
       await page.goto(ORIGIN + '/' + OLD_ROUTE);
       await expect(page).toHaveURL(ORIGIN + '/' + redirect);
     }

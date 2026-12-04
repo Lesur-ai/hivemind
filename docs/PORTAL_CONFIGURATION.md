@@ -1,6 +1,6 @@
 # Portal Configuration
 
-Open **Operator tools → Configuration**. Global values require the deployment's
+Open **Platform Ops → Configuration**. Global values require the deployment's
 existing admin authority. Space controls retain space access and manage checks;
 the page does not qualify a new native operator path. Read-only Portal sessions
 retain their existing navigation restrictions.

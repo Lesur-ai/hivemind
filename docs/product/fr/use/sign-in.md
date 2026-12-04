@@ -39,7 +39,9 @@ qu'ils s'affichent.
 ### Avec un compte Hivemind, la première fois
 
 1. Ouvrez l'adresse du Portail et cliquez sur **First time here? Set up your
-   account**.
+   account**. C'est là que va votre accès d'initialisation. La page n'a rien d'autre
+   à ouvrir : la personne qui a déployé le serveur a sa propre page pour sa
+   propre configuration.
 2. Collez l'accès d'initialisation dans **Setup access**, exactement tel que
    vous l'avez reçu.
 3. Choisissez votre mot de passe dans **New password** (12 caractères au

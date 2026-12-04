@@ -42,7 +42,7 @@ a retry look clean.
   and the domains that connection allows.
 - **Next step:** with Core stopped, add the assignment, then restart Core. Or
   give the person local sign-in with **Add local sign-in** on their row in
-  **Identity & Groups → Users**.
+  **Users & Groups → Users**.
 
 ### The first owner's setup code is lost or expired
 
@@ -353,11 +353,23 @@ a retry look clean.
 - **Next step:** see [Back up and restore](backup-restore.md#troubleshoot)
   before any rebind.
 
-### The Portal access inventory answers 503 `control_capacity`
+### Users & Groups shows "Large access inventory"
 
-- **Likely cause:** the response would exceed 450,000 JSON bytes; the
-  inventory is not paginated.
-- **Next step:** use the operator native surface for larger deployments.
+- **Likely cause:** the access inventory exceeds 450,000 JSON bytes. The
+  Portal then leaves out the computed rights of users, agents, groups,
+  memberships and credentials, and loads the resource grants in pages.
+- **Next step:** nothing is broken and every action stays available. Read a
+  right from the **Access** tab of the space concerned. To shorten the
+  inventory, revoke grants and credentials that are no longer used, or delete
+  unused agents: their grants and credentials are revoked with them.
+
+### A Portal screen says the view holds more than it can display
+
+- **Likely cause:** the response would exceed 450,000 JSON bytes and this
+  screen cannot be reduced (503 `control_capacity`). Core logs one warning
+  with the route, the size and the size of each list.
+- **Next step:** no recovery is needed. Reduce what the view lists (grants,
+  agents, spaces of the page), then refresh.
 
 ## Still stuck
 
