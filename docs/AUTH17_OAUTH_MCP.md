@@ -57,6 +57,7 @@ bounds below.
 | `max_active_families`, `…_per_agent` | ≥ 1, ≥ 1 | Quotas refused with `temporarily_unavailable`. |
 | `static_clients` | boolean | Allows operator-approved pre-registered clients. |
 | `cimd_documents` | ≤ 16 exact HTTPS URLs | Client ID Metadata Documents accepted, each with its declared `native_public` or `web_public` kind. |
+| `dcr` | Optional, 1–16 unique client IDs and redirects | Enables public Dynamic Client Registration for the given tenant and its pre-provisioned `web_public` clients. Requires `static_clients: true`. |
 
 `max_active_families` applies per tenant; the other quota applies per agent.
 Total store capacity can therefore grow with the number of tenants. Neither
@@ -90,13 +91,15 @@ at restart, so the rest of the authentication runtime keeps serving.
 | Route | Contract |
 | --- | --- |
 | `GET /.well-known/oauth-protected-resource[/mcp]` | RFC 9728: `resource`, the single `authorization_servers` entry, `scopes_supported`. |
-| `GET /.well-known/oauth-authorization-server` | RFC 8414: code and refresh grants, plus JWT bearer when the Claude web CIMD client is configured. `S256` only, `none` client authentication, `client_id_metadata_document_supported`, RFC 9207 `iss`. |
+| `GET /.well-known/oauth-authorization-server` | RFC 8414: code and refresh grants, plus JWT bearer when the Claude web CIMD client is configured. `S256` only, `none` client authentication, `client_id_metadata_document_supported`, RFC 9207 `iss`. Includes `registration_endpoint` when at least one DCR profile is usable. |
 | `POST /mcp` without a valid bearer | `401` with `WWW-Authenticate: Bearer resource_metadata="…/.well-known/oauth-protected-resource/mcp", scope="hivemind:read hivemind:write"`, plus `error="invalid_token"` when a bearer was presented. |
 | `GET /oauth/authorize` | Consent page on the #707 browser session (below). Errors found before the client and its redirect are validated render a page and never redirect. |
 | `POST /oauth/authorize` | The page's own form: Allow returns `303` to the client redirect with `code`, `state` and `iss`; Deny returns `error=access_denied`. |
 | `POST /oauth/token` | `application/x-www-form-urlencoded`, HTTPS (or the approved trusted proxy). `authorization_code` with exact `redirect_uri`, `client_id` and PKCE `code_verifier`; `refresh_token` with rotation. RFC 6749 errors (`invalid_grant`, `invalid_request`, `invalid_target`, `invalid_scope`, `unsupported_grant_type`, `temporarily_unavailable`). |
 | `POST /oauth/revoke` | RFC 7009. Revokes an interactive token family or the presented Claude Auto-connect access token. Unknown tokens or another client's tokens answer `200` without effect. |
-| `POST /api/auth17/native/oauth-clients` | Current deployment operator only (native route contract with a client-generated `parent_request_id`): `client_kind`, `redirect_uris`, `scope`. Creates a static public client. |
+| `POST /oauth/register` | Opt-in RFC 7591 JSON registration over HTTPS for an exact configured hosted callback. Returns `201` and the eligible public client's metadata. |
+| `POST /api/auth17/native/oauth-clients` | Imported 1.6 system operator agent only (native route contract with a client-generated `parent_request_id`): `client_kind`, `redirect_uris`, `scope`. Creates a static public client. |
+| `POST /api/auth17/browser/access/actions`, route `oauth-clients` | Current deployment operator's browser session with a fresh step-up, in the selected tenant (#2645): `{"parent_request_id", "route": "oauth-clients", "request": {"client_kind", "redirect_uris", "scope"}}` with the session's CSRF header. Creates the same static public client; the only way on a fresh installation, which has no imported operator agent. |
 
 Responses carry `Cache-Control: no-store`. At the token endpoint, a
 `client_secret`, an `Authorization` header or client assertion is refused:
@@ -237,9 +240,58 @@ in that tenant. Login and client registration alone grant no space access.
   Declared grants confer nothing: they are not stored, the token endpoint still
   answers `unsupported_grant_type` to anything but `authorization_code` and
   `refresh_token`, and discovery still advertises only those two.
-- Dynamic Client Registration is not exposed (decision of 2026-10-24): every
-  retained client supports CIMD or a pre-registered client ID, and DCR would
-  register a new client per connection.
+
+### Enable hosted Dynamic Client Registration
+
+Provision a static `web_public` client with the verified exact callback and
+scope ceiling. Signed in to the Portal as a deployment operator in the target
+tenant, with a fresh step-up, send route `oauth-clients` to
+`POST /api/auth17/browser/access/actions`; an imported 1.6 operator agent can
+use `POST /api/auth17/native/oauth-clients` instead. Both return `client_id`. In the OAuth
+policy JSON, include `static_clients: true` and add the `dcr` object. Replace
+the example IDs and callback with the tenant ID, provisioned client ID and
+callback in your deployment.
+
+```json
+{
+  "tenant_id": "00000000-0000-4000-8000-000000000001",
+  "clients": [
+    {
+      "client_id": "00000000-0000-4000-8000-000000000002",
+      "redirect_uri": "https://connector.example.org/oauth/callback"
+    }
+  ]
+}
+```
+
+Give each hosted connector a separate profile. A registration request must
+match exactly one configured callback on an active client in the named tenant.
+Registration returns that public client ID without creating or modifying any
+authority records. The response identifies the effective `none` authentication
+method and supported code and refresh grants. If the request specifies a scope,
+it must match the client's durable scope ceiling. The usual Hivemind login,
+consent and PKCE checks govern issuance. The consent screen identifies the
+client by its operator-approved callback host.
+
+Expose `POST /oauth/register` through the same trusted HTTPS ingress as the
+other OAuth endpoints. The bundled WAF gives this route a separate budget of
+30 requests per minute per peer. Configure an equivalent rate limit if you
+use a different ingress. The server limits JSON bodies to 16 KiB and bounds
+body collection and concurrent requests.
+Removing `dcr` from the policy and restarting stops registration. Use operator
+client disable to revoke that profile's existing credentials, and provision a
+new client before pointing the policy at a replacement ID. To revoke a single
+connection, revoke its OAuth family.
+
+The local HTTP contract tests cover exact profile selection and registration.
+Hosted qualification (#2645): ChatGPT DCR was qualified on a development
+deployment (registration, consent, token exchange and an MCP call). Mistral Vibe
+Work DCR is **not hosted-qualified**: no registration, callback or profile was
+observed against a hosted Mistral deployment, and the owner accepted shipping it
+unqualified. The lifecycle checks (a second independent connection, refresh,
+per-user revocation, client disable and rotation) were not completed for either
+platform. Treat both as opt-in and verify them on your own deployment before
+relying on them.
 
 ## Lifecycle, replay and recovery
 
@@ -277,7 +329,7 @@ in that tenant. Login and client registration alone grant no space access.
 | --- | --- | --- |
 | CIMD | Used automatically: `https://claude.ai/oauth/claude-code-client-metadata`, redirect `http://localhost:<port>/callback`. | Used automatically (`auto`, or `--oauth-client-registration cimd`): `https://chatgpt.com/oauth/codex/client.json`, redirect `http://127.0.0.1:<port>/callback`. |
 | Pre-registered | `claude mcp add … --client-id <id> --callback-port <port>` with an operator static client. | `codex mcp add … --oauth-client-id <id>` with an operator static client. |
-| DCR | Not exposed (decision of 2026-10-24). | `--oauth-client-registration dcr` fails with "Dynamic client registration not supported". |
+| DCR | No native DCR profile. | `--oauth-client-registration dcr` has no native DCR profile. |
 
 List both CIMD URLs in `cimd_documents` (`native_public`) to offer them. A
 static client for both CLIs uses `redirect_uris`
@@ -407,7 +459,7 @@ or `codex mcp add … --bearer-token-env-var HIVEMIND_TOKEN`.
 | Deny | Redirect with `error=access_denied` (the client reports a refused authorization). |
 | Access token expired | The client refreshes silently. |
 | Family revoked or expired | `401 invalid_token` on `/mcp` with the RFC 9728 challenge, `invalid_grant` on refresh; the client asks to sign in again. |
-| DCR requested | Codex: "Dynamic client registration not supported". |
+| DCR requested without an eligible hosted profile | Discovery omits `registration_endpoint` when no profile is eligible. A registration request for an unmatched callback returns `invalid_redirect_uri`. |
 
 ## Qualification record (#1264, 2026-10-25)
 

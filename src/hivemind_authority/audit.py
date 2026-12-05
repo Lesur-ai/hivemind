@@ -1,7 +1,7 @@
 """Canonical schema-1 audit encoding, incremental append and full chain verification."""
 import json
 import re
-from dataclasses import asdict, replace
+from dataclasses import fields, replace
 from contextvars import ContextVar
 from hashlib import sha256
 from types import MappingProxyType
@@ -10,6 +10,7 @@ from uuid import UUID, uuid5
 from .protocol import Audit, StoreError, canonical_utc
 
 AUDIT_FENCE = ContextVar('authority_audit_fence', default=None)
+_AUDIT_FIELDS = tuple(field.name for field in fields(Audit))
 
 
 def encode(value):
@@ -367,7 +368,8 @@ def check_memory_target_reservation(db, audit, space_id):
 def validate_audit(audit):
     if type(audit) is not Audit:
         raise StoreError('input')
-    row = asdict(audit)
+    # Flat string fields: the same mapping as dataclasses.asdict, without its deep copy (#3433).
+    row = {field: getattr(audit, field) for field in _AUDIT_FIELDS}
     try:
         detail = json.loads(audit.detail)
         mesh = (audit.action.startswith('mesh.') and audit.target_kind == 'space'
@@ -738,28 +740,56 @@ class AuditOperations:
                     or any(type(n) is not int or not 1 <= n <= seq or not re.fullmatch('[a-f0-9]{64}',h) for n,h in pins)
                     or digest([self._deployment_id,1,seq,record['audit_anchor_hash'],version,rows,pins,record['audit_anchor_at_utc']]) != record['audit_anchor_digest']):
                 raise ValueError
+            return record['audit_anchor_hash'],version,seq,self._projection(rows)
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+            raise StoreError('audit') from None
+
+    def _projection(self, rows):
+        """Validate an encoded row-hash projection; raise ValueError on any defect."""
+        try:
+            if (type(rows) is not list or rows != sorted(rows, key=lambda r: encode(r[:2]))
+                    or len({(t, tuple(k)) for t, k, h in rows}) != len(rows)):
+                raise ValueError
             expected = {}
             for t,k,h in rows:
-                if ((t in ('_default_tenant', '_auth_mode', '_instance_id') and k != [1]) or (t not in ('_default_tenant', '_auth_mode', '_instance_id') and
+                if (type(t) is not str or type(k) is not list or type(h) is not str
+                        or (t in ('_default_tenant', '_auth_mode', '_instance_id') and k != [1]) or (t not in ('_default_tenant', '_auth_mode', '_instance_id') and
                         (t not in self._columns or len(k) != len(self._keys[t])
                          or any(type(v) is not self._columns[t][f] for f,v in zip(self._keys[t],k))))
                         or not re.fullmatch('[a-f0-9]{64}',h)):
                     raise ValueError
                 expected[t,tuple(k)] = h
-            return record['audit_anchor_hash'],version,seq,expected
-        except (ValueError, TypeError, KeyError, IndexError, AttributeError):
-            raise StoreError('audit') from None
+            return expected
+        except (TypeError, KeyError, IndexError, AttributeError):
+            raise ValueError from None
 
-    def _verify_current(self):
+    def _verify_current(self, *, full=False):
+        return self._verify_state(full=full)[0]
+
+    def _verify_state(self, *, full=False):
+        """Verify the store; return the chain state at its tail.
+
+        The replay starts at the prune anchor, or at a usable verification
+        checkpoint unless ``full`` (#3433). Every other check is unchanged:
+        anchor, retained pins, every live row against the projection, header
+        and links. A replay from the anchor records a fresh checkpoint.
+        """
+        from . import checkpoint
         from .core_lease import _row as validate_core_lease
+        started = checkpoint.now(self) if checkpoint.path(self) is not None else None
         validate_core_lease(self._db)
         anchor = self._anchor()
         retained = [dict(r) for r in self._db.execute('SELECT * FROM audit_events WHERE seq<=? ORDER BY seq',(anchor[2],))]
         if ([[r['seq'],r['hash']] for r in retained] != json.loads(self._checkpoint_metadata()['audit_anchor_pins'])
                 or any(digest(list(r.values())[:-1]) != r['hash'] for r in retained)):
             raise StoreError('audit')
+        start = None
+        if not full and started is not None:
+            start = checkpoint.chain_state(self, checkpoint.load(self), anchor[2],
+                                           self._checkpoint_metadata()['audit_anchor_hash'], current=started)
+        state = anchor if start is None else start
         previous, version, seq, expected = verify_chain(self._deployment_id,
-            (dict(r) for r in self._db.execute('SELECT * FROM audit_events WHERE seq>? ORDER BY seq',(anchor[2],))), state=anchor)
+            (dict(r) for r in self._db.execute('SELECT * FROM audit_events WHERE seq>? ORDER BY seq',(state[2],))), state=state)
         actual = {}
         for t in self._columns:
             if t == 'core_lease':
@@ -800,7 +830,9 @@ class AuditOperations:
         if actual != expected or header is None or tuple(header) != (self._deployment_id, self.schema_version, version):
             raise StoreError('audit')
         self._validate_links(full=True)
-        return previous
+        if start is None and started is not None:
+            checkpoint.record_chain(self, (previous, version, seq, expected), anchor[2], started)
+        return previous, version, seq, expected
 
 
 def verify_chain(deployment_id, events, *, state=None):

@@ -10,7 +10,7 @@ hide:
 Agents notice what others are doing, inherit what others have learned, and
 understand complex projects together.
 
-Documented product version: **1.7.0** · [Release status](releases/index.md)
+Documented product version: **1.7.2** · [Release status](releases/index.md)
 
 [Why Hivemind](why/index.md){ .md-button .md-button--primary }
 [Get started](start/index.md){ .md-button }

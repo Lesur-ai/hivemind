@@ -102,6 +102,13 @@ class Request:
     # #2171: drops the writer has not committed yet (scope -> count), taken
     # with the buffer: a read that could not be counted is never a short count.
     live_dropped: dict = field(default_factory=dict)
+    # #3382: agent UUID bytes -> the agent's current name for this caller (``None``: none can be read). It
+    # replaces the label stored with the notes in every agent row; an agent it lacks keeps that label.
+    agent_names: dict | None = None
+
+    def agent_name(self, ident, stored):
+        """The current name of an agent of this answer, else the label stored with its notes."""
+        return (self.agent_names or {}).get(ident) or stored
 
     @cached_property
     def start_s(self):
@@ -824,7 +831,7 @@ def agent_activity_section(view, req, cov):
     shown = ranked[:AGENT_SERIES_LIMIT]
     return {
         "collected": True, "bucket": "minute", "buckets": req.buckets, "limit": AGENT_SERIES_LIMIT,
-        "agents": [{"agent_id": str(UUID(bytes=ident)), "display_name": row[1], "total": total,
+        "agents": [{"agent_id": str(UUID(bytes=ident)), "display_name": req.agent_name(ident, row[1]), "total": total,
                     "notes": measured([row[0].get(i, 0) for i in range(req.buckets)], ratios)}
                    for total, ident, row in shown],
         "omitted_agents": len(ranked) - len(shown),

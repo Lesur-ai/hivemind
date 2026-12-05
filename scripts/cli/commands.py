@@ -310,9 +310,10 @@ def space_grp():
 @click.option("--rules", default="", help="Inline rules content")
 @click.option("--ontology", default="auto", help="Immutable memory ontology model (default: auto).")
 @click.option("--ontology-file", type=click.Path(exists=True, dir_okay=False), help="Private immutable ontology YAML.")
+@click.option("--display-name", "-n", default=None, help="Human-readable name, independent of SPACE_ID")
 @click.option("--json", "-j", "jflag", is_flag=True)
 @click.pass_context
-def space_create_cmd(ctx, space_id, description, rules_file, rules, ontology, ontology_file, jflag):
+def space_create_cmd(ctx, space_id, description, rules_file, rules, ontology, ontology_file, display_name, jflag):
     """Create a memory space (manage permission required)."""
     if rules_file:
         rules = open(rules_file).read()
@@ -331,6 +332,8 @@ def space_create_cmd(ctx, space_id, description, rules_file, rules, ontology, on
             "description": description,
             "rules": rules,
             **ontology_args,
+            # #3430: sent only when given; the server judges the name.
+            **({"display_name": display_name} if display_name is not None else {}),
         },
         show_space_created,
         jflag,
@@ -373,21 +376,33 @@ def space_invite_cmd(ctx, space_id, token_hash, jflag):
     default="",
     help="New description (empty = no change)",
 )
+@click.option(
+    "--display-name",
+    "-n",
+    default=None,
+    help='New display name (omitted = no change, "" clears it)',
+)
 @click.option("--json", "-j", "jflag", is_flag=True)
 @click.pass_context
-def space_update_cmd(ctx, space_id, description, jflag):
-    """Updates the description of a space.
+def space_update_cmd(ctx, space_id, description, display_name, jflag):
+    """Updates the description or display name of a space.
 
     Use ``space update-rules`` to change rules separately.
 
+    \b
     Examples:
       space update my-project -d "New description"
+      space update my-project -n "Research team"
+      space update my-project -n ""    # clears the display name
     """
     args = {"space_id": space_id}
-    if not description:
-        show_error("Nothing to update. Use --description/-d.")
+    if description:
+        args["description"] = description
+    if display_name is not None:
+        args["display_name"] = display_name
+    if len(args) == 1:
+        show_error("Nothing to update. Use --description/-d or --display-name/-n.")
         return
-    args["description"] = description
     from .display import show_space_updated
 
     _run_tool(ctx, "space_update", args, show_space_updated, jflag)

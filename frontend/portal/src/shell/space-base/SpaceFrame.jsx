@@ -4,7 +4,7 @@ import { knownCount, MEMORY_TIERS } from './contracts.js';
 import { MidReader } from './MidReader.jsx';
 import { SpaceLiveLinks } from './SpaceLiveView.jsx';
 import { SettingsBankTree } from './SettingsBankTree.jsx';
-import { CreatedBy, SpaceAccess, normalizeCreatedBy } from '../space-primitives.jsx';
+import { SpaceAccess } from '../space-primitives.jsx';
 import './space-frame.css';
 
 // Short, Mid and Long are the three Memory tiers shown as Space tabs of their own; the route keeps `memory` + tier.
@@ -14,11 +14,6 @@ const meshStates = new Set(['hivemind_healthy', 'hivemind_blocked', 'unsafe', 'r
 const count = value => knownCount(value) === null ? '—' : String(value);
 const clock = at => Number.isFinite(at) ? new Date(at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : null;
 const slot = (value, snapshot, context) => typeof value === 'function' ? value(snapshot, context) : value ?? null;
-function stamp(value) {
-  const date = typeof value === 'string' ? new Date(value) : null;
-  return date && Number.isFinite(date.getTime()) ? date.toLocaleDateString('en-GB', { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' }) : '—';
-}
-
 // One copy-feedback lifetime per frame identity. The controller owns clipboard
 // access and rejects completions after its mount/session/revision changes.
 function CopySpaceId({ snapshot }) {
@@ -79,7 +74,7 @@ export function SpaceFrame({ snapshot, slots = {}, headerCounts, settingsTree = 
     previousTab.current = route.tab;
   }, [available, route.tab]);
   const description = <p className="hm-space-base-description">{available ? (typeof info.description === 'string' && info.description.trim() ? info.description : 'No description') : null}</p>;
-  // The header is the same on every tab: SHORT, MID, LONG and Documents, ownership and the graph preview.
+  // The header is the same on every tab: SHORT, MID, LONG and Documents, a personal space's owner and the graph preview.
   // LONG is the Memory Vault (MID archives); Documents is a separate corpus with its own graph (#1693).
   const counts = <>
     <div><dt>Live notes</dt><dd><Badge color="blue">SHORT</Badge><strong>{count(available ? info.live?.notes_count : null)}</strong></dd></div>
@@ -87,14 +82,9 @@ export function SpaceFrame({ snapshot, slots = {}, headerCounts, settingsTree = 
     <div><dt>Memory vault</dt><dd><Badge color="teal">LONG</Badge><strong>{count(counted?.vault)}</strong></dd></div>
     <div><dt>Documents</dt><dd><Badge color="orange">DOCS</Badge><strong>{count(counted?.documents)}</strong></dd></div>
   </>;
-  // Personal ownership and provisioning origin are separate facts.
+  // Personal ownership and provisioning origin are separate facts: the owner stays in the header, "Created by" and
+  // "Created" are read once, in Settings (#3325).
   const owner = available && info.kind === 'personal' && typeof info.owner === 'string' && info.owner.trim() ? info.owner : null;
-  const createdBy = available ? normalizeCreatedBy(info.created_by) : null;
-  const ownership = <>
-    {owner ? <div><dt>Owner</dt><dd className="hm-space-base-owner"><Avatar name={owner} size="sm" decorative />{owner}</dd></div> : null}
-    {createdBy ? <div><dt>Created by</dt><dd className="hm-space-base-owner"><CreatedBy value={createdBy} /></dd></div> : null}
-    <div><dt>Created</dt><dd>{available ? stamp(info.created_at) : '—'}</dd></div>
-  </>;
   const graph = <div className="hm-space-base-graph" role="group" aria-label="Space graph">{slot(slots.graph, snapshot)}</div>;
   return <div className="hm-space-base" data-space-base={identity.spaceId} data-read-status={metadata.status}>
     {slot(slots.alerts, snapshot)}
@@ -134,7 +124,9 @@ export function SpaceFrame({ snapshot, slots = {}, headerCounts, settingsTree = 
           {/* The space question sits above the counts, at their width (Product Designer, 2026-11-17). */}
           <div className="hm-space-base-summary">
             {slot(slots.ask, snapshot)}
-            <dl className="hm-space-base-properties" data-space-counts>{counts}{ownership}</dl>
+            <dl className="hm-space-base-properties" data-space-counts>{counts}
+              {owner ? <div><dt>Owner</dt><dd className="hm-space-base-owner"><Avatar name={owner} size="sm" decorative />{owner}</dd></div> : null}
+            </dl>
           </div>
         </div>
         {/* Tabs precede the graph in the DOM: the single-column layout shows them right under the identity (#1966),

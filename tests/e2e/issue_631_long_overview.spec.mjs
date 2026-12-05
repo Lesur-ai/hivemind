@@ -82,6 +82,7 @@ async function openOverview(page, state, permissions = ['read', 'write', 'manage
             if (state.retryFault) return route.abort('failed');
             return route.fulfill({ json: state.retryResult });
         }
+        if (req.tool === 'space_activity_operations') return route.fulfill({ json: { status: 'ok', rows: [], next_cursor: 'more' } });
         if (req.tool === 'ontology_get') return route.fulfill({ json: state.status.status === 'ok' ? { status: 'ok', scope: 'document', name: 'general', kind: 'named', content: 'name: general\n' } : state.status });
         return route.fulfill({ json: { status: 'error', message: `Unexpected call: ${req.tool}` } });
     });
@@ -243,6 +244,19 @@ for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) for (const
         ] } };
         await openOverview(page, state, ['read'], 'pending'); await expect(page).toHaveURL(/\/long\/pending$/);
         const region = activity(page);
+        // #3156/#3436 read budget of this page, pinned exactly per read: the initial load adds system_whoami; every
+        // explicit refresh is one space_info, three graph_status, one retained-files page, two document pages and
+        // exactly one requester ledger page (first page only). Any duplicate or extra read changes the multiset.
+        const key = (tool, args) => JSON.stringify([tool, Object.fromEntries(Object.entries(args || {}).sort())]);
+        const READ = [['space_info', {}], ['graph_status', { include_graph: false }], ['graph_status', { include_graph: true, archive: true }],
+            ['graph_status', { include_graph: true }], ['long_pending_list', { limit: 25, offset: 0 }],
+            ['space_activity_operations', { window: '30d', families: 'long_document', limit: 100, space_ids: 'demo' }],
+            ['long_ingest_list', { limit: 50, offset: 0 }], ['long_ingest_list', { status: 'failed', limit: 25, offset: 0 }],
+        ].map(([tool, args]) => key(tool, tool === 'space_activity_operations' ? args : { ...args, space_id: 'demo' })).sort();
+        const readsSince = from => () => state.calls.slice(from).map(c => key(c.tool, c.arguments)).sort();
+        await expect.poll(readsSince(0)).toEqual([key('system_whoami', {}), ...READ].sort());
+        let reads = 1;
+        const refresh = async () => { const from = state.calls.length; reads += 1; await refreshActivity(page); await expect.poll(readsSince(from)).toEqual(READ); };
         await expect(region.locator('[data-activity-key^="indexing:"]')).toHaveCount(2);
         await expect(region).toContainText('docs/unknown.pdf'); await expect(region).toContainText('Unknown');
         await expect(region).not.toContainText('future_private_status'); await expect(retryButton(page)).toHaveCount(0);
@@ -260,7 +274,7 @@ for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) for (const
         state.pending.captures[0].error = 'invalid_output';
         state.pending.captures[0].diagnostic = { phase: 'extraction', reason: 'unresolved_relation_endpoints',
             preimage_id: state.pending.captures[0].preimage_id };
-        await refreshActivity(page); await region.getByRole('button', { name: 'Details 2 retained files awaiting indexing', exact: true }).click();
+        await refresh(); await region.getByRole('button', { name: 'Details 2 retained files awaiting indexing', exact: true }).click();
         const explanation = 'Hivemind couldn’t finish indexing these files because some of the items it tried to link were missing. Your saved files are unchanged.';
         const captureDetails = dialog.getByRole('region', { name: 'Retained capture files' });
         const banner = captureDetails.locator('[data-slot="banner"]');
@@ -278,17 +292,18 @@ for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) for (const
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
         await shot(page, `2029-refusal-${width}x${height}-${theme}`); await page.keyboard.press('Escape');
         state.pending.captures[0].files[0].bank_path = '<img src=x onerror="window.__pendingXss=1">';
-        await refreshActivity(page); await region.getByRole('button', { name: 'Details 2 retained files awaiting indexing', exact: true }).click();
+        await refresh(); await region.getByRole('button', { name: 'Details 2 retained files awaiting indexing', exact: true }).click();
         await expect(dialog.getByText('<img src=x onerror="window.__pendingXss=1">', { exact: true })).toBeVisible(); await expect(dialog.locator('img')).toHaveCount(0); await page.keyboard.press('Escape');
         state.pending = { status: 'error', message: 'PRIVATE STORAGE TEXT' }; state.docJobs = { status: 'error', message: 'PRIVATE PROVIDER TEXT' };
-        await refreshActivity(page); await expect(region).toContainText('Activity is stale');
+        await refresh(); await expect(region).toContainText('Activity is stale');
         await expect(region.locator('[data-activity-key^="capture:"]')).toHaveCount(1);
         await expect(region).not.toContainText('PRIVATE STORAGE TEXT'); await expect(region).not.toContainText('PRIVATE PROVIDER TEXT');
         await expect(retryButton(page)).toHaveCount(0); await shot(page, `1371-stale-${width}x${height}-${theme}`);
         state.pending = { ...pendingFixture(), partial: true, capture_count: null, file_count: null, count: 0, captures: [] };
         state.docJobs = { status: 'ok', jobs: [], count: 0, total: 0, offset: 0, limit: 50 };
-        await refreshActivity(page); await expect(region).toContainText('Current totals unknown'); await expect(region).not.toContainText('No retained MID files');
+        await refresh(); await expect(region).toContainText('Current totals unknown'); await expect(region).not.toContainText('No retained MID files');
         await shot(page, `1371-partial-${width}x${height}-${theme}`);
-        expect(state.calls.every(c => ['system_whoami', 'space_info', 'graph_status', 'long_pending_list', 'long_ingest_list'].includes(c.tool))).toBe(true);
+        expect(reads).toBe(5);
+        await expect.poll(readsSince(0)).toEqual([key('system_whoami', {}), ...Array(reads).fill(READ).flat()].sort());
     });
 }

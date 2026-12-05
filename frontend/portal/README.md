@@ -23,8 +23,12 @@ extra assets and dynamic chunks are rejected. The probe emits one entry JS and C
 `shell.js`, four statically imported modules (`shell-react.js`, `shell-ui.js`,
 `shell-runtime.js`, `shell-space.js`) and `shell.css`. The Space partition
 contains the dormant production frame and its composition/session adapter
-(#1510), plus the Space graph module and its exact `d3-force`/`d3-force-3d`
-layout engines (#1512); no new public route is registered. Both entries use the same two same-origin
+(#1510), plus the Space graph module (#1512); no new public route is registered. Since
+#3386 the graph's exact `d3-force`/`d3-force-3d` layout engines and the other
+self-contained libraries (`qr`, `@floating-ui/*`, `use-sync-external-store`)
+sit in `shell-react.js`, and the leaf shell utilities shared with the Space
+pages (`browserAccess`, `stepUp`, `requestId`, `legacy`, `sessionDrafts`) in
+`shell-ui.js`, so every script keeps at least 32768 bytes of room. Both entries use the same two same-origin
 font files. Every script must fit the default 524288-byte response cap; no
 backend exemption or lazy import is used. The manifest records exact runtime versions,
 integrities and single React/React DOM/Base UI copies from the installed and

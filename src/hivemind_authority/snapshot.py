@@ -28,7 +28,7 @@ def _view(store, db):
         store._context.reset(token)
 
 
-def _sqlite_validate(store, path):
+def _sqlite_validate(store, path, *, full=False):
     db = sqlite3.connect(Path(path).as_uri() + '?mode=ro&immutable=1', uri=True, isolation_level=None)
     db.row_factory = sqlite3.Row
     try:
@@ -37,7 +37,7 @@ def _sqlite_validate(store, path):
                 or db.execute('PRAGMA foreign_key_check').fetchone()):
             raise StoreError('snapshot')
         with _view(store, db):
-            store._verify_current()
+            store._verify_current(full=full)
             return store.store_version
     finally:
         db.close()
@@ -101,7 +101,8 @@ def restore(store, snapshot):
                     stream.write(snapshot.data)
                     stream.flush()
                     os.fsync(stream.fileno())
-                if _sqlite_validate(store, staged) != snapshot.store_version:
+                # #3433: a restored image is always verified in full, never from a checkpoint.
+                if _sqlite_validate(store, staged, full=True) != snapshot.store_version:
                     raise StoreError('snapshot')
                 # All repository connections participate: no old inode/WAL can survive adoption.
                 with store._maintenance(exclusive=True):
@@ -158,7 +159,7 @@ def restore(store, snapshot):
                         tuple(row[k] for k in (*fields,*store._keys[t])))
                 db.execute('UPDATE deployment SET '+','.join(f'{k}=?' for k in ('store_version','instance_id','default_tenant_id','auth_mode','auth_mode_epoch',*ANCHOR_COLUMNS))+' WHERE singleton=1',
                            tuple(header[k] for k in ('store_version','instance_id','default_tenant_id','auth_mode','auth_mode_epoch',*ANCHOR_COLUMNS)))
-                store._verify_current()
+                store._verify_current(full=True)
     except (StoreError, sqlite3.Error, ValueError, TypeError, KeyError, OSError):
         raise StoreError('snapshot') from None
 

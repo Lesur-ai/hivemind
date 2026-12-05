@@ -1025,6 +1025,7 @@ class SpaceService:
             # #1259: a ticketed managed sink replaces only the exact metadata this
             # update was built from; a concurrent change is an explicit conflict.
             from .auth_mid import MidWriteConflict
+            from .control_errors import ControlError
 
             expect(f"{space_id}/_meta.json", original)
             try:
@@ -1034,6 +1035,16 @@ class SpaceService:
                     "status": "error",
                     "code": "conflict",
                     "message": f"Space '{space_id}' metadata changed concurrently; read it again and retry",
+                }
+            except ControlError as error:
+                # #3424: the store validates the whole metadata delta before any write.
+                # Its input refusal is answered in words; every other refusal propagates.
+                if str(error) != "control_input":
+                    raise
+                return {
+                    "status": "error",
+                    "code": "space_update_refused",
+                    "message": "Nothing was changed: the store refused this change to the space settings.",
                 }
         else:
             await sink.put_json(f"{space_id}/_meta.json", meta)

@@ -126,9 +126,9 @@ export function buildGoogleDefinition({ clientId, domain, origin, storeId, actor
         timeout_seconds: 10, max_response_bytes: 1048576 },
       client: { client_id: clientId, redirect_uri: callbackUri(origin), token_endpoint_auth_method: 'client_secret_basic',
         authentication_secret: secretReference, client_assertion_alg: null, client_assertion_kid: null,
-        id_token_symmetric_secret: null, scopes: ['openid', 'email'], response_type: 'code', pkce_method: 'S256',
+        id_token_symmetric_secret: null, scopes: ['openid', 'email', 'profile'], response_type: 'code', pkce_method: 'S256',
         id_token_signing_algorithms: ['RS256'] },
-      claims: { email: claim('/email'), display_name: null,
+      claims: { email: claim('/email'), display_name: claim('/name'),
         email_attestation: { kind: 'verified_claim', selector: claim('/email_verified'), encoding: 'boolean_true' },
         required_claims: [{ selector: claim('/hd'), permitted_values: [domain] }] } },
   };

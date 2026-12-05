@@ -41,7 +41,7 @@ def reference(ddl=DDL):
 class SQLiteAuthority(Repository):
     dialect = 'sqlite'
 
-    def __init__(self, path, deployment_id, *, _migration_version=None):
+    def __init__(self, path, deployment_id, *, verification_checkpoint=None, _migration_version=None):
         from .schema import schema_ddl
         self.path = Path(path).absolute()
         self._keeper_gate, self._keeper, self._closed = RLock(), None, False
@@ -49,6 +49,8 @@ class SQLiteAuthority(Repository):
         ddl = schema_ddl(DDL, version)
         expected, (columns, keys) = reference(ddl)
         self._setup(deployment_id, columns, keys, version)
+        if verification_checkpoint is not None:
+            self._checkpoint_path = Path(verification_checkpoint).absolute()
         self._schema = expected
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._file_lock(True, initializing=True), self._maintenance():

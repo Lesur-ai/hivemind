@@ -55,7 +55,14 @@ def space_kind_presentation(space_id):
 
 
 class _InventoryQueries:
-    """Request-local grant index over the same scoped transaction as policy reads."""
+    """Request-local grant index and rights memo over the same scoped transaction as policy reads.
+
+    The memo (#3433) holds the effective rights ``store_user_actions``,
+    ``store_agent_actions`` and ``store_project_actions`` computed for one
+    principal on one space or project. It lives in ``cache``, created with this
+    view and dropped with it: one read of one store version, never shared by
+    two requests, so a grant or membership change is seen by the next request.
+    """
     def __init__(self, query, cache=None):
         self.query = query
         self.cache = {} if cache is None else cache
@@ -65,6 +72,27 @@ class _InventoryQueries:
 
     def scoped(self, tenant_id):
         return type(self)(self.query.scoped(tenant_id), self.cache)
+
+    def _memo(self, key, compute):
+        key = (key[0], self.query.scope, *key[1:])
+        if key not in self.cache:
+            self.cache[key] = compute()
+        return self.cache[key]
+
+    def memo_user_actions(self, user_id, space_id, allow_pending):
+        from . import auth_policy
+        return self._memo(('user-actions', user_id, space_id, allow_pending),
+                          lambda: auth_policy._user_actions(self, user_id, space_id, allow_pending, None))
+
+    def memo_project_actions(self, kind, identifier, project_id):
+        from . import auth_policy
+        return self._memo(('project-actions', kind, identifier, project_id),
+                          lambda: auth_policy._project_actions(self, kind, identifier, project_id))
+
+    def memo_agent_actions(self, tenant_id, agent_id, space_id):
+        from . import auth_policy
+        return self._memo(('agent-actions', tenant_id, agent_id, space_id),
+                          lambda: auth_policy._agent_actions(self, tenant_id, agent_id, space_id, None))
 
     def scan(self, table):
         if table != 'grants':
@@ -236,7 +264,14 @@ def store_inventory(store, secret, now, *, issuer=None, audience=None, runtime=N
         # An agent that is not active is refused at admission, whatever grants it still holds: it has no
         # effective right, so none is computed for it or for its credentials (#3290). Its row stays listed.
         inactive_agents = {row['agent_id'] for row in agents if row['status'] != 'active'}
+        derived = {}
         def rights(kind, identifier):
+            # One principal's rights are derived once per inventory: a member listed in a group reuses the
+            # user's own list (#3433). Each caller gets its own rows to hold.
+            if (kind, identifier) not in derived:
+                derived[kind, identifier] = _derive_rights(kind, identifier)
+            return [dict(row, actions=list(row['actions'])) for row in derived[kind, identifier]]
+        def _derive_rights(kind, identifier):
             values = []
             if kind == 'agent' and identifier in inactive_agents:
                 return values

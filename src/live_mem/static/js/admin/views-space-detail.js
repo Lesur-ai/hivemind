@@ -1989,7 +1989,7 @@ function createdByText(value) {
         if (data.status !== 'ok') return unavailableOrError(data, 'sd-retry-long');
         if (data.archive) {
             const message = data.connected === false
-                ? (data.long_binding === 'unbound' ? 'LONG is not bound yet. It connects automatically at the first ingestion.'
+                ? (data.long_binding === 'unbound' ? 'The long-memory graph is generated automatically at the first MID memory compaction. You can already start ingesting documents.'
                     : data.long_binding === 'unconfigured' ? 'LONG memory is not connected for this space.'
                         : 'No Memory Vault yet. The first retained MID capture creates it.')
                 : data.reachable === false ? 'Memory Vault is unavailable.' : 'Connected and reachable';

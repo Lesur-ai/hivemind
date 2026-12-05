@@ -505,6 +505,10 @@ def make_authority_context(store, storage, *, image_digest, storage_mode, jobs_f
         operational = scheduled_job(storage)
         if operational is not None:
             options['operational'] = operational
+        if getattr(store, '_checkpoint_path', None) is not None:
+            # #3433: the daily full verification that keeps the checkpoint usable.
+            from .audit_verify import run_full_verification
+            options['full_verification'] = run_full_verification
     probe = None
     if storage_mode == 's3':
         from .storage_probe import StorageProbe

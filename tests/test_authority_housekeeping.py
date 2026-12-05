@@ -454,3 +454,162 @@ async def test_operational_snapshot_is_one_more_job_with_independent_retry(caplo
     assert 'operational' not in [n for n, _, _ in without.schedule._jobs]
     await with_job._operational_snapshot()
     assert type(seen[0]) is datetime and seen[0].utcoffset().total_seconds() == 0
+
+
+# #3433. Search recorded before adding these (rg 'audit_lock|verify|overlap'
+# tests/test_authority_housekeeping.py tests/test_authority_startup.py): no
+# test covered audit jobs running together or a verification job, so these
+# are new; they reuse the AuthorityJobs stubs of the schedule test above.
+@pytest.mark.asyncio
+async def test_audit_jobs_never_overlap_while_snapshot_runs_beside_them():
+    from hivemind_authority.housekeeping import Housekeeping
+    active, peak, order, release = [0], [0], [], asyncio.Event()
+    def audit_job(name):
+        async def action():
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+            order.append(name)
+            try:
+                await asyncio.sleep(0)
+                if name == 'export':
+                    await release.wait()
+            finally:
+                active[0] -= 1
+        return action
+    snapshotted = asyncio.Event()
+    async def snapshot():
+        snapshotted.set()
+    jobs = Housekeeping(snapshot, audit_job('export'), prune=audit_job('prune'), verify=audit_job('verify'))
+    tick = asyncio.create_task(jobs.tick())
+    # The snapshot is not an audit job: it completes while the export holds the lock.
+    await asyncio.wait_for(snapshotted.wait(), timeout=1)
+    assert order == ['export']
+    release.set()
+    await asyncio.wait_for(tick, timeout=1)
+    assert peak[0] == 1 and order == ['export', 'prune', 'verify']
+
+
+def _verification_jobs(monkeypatch, now, verify, store=None):
+    from types import SimpleNamespace
+    from hivemind_authority.housekeeping import AuthorityJobs
+    async def snapshot(store, storage, *, now):
+        pass
+    async def receipt_prune(store, now):
+        pass
+    monkeypatch.setattr('hivemind_authority.housekeeping.prune_command_receipts', receipt_prune)
+    class Exporter:
+        async def export(self, *, now=None, shutdown=False):
+            pass
+        async def prune(self, audit, *, now=None, retention_days):
+            pass
+    async def mesh():
+        pass
+    store = store or SimpleNamespace(deployment_id='00000000-0000-0000-0000-000000000001')
+    return AuthorityJobs(store, None,
+                         exporter=Exporter(), snapshot=snapshot, clock=lambda: now[0], mesh_reconcile=mesh,
+                         full_verification=verify)
+
+
+@pytest.mark.asyncio
+async def test_daily_full_verification_runs_when_due_and_its_failures_stay_visible(monkeypatch, caplog):
+    from datetime import timedelta
+    from hivemind_authority import checkpoint
+    from hivemind_authority.protocol import StoreError
+    now, runs, ages, failures = [0.0], [], [None], []
+    monkeypatch.setattr(checkpoint, 'age', lambda store: ages[0])
+    async def verify():
+        runs.append(now[0])
+        if failures:
+            raise StoreError(failures.pop())
+    jobs = _verification_jobs(monkeypatch, now, verify)
+    await jobs.schedule.tick()
+    assert runs == [0]  # No usable checkpoint: due at once.
+    ages[0], now[0] = timedelta(hours=19, minutes=59), 900.0
+    await jobs.schedule.tick()
+    assert runs == [0]
+    ages[0], now[0], failures[:] = timedelta(hours=20), 1800.0, ['audit']
+    await jobs.schedule.tick()
+    assert runs == [0, 1800] and 'authority verify failed code=audit; retry scheduled' in caplog.text
+    now[0] = 1800 + 899
+    await jobs.schedule.tick()
+    assert runs == [0, 1800]
+    now[0], failures[:] = 2700.0, ['verification_timeout']
+    await jobs.schedule.tick()
+    assert runs[-1] == 2700 and 'authority verify failed code=verification_timeout' in caplog.text
+    await jobs.close()
+
+
+@pytest.mark.asyncio
+async def test_stopping_core_cancels_the_running_full_verification(monkeypatch):
+    from hivemind_authority import checkpoint
+    monkeypatch.setattr(checkpoint, 'age', lambda store: None)
+    started, cancelled = asyncio.Event(), []
+    async def verify():
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+    jobs = _verification_jobs(monkeypatch, [0.0], verify)
+    task = asyncio.create_task(jobs._verify())
+    await asyncio.wait_for(started.wait(), timeout=1)
+    jobs._stop.set()
+    await asyncio.wait_for(task, timeout=1)
+    assert cancelled == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('script,code', [
+    ('print(\'{"status":"ok"}\')', None),
+    ('import sys; print(\'{"status":"error","code":"audit"}\'); sys.exit(1)', 'audit'),
+    ('import sys; print(\'{"status":"error","code":"/secret/path"}\'); sys.exit(1)', 'verification_failed'),
+    ('print(\'{"status":"ok"}\'); raise SystemExit(3)', 'verification_failed'),
+    ('print("ok")', 'verification_failed'),
+    ('import time; time.sleep(30)', 'verification_timeout'),
+])
+async def test_full_verification_child_reports_only_fixed_codes(script, code):
+    import sys
+    from hivemind_authority.protocol import StoreError
+    from live_mem.core.audit_verify import run_full_verification
+    argv = (sys.executable, '-I', '-c', script)
+    if code is None:
+        assert await run_full_verification(argv=argv, timeout=30) is None
+    else:
+        with pytest.raises(StoreError) as raised:
+            await run_full_verification(argv=argv, timeout=0.5 if code == 'verification_timeout' else 30)
+        assert str(raised.value) == code
+
+
+@pytest.mark.parametrize('error,code', [('audit', 'audit'), ('input', 'verification_failed'), (None, 'verification_failed')])
+def test_full_verification_main_prints_one_fixed_status(monkeypatch, capsys, error, code):
+    import json
+    from live_mem.core import audit_verify
+    from hivemind_authority.protocol import StoreError
+    async def verify(settings):
+        raise StoreError(error) if error else RuntimeError('/private/path and secret detail')
+    monkeypatch.setattr(audit_verify, 'verify', verify)
+    monkeypatch.setattr('live_mem.config.get_settings', lambda: None)
+    with pytest.raises(SystemExit) as exited:
+        audit_verify.main()
+    assert exited.value.code == 1
+    output = capsys.readouterr()
+    assert json.loads(output.out) == {'status': 'error', 'code': code} and 'secret' not in output.out + output.err
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('code,kept', [('audit', False), ('verification_timeout', True), ('conflict', True)])
+async def test_a_full_verification_that_finds_damage_removes_the_checkpoint(monkeypatch, tmp_path, code, kept):
+    from types import SimpleNamespace
+    from hivemind_authority.protocol import StoreError
+    target = tmp_path / 'authority.sqlite.verified.json'
+    target.write_text('{}')
+    store = SimpleNamespace(deployment_id='00000000-0000-0000-0000-000000000001', _checkpoint_path=target)
+    async def verify():
+        raise StoreError(code)
+    jobs = _verification_jobs(monkeypatch, [0.0], verify, store)
+    with pytest.raises(StoreError, match=f'^{code}$'):
+        await jobs._verify()
+    # Damage makes every later pass verify in full and fail closed; an
+    # inconclusive run leaves the checkpoint to its 23-hour expiry.
+    assert target.exists() == kept

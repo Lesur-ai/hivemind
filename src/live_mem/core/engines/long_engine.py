@@ -133,7 +133,8 @@ class LongEngine:
             **({"secret_ref": secret_ref} if secret_ref is not None else {}),
         )
 
-    async def push(self, space_id: str, *, include_volatile: bool = False) -> dict:
+    async def push(self, space_id: str, *, include_volatile: bool = False,
+                   requested_by: Optional[str] = None) -> dict:
         """Project the ALREADY-COMMITTED ``bank/*`` state into the graph.
 
         Pass-through to :meth:`GraphBridgeService.push`. Consumes a committed
@@ -144,8 +145,12 @@ class LongEngine:
         ``include_volatile`` is forwarded VERBATIM (no validation here): the
         volatile-file filter lives in the bridge; the 'manage' permission gate
         and the structured audit emit live in the tool layer (ADR-0010).
+        ``requested_by`` (#3098) is the tool caller, forwarded verbatim.
         """
-        return await self._bridge.push(space_id, include_volatile=include_volatile)
+        return await self._bridge.push(
+            space_id, include_volatile=include_volatile,
+            **({"requested_by": requested_by} if requested_by is not None else {}),
+        )
 
     async def status(self, space_id: str, *, include_graph: bool = False, archive: bool = False) -> dict:
         """Read graph / projection status (read-only; never a commit source).
@@ -348,16 +353,19 @@ class LongEngine:
         documents: list[dict],
         options: Optional[dict] = None,
         _submission: Optional[dict] = None,
+        requested_by: Optional[str] = None,
     ) -> dict:
         """Queue a batch of documents for asynchronous ingestion.
 
         ``_submission`` carries a retained ``off`` capture's provenance (LOCAL-2).
+        ``requested_by`` (#3098) is the tool caller, forwarded verbatim.
         """
         return await self._bridge.ingest_async(
             space_id=space_id,
             documents=documents,
             options=options,
             **({"_submission": _submission} if _submission is not None else {}),
+            **({"requested_by": requested_by} if requested_by is not None else {}),
         )
 
     async def ingest_status(self, space_id: str, job_id: str) -> dict:

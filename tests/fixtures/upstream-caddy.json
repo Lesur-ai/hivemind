@@ -1,6 +1,6 @@
 {
   "caddy_version": "2.11.7",
-  "caddyfile_sha256": "8dc3133d815f472817548b924daaf8af5c2c8082b628a1b82b7dd586c9e14d0e",
+  "caddyfile_sha256": "2e4ca7e1dfb6b54e17dbc35a2303296749970e3e8dc55c8ad42c2cd3cc86e9c3",
   "adapted": {
     "admin": {
       "disabled": true
@@ -79,6 +79,18 @@
                           }
                         ],
                         "max_events": 120,
+                        "window": 60000000000
+                      },
+                      "oauth_registration": {
+                        "key": "{http.request.remote.host}",
+                        "match": [
+                          {
+                            "path": [
+                              "/oauth/register"
+                            ]
+                          }
+                        ],
+                        "max_events": 30,
                         "window": 60000000000
                       }
                     }

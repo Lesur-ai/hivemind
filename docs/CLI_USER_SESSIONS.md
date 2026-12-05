@@ -83,6 +83,7 @@ the same action may proceed.
 | Portal operation | CLI and interactive shell |
 | --- | --- |
 | Spaces, rules and status | `space …`; `space create ID` uses server bootstrap rules and automatic ontology by default |
+| Space display name | `space create ID --display-name "Name"`; `space update ID --display-name "Name"`, or `--display-name ""` to clear it (short form `-n`) |
 | Immutable ontology at setup | `space create ID --ontology medical` or `--ontology-file private.yaml`; no update after setup |
 | Ontology library, validation and applied/automatic detail | `tool ontology_list/get/validate FILE.json` |
 | SHORT reading/search, MID files/consolidation/history | Existing `live …`, `bank …`, `journal …`; history/activity tools through `tool` |

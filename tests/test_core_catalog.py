@@ -796,6 +796,32 @@ async def test_catalog_lifecycle_fences_only_affected_snapshots(catalog, monkeyp
         assert (await service.page_spaces(limit=1, cursor=provisional['next_cursor']))['code'] == 'cursor_invalid'
 
 
+async def test_direct_local_space_update_changes_and_clears_the_display_name(catalog, monkeypatch):
+    """#3424: on the direct-local sink a display name is set, changed and cleared.
+
+    Search: test_catalog_lifecycle_fences_only_affected_snapshots[metadata] sets a name on
+    this sink, but its oracle is catalog fencing and it never changes or clears one; the
+    store-path service test is in test_store_integration_consolidation.py.
+    """
+    from unittest.mock import AsyncMock
+    from live_mem.core import engines, operational, space
+    from live_mem.core.space import SpaceService
+    from live_mem.core.write_sink import DirectLocalWriteSink
+    monkeypatch.setattr(operational, '_runtime', catalog.runtime)
+    await seed(catalog)
+    monkeypatch.setattr(space, 'get_storage', lambda: catalog.storage)
+    registry = SimpleNamespace(resolve_sink=AsyncMock(
+        side_effect=lambda space_id: DirectLocalWriteSink(catalog.storage, space_id=space_id)))
+    monkeypatch.setattr(engines, 'get_engine_registry', lambda: registry)
+    service = SpaceService()
+    original = await catalog.storage.get_json('alpha/_meta.json')
+    for name, stored in (('Old name', 'Old name'), ('New name', 'New name'), ('', None)):
+        result = await service.update('alpha', display_name=name)
+        assert (result['status'], result['updated_fields'], result['display_name']) == ('ok', ['display_name'], name)
+        expected = dict(original) if stored is None else original | {'display_name': stored}
+        assert await catalog.storage.get_json('alpha/_meta.json') == expected
+
+
 @pytest.mark.parametrize('kind,retained', [
     ('staging', False), ('legacy_identity', False), ('resync_required', False),
     ('unsafe', False), ('staging', True),

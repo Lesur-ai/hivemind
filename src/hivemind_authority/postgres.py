@@ -52,7 +52,7 @@ class PostgresAuthority(Repository):
     dialect = 'postgres'
 
     def __init__(self, dsn, deployment_id, *, schema='hivemind_authority', pg_dump=('pg_dump',),
-                 _migration_version=None):
+                 verification_checkpoint=None, _migration_version=None):
         import psycopg
         from psycopg.rows import dict_row
         from psycopg_pool import AsyncConnectionPool
@@ -66,6 +66,9 @@ class PostgresAuthority(Repository):
         version = AUTHORITY_SCHEMA_VERSION if _migration_version is None else _migration_version
         _, (columns, keys) = reference(schema_ddl(DDL, version))
         self._setup(deployment_id, columns, keys, version)
+        if verification_checkpoint is not None:
+            from pathlib import Path
+            self._checkpoint_path = Path(verification_checkpoint).absolute()
         self._lifecycle, self._inflight, self._closing, self._closed = Condition(), 0, False, False
         self._read_pool = AsyncConnectionPool(
             dsn, kwargs=dict(autocommit=True, row_factory=dict_row, connect_timeout=5),

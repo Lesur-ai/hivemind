@@ -115,14 +115,14 @@
 .hm-overview-live { --hm-live-pad:var(--hm-space-150); color:var(--hm-color-text-default); background:var(--hm-elevation-surface-default); font-family:var(--hm-font-body-family); font-size:var(--hm-font-body-size); line-height:var(--hm-font-body-line-height); }
 /* The operator view is the Space Overview: it inherits the Portal theme and surface. */
 .hm-overview-live { background:transparent; outline:none; }
-/* Overview: the feed is a sunken rail, not a card. Its side rules run from the tabs rule to the page end
-   (it overlaps the Space body padding, --hm-space-300), and every note rule spans the rail between them. */
+/* Overview: the feed is a sunken rail, not a card, and every note rule spans the rail between its side rules. In
+   the three-column layout those rules run from the tabs rule to the page end. */
 .hm-overview-live .hm-live-grid { align-items:stretch; }
 /* The dashboard earns room for its agents and categories boards. */
 @media (min-width: 1200px) {
   .hm-overview-live .hm-live-grid { grid-template-columns:minmax(300px,1fr) minmax(0,1.35fr) minmax(0,1fr); }
 }
-.hm-overview-live .hm-live-center { --hm-live-pad:var(--hm-space-300); margin-block:calc(-1 * var(--hm-space-300)); padding-block:var(--hm-space-200); /* A touch lighter than the sunken surface: it blends a third with the page behind, in both themes. */ background:color-mix(in srgb, var(--hm-elevation-surface-sunken) 65%, transparent); border-inline:1px solid var(--hm-color-border-default); }
+.hm-overview-live .hm-live-center { --hm-live-pad:var(--hm-space-300); padding-block:var(--hm-space-200); /* A touch lighter than the sunken surface: it blends a third with the page behind, in both themes. */ background:color-mix(in srgb, var(--hm-elevation-surface-sunken) 65%, transparent); border-inline:1px solid var(--hm-color-border-default); }
 /* Light theme: the Overview ground is white in all three columns, like the Space header and every tab. */
 :root[data-hm-theme="light"] .hm-overview-live :is(.hm-live-center, .hm-live-dashboard, .hm-live-consolidations) { background:transparent; }
 .hm-overview-live .hm-live-feed { border:0; border-radius:0; box-shadow:none; background:transparent; }
@@ -211,6 +211,9 @@
 @media (max-width:720px) {
   .hm-overview-live :is(.hm-live-grid,.hm-live-consolidations) { grid-template-columns:minmax(0,1fr); }
   .hm-overview-live .hm-live-center { grid-row:1; }
+  /* The filters move under the Live feed title instead of covering it (#3102). */
+  .hm-overview-live .hm-live-feed > [data-slot="card-header"] { grid-template-columns:minmax(0,1fr); row-gap:var(--hm-space-150); }
+  .hm-overview-live .hm-live-feed [data-slot="card-action"] { grid-column:1; grid-row:2; justify-self:start; }
   .hm-overview-live .hm-live-note-row { grid-template-columns:minmax(0,1fr); gap:var(--hm-space-075); }
 }
 /* Live cues. A new note first opens its row (height 0 → auto through grid rows, so the notes below glide
@@ -336,9 +339,8 @@
 :where(.hm-overview-live) .hm-live-agent-list.is-asleep strong { font-weight:var(--hm-font-weight-medium, 500); }
 :where(.hm-overview-live) .hm-live-agent-none { margin:0 0 var(--hm-space-100); font-size:var(--hm-font-body-small-size); }
 :where(.hm-overview-live) .hm-live-agent-total { font-size:var(--hm-font-body-small-size); font-variant-numeric:tabular-nums; white-space:nowrap; }
-/* Overview dashboard column without a box: it runs from the page edge to the Live feed rail, from the tabs
-   divider down. Only its main blocks are ruled, by lines that take the whole width; rows inside a block are not. */
-.hm-overview-live .hm-live-dashboard { --hm-dash-pad:var(--hm-space-300); /* Same ground as the Live feed rail, down to the bottom of the page. */ margin:calc(-1 * var(--hm-space-300)) calc(-1 * var(--hm-space-150)) calc(-1 * var(--hm-space-300)) calc(-1 * var(--hm-space-300)); padding-top:var(--hm-space-200); border:0; border-radius:0; box-shadow:none; background:color-mix(in srgb, var(--hm-elevation-surface-sunken) 65%, transparent); }
+/* Overview dashboard column without a box. Only its main blocks are ruled, by lines that take the whole width; rows inside a block are not. */
+.hm-overview-live .hm-live-dashboard { --hm-dash-pad:var(--hm-space-300); /* Same ground as the Live feed rail. */ padding-top:var(--hm-space-200); border:0; border-radius:0; box-shadow:none; background:color-mix(in srgb, var(--hm-elevation-surface-sunken) 65%, transparent); }
 .hm-overview-live .hm-live-dashboard > [data-slot="card-header"] { padding:var(--hm-space-050) var(--hm-dash-pad) var(--hm-space-250); }
 .hm-overview-live .hm-live-dashboard > [data-slot="card-panel"] { padding:0 0 var(--hm-space-300); }
 /* Without a title, the first block lines up with the Live feed title. */
@@ -359,9 +361,12 @@
 .hm-overview-live .hm-live-dashboard .hm-live-pulse > :nth-child(-n+2) { padding-top:var(--hm-space-250); }
 .hm-overview-live .hm-live-dashboard .hm-live-pulse + .hm-live-dashboard-section { padding-top:var(--hm-space-300); }
 /* Overview consolidation column, laid out like the dashboard column: no box, the same ground as the other two
-   columns from the tabs divider to the page edge and bottom, the title at the Live feed size, and only its main
-   blocks ruled by full-width lines. */
+   columns, the title at the Live feed size, and only its main blocks ruled by full-width lines. */
+/* Three columns run from the tabs divider to the page edges and bottom (they overlap the Space body padding,
+   --hm-space-300). Stacked layouts stay inside the page margin, without overlap (#3102). */
 @media (min-width: 1121px) {
+  .hm-overview-live .hm-live-center { margin-block:calc(-1 * var(--hm-space-300)); }
+  .hm-overview-live .hm-live-dashboard { margin:calc(-1 * var(--hm-space-300)) calc(-1 * var(--hm-space-150)) calc(-1 * var(--hm-space-300)) calc(-1 * var(--hm-space-300)); }
   .hm-overview-live .hm-live-consolidations { margin:calc(-1 * var(--hm-space-300)) calc(-1 * var(--hm-space-300)) calc(-1 * var(--hm-space-300)) calc(-1 * var(--hm-space-150)); }
 }
 .hm-overview-live .hm-live-consolidations { --hm-dash-pad:var(--hm-space-300); --hm-live-pad:var(--hm-dash-pad); display:flex; flex-direction:column; gap:0; align-items:stretch; background:color-mix(in srgb, var(--hm-elevation-surface-sunken) 65%, transparent); }

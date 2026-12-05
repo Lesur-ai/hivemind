@@ -468,7 +468,8 @@ class MidCommitAdapter:
                     raise ValueError
                 before, after = (_decode_registry_document(v.encode()) for v in (payload.preimage, payload.content))
                 display = {'description'}  # #2810: `creator` and the legacy `owner` label are never changed
-                mutable = {'last_consolidation', 'consolidation_count', 'total_notes_processed'} | display
+                # #3424: `space_update` sets, changes or clears (removes) the display name.
+                mutable = {'last_consolidation', 'consolidation_count', 'total_notes_processed', 'display_name'} | display
                 if long_metadata_delta(before, after, space):
                     mutable = {'graph_memory'}
                 if (type(before) is not dict or type(after) is not dict
@@ -477,6 +478,13 @@ class MidCommitAdapter:
                                for k in ('consolidation_count', 'total_notes_processed'))
                         or any(after.get(k) != before.get(k) and type(after.get(k)) is not str for k in display)):
                     raise ValueError
+                if 'display_name' in after and ('display_name' not in before or after['display_name'] != before['display_name']):
+                    # A new or changed name must be exactly what the service stores; an
+                    # unchanged stored value is not a change.
+                    from .space import normalize_display_name
+                    name = after['display_name']
+                    if type(name) is not str or not name or normalize_display_name(name) != name:
+                        raise ValueError
             if retirement_prefix is None and '/live/' in payload.key:
                 from .auth_authorship import read_author
                 from .consolidator import _parse_live_note_agent

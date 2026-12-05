@@ -1,5 +1,6 @@
-// #1572: print the definitions the guided Google setup generates, for the server
-// parsers in tests/test_google_setup_definition_1572.py. Deterministic ids.
+// #1572: print the definitions the guided Google setup generates, for
+// tests/test_google_setup_definition_1572.py. Deterministic ids.
+import assert from 'node:assert/strict';
 import {
   buildGoogleDefinition, parseGoogleClient, parseWorkspaceDomain, callbackRegistered, installFailure,
 } from '../../frontend/portal/src/shell/googleSetup.js';
@@ -31,6 +32,11 @@ const actors = [
 const definitions = actors.map(actor => buildGoogleDefinition({
   clientId, domain: 'example.org', origin, storeId: id(50), actor, now: new Date('2026-10-31T12:00:00.123Z'), uuid,
 }));
+// #3312: the definition asks the provider for the person's name and maps it.
+for (const { connection } of definitions) {
+  assert.deepEqual(connection.client.scopes, ['openid', 'email', 'profile']);
+  assert.deepEqual(connection.claims.display_name, { source: 'id_token', pointer: '/name' });
+}
 
 console.log(JSON.stringify({
   parsed, definitions,

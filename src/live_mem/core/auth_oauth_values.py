@@ -18,6 +18,7 @@ POLICY_FIELDS = {'version', 'issuer', 'code_lifetime_seconds', 'access_lifetime_
                  'family_lifetime_seconds', 'max_active_families', 'max_active_families_per_agent',
                  'static_clients', 'cimd_documents'}
 MAX_CIMD_BYTES = 64 * 1024
+MAX_DCR_BYTES = 16 * 1024
 # Unknown top-level members are ignored (#2295, owner decision 20261110T225754): cimd_document()
 # reduces the body to CimdClient and cimd_display_name() reads client_name alone, so nothing else
 # from a document reaches authority, display or the client row. The cap matches the strict decoder's
@@ -71,6 +72,29 @@ class CimdDocumentPolicy:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class DcrClientProfile:
+    client_id: str
+    redirect_uri: str
+
+    def __post_init__(self):
+        canonical_uuid(self.client_id)
+        rules_for((self.redirect_uri,), 'web_public')
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class DcrPolicy:
+    tenant_id: str
+    clients: tuple[DcrClientProfile, ...]
+
+    def __post_init__(self):
+        canonical_uuid(self.tenant_id)
+        sequence(self.clients, lambda client: nested(client, (DcrClientProfile,)), 1, 16)
+        if (len({client.client_id for client in self.clients}) != len(self.clients)
+                or len({client.redirect_uri for client in self.clients}) != len(self.clients)):
+            refuse()
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class OAuthServerPolicy:
     issuer: str
     code_lifetime_seconds: int
@@ -81,6 +105,7 @@ class OAuthServerPolicy:
     static_clients: bool
     cimd_documents: tuple[CimdDocumentPolicy, ...]
     sha256: str
+    dcr: DcrPolicy | None = None
 
     def __post_init__(self):
         parsed = https(self.issuer, query=False)
@@ -101,6 +126,10 @@ class OAuthServerPolicy:
         sequence(self.cimd_documents, lambda d: nested(d, (CimdDocumentPolicy,)), 0, 16)
         if len({d.client_id for d in self.cimd_documents}) != len(self.cimd_documents):
             refuse()
+        if self.dcr is not None:
+            nested(self.dcr, (DcrPolicy,))
+            if not self.static_clients:
+                refuse()
         digest(self.sha256)
 
     @property
@@ -119,7 +148,7 @@ def load_policy(data):
         refuse()
     try:
         raw = _decode_registry_document(data)
-        if (type(raw) is not dict or set(raw) != POLICY_FIELDS or raw['version'] != 1
+        if (type(raw) is not dict or not POLICY_FIELDS <= raw.keys() <= POLICY_FIELDS | {'dcr'} or raw['version'] != 1
                 or type(raw['version']) is not int or type(raw['cimd_documents']) is not list):
             refuse()
         documents = []
@@ -127,9 +156,16 @@ def load_policy(data):
             if type(row) is not dict or set(row) != {'client_id', 'client_kind'}:
                 refuse()
             documents.append(CimdDocumentPolicy(row['client_id'], row['client_kind']))
+        dcr = None
+        if 'dcr' in raw:
+            entry = raw['dcr']
+            if (type(entry) is not dict or set(entry) != {'tenant_id', 'clients'}
+                    or type(entry['clients']) is not list or not 1 <= len(entry['clients']) <= 16):
+                refuse()
+            dcr = DcrPolicy(entry['tenant_id'], tuple(DcrClientProfile(**client) for client in entry['clients']))
         return OAuthServerPolicy(raw['issuer'], raw['code_lifetime_seconds'], raw['access_lifetime_seconds'],
             raw['family_lifetime_seconds'], raw['max_active_families'], raw['max_active_families_per_agent'],
-            raw['static_clients'], tuple(documents), sha256(encode(raw)).hexdigest())
+            raw['static_clients'], tuple(documents), sha256(encode(raw)).hexdigest(), dcr)
     except (IdentityValidationError, KeyError, TypeError, ValueError, UnicodeError):
         refuse()
 
@@ -224,6 +260,59 @@ def code_verifier(value):
         return None
     import base64
     return base64.urlsafe_b64encode(sha256(value.encode('ascii')).digest()).rstrip(b'=').decode()
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class DcrRegistrationMetadata:
+    redirect_uris: tuple[str, ...]
+    grant_types: tuple[str, ...]
+    response_types: tuple[str, ...]
+    token_endpoint_auth_method: str | None
+    scope: str | None
+
+
+def dcr_registration_metadata(body):
+    """Decode RFC 7591 metadata before matching an operator-approved hosted client."""
+    from hivemind_identity.strict_json import _decode_registry_document, registry_budget
+
+    try:
+        if type(body) is not bytes or not 0 < len(body) <= MAX_DCR_BYTES:
+            raise ValueError
+        value = _decode_registry_document(body)
+        registry_budget(value)
+    except ValueError:
+        raise ValueError('invalid_client_metadata') from None
+    if type(value) is not dict or not {
+        'client_id', 'client_secret', 'client_secret_expires_at', 'registration_access_token', 'registration_client_uri',
+    }.isdisjoint(value):
+        raise ValueError('invalid_client_metadata')
+
+    uris = value.get('redirect_uris')
+    if type(uris) is not list or any(type(uri) is not str for uri in uris):
+        raise ValueError('invalid_redirect_uri')
+    redirects = tuple(uris)
+    try:
+        rules_for(redirects, 'web_public')
+    except ControlError:
+        raise ValueError('invalid_redirect_uri') from None
+
+    grants = value.get('grant_types', ['authorization_code'])
+    responses = value.get('response_types', ['code'])
+    for names in (grants, responses):
+        if (type(names) is not list or not 1 <= len(names) <= 8
+                or any(type(name) is not str or not 1 <= len(name) <= 256
+                       or not re.fullmatch(r'[!-~]+(?: [!-~]+)*', name) for name in names)
+                or len(set(names)) != len(names)):
+            raise ValueError('invalid_client_metadata')
+    # Preserve omission for the admission policy. An omitted method does not mean public OAuth.
+    method = value.get('token_endpoint_auth_method')
+    if 'token_endpoint_auth_method' in value and (type(method) is not str or not CIMD_AUTH_METHOD.fullmatch(method)):
+        raise ValueError('invalid_client_metadata')
+    scope = value.get('scope')
+    if ('scope' in value and (type(scope) is not str or not 1 <= len(scope) <= 512
+                             or not re.fullmatch(r'[!#-\[\]-~]+(?: [!#-\[\]-~]+)*', scope))):
+        raise ValueError('invalid_client_metadata')
+    return DcrRegistrationMetadata(redirects, tuple(grants), tuple(responses), method, scope)
 
 
 def cimd_document(entry, body):

@@ -7,6 +7,11 @@
 .hm-space-settings .hm-space-mid-tree-layout { margin:0; display:block; }
 .hm-space-settings :is(p,h2) { margin:0; }
 .hm-space-settings-stack { display:grid; gap:var(--hm-space-150); }
+/* #3325: "Created by" and "Created", label above value, side by side while they fit. */
+.hm-space-settings-facts { display:flex; flex-wrap:wrap; gap:var(--hm-space-200) var(--hm-space-500); margin:0; }
+.hm-space-settings-facts > div { display:grid; align-content:start; gap:var(--hm-space-075); min-width:0; }
+.hm-space-settings-facts dt { color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); }
+.hm-space-settings-facts dd { display:flex; align-items:center; min-height:24px; margin:0; overflow-wrap:anywhere; }
 .hm-space-settings-muted { color:var(--hm-color-text-subtle); font-size:var(--hm-font-body-small-size); overflow-wrap:anywhere; }
 .hm-space-settings-yaml { max-height:360px; max-width:100%; overflow:auto; font-family:var(--hm-font-code-family); font-size:var(--hm-font-code-size); white-space:pre; }
 .hm-space-settings-perms,.hm-space-settings-actions { display:flex; align-items:center; flex-wrap:wrap; gap:var(--hm-space-100); }

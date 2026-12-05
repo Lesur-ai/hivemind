@@ -9,8 +9,12 @@ from pathlib import Path
 
 import pytest
 
+from hivemind_identity.directory_config import parse_standalone_oidc_connection
+from hivemind_identity.directory_values import SecretReference
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "tests" / "js" / "google_setup_definition_1572.mjs"
+INSTALL_SCRIPT = ROOT / "tests" / "js" / "google_setup_install_1572.mjs"
 
 
 @pytest.fixture(scope="module")
@@ -44,3 +48,22 @@ def test_workspace_domain_and_callback_and_failure_guidance(generated):
     for status in (400, 401, 403, 404):
         assert failures[status]["retain"] is False, status
     assert "docs/AUTH17_OIDC_INSTALL.md" in failures[503]["message"]
+
+
+def test_server_connection_types_accept_the_generated_connection():
+    request = {"storeId": "00000000-0000-4000-8000-000000000050", "domain": "example.org",
+               "actor": {"kind": "user", "user_id": "00000000-0000-4000-8000-000000000002"},
+               "origin": "https://memory.example", "clientId": "123456789-abc.apps.googleusercontent.com"}
+    done = subprocess.run(["node", str(INSTALL_SCRIPT)], input=json.dumps(request), capture_output=True,
+                          text=True, timeout=60, check=False)
+    assert done.returncode == 0, done.stderr
+    table = json.loads(done.stdout)["connection"]
+    # The connections file holds the same table without these record fields (#1760).
+    connection_id = table.pop("oidc_connection_id")
+    for name in ("status", "provenance", "trust_domain_id"):
+        del table[name]
+    secret = SecretReference(**table["client"].pop("authentication_secret"))
+    symmetric = table["client"].pop("id_token_symmetric_secret")
+    parsed = parse_standalone_oidc_connection(connection_id, table, secret, symmetric)
+    assert parsed.client.scopes == ("openid", "email", "profile")
+    assert (parsed.claims.display_name.source, parsed.claims.display_name.pointer) == ("id_token", "/name")

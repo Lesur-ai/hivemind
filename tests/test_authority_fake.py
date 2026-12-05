@@ -2398,7 +2398,82 @@ def test_succeeded_job_discards_private_work_but_keeps_status(store, kind):
         jobs.fail(TENANT, 'dead-job', 'worker', attempt, AT, 'worker_failed')
     dead = jobs.get(TENANT, 'dead-job')
     assert dead['state'] == 'dead_letter' and json.loads(dead['payload'])['work'] == work
+    if kind == 'consolidation':
+        # #3121: only the worker-checked note-threshold trigger of a global
+        # automatic job survives completion; any other shape is still dropped.
+        trigger = {'kind': 'note_threshold', 'threshold': 3, 'source': 'space', 'eligible_notes': 4,
+                   'space_created_at': AT}
+        automatic = {'requested_by': 'automatic', 'selected': '', 'trigger': trigger,
+                     'identity': {'space_created_at': AT, 'private': 'discard-me'}}
+        cases = [(automatic, True), (automatic | {'selected': AGENT}, False),
+                 (automatic | {'requested_by': AGENT}, False),
+                 (automatic | {'identity': {'space_created_at': '2026-11-02T19:00:00.000000Z'}}, False)]
+        cases += [(automatic | {'trigger': trigger | change}, False) for change in (
+            {'kind': 'manual'}, {'threshold': 0}, {'threshold': True}, {'eligible_notes': -1},
+            {'source': 'agent'}, {'extra': 'discard-token'})]
+        cases += [(automatic | {'trigger': {k: v for k, v in trigger.items() if k != 'source'}}, False)]
+        for index, (shaped, kept) in enumerate(cases):
+            job_id = f'auto-job-{index}'
+            jobs.enqueue(TENANT, job_id, 'team', kind, shaped, AT)
+            jobs.claim(TENANT, 'worker', AT, lease_seconds=30)
+            jobs.succeed(TENANT, job_id, 'worker', 1, AT, {'status': 'ok'})
+            payload = json.loads(jobs.get(TENANT, job_id)['payload'])
+            assert payload['work'] == {key: shaped[key] for key in ('requested_by', 'selected')} | (
+                {'trigger': trigger} if kept else {}), (index, payload['work'])
+            assert 'discard' not in json.dumps(payload)
+            projected = DurableConsolidationQueue._project(jobs.get(TENANT, job_id))
+            assert projected.get('trigger') == (trigger if kept else None), index
     assert store.verify_audit()
+
+
+@pytest.mark.parametrize('status', ['ok', 'error', 'partial', 'cancelled', 'not_needed', 'disabled',
+                                    'not_applicable', 'not_run'])
+def test_durable_consolidation_keeps_only_attempted_compaction_timings(store, status):
+    # Search (#3121): rg "auto_compaction|_safe_result" tests/. The durable
+    # worker witness (test_actual_automation_durable_worker) proves the real
+    # producer's ok/error/cancelled outcomes; none covers each status's shape,
+    # malformed timings, or a record stored before the timings were kept.
+    from hivemind_authority.jobs import JobRepository
+    from live_mem.core.durable_queue import DurableConsolidationQueue
+    space = dict(space_id='team', tenant_id=TENANT, owner_user_id=None, kind='common',
+                 created_at=AT, status_changed_at=AT, retired_at=None, status='active')
+    store.transact(TENANT, 1, event(868), lambda tx: tx.put('spaces', space))
+    jobs = JobRepository(store)
+    attempted = status in ('ok', 'error', 'partial', 'cancelled')
+    # The compaction observer's own format: datetime.isoformat() with +00:00.
+    timings = {'started_at': '2026-11-02T20:00:01.250000+00:00', 'finished_at': '2026-11-02T20:00:02+00:00'}
+    canonical = {'started_at': '2026-11-02T20:00:01.250000Z', 'finished_at': '2026-11-02T20:00:02.000000Z'}
+    cases = [(timings, canonical if attempted else {}),
+             ({'started_at': timings['finished_at'], 'finished_at': timings['started_at']}, {}),
+             ({'started_at': timings['started_at']}, {}),
+             ({'started_at': '2026-11-02T20:00:01.250000', 'finished_at': timings['finished_at']}, {}),
+             ({'started_at': 1, 'finished_at': timings['finished_at']}, {}),
+             ({'started_at': 'not a time', 'finished_at': timings['finished_at']}, {})]
+    for index, (given, kept) in enumerate(cases):
+        job_id = f'timed-{index}'
+        jobs.enqueue(TENANT, job_id, 'team', 'consolidation', {'requested_by': AGENT, 'selected': ''}, AT)
+        jobs.claim(TENANT, 'worker', AT, lease_seconds=10)
+        report = {'status': status, 'files_total': 2, 'files_over_limit': 1, 'private': 'discard-me'} | given
+        jobs.succeed(TENANT, job_id, 'worker', 1, AT, {'status': 'ok', 'notes_processed': 1,
+                                                       'auto_compaction': report})
+        followup = jobs.status(TENANT, job_id)['result']['auto_compaction']
+        assert followup == {'status': status, 'files_total': 2, 'files_over_limit': 1} | kept, (index, followup)
+        assert DurableConsolidationQueue._project(jobs.get(TENANT, job_id))['result']['auto_compaction'] == followup
+    # A record stored before #3121 has neither the timings nor the trigger: it
+    # still reads, unchanged.
+    row = jobs.get(TENANT, 'timed-0')
+    body = json.loads(row['payload'])
+    for key in ('started_at', 'finished_at'):
+        body['result']['auto_compaction'].pop(key, None)
+    legacy = dict(row, payload=json.dumps(body, sort_keys=True, separators=(',', ':')))
+    assert JobRepository.project(legacy)['result']['auto_compaction'] == {
+        'status': status, 'files_total': 2, 'files_over_limit': 1}
+    assert 'trigger' not in DurableConsolidationQueue._project(legacy)
+    # A stored timing the sanitizer would not have written still fails closed.
+    body['result']['auto_compaction'].update(timings if attempted else canonical)
+    forged = dict(row, payload=json.dumps(body, sort_keys=True, separators=(',', ':')))
+    with pytest.raises(StoreError, match='^constraint$'):
+        JobRepository.project(forged)
 
 
 def test_job_sequence_advances_past_existing_batch(store):

@@ -2,7 +2,7 @@ import { playwrightTimeout } from './timeout-budget.mjs';
 import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ORIGIN as HTTP_ORIGIN, RENDERINGS, spaceContrast, graphStatus, headingType, subHeading, HEADING_MEDIUM, serveSpace } from './fixtures/space-frame-781.mjs';
+import { ORIGIN as HTTP_ORIGIN, RENDERINGS, spaceContrast, graphStatus, headingType, subHeading, HEADING_MEDIUM, HOSTILE, serveSpace } from './fixtures/space-frame-781.mjs';
 import { openSpaceSwitch as open } from './fixtures/space-switch-1520.mjs';
 import { compareDashboardDesignSystem } from './fixtures/dashboard-design-system.mjs';
 import { REACT_ENTRY, smallTouchTargets, autoRefreshControl } from './fixtures/portal-entry.mjs';
@@ -64,8 +64,10 @@ test('the Space header is the same on every tab', async ({ page }) => {
     for (const [index, label] of [[0, /^Live notesSHORT/], [1, /^Bank filesMID/], [2, /^Memory vaultLONG/], [3, /^DocumentsDOCS/]]) {
       await expect(page.locator('[data-space-counts] > div').nth(index)).toHaveText(label);
     }
-    // #2810: a common space shows Created by; only a personal space has an Owner entry.
-    await expect(page.locator('[data-space-counts] dt')).toHaveText(['Live notes', 'Bank files', 'Memory vault', 'Documents', 'Created by', 'Created']);
+    // #3325: no tab's header shows "Created by" or "Created"; only a personal space adds an Owner entry.
+    await expect(page.locator('[data-space-counts] dt')).toHaveText(['Live notes', 'Bank files', 'Memory vault', 'Documents']);
+    await expect(page.locator('.hm-space-base-header')).not.toContainText(/Created/);
+    await expect(page.locator('.hm-space-base-header [data-created-by]')).toHaveCount(0);
     await expect(page.locator('.hm-space-base-header .hm-space-base-description')).toBeVisible();
     await expect(page.getByRole('group', { name: 'Space graph', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Space details', exact: true })).toHaveCount(0);
@@ -162,8 +164,12 @@ for (const viewport of [{ name: 'desktop', width: 1440, height: 900 }, { name: '
       created_at: '2026-09-01T10:00:00Z', live: { notes_count: 4 }, bank: { files_count: 3 }, hive_status_label: 'local_only' });
     await page.locator('#portalRefresh').click();
     await expect(placeholder).toHaveAttribute('data-space-access', 'common');
-    // #2810: a common space shows who created it, never as an owner.
-    await expect(page.locator('[data-space-counts] dt')).toHaveText(['Live notes', 'Bank files', 'Memory vault', 'Documents', 'Created by', 'Created']);
+    // #2810: a common space shows who created it, never as an owner; since #3325 in Settings, not in the header.
+    await expect(page.locator('[data-space-counts] dt')).toHaveText(['Live notes', 'Bank files', 'Memory vault', 'Documents']);
+    await page.getByRole('tab', { name: 'Settings', exact: true }).click();
+    const about = page.getByRole('region', { name: 'About this space', exact: true });
+    await expect(about.locator('dt')).toHaveText(['Created by', 'Created']);
+    await expect(about.locator('dd').nth(1)).toHaveText('1 Sept 2026');
     // The legacy free label is marked as such; the other provenances follow.
     const createdBy = page.locator('[data-created-by]');
     await expect(createdBy).toHaveAttribute('data-created-by', 'legacy_owner');
@@ -176,15 +182,25 @@ for (const viewport of [{ name: 'desktop', width: 1440, height: 900 }, { name: '
       [{ source: 'restored', kind: 'agent', id: 'a-1', name: 'builder' }, 'restored', 'builderRestored from an archive'],
       [{ source: 'default', kind: 'user', id: 'u-7', name: 'Operator' }, 'default', 'OperatorDefault attribution'],
       [{ source: 'default', kind: 'system', id: null, name: 'System' }, 'default', 'SystemDefault attribution'],
+      [{ source: 'legacy_owner', kind: null, id: null, name: HOSTILE }, 'legacy_owner', `${HOSTILE}From legacy Owner field`],
     ]) {
       s.handlers.space_info = async a => ({ ...(await common(a)), created_by: value });
       await page.locator('#portalRefresh').click();
       await expect(createdBy).toHaveAttribute('data-created-by', source);
       await expect(createdBy).toHaveText(shown);
+      await expect(about.locator('[data-created-by] [data-slot="avatar"]')).toHaveCount(value.kind || source === 'legacy_owner' ? 1 : 0);
     }
+    expect(await page.evaluate(() => window.__portal781Xss)).toBeUndefined();
+    // No attribution at all: the date alone, with no empty "Created by".
+    s.handlers.space_info = async a => ({ ...(await common(a)), created_by: undefined });
+    await page.locator('#portalRefresh').click();
+    await expect(about.locator('dt')).toHaveText(['Created']);
+    await expect(createdBy).toHaveCount(0);
     s.handlers.space_info = common;
     await page.locator('#portalRefresh').click();
     await expect(createdBy).toHaveText('team-billingFrom legacy Owner field');
+    await capture(page, info, `3325-settings-common-${viewport.name}`);
+    await page.getByRole('tab', { name: 'Access', exact: true }).click();
     await expect(placeholder.getByRole('heading', { level: 2 })).toHaveText('Sign in to view space access');
     await expect(placeholder).toContainText('with a signed-in account');
     await expect(panel.locator('button, a[href], input, select, textarea, [role="button"], [role="link"]')).toHaveCount(0);
@@ -195,10 +211,13 @@ for (const viewport of [{ name: 'desktop', width: 1440, height: 900 }, { name: '
       created_at: '2026-09-01T10:00:00Z', live: { notes_count: 4 }, bank: { files_count: 3 }, hive_status_label: 'local_only' });
     await page.locator('#portalRefresh').click();
     await expect(placeholder).toHaveAttribute('data-space-access', 'personal');
-    // #2810: a personal space keeps its real owner, which the server reads from the authority store.
-    await expect(page.locator('[data-space-counts] dt')).toHaveText(['Live notes', 'Bank files', 'Memory vault', 'Documents', 'Owner', 'Created by', 'Created']);
+    // #2810: a personal space keeps its real owner, which the server reads from the authority store, in the header.
+    await expect(page.locator('[data-space-counts] dt')).toHaveText(['Live notes', 'Bank files', 'Memory vault', 'Documents', 'Owner']);
     await expect(page.locator('.hm-space-base-owner').filter({ hasText: 'Camille Durand' })).toHaveCount(1);
+    await expect(page.locator('.hm-space-base-header')).not.toContainText(/Created/);
+    await page.getByRole('tab', { name: 'Settings', exact: true }).click();
     await expect(page.locator('[data-created-by="recorded"]')).toHaveText('System');
+    await page.getByRole('tab', { name: 'Access', exact: true }).click();
     await expect(placeholder.getByRole('heading', { level: 2 })).toHaveText('This personal space is private');
     await expect(placeholder).toContainText('never shared with other users or groups');
     await expect(placeholder).toContainText('publish selected Memory Bank (MID) content to a linked space');
@@ -1541,7 +1560,7 @@ for (const rendering of RENDERINGS.filter(r => ['desktop-1440', 'mobile-390'].in
     const s = await open(page, '/memory/long', { handlers: { graph_status: async a => (a.archive ? { status: 'ok', archive: true, connected: false, reachable: false } : unbound) } });
     // #2699: Long keeps the capture problem as an alert; the transfer setting and the backlog figure are not on this tab.
     const capture = page.locator('.hm-lmem-body > .hm-lstat');
-    await expect(page.getByRole('heading', { name: 'LONG is not bound yet' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'No long-memory graph yet' })).toBeVisible();
     await expect(capture.locator('[data-slot="banner"]').getByText('The last indexing failure has no detailed diagnosis.', { exact: false })).toBeVisible();
     await expect(page.locator('[data-lstat="capture"], [data-lstat-pending]')).toHaveCount(0);
     await expect(page.locator('.hm-lmem')).not.toContainText('Disabled by configuration');
@@ -1651,8 +1670,9 @@ const latentUser = { kind: 'user', id: accessId(15), name: 'Dominique Martin', s
 async function browserSpaceAccess(page, theme, direct = new Map(), latent = []) {
   const s = await serveSpace(page, { origin: ORIGIN, kind: 'common', handlers: {}, entry: 'admin-react.html' });
   // #2124: `agents` are the account's agents the view offers; `refuse` holds recipient IDs whose grant is refused.
-  // `stepUp` holds recipient IDs whose next grant first needs an identity confirmation.
-  const browser = { requests: [], reads: 0, levels: ['read', 'write', 'manage'], fail: false, agents: [accessKinds[0]], refuse: new Set(), stepUp: new Set(), queries: [],
+  // `stepUp` holds recipient IDs whose next grant first needs an identity confirmation. #3124: `rateLimit` holds recipient
+  // IDs whose grant the edge answers with an empty 429.
+  const browser = { requests: [], reads: 0, levels: ['read', 'write', 'manage'], fail: false, agents: [accessKinds[0]], refuse: new Set(), stepUp: new Set(), rateLimit: new Set(), queries: [],
     // #2312: `searchGate` holds a directory search until it resolves; `hasMore` marks a search as cut at 20 matches.
     searchGate: null, hasMore: false,
     // #2317: `actionGate` holds every grant write until it resolves, so a test can act while a request is in flight.
@@ -1696,6 +1716,7 @@ async function browserSpaceAccess(page, theme, direct = new Map(), latent = []) 
       if (browser.actionGate) await browser.actionGate;
       expect(body.route).toBe('space.access-grant');
       if (browser.stepUp.delete(input.recipient_id)) return route.fulfill({ status: 403, json: { error: 'step_up_required' } });
+      if (browser.rateLimit.has(input.recipient_id)) return route.fulfill({ status: 429, body: '' });
       expect(input.space_incarnation).toBe(incarnation);
       const rank = level => browser.levels.indexOf(level);
       const raisesLatent = latent.some(row => row.id === input.recipient_id)
@@ -2277,6 +2298,17 @@ test('Remove grant asks in an alert dialog and reports a declined identity confi
   await expect(group).toHaveCount(0);
   await expect(access.getByText('Your current session refused this change.')).toBeVisible();
   await expect(table.getByRole('row', { name: /Research team/ })).toContainText('Direct grant: Manage');
+  // #3124: a rate limit ran nothing either, and says so instead of blaming the session.
+  browser.refuse.delete(accessKinds[2].id);
+  browser.rateLimit.add(accessKinds[2].id);
+  await openRemove('Research team');
+  await group.getByRole('button', { name: 'Remove grant', exact: true }).click();
+  await expect(group).toHaveCount(0);
+  await expect(access.getByText('Too many requests were sent in a short time, so this request was not run. Wait a moment, then try again.')).toBeVisible();
+  await expect(access.getByText('Your current session refused this change.')).toHaveCount(0);
+  await expect(table.getByRole('row', { name: /Research team/ })).toContainText('Direct grant: Manage');
+  browser.rateLimit.delete(accessKinds[2].id);
+  browser.refuse.add(accessKinds[2].id);
   // Escape cancels and returns focus to the row's Actions button.
   await openRemove('Research team');
   await expect(group).toBeVisible();
@@ -2402,10 +2434,13 @@ test('Add all my agents grants every listed agent one at a time (#2124)', async 
   expect(s.errors).toEqual([]);
 });
 
-test('Add all my agents stops at the first refusal and reports the agents added (#2124)', async ({ page }) => {
+// #3124: a rate limit stops the loop like a refusal, in its own words.
+for (const [stop, reason] of [['refuse', 'Your current session refused access for Billing scout.'],
+  ['rateLimit', 'Too many requests were sent in a short time, so this request was not run. Wait a moment, then try again. Billing scout was not added.']])
+test(`Add all my agents stops at the first ${stop === 'refuse' ? 'refusal' : 'rate limit'} and reports the agents added (#2124)`, async ({ page }) => {
   const { browser, s } = await browserSpaceAccess(page, 'light');
   browser.agents = manyAgents;
-  browser.refuse.add(manyAgents[1].id);
+  browser[stop].add(manyAgents[1].id);
   await page.getByRole('button', { name: 'Refresh access' }).click();
   const reads = browser.reads;
   await page.getByRole('button', { name: 'Add all my agents', exact: true }).click();
@@ -2413,7 +2448,7 @@ test('Add all my agents stops at the first refusal and reports the agents added 
   await dialog.getByRole('button', { name: 'Add 3 agents', exact: true }).click();
   await expect(dialog).toHaveCount(0);
   const notice = page.locator('[data-space-access="common"]').getByText(/agents added/);
-  await expect(notice).toHaveText('1 of 3 agents added. Your current session refused access for Billing scout. Review current access before trying again.');
+  await expect(notice).toHaveText(`1 of 3 agents added. ${reason} Review current access before trying again.`);
   // The third agent is never sent once the second is refused, and the view is read again.
   expect(browser.requests.map(body => body.request.recipient_id)).toEqual([manyAgents[0].id, manyAgents[1].id]);
   await expect.poll(() => browser.reads).toBeGreaterThan(reads);

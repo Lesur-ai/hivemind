@@ -1,7 +1,7 @@
 # 🖥️ CLI, shell et tests Hivemind
 
 > CLI scriptable, shell interactif et scripts de test opérationnels pour
-> Hivemind `1.7.1`.
+> Hivemind `1.7.2`.
 
 🇬🇧 [English version](README.md)
 
@@ -87,12 +87,14 @@ uv run python scripts/mcp_cli.py about                               # Version, 
 ```bash
 uv run python scripts/mcp_cli.py space list                          # Liste les spaces accessibles
 uv run python scripts/mcp_cli.py space create my-proj -d "Desc" --rules-file RULES/live-mem.standard.memory.bank.md  # manage
+uv run python scripts/mcp_cli.py space create my-proj -d "Desc" --display-name "Équipe Recherche"  # manage ; nom d'affichage optionnel
 uv run python scripts/mcp_cli.py space invite my-proj sha256:<64-hex-minuscules>  # manage + accès ; ajout seul
 uv run python scripts/mcp_cli.py space info my-proj                  # Détails (counts, owner, dates, queue summary)
 uv run python scripts/mcp_cli.py space status my-proj                # Progression SHORT → MID → LONG et prochaine action
 uv run python scripts/mcp_cli.py space rules my-proj                 # Rules Memory Bank de ce space
 uv run python scripts/mcp_cli.py space summary my-proj               # Synthèse complète (rules + bank + notes counts)
-uv run python scripts/mcp_cli.py space update my-proj -d "Nouv desc" # Modifie description / owner
+uv run python scripts/mcp_cli.py space update my-proj -d "Nouv desc" # Modifie la description
+uv run python scripts/mcp_cli.py space update my-proj -n "Équipe Recherche"  # Pose ou change le nom d'affichage ; -n "" l'efface
 uv run python scripts/mcp_cli.py space update-rules my-proj -f rules.md  # Remplace les rules (manage)
 uv run python scripts/mcp_cli.py space auto-consolidation my-proj --threshold 75  # manage; 0 disables, default inherits
 uv run python scripts/mcp_cli.py space export my-proj                # Export tar.gz
@@ -436,4 +438,4 @@ scripts/
 
 ---
 
-*CLI Hivemind — 1.7.1*
+*CLI Hivemind — 1.7.2*

@@ -69,6 +69,25 @@ const edge = await refusal('access/actions', 403, undefined, {});
 assert.match(edge.message, /blocked before reaching Hivemind/);
 assert.equal(edge.sessionLost, false);
 assert.match((await refusal('access', 500, {})).message, /^The result could not be confirmed\./);
+// #3124: a 429 (the edge's rate limit, empty body) ran nothing. A write is refused, with its own wording and the
+// wait the edge names; a read stays unavailable, since a refused read means the session may not read it.
+const LIMITED = /^Too many requests were sent in a short time, so this request was not run\. /;
+for (const [headers, wait] of [[{}, 'Wait a moment, then try again.'], [{ 'Retry-After': '30' }, 'Try again in 30 seconds.'],
+  [{ 'Retry-After': '1' }, 'Try again in 1 second.'], [{ 'Retry-After': 'Wed, 21 Oct 2026 07:28:00 GMT' }, 'Wait a moment, then try again.']]) {
+  replies = [{ status: 429, headers }];
+  const limited = await request('access/actions', { route: 'self.credentials' }).then(() => assert.fail('429 returned data'), failure => failure);
+  assert.match(limited.message, LIMITED);
+  assert.ok(limited.message.endsWith(wait), limited.message);
+  assert.deepEqual([limited.status, limited.refused, limited.rateLimited, limited.sessionLost], [429, true, true, false]);
+}
+const limitedRead = await refusal('operations?window=7d', 429, undefined);
+assert.match(limitedRead.message, LIMITED);
+assert.deepEqual([limitedRead.refused, limitedRead.rateLimited, limitedRead.sessionLost], [false, true, false]);
+// Unknown outcomes of a write stay unconfirmed, never refused.
+for (const status of [500, 502, 503, 504]) {
+  const unknown = await refusal('access/actions', status, undefined, {});
+  assert.deepEqual([unknown.refused, unknown.rateLimited, unknown.sessionLost], [false, false, false], String(status));
+}
 
 // A complete inventory is one read, returned as received.
 const complete = { operator: true, grants: [{ grant_id: 'a' }], agents: [{ agent_id: 'x', effective_rights: [] }] };

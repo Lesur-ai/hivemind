@@ -36,6 +36,11 @@ def test_browser_access_runtime():
     ('browserAccess.js', "const code = cut || detail?._truncated === true ? 'control_capacity' : detail?.error;", "const code = detail?.error;"),
     # The personal content reader keeps its own wording.
     ('browserAccess.js', "PATH_CODE_MESSAGES[route]?.[code] ||", ""),
+    # #3124: a 429 write is a refusal with the rate-limit wording; a 429 read is not refused.
+    ('browserAccess.js', " || (rateLimited && body !== undefined);", ";"),
+    ('browserAccess.js', " || (rateLimited && body !== undefined);", " || rateLimited;"),
+    ('browserAccess.js', "const rateLimited = response.status === 429;", "const rateLimited = false;"),
+    ('browserAccess.js', "/^\\d{1,5}$/.test(wait || '')", "false"),
     # Every grant page is read, from the cursor the server names.
     ('accessInventory.js', "while (cursor !== null) {", "while (false) {"),
     ('accessInventory.js', "encodeURIComponent(cursor)", "cursor"),

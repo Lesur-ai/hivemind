@@ -247,7 +247,8 @@ will not ask again on this session.
 1. Open **Platform Ops**, **Users & Groups**, tab **Users**, and select
    **Create local user**.
 2. Enter the colleague's **Email** and confirm. The user is created with no
-   rights.
+   rights. Once groups exist, **Groups** in the same dialog adds the user to
+   the groups you tick, with the access they give.
 3. In **Hand over this setup access**, copy the one-time setup access, give it
    to that person through a private channel, and tick
    **I have handed it over**. It works once and expires in 24 hours.

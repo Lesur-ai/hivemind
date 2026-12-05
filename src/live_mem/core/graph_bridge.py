@@ -2076,7 +2076,8 @@ class GraphBridgeService:
     # PUSH — Pousser la bank dans graph-memory
     # ─────────────────────────────────────────────────────────
 
-    async def push(self, space_id: str, *, include_volatile: bool = False) -> dict:
+    async def push(self, space_id: str, *, include_volatile: bool = False,
+                   requested_by: Optional[str] = None) -> dict:
         """
         Pousse les fichiers bank du space dans graph-memory.
 
@@ -2196,7 +2197,8 @@ class GraphBridgeService:
                                   "content_base64": base64.b64encode(raw).decode("ascii"),
                                   "sha256": hashlib.sha256(raw).hexdigest(),
                                   **({"metadata": {"authorship_sources": authorship_by_file[filename]}} if authorship_by_file[filename] else {})})
-            result = await self.ingest_async(space_id, documents=documents, options={"replace_existing": True}, _bank_projection=True)
+            result = await self.ingest_async(space_id, documents=documents, options={"replace_existing": True},
+                                             _bank_projection=True, requested_by=requested_by)
             if result.get("status") != "ok":
                 return result
             return {**result, "space_id": space_id, "status": "queued",
@@ -4527,12 +4529,15 @@ class GraphBridgeService:
         options: Optional[dict] = None,
         _bank_projection: bool = False,
         _submission: Optional[dict] = None,
+        requested_by: Optional[str] = None,
     ) -> dict:
         """Soumet un lot de documents pour ingestion asynchrone dans Graph Memory.
 
         Outil GM : ``memory_ingest_batch_async``. ``_submission`` is the closed
         provenance of a retained ``off`` capture (projector only); a request
-        uses its own local caller (LOCAL-2 §7.5).
+        uses its own local caller (LOCAL-2 §7.5). ``requested_by`` (#3098) is
+        the tool caller recorded on Core's operation row only; it is never
+        sent to Graph Memory.
         """
         documents, refusal = _with_submission(documents, _submission)
         if refusal is not None:
@@ -4624,7 +4629,8 @@ class GraphBridgeService:
             }
             return result
         finally:
-            submitted(space_id, config, documents, result, queued_at=queued_at, binding=analytics_binding)
+            submitted(space_id, config, documents, result, queued_at=queued_at, binding=analytics_binding,
+                      requested_by=requested_by)
             if type(result) is dict and result.get("status") != "error":
                 # An accepted submission: one nudge after the job likely settled;
                 # the settled state itself is confirmed by ingest_status/list.

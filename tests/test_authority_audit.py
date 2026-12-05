@@ -531,9 +531,13 @@ async def test_definitive_mid_refusal_settles_attempt_only_without_uncertainty(s
     assert await verify_store_and_exports(store, sink) == store.verify_audit()
 
 
-@pytest.mark.parametrize('arrival', ['names_pending', 'unrelated'])
+@pytest.mark.parametrize('arrival', ['names_pending', 'unrelated', 'authority_write'])
 async def test_prune_rechecks_only_rows_added_after_its_pin_snapshot(store, monkeypatch, arrival):
-    """#3187: prune pins in a read snapshot and never repeats that pass under the writer lock."""
+    """#3187: prune pins in a read snapshot and never repeats that pass under the writer lock.
+
+    #3433: an ordinary authority write that lands meanwhile only moves the
+    store version; the commit retries cheaply instead of failing the job.
+    """
     import json
     import threading
     from uuid import UUID, uuid5
@@ -553,8 +557,14 @@ async def test_prune_rechecks_only_rows_added_after_its_pin_snapshot(store, monk
                     at_utc='2027-03-02T00:00:00.000000Z', detail=detail) if arrival == 'names_pending'
             else event(43, at_utc='2027-03-02T00:00:00.000000Z'))
     writing, passes, transact, pin_state = threading.local(), [], store.transact, export._pin_state
+    commits = []
     def arrive_then_transact(*args, **kwargs):
-        store.append_audit(late)
+        if not commits:
+            if arrival == 'authority_write':
+                transact(TENANT, store.store_version, late, lambda tx: tx.put('groups', group()))
+            else:
+                store.append_audit(late)
+        commits.append(args[1])
         writing.active = True
         try:
             return transact(*args, **kwargs)
@@ -573,6 +583,8 @@ async def test_prune_rechecks_only_rows_added_after_its_pin_snapshot(store, monk
     else:
         assert (await prune).checkpoint_seq > 0
     assert passes == ['read']
+    # One commit, or one cheap retry after a version race; never a second pass.
+    assert len(commits) == (2 if arrival == 'authority_write' else 1)
     kept = store.read(None, lambda q: q.audit_event(attempted.event_id))
     assert (kept is not None) == (arrival == 'names_pending')
     monkeypatch.setattr(store, 'transact', transact)
@@ -929,3 +941,358 @@ async def test_prune_keeps_unresolved_worker_attempt_for_restart(store):
                          now=datetime(2027, 3, 2, tzinfo=timezone.utc))
     assert store.read(None, lambda q: q.audit_event(attempt.event_id)) is not None
     assert await verify_store_and_exports(store, sink) == store.verify_audit()
+
+
+# #3433: the verification checkpoint. Search recorded before adding these
+# (rg 'checkpoint|_verify_current|verify_audit' tests/): the existing tests
+# cover the prune anchor ("retention checkpoint") and full-chain corruption,
+# never a start point recorded beside the store, so they are new cases; the
+# prune convergence cases extend #3187's test below.
+def _checkpointed(store, tmp_path, clock=None):
+    from pathlib import Path
+    clock = clock if clock is not None else [datetime(2026, 12, 4, 12, tzinfo=timezone.utc)]
+    store._checkpoint_path = Path(tmp_path) / ('verified-' + store.dialect + '.json')
+    store._verification_clock = lambda: clock[0]
+    return clock
+
+
+def _hashed(monkeypatch):
+    """Count the audit rows a verification replays (each one is validated once)."""
+    from hivemind_authority import audit
+    count, validate = [0], audit.validate_audit
+    def counted(value):
+        count[0] += 1
+        return validate(value)
+    monkeypatch.setattr(audit, 'validate_audit', counted)
+    def replayed(call):
+        count[0] = 0
+        result = call()
+        return result, count[0]
+    return replayed
+
+
+def test_checkpoint_shortens_the_replay_and_full_verification_still_sees_old_damage(store, tmp_path, monkeypatch):
+    import os
+    import stat
+    from datetime import timedelta
+    clock = _checkpointed(store, tmp_path)
+    for n in range(2, 12):
+        store.append_audit(event(n))
+    replayed = _hashed(monkeypatch)
+    head, rows = replayed(store.verify_audit)
+    assert rows == 11 and head == _events(store)[-1]['hash']
+    assert stat.S_IMODE(os.stat(store._checkpoint_path).st_mode) == 0o600
+    store.transact(TENANT, 1, event(12), lambda tx: tx.put('groups', group()))
+    store.append_audit(event(13))
+    head, rows = replayed(store.verify_audit)
+    assert rows == 2 and head == verify_chain(DEPLOYMENT, _events(store))[0]
+    # Every check other than the replay still runs: a live row changed outside
+    # the chain fails closed at once.
+    with store._session(True):
+        store._db.execute("UPDATE groups SET name='tampered'")
+    with pytest.raises(StoreError, match='^audit$'):
+        store.verify_audit()
+    with store._session(True):
+        store._db.execute("UPDATE groups SET name=?", (group()['name'],))
+    assert store.verify_audit() == head
+    # The accepted trade-off: damage below the checkpoint waits for the full pass,
+    # which never uses the checkpoint, or for the checkpoint to expire.
+    with store._session(True):
+        store._db.execute("UPDATE audit_events SET action='tampered' WHERE seq=3")
+    assert store.verify_audit() == head
+    with pytest.raises(StoreError, match='^audit$'):
+        store.verify_audit(full=True)
+    clock[0] += timedelta(hours=23)
+    with pytest.raises(StoreError, match='^audit$'):
+        store.verify_audit()
+
+
+@pytest.mark.parametrize('where', ['checkpoint_row', 'after'])
+def test_checkpoint_never_accepts_damage_at_or_after_its_row(store, tmp_path, where):
+    _checkpointed(store, tmp_path)
+    for n in range(2, 6):
+        store.append_audit(event(n))
+    store.verify_audit()
+    store.append_audit(event(6))
+    with store._session(True):
+        store._db.execute("UPDATE audit_events SET action='tampered' WHERE seq=?", (5 if where == 'checkpoint_row' else 6,))
+    with pytest.raises(StoreError, match='^audit$'):
+        store.verify_audit()
+
+
+@pytest.mark.parametrize('case', ['missing', 'not_json', 'not_canonical', 'digest', 'deployment', 'store',
+                                  'future', 'expired', 'projection', 'ahead', 'anchor_moved', 'symlink', 'directory',
+                                  'fifo'])
+def test_unusable_checkpoint_means_a_full_replay(store, tmp_path, monkeypatch, case):
+    import os
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from hivemind_authority import checkpoint
+    clock = _checkpointed(store, tmp_path)
+    for n in range(2, 8):
+        store.append_audit(event(n))
+    store.verify_audit()
+    target = store._checkpoint_path
+    record = json.loads(target.read_bytes())
+    def seal(chain, *, deployment=DEPLOYMENT, kind=None):
+        other = SimpleNamespace(deployment_id=deployment, dialect=store.dialect, schema=getattr(store, 'schema', None))
+        body = checkpoint._seal(other, chain, record['exports'])
+        if kind is not None:
+            body = checkpoint._seal(other, chain, record['exports']) | {'store': kind}
+            body['digest'] = checkpoint._digest(['verification-checkpoint', {k: v for k, v in body.items() if k != 'digest'}])
+        target.write_bytes(checkpoint._encode(body))
+    if case == 'missing':
+        target.unlink()
+    elif case == 'not_json':
+        target.write_bytes(b'{')
+    elif case == 'not_canonical':
+        target.write_bytes(json.dumps(record, indent=1).encode())
+    elif case == 'digest':
+        target.write_bytes(checkpoint._encode(record | {'chain': record['chain'] | {'seq': 8}}))
+    elif case == 'deployment':
+        seal(record['chain'], deployment=TENANT)
+    elif case == 'store':
+        seal(record['chain'], kind='postgres:other' if store.dialect == 'sqlite' else 'sqlite')
+    elif case == 'future':
+        seal(record['chain'] | {'verified_at': checkpoint.utc(clock[0] + timedelta(minutes=6))})
+    elif case == 'expired':
+        clock[0] += timedelta(hours=23)
+    elif case == 'projection':
+        seal(record['chain'] | {'rows': [['groups', [TENANT, 'x'], 'a' * 64]]})
+    elif case == 'ahead':
+        seal(record['chain'] | {'seq': 9})
+    elif case == 'anchor_moved':
+        seal(record['chain'] | {'anchor_seq': 1})
+    elif case == 'symlink':
+        real = tmp_path / 'real.json'
+        real.write_bytes(target.read_bytes())
+        target.unlink()
+        os.symlink(real, target)
+    elif case == 'fifo':
+        target.unlink()
+        os.mkfifo(target)
+    else:
+        target.unlink()
+        target.mkdir()
+    store.append_audit(event(8))
+    replayed = _hashed(monkeypatch)
+    head, rows = replayed(store.verify_audit)
+    assert rows == 8 and head == _events(store)[-1]['hash']
+    if case not in ('directory', 'fifo'):
+        # The full replay recorded a fresh, usable checkpoint in its place.
+        store.append_audit(event(9))
+        assert replayed(store.verify_audit)[1] == 1
+
+
+def test_start_replay_cost_depends_on_new_events_not_on_trail_length(authority_factory, tmp_path, monkeypatch):
+    """#3433 criterion 1: with a checkpoint, a start hashes only the events added since."""
+    replayed = _hashed(monkeypatch)
+    costs = []
+    for size in (20, 200):
+        store = authority_factory(DEPLOYMENT)
+        store.transact(None, 0, event(), lambda tx: None)
+        for n in range(2, size + 1):
+            store.append_audit(event(n))
+        _checkpointed(store, tmp_path / str(size))
+        (tmp_path / str(size)).mkdir()
+        assert replayed(store.verify_audit)[1] == size
+        for n in range(size + 1, size + 6):
+            store.append_audit(event(n))
+        costs.append(replayed(store.verify_audit)[1])
+        assert replayed(lambda: store.verify_audit(full=True))[1] == size + 5
+    assert costs == [5, 5]
+
+
+async def test_prune_refuses_a_pin_relevant_table_change_under_its_snapshot(store, monkeypatch):
+    """#3433: the commit re-proves, under the writer lock, the pins its snapshot read from tables."""
+    from uuid import UUID
+    from tests.test_authority_fake import USER, AGENT, AT
+    publication = str(UUID(int=300))
+    def publish(tx):
+        for name, kind, owner in [('personal', 'personal', USER), ('team', 'common', None)]:
+            tx.put('spaces', dict(space_id=name, tenant_id=TENANT, owner_user_id=owner, kind=kind, created_at=AT,
+                                  status_changed_at=AT, retired_at=None, status='active'))
+        tx.put('publications', dict(publication_id=publication, tenant_id=TENANT, source_space_id='personal',
+            owner_user_id=USER, author_agent_id=AGENT, destination_space_id='team', revision=1, state='completed',
+            record_version=1, confirmed_by=USER, submitted_at=AT, approved_by=USER, receipt_event_id=event().event_id))
+        tx.put('publication_revisions', dict(publication_id=publication, revision=1, tenant_id=TENANT,
+            payload_sha256='a'*64, snapshot_ref='immutable/pin', destination_space_id='team', created_at=AT))
+    store.transact(TENANT, 1, event(2), publish)
+    store.append_audit(event(3))
+    sink = Sink()
+    exporter = AuditExporter(store, sink)
+    await exporter.export(shutdown=True)
+    transact, commits = store.transact, []
+    def move_then_transact(*args, **kwargs):
+        if not commits:
+            def move(tx):
+                record = tx.get('publications', (publication,))
+                tx.put('publications', dict(record) | {'receipt_event_id': event(3).event_id})
+            transact(TENANT, store.store_version, event(4, at_utc='2027-03-02T00:00:00.000000Z'), move)
+        commits.append(args[1])
+        return transact(*args, **kwargs)
+    monkeypatch.setattr(store, 'transact', move_then_transact)
+    now = datetime(2027, 3, 2, tzinfo=timezone.utc)
+    with pytest.raises(StoreError, match='^conflict$'):
+        await exporter.prune(event(90, at_utc='2027-03-02T00:00:00.000000Z', action='audit.prune'), now=now)
+    # The version race was retried once; the changed pin was then refused, not retried.
+    assert len(commits) == 2
+    assert [r['seq'] for r in _events(store)] == [1, 2, 3, 4]
+    monkeypatch.setattr(store, 'transact', transact)
+    result = await exporter.prune(event(91, at_utc='2027-03-02T00:00:00.000000Z', action='audit.prune'), now=now)
+    assert result.retained_receipts == (3,) and [r['seq'] for r in _events(store)] == [3, 4, 5]
+    assert await verify_store_and_exports(store, sink) == store.verify_audit()
+
+
+async def test_window_prune_rereads_what_it_drops_and_full_verification_reads_the_rest(store, tmp_path, monkeypatch):
+    """#3433: after a full export verification, export and prune read only what follows it,
+    except that a prune re-reads every object covering the rows it deletes."""
+    _checkpointed(store, tmp_path)
+    sink = Sink()
+    exporter = AuditExporter(store, sink)
+    for n in range(2, 6):
+        store.append_audit(event(n))
+    await exporter.export(shutdown=True)
+    old = next(key for key in sink.objects if key.endswith('/1-5.ndjson'))
+    assert await verify_store_and_exports(store, sink) == store.verify_audit()
+    for n in range(6, 9):
+        store.append_audit(event(n, at_utc='2027-03-01T00:00:00.000000Z'))
+    reads, get = [], sink.get
+    async def counted(key):
+        reads.append(key)
+        return await get(key)
+    monkeypatch.setattr(sink, 'get', counted)
+    await exporter.export(shutdown=True)
+    assert old not in reads and any(key.endswith('/6-8.ndjson') for key in sink.objects)
+    # Any change to the set of objects the checkpoint covers means a full assembly,
+    # which reads them all: here a second, altered copy of the verified range.
+    stray = old.rsplit('/', 2)[0] + '/2026-11-03/1-5.ndjson'
+    sink.objects[stray] = sink.objects[old].replace(b'"action":"test"', b'"action":"tampered"', 1)
+    with pytest.raises(StoreError, match='^audit$'):
+        await exporter.export(shutdown=True)
+    del sink.objects[stray]
+    now = datetime(2027, 3, 2, tzinfo=timezone.utc)
+    original = sink.objects[old]
+    sink.objects[old] = original.replace(b'"action":"test"', b'"action":"tampered"', 1)
+    reads.clear()
+    with pytest.raises(StoreError, match='^audit$'):
+        await exporter.prune(event(90, at_utc='2027-03-02T00:00:00.000000Z', action='audit.prune'), now=now)
+    assert old in reads and [r['seq'] for r in _events(store)] == list(range(1, 9))
+    sink.objects[old] = original
+    assert await exporter.prune(event(90, at_utc='2027-03-02T00:00:00.000000Z', action='audit.prune'), now=now) == 5
+    assert [r['seq'] for r in _events(store)] == [6, 7, 8, 9]
+    assert await verify_store_and_exports(store, sink) == store.verify_audit()
+    # The accepted trade-off: an object below the verified prefix is not reread
+    # by the hourly export, only by the full verification.
+    sink.objects[old] = original.replace(b'"action":"test"', b'"action":"tampered"', 1)
+    await exporter.export(shutdown=True)
+    with pytest.raises(StoreError, match='^audit$'):
+        await verify_store_and_exports(store, sink)
+
+
+def test_restore_verifies_in_full_even_beside_a_usable_checkpoint(store, authority_factory, tmp_path):
+    clock = _checkpointed(store, tmp_path)
+    for n in range(2, 6):
+        store.append_audit(event(n))
+    store.verify_audit()
+    with store._session(True):
+        store._db.execute("UPDATE audit_events SET action='tampered' WHERE seq=3")
+    image = store.snapshot()  # The accepted trade-off: a snapshot replays from the checkpoint.
+    restored = authority_factory(DEPLOYMENT)
+    restored._checkpoint_path, restored._verification_clock = store._checkpoint_path, lambda: clock[0]
+    with pytest.raises(StoreError, match='^snapshot$'):
+        restored.restore(image)
+    assert restored.store_version == 0
+
+
+async def test_window_prune_rereads_the_exports_of_the_pins_it_releases(store, tmp_path):
+    """#3433 round 1: a prune also deletes old retained rows whose pins it releases;
+    their export objects lie inside the verified prefix and must be re-read first."""
+    from uuid import UUID
+    from tests.test_authority_fake import USER, AGENT, AT
+    _checkpointed(store, tmp_path)
+    publication = str(UUID(int=300))
+    def publish(tx):
+        for name, kind, owner in [('personal', 'personal', USER), ('team', 'common', None)]:
+            tx.put('spaces', dict(space_id=name, tenant_id=TENANT, owner_user_id=owner, kind=kind, created_at=AT,
+                                  status_changed_at=AT, retired_at=None, status='active'))
+        tx.put('publications', dict(publication_id=publication, tenant_id=TENANT, source_space_id='personal',
+            owner_user_id=USER, author_agent_id=AGENT, destination_space_id='team', revision=1, state='completed',
+            record_version=1, confirmed_by=USER, submitted_at=AT, approved_by=USER, receipt_event_id=event().event_id))
+        tx.put('publication_revisions', dict(publication_id=publication, revision=1, tenant_id=TENANT,
+            payload_sha256='a'*64, snapshot_ref='immutable/pin', destination_space_id='team', created_at=AT))
+    store.transact(TENANT, 1, event(2), publish)
+    store.append_audit(event(3))
+    sink = Sink()
+    exporter = AuditExporter(store, sink)
+    await exporter.export(shutdown=True)
+    old = next(key for key in sink.objects if key.endswith('/1-3.ndjson'))
+    assert await verify_store_and_exports(store, sink) == store.verify_audit()
+    now, at = datetime(2027, 3, 2, tzinfo=timezone.utc), '2027-03-02T00:00:00.000000Z'
+    result = await exporter.prune(event(90, at_utc=at, action='audit.prune'), now=now)
+    assert result.retained_receipts == (1,) and [r['seq'] for r in _events(store)] == [1, 4]
+    def move(tx):
+        record = tx.get('publications', (publication,))
+        tx.put('publications', dict(record) | {'receipt_event_id': event(90).event_id})
+    store.transact(TENANT, store.store_version, event(91, at_utc=at), move)
+    await exporter.export(shutdown=True)
+    original = sink.objects[old]
+    sink.objects[old] = original.replace(b'"action":"test"', b'"action":"tampered"', 1)
+    with pytest.raises(StoreError, match='^audit$'):
+        await exporter.prune(event(92, at_utc=at, action='audit.prune'), now=now)
+    assert [r['seq'] for r in _events(store)] == [1, 4, 5]
+    sink.objects[old] = original
+    result = await exporter.prune(event(92, at_utc=at, action='audit.prune'), now=now)
+    assert result.retained_receipts == () and [r['seq'] for r in _events(store)] == [4, 5, 6]
+    assert await verify_store_and_exports(store, sink) == store.verify_audit()
+
+
+def test_export_selection_matches_a_brute_force_scan_at_listing_scale():
+    """#3433 round 2: overlap selection is one binary search per object."""
+    import random
+    import re
+    from hivemind_authority.export import PREFIX, _DATA_KEY, _covering
+    pattern = re.compile(re.escape(PREFIX) + _DATA_KEY)
+    def listing(ranges):
+        return {key: pattern.fullmatch(key) for key in
+                (f'{PREFIX}2026-11-02/{first}-{last}.ndjson' for first, last in ranges)}
+    # The reviewer's shape: 10 000 historical objects, 100 000 candidates after them.
+    old = listing((10 * n + 1, 10 * n + 10) for n in range(10000))
+    assert _covering(old, list(range(100001, 200001))) == []
+    assert _covering(old, [5, 99995]) == [f'{PREFIX}2026-11-02/1-10.ndjson', f'{PREFIX}2026-11-02/99991-100000.ndjson']
+    rng = random.Random(3433)
+    for _ in range(50):
+        data = listing(sorted({(first, first + rng.randrange(0, 40)) for first in rng.sample(range(1, 2000), 60)}))
+        seqs = sorted(rng.sample(range(1, 2100), rng.randrange(0, 80)))
+        brute = [key for key, match in data.items() if any(int(match[2]) <= seq <= int(match[3]) for seq in seqs)]
+        assert _covering(data, seqs) == brute
+
+
+async def test_window_export_and_prune_keep_listing_and_candidate_work_off_the_loop(store, tmp_path, monkeypatch):
+    """#3433 round 2 (#3104 rule): scans linear in the listing, the checkpoint or the
+    candidates never run on the event loop that renews Core's lease."""
+    import threading
+    from hivemind_authority import checkpoint, export
+    _checkpointed(store, tmp_path)
+    loop_thread, calls = threading.current_thread(), []
+    for module, name in ((export, '_covering'), (export, '_window_tip'), (export, '_compare_exported'),
+                         (checkpoint, 'load')):
+        original = getattr(module, name)
+        def traced(*args, _original=original, _name=name, **kwargs):
+            calls.append((_name, threading.current_thread() is loop_thread))
+            return _original(*args, **kwargs)
+        monkeypatch.setattr(module, name, traced)
+    sink = Sink()
+    exporter = AuditExporter(store, sink)
+    for n in range(2, 6):
+        store.append_audit(event(n))
+    await exporter.export(shutdown=True)  # Full assembly: records the export checkpoint.
+    assert [name for name, on_loop in calls if on_loop] == []
+    assert await verify_store_and_exports(store, sink) == store.verify_audit()
+    store.append_audit(event(6, at_utc='2027-03-01T00:00:00.000000Z'))
+    calls.clear()  # The synchronous verify_audit() above runs on this thread by design.
+    await exporter.export(shutdown=True)
+    assert await exporter.prune(event(90, at_utc='2027-03-02T00:00:00.000000Z', action='audit.prune'),
+                                now=datetime(2027, 3, 2, tzinfo=timezone.utc)) == 5
+    assert {name for name, _ in calls} == {'_covering', '_window_tip', '_compare_exported', 'load'}
+    assert [name for name, on_loop in calls if on_loop] == []

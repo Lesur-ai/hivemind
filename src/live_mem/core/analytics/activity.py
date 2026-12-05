@@ -417,13 +417,14 @@ def archive(space, record, *, state=None, failed=False, started=False):
         pass
 
 
-def submitted(space, config, documents, result, *, queued_at, binding=None):
+def submitted(space, config, documents, result, *, queued_at, binding=None, requested_by=None):
     try:
         if archive_submission.get():
             return
         writer = analytics.get_writer()
         if writer is not None and getattr(writer, 'long_activity', None) is not None:
-            writer.long_activity.submitted(space, config, documents, result, queued_at=queued_at, binding=binding)
+            writer.long_activity.submitted(space, config, documents, result, queued_at=queued_at,
+                                           binding=binding, requested_by=requested_by)
     except Exception:
         pass
 

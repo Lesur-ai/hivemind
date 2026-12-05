@@ -20,6 +20,105 @@ linked guides when installing or upgrading.
   coherent capture and guarded restore. Align roadmap references; no backup
   implementation, runtime qualification or release is delivered by this plan.
 
+## [1.7.2] — 2026-12-05
+
+Hivemind 1.7.2 is a maintenance release for the 1.7 line.
+**Release identity.** Hivemind now reports runtime version `1.7.2`.
+The Python package version is also `1.7.2`.
+
+**Upgrade.** From 1.7.1, rebuild the Hivemind, embedded Graph Memory and WAF
+images from the same source and recreate the containers. No data migration,
+reindexing or reingestion is required. A complete space archive is imported
+only by the product version that created it: import the archives you
+downloaded from 1.7.1 before the upgrade, and take new backups after it.
+
+No setting has to be added. OAuth dynamic client registration stays off until
+the OAuth policy file names the clients allowed to register. The `profile`
+scope and the `display_name` claim are added to an existing connections file
+only if you want names filled at sign-in.
+
+From 1.7.0, check first the three points listed under 1.7.1 below.
+
+A 1.6 deployment still follows the
+[1.6 to 1.7 upgrade guide](docs/UPGRADE_1_6_TO_1_7.md).
+
+Hivemind OSS is strictly mono-tenant; the `space_id` allowlist is not a tenant
+boundary; the Portal extension seam is described in
+[`docs/EXTENSION_POINTS.md`](docs/EXTENSION_POINTS.md). Upgrading from
+separate Live Memory and Graph Memory services is covered by the
+[migration guide](docs/MIGRATION_LIVE_GRAPH_TO_HIVEMIND.md).
+
+### Changes
+
+- Renaming a space from the Portal or with `space_update` no longer fails
+  with an internal error: its display name can be set, changed or cleared.
+  When the server refuses a change to the space settings, the answer now says
+  that nothing was changed.
+
+- Portal and consolidation fixes from the 1.7.0 quality campaign:
+
+  - A finished automatic consolidation now keeps its note-threshold trigger, so
+    the Portal job details show the automatic-consolidation line, and its
+    compaction keeps its start and end times.
+  - When the web application firewall rate-limits a Portal change, the Portal
+    now says the request was not run and when to try again, instead of asking
+    you to check for a result that cannot exist.
+  - On phones and tablets, the Space Overview no longer hides part of the "Live feed" title, and its blocks no longer
+    overlap.
+  - Names in the space header graph no longer overlap the caption or leave the screen, and long names end with "…".
+  - `space_activity_operations` and the Activity details of the admin console
+    now show who requested a LONG indexing operation started with `long_push`
+    or `long_ingest_async`.
+  - The Activity page of a space now shows who requested a document indexing
+    operation in "Requested by", when the operation is among the 100 newest of
+    the last 30 days.
+  - In local mode, the notice saying a requested screen is not applicable now
+    disappears as soon as you open another screen or tab.
+  - The Consolidation screen no longer shows **Partial completion** for a run that completed no batch, and it now
+    says why a job stopped, for example that the AI provider account quota is used up, with the exact code.
+
+- The CLI and its interactive shell can now name a space: `space create` and
+  `space update` accept `--display-name` (short `-n`), and
+  `space update ID --display-name ""` clears the name. The CLI, the Portal and
+  the MCP tools now set a space's display name the same way.
+
+- The OpenID Connect configuration examples now ask the identity provider for
+  the person's name, which fills an account's empty name at sign-in. On an
+  existing deployment, add the `profile` scope and the `display_name` claim to
+  the connections file and restart Core, on a release later than 1.7.0 that
+  makes the mapped claim optional; see the upgrade guide.
+
+- Space pages have a shorter header: who created a space, and when, are now on
+  its Settings tab.
+
+- **Create local user** can add the new user to groups in the same step, so they get the access of those groups
+  from their first sign-in. A group that could not be added is named in the setup-access dialog.
+
+- Home activity charts now show an agent's current name after it is renamed
+  in Account > Agents, instead of the name it had when its older notes were
+  written.
+
+- Start-up, audit retention and Portal speed on deployments with a long history:
+
+  - Core starts much faster on deployments with a long audit history. It now
+    verifies the whole audit trail and every audit export once a day, in a
+    separate process, and between two such passes re-verifies only the new
+    events. An alteration of an old audit event is detected within 24 hours
+    instead of at the next start.
+  - The daily audit retention no longer fails with `code=conflict` at start or
+    under steady traffic.
+  - The Portal's Users & Groups view loads faster on large deployments.
+
+- A space without a long-memory graph now explains in plain words when the graph appears and that documents can
+  already be ingested, in place of "LONG is not bound yet".
+
+- Allow operators to advertise OAuth dynamic client registration for explicitly
+  configured public hosted clients. Registration returns the existing client
+  metadata, and the normal PKCE and consent flow authorizes access. It is off
+  unless configured. Registration by ChatGPT was checked on a development
+  deployment; registration by Mistral Vibe Work has not been checked against
+  a hosted Mistral deployment.
+
 ## [1.7.1] — 2026-12-04
 
 Hivemind 1.7.1 is a maintenance release for the 1.7 line.

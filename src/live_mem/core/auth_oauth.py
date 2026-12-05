@@ -12,6 +12,7 @@ from datetime import timedelta, timezone
 from hashlib import sha256
 import hmac
 import secrets
+from urllib.parse import urlsplit
 from uuid import uuid4, uuid5
 
 from hivemind_identity.authority_values import ResourceCeilingValue
@@ -22,7 +23,7 @@ from hivemind_identity._directory_validation import endpoint_origin, utc
 from .auth_native_values import normalize_display_name
 from .auth_oauth_values import (
     OAuthClientRegister, SCOPES, rules_for, redirect_allowed, scope_actions, scope_text,
-    code_verifier, cimd_document, cimd_display_name,
+    code_verifier, cimd_document, cimd_display_name, dcr_registration_metadata,
 )
 from .canonical_json import encode
 from .control_errors import ControlError
@@ -30,6 +31,7 @@ from .auth_policy import RuntimeRefusal
 from .auth_claude_exchange import CLAUDE_CLIENT, JWT_BEARER
 
 ALWAYS = '%Y-%m-%dT%H:%M:%S.%fZ'
+DCR_GRANTS = ('authorization_code', 'refresh_token')
 # A consent code never outlives this bound after the session's IdP authentication
 # (#1264): every new connection, including a reconnect after family expiry,
 # rests on a fresh IdP login rather than on a long-lived browser session.
@@ -147,10 +149,13 @@ def store_system_disable_client(store, bearer, now, event_id, client_id, *, retr
                                      lambda q, identity, target: _store_disable_client(q, now, target), retry=retry)
 
 
-def store_register_client(store, bearer, now, parent, policy, client_kind, redirect_uris, scope):
-    """Register a static public client under the current imported operator."""
+def _static_client_registration(parent, policy, client_kind, redirect_uris, scope):
+    """Validate one static client request; return its ID, row writer, retry receipt and result.
+
+    Shared by the imported system operator and the human deployment operator so
+    both callers write the same row under the same identifier and digest.
+    """
     from uuid import UUID
-    from .auth_native import _store_system_transaction
     from .auth_policy import deny
     if type(redirect_uris) is not list:
         raise ControlError('control_input')
@@ -164,20 +169,68 @@ def store_register_client(store, bearer, now, parent, policy, client_kind, redir
     model = _client_row({}, identifier, identifier, 'static', client_kind, action.redirect_uris,
                         action.actions, metadata, policy.sha256, policy.resource)
 
-    def register(q, identity, target):
+    def register(q, tenant_id):
         if q.get('oauth_clients', (identifier,)) is not None:
             deny()
-        q.put('oauth_clients', dict(client_id=identifier, tenant_id=identity.tenant_id, protocol_client_id=identifier,
+        q.put('oauth_clients', dict(client_id=identifier, tenant_id=tenant_id, protocol_client_id=identifier,
               client_kind=client_kind, registration_mode='static', redirect_uris='\n'.join(action.redirect_uris),
               scope=scope_text(action.actions), resource_uri=policy.resource, policy_sha256=client_policy_sha256(model),
               metadata_sha256=metadata, revision=1, status='active'))
     request_digest = sha256(encode(['oauth-clients', client_kind, redirect_uris, scope])).hexdigest()
     import json
     public = json.dumps({'status': 'committed', 'target_id': identifier}, sort_keys=True, separators=(',', ':'))
+    result = dict(status='committed', client_id=identifier, client_kind=client_kind,
+                  redirect_uris=list(action.redirect_uris), scope=scope_text(action.actions))
+    return identifier, register, (request_digest, public), result
+
+
+def store_register_client(store, bearer, now, parent, policy, client_kind, redirect_uris, scope):
+    """Register a static public client under the current imported operator."""
+    from .auth_native import _store_system_transaction
+    identifier, register, retry, result = _static_client_registration(parent, policy, client_kind, redirect_uris, scope)
     _store_system_transaction(store, bearer, now, parent, 'oauth_client_register', 'oauth_client', identifier,
-                              register, retry=(request_digest, public), admission_check=lambda: policy.static_clients)
-    return dict(status='committed', client_id=identifier, client_kind=client_kind,
-                redirect_uris=list(action.redirect_uris), scope=scope_text(action.actions))
+                              lambda q, identity, target: register(q, identity.tenant_id), retry=retry,
+                              admission_check=lambda: policy.static_clients)
+    return result
+
+
+def store_human_register_client(store, cookie, csrf, now, parent, policy, client_kind, redirect_uris, scope):
+    """Register a static public client under the current deployment operator's session (#2645).
+
+    A fresh installation has no imported system operator, so this is how it
+    provisions the `web_public` clients that the `dcr` policy names.
+    """
+    from .auth_native import _store_human_transaction
+    from .auth_policy import deny
+    identifier, register, retry, result = _static_client_registration(parent, policy, client_kind, redirect_uris, scope)
+
+    def command(tx, session):
+        operator = store_current_operator_grant(tx, session)
+        if operator is None or operator['revoked_at'] is not None or not policy.static_clients:
+            deny()
+        register(tx.scoped(session['tenant_id']), session['tenant_id'])
+    _store_human_transaction(store, cookie, csrf, now, parent, 'oauth_client_register', 'oauth_client', identifier,
+                             command, retry=retry)
+    return result
+
+
+def _active_dcr_profile(instance, tenant_id, resource, profiles):
+    tenant = instance.get('tenants', (tenant_id,))
+    if tenant is None or tenant['status'] != 'active':
+        return None
+    q = instance.scoped(tenant_id)
+    for profile in profiles:
+        client = q.get('oauth_clients', (profile.client_id,))
+        if (client is None or client['status'] != 'active' or client['client_kind'] != 'web_public'
+                or client['registration_mode'] != 'static' or client['protocol_client_id'] != profile.client_id
+                or client['redirect_uris'] != profile.redirect_uri or client['resource_uri'] != resource
+                or type(client['scope']) is not str):
+            continue
+        try:
+            return profile, scope_actions(client['scope'])
+        except ValueError:
+            continue
+    return None
 
 
 def store_revoke_family(store, token, client_id, now):
@@ -326,10 +379,17 @@ def _tenant_authorization(instance, tenant_id, policy, params, document, request
     granted = tuple(sorted(requested & allowed))
     if not granted:
         raise OAuthError(400, 'invalid_scope')
+    dcr = getattr(policy, 'dcr', None)
+    client_name = None
+    if (mode == 'static' and kind == 'web_public' and dcr is not None and dcr.tenant_id == tenant_id
+            and record_id == params['client_id'] and uris == (params['redirect_uri'],)
+            and any(profile.client_id == record_id and profile.redirect_uri == uris[0] for profile in dcr.clients)):
+        # Consent identifies the operator-approved destination without trusting the registration body.
+        client_name = urlsplit(uris[0]).hostname
     return dict(client_record_id=record_id, client_document=document, client_kind=kind,
                 redirect_uri=params['redirect_uri'], code_challenge=params['code_challenge'], actions=granted,
                 state=params.get('state'), loopback_only=all(r.kind == 'native_loopback' for r in rules),
-                client_id=params['client_id'], client_name=None, registration_mode=mode)
+                client_id=params['client_id'], client_name=client_name, registration_mode=mode)
 
 
 def store_oauth_authorization(store, tenant_id, policy, params, *, document=None):
@@ -866,7 +926,8 @@ class OAuthAuthority:
             result = await offload_read(self.runtime.authority, validate, document)
         except StoreError:
             raise OAuthError(503, 'temporarily_unavailable') from None
-        result['client_name'] = name
+        if name is not None:
+            result['client_name'] = name
         return result
 
     async def consent(self, parent, secret, params, selection, resources, *, csrf=None, profile_check=None):
@@ -985,18 +1046,75 @@ class OAuthAuthority:
                 raise OAuthError(503, 'temporarily_unavailable') from None
         raise OAuthError(503, 'temporarily_unavailable')
 
-    def metadata(self):
+    @property
+    def dcr_enabled(self):
+        return self.policy.static_clients and getattr(self.policy, 'dcr', None) is not None
+
+    async def _dcr_profile(self, policy, profiles):
+        from hivemind_authority.protocol import StoreError
+
+        store = getattr(self.runtime, 'authority', None)
+        if store is None:
+            raise OAuthError(503, 'temporarily_unavailable')
+        try:
+            return await offload_read(store, store.read, None, lambda instance: _active_dcr_profile(
+                instance, policy.dcr.tenant_id, policy.resource, profiles))
+        except (StoreError, RuntimeRefusal):
+            raise OAuthError(503, 'temporarily_unavailable') from None
+
+    async def dcr_registration_available(self):
+        if not self.dcr_enabled:
+            return False
+        policy = self.policy
+        try:
+            return await self._dcr_profile(policy, policy.dcr.clients) is not None
+        except OAuthError:
+            return False  # Discovery can still describe the established OAuth modes.
+
+    async def dcr_register(self, body):
+        if not self.dcr_enabled:
+            raise OAuthError(404, 'not_found')
+        policy = self.policy
+        try:
+            request = dcr_registration_metadata(body)
+        except ValueError as error:
+            raise OAuthError(400, str(error)) from None
+        if (request.token_endpoint_auth_method not in (None, 'none')
+                or 'authorization_code' not in request.grant_types or not set(request.grant_types) <= set(DCR_GRANTS)
+                or request.response_types != ('code',)):
+            raise OAuthError(400, 'invalid_client_metadata')
+        profiles = tuple(profile for profile in policy.dcr.clients if (profile.redirect_uri,) == request.redirect_uris)
+        found = await self._dcr_profile(policy, profiles) if profiles else None
+        if found is None:
+            raise OAuthError(400, 'invalid_redirect_uri')
+        profile, actions = found
+        if request.scope is not None:
+            try:
+                requested_actions = scope_actions(request.scope)
+            except ValueError:
+                raise OAuthError(400, 'invalid_client_metadata') from None
+            # This public client is shared. Advertise only its durable scope ceiling.
+            if requested_actions != actions:
+                raise OAuthError(400, 'invalid_client_metadata')
+        return dict(client_id=profile.client_id, redirect_uris=[profile.redirect_uri],
+            token_endpoint_auth_method='none', grant_types=list(DCR_GRANTS), response_types=['code'],
+            scope=scope_text(actions))
+
+    def metadata(self, *, registration_available=False):
         p = self.policy
-        grants = ['authorization_code', 'refresh_token']
+        grants = list(DCR_GRANTS)
         if self._claude_client() is not None:
             grants.append(JWT_BEARER)
-        return dict(issuer=p.issuer, authorization_endpoint=p.issuer + '/oauth/authorize',
+        metadata = dict(issuer=p.issuer, authorization_endpoint=p.issuer + '/oauth/authorize',
             token_endpoint=p.issuer + '/oauth/token', revocation_endpoint=p.issuer + '/oauth/revoke',
             response_types_supported=['code'], grant_types_supported=grants,
             code_challenge_methods_supported=['S256'], token_endpoint_auth_methods_supported=['none'],
             revocation_endpoint_auth_methods_supported=['none'], scopes_supported=sorted(SCOPES),
             client_id_metadata_document_supported=bool(p.cimd_documents),
             authorization_response_iss_parameter_supported=True)
+        if registration_available:
+            metadata['registration_endpoint'] = p.issuer + '/oauth/register'
+        return metadata
 
     def resource_metadata(self):
         p = self.policy

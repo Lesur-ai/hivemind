@@ -135,6 +135,57 @@ async function columns(page) {
   return { dashboard: await box(overview.locator('.hm-live-dashboard')), feed: await box(overview.locator('.hm-live-center')),
     consolidation: await box(overview.locator('.hm-live-consolidations')) };
 }
+// #3102: stacked layouts keep the three blocks inside the page margin, without vertical overlap, and leave the
+// Live feed title, both filters and the feed footer uncovered.
+const covered = locator => locator.evaluate(el => {
+  el.scrollIntoView({ block: 'center' });
+  const text = el.querySelector('.hm-live-feed-title')?.lastChild;
+  let area = el.getBoundingClientRect();
+  if (text?.nodeType === Node.TEXT_NODE) { const range = document.createRange(); range.selectNodeContents(text); area = range.getBoundingClientRect(); }
+  const missed = [];
+  for (let x = area.left + 2; x < area.right - 1; x += 3) for (const y of [area.top + 3, area.top + area.height / 2, area.bottom - 3]) {
+    if (!el.contains(document.elementFromPoint(x, y))) missed.push([Math.round(x), Math.round(y)]);
+  }
+  return missed;
+});
+async function stackedLayout(page, width, { withNotes }) {
+  if (width > 1120) return;
+  const overview = overviewOf(page);
+  const [grid, feed, dashboard, consolidation] = await Promise.all(['.hm-live-grid', '.hm-live-center', '.hm-live-dashboard', '.hm-live-consolidations']
+    .map(selector => overview.locator(selector).evaluate(el => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom }; })));
+  // The grid is the page content box: every outer edge of the blocks is one of its edges.
+  expect(grid.left).toBeGreaterThan(0);
+  expect(grid.right).toBeLessThan(width);
+  for (const [name, block] of Object.entries({ dashboard, consolidation, ...(width <= 720 ? { feed } : {}) })) expect(block.left, `${name} left`).toBeCloseTo(grid.left, 0);
+  for (const [name, block] of Object.entries({ feed, consolidation, ...(width <= 720 ? { dashboard } : {}) })) expect(block.right, `${name} right`).toBeCloseTo(grid.right, 0);
+  if (width <= 720) {
+    expect(dashboard.top, 'dashboard below the feed').toBeGreaterThanOrEqual(feed.bottom - 0.5);
+    expect(consolidation.top, 'consolidation below the dashboard').toBeGreaterThanOrEqual(dashboard.bottom - 0.5);
+  } else {
+    expect(feed.left, 'feed beside the dashboard').toBeGreaterThanOrEqual(dashboard.right - 0.5);
+    expect(consolidation.top, 'consolidation below both columns').toBeGreaterThanOrEqual(Math.max(feed.bottom, dashboard.bottom) - 0.5);
+  }
+  expect(await covered(overview.locator('.hm-live-feed [data-slot="card-title"]')), 'Live feed title covered').toEqual([]);
+  if (width <= 720) { // the filters sit under the title, on its left edge
+    const [title, filters] = await Promise.all(['.hm-live-feed [data-slot="card-title"]', '.hm-live-filters'].map(selector => box(overview.locator(selector))));
+    expect(filters.y).toBeGreaterThanOrEqual(title.y + title.h);
+    expect(filters.x).toBe(title.x);
+  }
+  for (const name of ['Agent', 'Category']) {
+    await overview.getByRole('combobox', { name, exact: true }).click();
+    await expect(page.getByRole('listbox')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('listbox')).toHaveCount(0);
+  }
+  if (!withNotes) return;
+  await overview.getByRole('combobox', { name: 'Agent', exact: true }).click();
+  await page.getByRole('option', { name: 'cursor-ui', exact: true }).click();
+  await expect(feedRows(page)).toHaveCount(3);
+  await overview.getByRole('combobox', { name: 'Agent', exact: true }).click();
+  await page.getByRole('option', { name: 'All agents', exact: true }).click();
+  await expect(feedRows(page)).toHaveCount(12);
+  for (const part of ['.hm-live-feed-foot > p', '.hm-live-feed-foot button']) expect(await covered(overview.locator(part)), `${part} covered`).toEqual([]);
+}
 for (const rendering of RENDERINGS.slice(0, 3)) for (const theme of ['light', 'dark']) {
   test(`Overview actual build ${rendering.name} ${theme}`, async ({ page }, info) => {
     await page.setViewportSize(rendering); await page.addInitScript(theme => localStorage.setItem('hivemind.portal.theme', theme), theme);
@@ -153,8 +204,6 @@ for (const rendering of RENDERINGS.slice(0, 3)) for (const theme of ['light', 'd
     } else if (rendering.width > 720) {
       // Option A (9 November 2026): dashboard left, feed right, consolidation full width below.
       expect(layout.dashboard.x + layout.dashboard.w).toBeLessThanOrEqual(layout.feed.x + 1);
-      // The column grounds bleed into the grid gaps (prototype): allow their 24px overlap.
-      expect(layout.consolidation.y).toBeGreaterThanOrEqual(Math.max(layout.dashboard.y + layout.dashboard.h, layout.feed.y + layout.feed.h) - 25);
       expect(layout.consolidation.w).toBeGreaterThan(rendering.width * 0.8);
     } else {
       // One column: Live feed, then indicators/categories/agents, then consolidation.
@@ -217,6 +266,8 @@ for (const rendering of RENDERINGS.slice(0, 3)) for (const theme of ['light', 'd
     await compareDashboardDesignSystem(page, `2157-${rendering.name}-${theme}`, null, {
       scope: '.hm-overview-live .hm-coss:not([data-slot^="card"]):not([data-slot^="avatar"]):not([data-slot="badge"])', minimum: 5, screen: 'space',
       outputDir: process.env.HIVEMIND_QA1514_DIR });
+    // After the paint checks: filtering fades the board rows.
+    await stackedLayout(page, rendering.width, { withNotes: true });
     // A row opens its note in a drawer; closing it returns focus to the row.
     const row = feedRows(page).first().getByRole('button');
     await row.focus(); await page.keyboard.press('Enter');
@@ -434,8 +485,8 @@ test('no grey information line tops any tab, and what each one said stays in its
   }
   // Their information, in the tab each one concerns.
   await tab('Long').click();
-  await expect(page.locator('.hm-lmem')).toContainText('LONG is not bound yet');
-  await expect(page.locator('.hm-lmem')).toContainText('LONG connects automatically at the first ingestion');
+  await expect(page.locator('.hm-lmem')).toContainText('No long-memory graph yet');
+  await expect(page.locator('.hm-lmem')).toContainText('The long-memory graph is generated automatically at the first MID memory compaction. You can already start ingesting documents.');
   await tab('Activity').click();
   await page.getByRole('button', { name: 'Available history and coverage' }).click();
   const coverage = page.locator('.hm-activity-coverage');
@@ -1713,6 +1764,7 @@ for (const rendering of RENDERINGS.slice(0, 3)) for (const theme of ['light', 'd
     await page.clock.runFor(6000); await settle(page);
     await expect(overview.locator('.hm-live-dashboard')).toContainText('No notes');
     expect(await stats(page)).toEqual(['5', '3', '1']);
+    await stackedLayout(page, rendering.width, { withNotes: false });
     expect(await smallTouchTargets(page, '.hm-overview-live button')).toEqual([]);
     await stillPaint(page);
     expect((await spaceContrast(page, '.hm-overview-live')).failures).toEqual([]);

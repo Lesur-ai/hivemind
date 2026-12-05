@@ -24,7 +24,21 @@ def test_configured_store_opens_existing_sqlite_without_creating_missing(tmp_pat
     original.close()
     opened = open_configured(settings)
     assert opened.deployment_id == DEPLOYMENT and opened.store_version == 0
+    # #3433: only this Core path gets a verification checkpoint, beside the store.
+    assert opened._checkpoint_path == tmp_path / 'authority.sqlite.verified.json'
     opened.close()
+    assert SQLiteAuthority(path, DEPLOYMENT)._checkpoint_path is None
+
+
+@pytest.mark.parametrize('backend,store_path,schema_name', [
+    ('sqlite', 'relative/authority.sqlite', 'authority'), ('sqlite', '', 'authority'),
+    ('postgres', None, 'authority'), ('postgres', '/data/authority.sqlite', 'Bad-Schema'), ('other', '/data/a', 'a')])
+def test_checkpoint_path_is_absent_without_a_safe_location(backend, store_path, schema_name):
+    from types import SimpleNamespace
+    from hivemind_authority.schema import checkpoint_path
+    settings = SimpleNamespace(authority_backend=backend, authority_store_path=store_path,
+                               authority_postgres_schema=schema_name)
+    assert checkpoint_path(settings) is None
 
 
 def test_configured_postgres_requires_private_nonsymlink_dsn(tmp_path, monkeypatch):
@@ -37,12 +51,17 @@ def test_configured_postgres_requires_private_nonsymlink_dsn(tmp_path, monkeypat
                                authority_postgres_schema='authority')
     observed = []
     marker = object()
-    def open_postgres(dsn, selected, *, supported_version):
-        observed.append((dsn, selected, supported_version))
+    def open_postgres(dsn, selected, *, supported_version, verification_checkpoint):
+        observed.append((dsn, selected, supported_version, verification_checkpoint))
         return marker
     monkeypatch.setattr(schema, 'open_postgres', open_postgres)
     assert schema.open_configured(settings) is marker
-    assert observed == [('synthetic-test-dsn', 'authority', AUTHORITY_SCHEMA_VERSION)]
+    assert observed == [('synthetic-test-dsn', 'authority', AUTHORITY_SCHEMA_VERSION, None)]
+    # #3433: Core's data volume, named by AUTHORITY_STORE_PATH, holds the checkpoint.
+    settings.authority_store_path = str(tmp_path / 'authority.sqlite')
+    assert schema.open_configured(settings) is marker
+    assert observed.pop() == ('synthetic-test-dsn', 'authority', AUTHORITY_SCHEMA_VERSION,
+                              tmp_path / 'authority-postgres-authority.verified.json')
     secret.chmod(0o644)
     with pytest.raises(schema.SchemaError, match='^authority_schema_input$'):
         schema.open_configured(settings)

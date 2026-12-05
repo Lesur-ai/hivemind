@@ -63,7 +63,25 @@ export function selectRecentActivity(snapshot, limit) {
   });
 }
 
-/** Fixed budget: one space_info + explicit graph status + <= six LONG pages.
+// #3156: Graph jobs carry no requester; the operations ledger records it
+// (#3098) as `<destination>:<job id>`. A job id seen under two destinations
+// stays unknown. One page, no cursor; a slow ledger is dropped after 4 s.
+async function requesters(context) {
+  let timer;
+  const page = await Promise.race([context.call('space_activity_operations', { window: '30d', families: 'long_document', limit: 100 }).catch(() => null),
+    new Promise(resolve => { timer = setTimeout(resolve, 4000); })]);
+  clearTimeout(timer);
+  if (!['ok', 'partial'].includes(page?.status) || !Array.isArray(page.rows)) return null;
+  const found = new Map();
+  for (const row of page.rows) {
+    const id = object(row) && row.family === 'long_document' && row.space_id === context.identity.spaceId && /^[0-9a-f]{32}:(.+)$/.exec(row.op_id)?.[1];
+    if (id) found.set(id, found.has(id) ? null : text(row.requested_by));
+  }
+  return found;
+}
+
+/** Fixed budget: one space_info + explicit graph status + <= six LONG pages
+ * + <= one operations ledger page when Documents are read (#3156).
  * Automatic refreshes reuse only graph eligibility, never poll graph_status.
  * Each page is bounded by requestedLimit, with no pagination-to-fill loop.
  */
@@ -71,6 +89,7 @@ export async function readActivity(context, { limit, graphObservation = null, mo
   validLimit(limit);
   const coverage = [], errors = [], rows = [], history = [];
   const criteria = activityCriteria(context.route?.activity);
+  let ledger = null;
   async function read(tool, args = {}) {
     try { return await context.call(tool, args); } catch { return null; }
   }
@@ -89,6 +108,7 @@ export async function readActivity(context, { limit, graphObservation = null, mo
     if ((!monitor || criteria.source !== 'vault') && graph.connected === true && graph.reachable !== false) scopes.push('primary');
     if ((!monitor || criteria.source !== 'documents') && object(graph.mid_archive_projection) && graph.reachable !== false) scopes.push('archive');
     if (!scopes.length) coverage.push({ source: 'indexing', partial: true, description: 'No readable LONG destination reported. Indexing history is unavailable.' });
+    if (scopes.includes('primary') && (!monitor || ['all', 'indexing', 'pending'].includes(criteria.family))) ledger = requesters(context);
     await Promise.all((!monitor || ['all', 'indexing'].includes(criteria.family) ? scopes : []).map(async scope => {
       // Read active pages separately so recent terminal work cannot hide them.
       const historyRequest = { limit, offset: criteria.offset,
@@ -151,6 +171,14 @@ export async function readActivity(context, { limit, graphObservation = null, mo
         description: 'Retained MID capture inventory: 25 files per page, at most 100 capture records. Partial totals are unknown.' });
     } else { errors.push('Retained capture inventory unavailable; current totals are unknown'); coverage.push({ source: 'captures', partial: true }); }
   }
+  if (ledger) {
+    const found = await ledger;
+    rows.forEach((row, index) => {
+      const actor = row.family === 'indexing' && row.scope === 'primary' && !row.actor && found?.get(row.id);
+      if (actor) rows[index] = Object.freeze({ ...row, actor });
+    });
+    coverage.push({ source: 'requesters', partial: false, description: `Document indexing requesters: ${found ? 'operations ledger, newest 100 of the last 30 days' : 'unavailable'}.` });
+  }
   const selected = monitor ? await selectedActivity(context, rows, criteria) : null;
   if (!context.isCurrent()) throw new Error('Stale activity response');
   return Object.freeze({ status: errors.length ? 'partial' : 'ok', rows: orderOperations(rows), coverage, errors: [...new Set(errors)],
@@ -193,10 +221,15 @@ async function selectedActivity(context, rows, criteria, refresh = false) {
       job = await context.call('long_ingest_status', { job_id: criteria.job, ...(scope === 'archive' ? { archive: true } : {}) });
     } else if (['consolidation', 'compaction'].includes(family) && context.readConsolidation) job = await context.readConsolidation(criteria.job);
   } catch { job = null; }
-  const row = job?.job_id === criteria.job && statuses.has(job.status)
+  let row = job?.job_id === criteria.job && statuses.has(job.status)
     && (family === 'indexing' || job.space_id === context.identity.spaceId)
     ? operation(family === 'indexing' ? family : isCompactionKind(job.kind) ? 'compaction' : 'consolidation', job, scope) : null;
-  if (row) { const index = rows.findIndex(item => item.key === row.key); if (index < 0) rows.push(row); else rows[index] = row; }
+  if (row) {
+    const index = rows.findIndex(item => item.key === row.key);
+    // #3156: a refreshed Graph job keeps the requester the ledger gave it.
+    if (!row.actor && rows[index]?.actor) row = Object.freeze({ ...row, actor: rows[index].actor });
+    if (index < 0) rows.push(row); else rows[index] = row;
+  }
   return row ? { status: 'ok', row } : { status: 'unknown' };
 }
 

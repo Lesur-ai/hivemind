@@ -74,9 +74,9 @@ SHELL_COMMANDS = {
     "health": "Health status",
     "whoami": "Current token identity (name, permissions, spaces)",
     "about": "Service information",
-    "space create": 'Create a space (manage; space create <id> -d "desc" -r <rules.md>)',
+    "space create": 'Create a space (manage; space create <id> -d "desc" -r <rules.md> [--display-name/-n "name"])',
     "space invite": "Add a token to one space (space invite <space_id> <full_hash>)",
-    "space update": 'Update the description (space update <id> -d "desc")',
+    "space update": 'Update the description or display name (space update <id> -d "desc" | --display-name/-n "name"; -n "" clears it)',
     "space update-rules": "Update rules (space update-rules <id> -f <rules.md>) manage",
     "space auto-consolidation": "Set automatic trigger (space auto-consolidation <id> --threshold <count|default>) manage",
     "space list": "List spaces",
@@ -362,6 +362,7 @@ async def _handle_space(client, args, json_out):
         rules_file = ""
         ontology = "auto"
         ontology_file = ""
+        display_name = None
         remaining = args[1:]  # after "create"
         i = 0
         positional = []
@@ -381,6 +382,9 @@ async def _handle_space(client, args, json_out):
                 i += 2
             elif flag == "--ontology-file" and i + 1 < len(remaining):
                 ontology_file = remaining[i + 1]
+                i += 2
+            elif flag in ("-n", "--display-name") and i + 1 < len(remaining):
+                display_name = remaining[i + 1]
                 i += 2
             elif flag.startswith("-") and flag != "-":
                 # #2810: an unknown or removed option (such as --owner) is
@@ -420,6 +424,8 @@ async def _handle_space(client, args, json_out):
             show_error("Rules required in MCP-key mode: --rules-file or --rules.")
             return
         tool_args = {"space_id": space_id, "description": description, "rules": rules}
+        if display_name is not None:
+            tool_args["display_name"] = display_name  # #3430: the server judges the name
         if ontology_file and ontology != "auto":
             show_error("Choose --ontology or --ontology-file.")
             return
@@ -463,20 +469,29 @@ async def _handle_space(client, args, json_out):
         space_id = args[1]
         # Parse named options; anything else (such as the removed --owner) is refused.
         description = ""
+        display_name = None
         i = 2
         while i < len(args):
             if args[i] in ("-d", "--description") and i + 1 < len(args):
                 description = args[i + 1]
                 i += 2
+            elif args[i] in ("-n", "--display-name") and i + 1 < len(args):
+                display_name = args[i + 1]
+                i += 2
             else:
                 show_error(f"Unknown option: {args[i]}")
                 return
-        if not description:
+        tool_args = {"space_id": space_id}
+        if description:
+            tool_args["description"] = description
+        if display_name is not None:
+            tool_args["display_name"] = display_name
+        if len(tool_args) == 1:
             console.print(
-                '[yellow]Usage: space update <space_id> -d "description"[/yellow]'
+                '[yellow]Usage: space update <space_id> -d "description" | --display-name/-n "name" '
+                '(-n "" clears it)[/yellow]'
             )
             return
-        tool_args = {"space_id": space_id, "description": description}
         result = await client.call_tool("space_update", tool_args)
         if result.get("status") == "ok":
             show_space_updated(result)

@@ -552,6 +552,26 @@ async def test_home_identity_ranking_categories_and_replay_reconcile(window, mon
     assert sum(n or 0 for n in late["histogram"]) == 9
     assert sum(c["notes"] for c in late["categories"]) == 9
     assert sum(sum(n or 0 for n in row) for row in late["heatmap"]["cells"]) == 9
+    # #3382: current names read for this caller replace the stored labels over hourly folds too; counts and
+    # order do not move. An agent the store does not name, an empty name or a key that is not a UUID leave
+    # the stored label.
+    from live_mem.core import consolidation_identity
+    answer = [{agent_uuid(0): "claude-alex", agent_uuid(4): "zeta", agent_uuid(2): "", "not-a-uuid": "x"}]
+
+    async def current_names(info):
+        return answer[0]
+
+    monkeypatch.setattr(consolidation_identity, "current_agent_names", current_names)
+    current = (await env.summary(window=window))["home_activity"]
+    assert [(r["agent_id"], r["display_name"]) for r in current["agents"]["rows"]] == [
+        (agent_uuid(0), "claude-alex"), *((agent_uuid(i), "same-name") for i in range(1, 4)),
+        (agent_uuid(4), "zeta")]
+    strip = lambda rows: [{k: v for k, v in r.items() if k != "display_name"} for r in rows]
+    assert strip(current["agents"]["rows"]) == strip(late["agents"]["rows"])
+    assert current["agents"]["others"] == late["agents"]["others"]
+    assert current["totals"] == late["totals"] and current["coverage"] == late["coverage"]
+    answer[0] = None
+    assert (await env.summary(window=window))["home_activity"]["agents"] == late["agents"]
 
 
 @pytest.mark.parametrize("identities", [256, 257])
@@ -1673,6 +1693,73 @@ async def test_one_hour_window_notes_by_agent_are_exact_bounded_and_unidentified
     # Scoped like every other section: another space's agent never appears.
     other = await _fine(env, _stamp(10, 5, 30), space_ids="beta")
     assert other["agent_activity"]["agents"] == []
+
+
+async def test_renamed_agent_is_shown_by_its_current_name_in_every_agent_row(monkeypatch):
+    """#3382: notes under "MCP client", a rename to ``claude-alex``, then more notes.
+
+    The stored labels keep their deterministic first-label fallback ("MCP client" sorts first); the name
+    read now for this caller replaces them in ``agents.rows`` and ``agent_activity.agents``, with or without
+    a note written after the rename. Nothing else changes.
+    """
+    from live_mem.core import consolidation_identity
+    env = Env()
+    alex, other = agent_uuid(1), agent_uuid(2)
+    for key, minute in (("m1", 1), ("m2", 2), ("m3", 3)):
+        _admit(env, key, _stamp(10, minute), agent="MCP client", agent_id=alex)
+    _admit(env, "o1", _stamp(10, 2), agent="other-agent", agent_id=other)
+    await env.flush()
+    answer, calls = [None], []
+
+    async def current_names(info):
+        calls.append(info)
+        return answer[0]
+
+    monkeypatch.setattr(consolidation_identity, "current_agent_names", current_names)
+
+    def names(summary):
+        return ([(r["agent_id"], r["display_name"]) for r in summary["home_activity"]["agents"]["rows"]],
+                [(r["agent_id"], r["display_name"]) for r in summary["agent_activity"]["agents"]])
+
+    def without_names(value):
+        # The whole answer but the names: counts, order, remainders and coverage fields.
+        if isinstance(value, dict):
+            return {k: without_names(v) for k, v in value.items() if k != "display_name"}
+        return [without_names(v) for v in value] if isinstance(value, list) else value
+
+    async def summary(second=30):
+        # Same minute and cache quantum unless told: only what the store says can make two answers differ.
+        before = len(calls)
+        result = await _fine(env, _stamp(10, 5, second))
+        assert len(calls) == before + 1  # one authority read per answer, whatever the agents and notes
+        assert result["errors"] == []
+        return result
+
+    # No current name (caller outside the store): the stored label, as before.
+    stored = await summary()
+    assert names(stored) == ([(alex, "MCP client"), (other, "other-agent")],) * 2
+    # Renamed, no note since: the current name everywhere, the other agent keeps its label.
+    answer[0] = {alex: "claude-alex"}
+    renamed = await summary()
+    assert names(renamed) == ([(alex, "claude-alex"), (other, "other-agent")],) * 2
+    assert without_names(renamed) == without_names(stored)
+    # More notes under the new name, read in the next cache quantum: "MCP client" still sorts first among
+    # the stored labels.
+    for key, minute in (("n1", 4), ("n2", 4)):
+        _admit(env, key, _stamp(10, minute), agent="claude-alex", agent_id=alex)
+    later = await summary(50)
+    assert names(later) == ([(alex, "claude-alex"), (other, "other-agent")],) * 2
+    assert later["home_activity"]["agents"]["rows"][0]["notes"] == 5
+    assert later["agent_activity"]["agents"][0]["total"] == 5
+    # The store cannot be read: stored labels, deterministic first label, no section error.
+    answer[0] = None
+    unread = await summary(50)
+    assert names(unread) == ([(alex, "MCP client"), (other, "other-agent")],) * 2
+    assert without_names(unread) == without_names(later)
+    # Only the SHORT sections name agents: a read without them asks the store for nothing.
+    before = len(calls)
+    await _fine(env, _stamp(10, 5, 50), families="consolidation")
+    assert len(calls) == before
 
 
 async def test_one_hour_window_per_agent_series_is_bounded():

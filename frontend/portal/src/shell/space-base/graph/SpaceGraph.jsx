@@ -73,8 +73,31 @@ function useSpin(active) {
   return time;
 }
 
+// Counts finished web font loads: names measured in a fallback font are then placed again, which a still graph
+// would otherwise never do (#3103).
+function useFontLoads() {
+  const [loads, setLoads] = useState(0);
+  useEffect(() => {
+    const update = () => setLoads(count => count + 1);
+    void document.fonts.ready.then(update);
+    document.fonts.addEventListener('loadingdone', update);
+    return () => document.fonts.removeEventListener('loadingdone', update);
+  }, []);
+  return loads;
+}
+
+// The painted width of a name in the header font, so the fit check is about what is drawn (#3103).
+function textMeasure(stage) {
+  if (!stage) return undefined;
+  const pen = document.createElement('canvas').getContext('2d');
+  pen.font = `12px ${getComputedStyle(stage).fontFamily}`;
+  return value => pen.measureText(value).width;
+}
+
 function Graph3D({ layout, paused, uid = 'hmSpaceGraphHeader', labelled = true }) {
-  const [box, { W, H }] = useBoxSize({ W: 420, H: 180 });
+  const [box, { W, H }, stage] = useBoxSize({ W: 420, H: 180 });
+  const fonts = useFontLoads();
+  const measure = useMemo(() => textMeasure(stage), [stage, fonts]);
   const reduced = useReducedMotion();
   const visible = useDocumentVisible();
   const time = useSpin(!paused && !reduced && visible);
@@ -84,7 +107,7 @@ function Graph3D({ layout, paused, uid = 'hmSpaceGraphHeader', labelled = true }
   const depth = z => Math.max(0.25, Math.min(1, 0.65 - z * 0.45));
   const order = [...layout.nodes].sort((a, b) => points.get(b.id).z - points.get(a.id).z);
   const labels = !labelled ? [] : placeLabels(layout.nodes.filter(node => layout.hubs.has(node.id) && points.get(node.id).z < 0.3)
-    .map(node => ({ ...node, ...points.get(node.id), r: node.size * points.get(node.id).k * unit })), 12);
+    .map(node => ({ ...node, ...points.get(node.id), r: node.size * points.get(node.id).k * unit })), 12, { W, H }, measure);
   return <div ref={box} className="hm-space-graph-stage" data-motion={reduced ? 'reduced' : paused || !visible ? 'paused' : 'running'}>
     <svg viewBox={`0 0 ${W} ${H}`} width={W} height={H} aria-hidden="true" focusable="false">
       <MeshDefs uid={uid} meshes={layout.nodes.filter(node => node.mesh).map(node => node.mesh)} />
@@ -179,7 +202,7 @@ const DOCUMENTS_NAME = 'Documents';
 function copyFor(kind, archive, binding, documents) {
   if (!archive) return kind === 'empty' && documents === 0 ? 'No document is indexed yet. The graph appears after the first LONG indexing.' : COPY[kind];
   if (['unbound', 'unconfigured'].includes(kind) || kind === 'empty') {
-    if (binding === 'unbound') return 'LONG is not bound yet. It connects automatically at the first ingestion.';
+    if (binding === 'unbound') return 'The long-memory graph is generated automatically at the first MID memory compaction. You can already start ingesting documents.';
     if (binding === 'unconfigured') return 'LONG memory is not connected for this space.';
     return kind === 'empty' ? 'The Memory Vault has no linked entities yet.' : 'No Memory Vault yet. The first retained MID capture creates it.';
   }

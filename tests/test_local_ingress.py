@@ -130,6 +130,7 @@ def test_forwarded_routes_refused_without_an_off_admission(method, path, headers
     ("POST", "/api/maintenance", [JSON]),
     ("GET", "/api/auth17/browser/session", []),
     ("POST", "/oauth/token", [JSON]),
+    ("POST", "/oauth/register", [JSON]),
     ("GET", "/mesh/v1/peer", []),
     ("GET", "/api/admin/mesh/state", []),
     ("GET", "/publications", []),

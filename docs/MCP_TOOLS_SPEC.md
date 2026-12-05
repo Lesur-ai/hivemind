@@ -376,10 +376,23 @@ async def space_create(
 - For new browser and local slugs on the authority-store lifecycle, use up to 64 lowercase ASCII
   letters, digits and single hyphens. Slugs remain reserved after retirement.
   Existing identifiers, links and integrations keep working.
-- A native agent with current effective `manage` on a space or project in
-  its tenant can create a space. A Claude Auto-connect credential with
-  write scope can also create a space. These callers pass a stable name using
-  the existing letters, numbers, underscore and hyphen grammar.
+- An agent using its own credential can create a space only while it has
+  current effective `manage` on at least one space or one project of its
+  tenant. If the agent has an owner, that user must be active. The system
+  agent imported from 1.6 is also admitted while its operator grant is not
+  revoked. The agent receives `manage` on the new space, and so does its
+  owner when it has one.
+- In 1.7 this ability is derived, not granted. No separate right exists to
+  give or withdraw it: a `manage` grant given for any other reason carries
+  it, an agent holding only `read` or `write` grants is refused, and each
+  space the agent creates adds a `manage` grant that keeps it eligible.
+  Tool discovery lists `space_create` only for a credential that passes
+  this check at that moment. Hivemind 1.8.0 is planned to replace this
+  derived rule with an explicit right to create spaces.
+- A Claude Auto-connect credential with write scope can also create a
+  space; the member receives read and write access to it.
+- These callers pass a stable name using the existing letters, numbers,
+  underscore and hyphen grammar.
   Use the returned `space_id` for later calls; the server derives that
   storage ID within the tenant so identical names in different tenants
   are independent.
@@ -1023,8 +1036,11 @@ async def space_activity_summary(window: str = "7d", space_ids: str = "",
   canonical note categories. It shares the enclosing scope/window and reports
   SHORT-specific per-bucket coverage and limits. Any contributing space/hour
   agent overflow withholds the entire agent ranking/remainder; missing history
-  is never rebuilt from labels or lifetime counts. See Portal analytics contract
-  §7.2.1. No new read grant or local-mode capability is added.
+  is never rebuilt from labels or lifetime counts. An agent's `display_name`
+  (`agents.rows` and `agent_activity.agents`) is its current name for a caller who
+  may see it — a browser member of the agent's tenant, or the agent's own
+  credential — and otherwise the label stored with its notes (#3382). See Portal
+  analytics contract §7.2.1. No new read grant or local-mode capability is added.
 - `document_indexing` (#1511) supplies successful indexing-event counts per
   enclosing UTC bucket, deduplicated by destination/job after current rights
   and generation filtering, with explicit partial/null source coverage. See

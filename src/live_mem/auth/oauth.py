@@ -4,6 +4,7 @@ consent page on the #707 browser session (AUTH-5b, #1264).
 Absent policy keeps every route absent.
 """
 from hivemind_authority.loader import offload_read
+import asyncio
 import html
 import json
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
@@ -15,10 +16,12 @@ from hivemind_identity._directory_validation import endpoint_origin
 PRM = '/.well-known/oauth-protected-resource'
 PRM_MCP = PRM + '/mcp'
 ASM = '/.well-known/oauth-authorization-server'
-TOKEN, REVOKE, AUTHORIZE = '/oauth/token', '/oauth/revoke', '/oauth/authorize'
+TOKEN, REVOKE, AUTHORIZE, REGISTER = '/oauth/token', '/oauth/revoke', '/oauth/authorize', '/oauth/register'
 DOCUMENTS = (PRM, PRM_MCP, ASM)
-PATHS = DOCUMENTS + (TOKEN, REVOKE, AUTHORIZE)
+PATHS = DOCUMENTS + (TOKEN, REVOKE, AUTHORIZE, REGISTER)
 MAX_FORM = 16 * 1024
+DCR_BODY_TIMEOUT = 5
+DCR_CONCURRENT_REQUESTS = 4
 
 
 def public(scope):
@@ -62,11 +65,10 @@ def secure(scope):
                                               and _peer_is_trusted_proxy(peer[0] if peer else None))
 
 
-async def form(scope, receive):
-    """Exactly one urlencoded body (RFC 6749 §4.1.3); duplicates and secrets in the URL refuse."""
+async def _request_body(scope, receive, media_type, max_bytes):
     headers = scope.get('headers', ())
     kinds = [v for k, v in headers if k == b'content-type']
-    if (len(kinds) != 1 or kinds[0].split(b';')[0].strip().lower() != b'application/x-www-form-urlencoded'
+    if (len(kinds) != 1 or kinds[0].split(b';')[0].strip().lower() != media_type
             or scope.get('query_string')):
         raise ValueError
     body = bytearray()
@@ -74,12 +76,19 @@ async def form(scope, receive):
         message = await receive()
         if message['type'] != 'http.request':
             raise ValueError
-        body.extend(message.get('body', b''))
-        if len(body) > MAX_FORM:
+        chunk = message.get('body', b'')
+        if len(body) + len(chunk) > max_bytes:
             raise ValueError
+        body.extend(chunk)
         if not message.get('more_body', False):
             break
-    pairs = parse_qsl(bytes(body).decode('ascii'), keep_blank_values=True, strict_parsing=bool(body))
+    return bytes(body)
+
+
+async def form(scope, receive):
+    """Exactly one urlencoded body (RFC 6749 §4.1.3); duplicates and secrets in the URL refuse."""
+    body = await _request_body(scope, receive, b'application/x-www-form-urlencoded', MAX_FORM)
+    pairs = parse_qsl(body.decode('ascii'), keep_blank_values=True, strict_parsing=bool(body))
     values = dict(pairs)
     if len(values) != len(pairs) or any(not v for v in values.values()):
         raise ValueError
@@ -89,6 +98,18 @@ async def form(scope, receive):
 class OAuthRouter:
     def __init__(self, app):
         self.app = app
+        self._dcr_slots = asyncio.Semaphore(DCR_CONCURRENT_REQUESTS)
+        self._dcr_probe = None
+
+    async def _registration_available(self, oauth):
+        if not oauth.dcr_enabled:
+            return False
+        pending = self._dcr_probe
+        if pending is None or pending[0] is not oauth or pending[1] is not oauth.policy or pending[2].done():
+            # Coalesce concurrent discovery reads without caching a completed authority check.
+            pending = (oauth, oauth.policy, asyncio.create_task(oauth.dcr_registration_available()))
+            self._dcr_probe = pending
+        return await asyncio.shield(pending[2])
 
     async def __call__(self, scope, receive, send):
         if scope['type'] != 'http' or scope.get('path') not in PATHS:
@@ -101,9 +122,14 @@ class OAuthRouter:
         if path in DOCUMENTS:
             if method != 'GET':
                 return await reply(send, 405, {'error': 'invalid_request'})
-            return await reply(send, 200, oauth.metadata() if path == ASM else oauth.resource_metadata())
+            if path != ASM:
+                return await reply(send, 200, oauth.resource_metadata())
+            available = await self._registration_available(oauth)
+            return await reply(send, 200, oauth.metadata(registration_available=available))
         if path == AUTHORIZE:
             return await authorize_page(scope, receive, send, oauth)
+        if path == REGISTER:
+            return await self._register(scope, receive, send, oauth)
         if method != 'POST':
             return await reply(send, 405, {'error': 'invalid_request'})
         if not secure(scope):
@@ -122,6 +148,32 @@ class OAuthRouter:
             return await reply(send, 200, None)
         except OAuthError as error:
             return await reply(send, error.status, {'error': error.error})
+
+    async def _register(self, scope, receive, send, oauth):
+        from ..core.auth_oauth import OAuthError
+        from ..core.auth_oauth_values import MAX_DCR_BYTES
+
+        if not oauth.dcr_enabled:
+            return await reply(send, 404, {'error': 'not_found'})
+        if scope.get('method') != 'POST':
+            return await reply(send, 405, {'error': 'invalid_request'}, [(b'allow', b'POST')])
+        if not secure(scope) or any(k == b'authorization' for k, _ in scope.get('headers', ())):
+            return await reply(send, 400, {'error': 'invalid_client_metadata'})
+        if self._dcr_slots.locked():
+            return await reply(send, 503, {'error': 'temporarily_unavailable'})
+        async with self._dcr_slots:
+            try:
+                async with asyncio.timeout(DCR_BODY_TIMEOUT):
+                    body = await _request_body(scope, receive, b'application/json', MAX_DCR_BYTES)
+            except TimeoutError:
+                return await reply(send, 408, {'error': 'invalid_request'})
+            except ValueError:
+                return await reply(send, 400, {'error': 'invalid_client_metadata'})
+            try:
+                data = await oauth.dcr_register(body)
+            except OAuthError as error:
+                return await reply(send, error.status, {'error': error.error})
+        return await reply(send, 201, data)
 
 
 # ─── Consent page on the #707 browser session (AUTH-5b, #1264) ─────────────
@@ -289,7 +341,7 @@ def idp_targets(connections):
 
 
 def label(request):
-    """How the page names the client: its CIMD ``client_name``, else a neutral phrase."""
+    """Name a verified client, with a generic fallback for other static clients."""
     if request.get('client_name'):
         return request['client_name']
     return 'an application' if request['registration_mode'] == 'static' else urlsplit(request['client_id']).hostname

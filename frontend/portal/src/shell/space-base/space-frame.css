@@ -78,7 +78,6 @@
 }
 :is(.hm-space-base-properties, .hm-space-base-ownership) dt { display: flex; align-items: center; min-height: 20px; color: var(--hm-color-text-subtle); font-size: var(--hm-font-body-small-size); }
 :is(.hm-space-base-properties, .hm-space-base-ownership) dd { margin: 0; display: flex; align-items: center; gap: var(--hm-space-100); min-height: 24px; overflow-wrap: anywhere; }
-:is(.hm-space-base-properties, .hm-space-base-ownership) > :last-child dd { white-space: nowrap; }
 .hm-space-base-owner > [data-slot="avatar"] { flex-shrink: 0; }
 :is(.hm-space-base-properties, .hm-space-base-ownership) strong { font-size: var(--hm-font-heading-medium-size); font-weight: var(--hm-font-weight-medium); font-variant-numeric: tabular-nums; }
 .hm-space-base-summary { display: flex; flex-direction: column; gap: var(--hm-space-300); width: fit-content; max-width: 100%; min-width: 0; margin-top: var(--hm-space-150); }

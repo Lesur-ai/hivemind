@@ -18,6 +18,8 @@ async function open(page, options = {}) {
     graph_status: { status: 'ok', connected: true, reachable: true },
     long_ingest_list: { status: 'ok', jobs: [{ job_id: 'ingest', status: 'running', filename: 'release-notes.md', progress_percent: 38, current_step: 'extracting', created_at: stamp }], count: 1, total: 9, offset: 0 },
     long_ingest_status: { job_id: 'ingest', status: 'running' },
+    // #3156: the operations ledger records the requester the Graph job lacks.
+    space_activity_operations: { status: 'ok', rows: [{ family: 'long_document', op_id: `${'d'.repeat(32)}:ingest`, space_id: 'billing-api', requested_by: 'codex-indexer' }] },
     long_ingest_cancel: { job_id: 'ingest', status: 'cancelling' },
     bank_consolidate: { job_id: 'new-consol', space_id: 'billing-api', status: 'queued' },
     journal_query: { status: 'ok', partial: true, has_more: true, history_complete: false, entries: [{ consolidation_id: 'a'.repeat(64), recorded_at: stamp, application_status: 'applied',
@@ -53,6 +55,11 @@ for (const rendering of RENDERINGS.slice(0, 3)) for (const theme of ['light', 'd
     // #2031: "In progress" keeps its #1555 label type (Product Designer decision), not a section heading.
     expect(await headingType(activity.getByRole('heading', { name: /^In progress/ }))).toMatchObject({ family: 'Instrument Sans', weight: '500', size: '12px' });
     await capture(page, info, `1513-${rendering.name}-${theme}`);
+    // #3156: one ledger page, pinned to the space (Home reads its own global page); the indexing row names its requester.
+    expect(state.calls.filter(c => c.tool === 'space_activity_operations' && c.arguments.families === 'long_document').map(c => c.arguments)).toEqual([{ window: '30d', families: 'long_document', limit: 100, space_ids: 'billing-api' }]);
+    await activity.getByRole('region', { name: 'In progress' }).getByRole('button', { name: /^Details release-notes\.md/ }).click();
+    await expect(page.getByRole('dialog')).toContainText(/Requested by\s*codex-indexer/);
+    await page.keyboard.press('Escape'); await expect(page.getByRole('dialog')).toHaveCount(0);
     await compareDashboardDesignSystem(page, `1513-${rendering.name}-${theme}`, null, { scope: '.hm-activity .hm-coss', minimum: 10, screen: 'space', outputDir: process.env.HIVEMIND_QA1513_DIR });
     await activity.getByRole('button', { name: 'Details Agent: ops-lesur', exact: true }).nth(1).click();
     const dialog = page.getByRole('dialog');

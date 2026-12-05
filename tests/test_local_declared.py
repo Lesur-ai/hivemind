@@ -1190,11 +1190,19 @@ def test_store_local_long_push_provisions_embedded_binding_without_token_registr
         authenticated.append((bearer == machine, internal))
         return await original_authenticate(bearer, internal=internal)
     monkeypatch.setattr(local.runtime, 'authenticate', recorded)
+    # #3098: the LONG indexing operation records the declared caller as its requester.
+    from live_mem.core.analytics import activity
+    real_submitted, requesters = activity.submitted, []
+    def submitted(space, *args, **kwargs):
+        requesters.append((space, kwargs.get('requested_by')))
+        return real_submitted(space, *args, **kwargs)
+    monkeypatch.setattr(activity, 'submitted', submitted)
     with TestClient(local.app, base_url=f'http://{HOST}') as client:
         assert _local_tool(client, 'space_create', space_id='alpha', description='local')['status'] == 'created'
         before = store.read(None, lambda q: q.store_version)
         pushed = _local_tool(client, 'long_push', space_id='alpha')
         assert pushed['status'] == 'queued', pushed
+        assert requesters == [('alpha', 'claude')]
         memory = derive_memory_id('alpha')
         block = json.loads(storage.objects['alpha/_meta.json'])['graph_memory']
         assert block == {'binding': 'embedded', 'url': 'http://graph-memory:8002', 'token': EMBEDDED_TOKEN_SENTINEL,
@@ -1214,6 +1222,7 @@ def test_store_local_long_push_provisions_embedded_binding_without_token_registr
         document = {'source_path': 'notes/one.md', 'content': 'The okapi lives in the Ituri forest.'}
         queued = _local_tool(client, 'long_ingest_async', space_id='alpha', documents=[document])
         assert queued['status'] == 'ok', queued
+        assert requesters == [('alpha', 'claude')] * 2
         assert [inst.tool_names() for inst in requests[2:]] == [['memory_ingest_batch_async']]
         assert requests[2].args_for('memory_ingest_batch_async')[0]['memory_id'] == memory
         assert forced_reads == ['known', 'known']
