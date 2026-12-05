@@ -89,8 +89,15 @@ class LongActivity:
         current = self.writer.registry.binding(row['space'])
         return current[0] == bound[0] and (bound[1] is None or bound[1] == current[1])
 
-    def submitted(self, space, config, documents, result, *, queued_at, binding=None):
+    def submitted(self, space, config, documents, result, *, queued_at, binding=None, requested_by=None):
         target = destination(config.url, config.memory_id)
+        # #3098: the tool layer's caller, captured from the request; never read
+        # here, since this writer also runs from background observation. A value
+        # the record cannot hold leaves the field empty rather than drop the row.
+        try:
+            requested_by = rec._label(requested_by)
+        except rec.RecordError:
+            requested_by = None
         items = result.get('items') if type(result) is dict else None
         if type(items) is not list:
             if type(result) is dict and result.get('status') in ('error', 'queue_full'):
@@ -141,7 +148,7 @@ class LongActivity:
                 except (KeyError, ValueError, TypeError):
                     pass
             row = dict(space=space, family='long_document', op=op, rev=0,
-                       state=state, origin='manual', destination=target,
+                       state=state, origin='manual', requested_by=requested_by, destination=target,
                        queued_at=time_value(item.get('created_at')) or time_value(queued_at),
                        started_at=time_value(item.get('started_at')),
                        finished_at=time_value(item.get('finished_at')),

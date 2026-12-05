@@ -7,6 +7,7 @@ import path from 'node:path';
 import { test, expect } from '@playwright/test';
 import { ORIGIN, ROOT, routePortal } from './fixtures/portal-634.mjs';
 import { closeUser, drawerActions, openUser, usersTable } from './fixtures/user-drawer.mjs';
+import { smallTouchTargets } from './fixtures/portal-entry.mjs';
 
 // #2191: the tenant switcher is the sidebar's tenant menu, under the person's name; a menu item switches at once.
 const tenantMenu = page => page.locator('#identityBlock').getByRole('group', { name: 'Tenant', exact: true });
@@ -38,7 +39,7 @@ const access = (isOperator = false, users = []) => ({ user_id: id(2), operator: 
 
 // `local` is the fake server's pending step: 'totp' after start, 'enroll' after enroll or a recovery code.
 async function harness(page, initial = {}) {
-  const state = { providers: [GOOGLE], session: null, access: access(false), local: null, requests: [], posts: [], accounts: [], ...initial };
+  const state = { providers: [GOOGLE], session: null, access: access(false), local: null, requests: [], posts: [], accounts: [], members: [], ...initial };
   const portal = await routePortal(page, { permissions: ['read'] });
   page.on('request', request => state.requests.push(`${request.method()} ${new URL(request.url()).pathname}`));
   await page.route(`${ORIGIN}/`, route => route.fulfill({ contentType: 'text/html', body: ENTRY }));
@@ -87,7 +88,29 @@ async function harness(page, initial = {}) {
     if (endpoint === 'local/accounts') {
       state.accounts.push(body);
       if (body.mode === 'create' && body.account.email === 'taken@example.org') return refused(route, 409, 'local_identifier_conflict');
+      // #3326: each created user has its own ID and is listed, pending, in the next read of the access view, like the server's.
+      if (body.mode === 'create') {
+        const created = user(70 + state.access.users.length, body.account.email, { local: 'setup', external: 0 }, { status: 'pending', source: 'local' });
+        state.access.users.push(created);
+        return route.fulfill({ json: { user_id: created.user_id, access: 'setup.accessvalue' } });
+      }
       return route.fulfill({ json: body.mode === 'disable' ? { user_id: id(7) } : { user_id: id(7), access: 'setup.accessvalue' } });
+    }
+    // #3326: the group drawer's Add member route. `memberOutcomes[group_id]`: 'refused' (403 control_authority, nothing
+    // written), 'lost' (no answer reaches the browser, nothing written), 'committed-lost' (written, then the answer is
+    // lost) or 'duplicate' (another operator added the user first: the same 403, though the user is a member);
+    // otherwise the membership is committed and listed.
+    if (endpoint === 'access/actions' && body.route === 'members') {
+      state.members.push(body);
+      const outcome = state.memberOutcomes?.[body.request.group_id];
+      if (outcome === 'refused') return route.fulfill({ status: 403, json: { error: 'control_authority' } });
+      if (outcome === 'lost') return route.abort('failed');
+      const membership = { membership_id: `m-${body.request.group_id}-${body.request.member_id}`, group_id: body.request.group_id,
+        member_kind: 'user', member_id: body.request.member_id, status: 'active' };
+      state.access.memberships.push(membership);
+      if (outcome === 'committed-lost') return route.abort('failed');
+      if (outcome === 'duplicate') return route.fulfill({ status: 403, json: { error: 'control_authority' } });
+      return route.fulfill({ json: { status: 'committed', parent_request_id: body.parent_request_id, membership } });
     }
     return route.fulfill({ status: 403, json: { error: 'browser_auth_refused' } });
   });
@@ -385,6 +408,10 @@ test('operators see sign-in methods in the one Users list and hand over a one-ti
   // An identifier conflict is actionable and creates or links nothing.
   await page.getByRole('button', { name: 'Create local user', exact: true }).click();
   const creation = page.getByRole('dialog', { name: 'Create local user' });
+  // #3326: with no group to offer, the dialog is the one without groups, word for word.
+  await expect(creation.getByText('Creates the user and a one-use setup access for them. It grants no rights: grant access and, if needed, the operator capability separately.', { exact: true })).toBeVisible();
+  await expect(creation.getByRole('group', { name: 'Groups' })).toHaveCount(0);
+  await expect(creation.getByRole('checkbox')).toHaveCount(0);
   await creation.getByLabel('Email').fill('taken@example.org');
   await creation.getByRole('button', { name: 'Create local user', exact: true }).click();
   // The refusal stays in the still-open form and creates or links nothing.
@@ -410,6 +437,112 @@ test('operators see sign-in methods in the one Users list and hand over a one-ti
   await replace.getByRole('checkbox').check();
   await replace.getByRole('button', { name: 'Confirm change', exact: true }).click();
   expect(state.accounts.at(-1)).toEqual({ mode: 'bind', account: { email: 'bo@example.org', user_id: id(3) } });
+});
+
+// #3326: Create local user offers the active groups this operator may add members to, and only those. Each chosen group
+// is joined after the creation through the group drawer's own Add member request (route `members`), so the server checks
+// and audits it the same way; the hand-over of the one-time setup access is unchanged whatever the groups' outcome, and a
+// group not added is named, never reported as a complete success.
+test('#3326 a local user is created in the groups chosen; a group not added is named; the setup access is handed over', async ({ page }) => {
+  const group = (n, name, extra = {}) => ({ group_id: id(n), display_name: name, status: 'active', source: 'local', can_manage_members: true, effective_rights: [], ...extra });
+  const groups = [group(20, 'Support'), group(21, 'Engineering'), group(22, 'Finance', { can_manage_members: false }),
+    group(23, 'Archive', { status: 'deleted' }), group(24, 'Design')];
+  const state = await harness(page, { session: localSession({ operator_scope: 'deployment_operator', operator_available: true }),
+    access: { ...access(true, [user(2, 'ada@example.org', { local: 'active', external: 0 })]), groups } });
+  await page.setViewportSize({ width: 1440, height: 1700 });
+  await page.goto(`${ORIGIN}/`);
+  await overlayHidden(page);
+  await openIdentity(page);
+  await page.getByRole('tab', { name: 'Users', exact: true }).click();
+  const creation = page.getByRole('dialog', { name: 'Create local user' });
+  const handOverDialog = page.getByRole('dialog', { name: 'Hand over this setup access' });
+  const choices = creation.getByRole('group', { name: 'Groups' });
+  async function create(email, chosen) {
+    await page.getByRole('button', { name: 'Create local user', exact: true }).click();
+    // Offered: the active groups this person may add a member to, by name; nothing is ticked when the dialog opens.
+    await expect(choices.getByRole('checkbox')).toHaveCount(3);
+    for (const name of ['Design', 'Engineering', 'Support']) await expect(choices.getByRole('checkbox', { name, exact: true })).not.toBeChecked();
+    await expect(choices).toHaveText(/Design.*Engineering.*Support/s);
+    await expect(creation.getByText(/Finance|Archive/)).toHaveCount(0);
+    // Each choice keeps a 44px pointer region, its label (screen gate 2.2).
+    expect(await smallTouchTargets(page, '[role="dialog"] [role="group"] label:has([role="checkbox"])')).toEqual([]);
+    await creation.getByLabel('Email').fill(email);
+    for (const name of chosen) await choices.getByRole('checkbox', { name, exact: true }).check();
+    await creation.getByRole('button', { name: 'Create local user', exact: true }).click();
+    await expect(handOverDialog).toBeVisible();
+    await expect(creation).toHaveCount(0);
+    // The hand-over itself is unchanged: the value, copy, trust boundary, and Done only once handed over.
+    await expect(handOverDialog.getByLabel('One-time setup access')).toHaveValue('setup.accessvalue');
+    await expect(handOverDialog.getByText('Whoever holds this setup access')).toBeVisible();
+    await expect(handOverDialog.getByRole('button', { name: 'Done', exact: true })).toBeDisabled();
+  }
+  const membership = (group_id, member_id) => ({ route: 'members', request: { group_id, member_kind: 'user', member_id,
+    expected_association_revision: null, purpose: 'Chosen when the user was created' } });
+  const sent = () => state.members.map(({ parent_request_id, ...rest }) => rest);
+
+  // No group chosen: the creation alone, as without groups; no group outcome is shown.
+  await create('none@example.org', []);
+  expect(state.accounts).toEqual([{ mode: 'create', account: { email: 'none@example.org' } }]);
+  expect(state.members).toEqual([]);
+  await expect(handOverDialog.getByText(/Added to its group|Not added to every group/)).toHaveCount(0);
+  await handOver(page);
+
+  // Several groups: one Add member request each, in the order shown, then the hand-over names them all as added.
+  await create('two@example.org', ['Support', 'Engineering']);
+  const two = state.access.users.find(row => row.display_email === 'two@example.org').user_id;
+  expect(state.accounts.at(-1)).toEqual({ mode: 'create', account: { email: 'two@example.org' } });
+  expect(sent()).toEqual([membership(id(21), two), membership(id(20), two)]);
+  expect(new Set(state.members.map(body => body.parent_request_id)).size).toBe(2);
+  await expect(handOverDialog.getByText('Added to its groups', { exact: true })).toBeVisible();
+  await expect(handOverDialog.getByText('Member of Engineering, Support.', { exact: true })).toBeVisible();
+  await expect(handOverDialog.getByRole('status').filter({ hasText: 'Added to its groups' })).toBeVisible();
+  await expect(handOverDialog.getByText('Not added to every group')).toHaveCount(0);
+  await handOver(page);
+  // The memberships are the user's after the refresh: the user drawer shows them.
+  const drawer = await openUser(page, 'two@example.org');
+  await expect(drawer.locator('[data-slot="badge"]').filter({ hasText: /^(Engineering|Support)$/ })).toHaveCount(2);
+  await closeUser(page, drawer);
+
+  // A refused group and one whose outcome never came back are named as not added; the one added is named; the setup
+  // access is still handed over.
+  state.members.length = 0;
+  state.memberOutcomes = { [id(21)]: 'refused', [id(20)]: 'lost' };
+  await create('three@example.org', ['Support', 'Design', 'Engineering']);
+  const three = state.access.users.find(row => row.display_email === 'three@example.org').user_id;
+  expect(sent()).toEqual([membership(id(24), three), membership(id(21), three), membership(id(20), three)]);
+  await expect(handOverDialog.getByText('Not added to every group', { exact: true })).toBeVisible();
+  await expect(handOverDialog.getByRole('alert').filter({ hasText: 'Not added to every group' })).toBeVisible();
+  for (const line of ['Not added to Engineering: the change was refused.',
+    'Not confirmed for Support: open the group and check its members before adding them again.',
+    'Member of Design. Add the missing memberships from each group’s drawer.']) await expect(handOverDialog.getByText(line, { exact: true })).toBeVisible();
+  await expect(handOverDialog.getByText('Added to its group', { exact: true })).toHaveCount(0);
+  await expect(handOverDialog.getByLabel('One-time setup access')).toHaveValue('setup.accessvalue');
+  await handOver(page);
+
+  // R1-F2: the only addition may have been written although its answer was lost: the dialog never says "no group".
+  state.members.length = 0;
+  state.memberOutcomes = { [id(20)]: 'committed-lost' };
+  await create('four@example.org', ['Support']);
+  const four = state.access.users.find(row => row.display_email === 'four@example.org').user_id;
+  expect(sent()).toEqual([membership(id(20), four)]);
+  await expect(handOverDialog.getByRole('alert').filter({ hasText: 'Not added to every group' })).toBeVisible();
+  for (const line of ['Not confirmed for Support: open the group and check its members before adding them again.',
+    'No membership confirmed. Add the missing memberships from each group’s drawer.']) await expect(handOverDialog.getByText(line, { exact: true })).toBeVisible();
+  await expect(handOverDialog.getByText(/Member of no group/)).toHaveCount(0);
+  await handOver(page);
+
+  // #3473 R1-F1: a refusal does not prove the user is outside the group (another operator may have added them first, and
+  // the server refuses a duplicate): with nothing confirmed by this creation, the dialog never says "no group".
+  state.members.length = 0;
+  state.memberOutcomes = { [id(20)]: 'duplicate' };
+  await create('five@example.org', ['Support']);
+  const five = state.access.users.find(row => row.display_email === 'five@example.org').user_id;
+  expect(sent()).toEqual([membership(id(20), five)]);
+  for (const line of ['Not added to Support: the change was refused.',
+    'No membership confirmed. Add the missing memberships from each group’s drawer.']) await expect(handOverDialog.getByText(line, { exact: true })).toBeVisible();
+  await expect(handOverDialog.getByText(/Member of no group/)).toHaveCount(0);
+  await handOver(page);
+  expect(state.accounts.map(body => body.account.email)).toEqual(['none@example.org', 'two@example.org', 'three@example.org', 'four@example.org', 'five@example.org']);
 });
 
 // #1939: a pending user (imported from 1.6, or created here and never signed in) gets local sign-in from the

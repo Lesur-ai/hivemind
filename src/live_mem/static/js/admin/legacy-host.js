@@ -256,7 +256,14 @@ const OPERATOR_VIEWS = new Set(['configuration', 'operator']);
 const BROWSER_OPERATOR_VIEWS = new Set(['audit', 'configuration']);
 const READ_ONLY_SPACE_TABS = new Set(['memory', 'long', 'documents', 'rules']);
 let _localUnavailableMessage = '';
+let _localUnavailableRoute = '';
 function localUnavailableMessage() { return _localUnavailableMessage; }
+// #3106: the notice speaks of "the requested screen": it lasts while the router stays on the redirect target.
+function _expireLocalUnavailable(hash) {
+    if (!_localUnavailableMessage || hash === _localUnavailableRoute) return;
+    _localUnavailableMessage = '';
+    document.dispatchEvent(new CustomEvent('portal:local-unavailable'));
+}
 
 // A resolved identity, as the navigation counts it: before the boot answer (or after a
 // wipe) the route is not judged on an empty identity; dispatch runs again once it settles.
@@ -271,8 +278,9 @@ function _readOnlyRedirect(matched) {
             || matched.view === 'space-detail' && matched.params.tab === 'access'
             || matched.view === 'operator' && matched.params.tab === 'maintenance')) {
         _localUnavailableMessage = 'The requested screen is not applicable in local mode. Use common spaces and the offline operator procedure.';
+        _localUnavailableRoute = '#/spaces';
         document.dispatchEvent(new CustomEvent('portal:local-unavailable'));
-        return '#/spaces';
+        return _localUnavailableRoute;
     }
     // #2118: a Platform Ops destination opens for an operator session only. A
     // settled session without the capability (manage, write and read included) lands
@@ -655,6 +663,7 @@ const AdminRouter = (() => {
 
     function dispatch() {
         const hash = location.hash || '#/dashboard';
+        _expireLocalUnavailable(hash);
         let matched = _matchRoute(hash);
 
         if (matched.normalize) {

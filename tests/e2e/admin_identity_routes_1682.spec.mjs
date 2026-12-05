@@ -649,7 +649,6 @@ for (const state of ['active', 'retired', 'none']) {
       await expect(page.getByRole('heading', { name: 'Personal space', exact: true })).toBeVisible();
       await expect(page.locator('#portalTopbarCrumbs')).toContainText('Personal space');
       await expect(page.locator('.hm-space-base-owner').filter({ hasText: personal.owner })).toHaveText(personal.owner);
-      await expect(page.locator('[data-created-by="recorded"]')).toHaveText('System');
       await page.evaluate(() => {
         Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async value => { window.copiedSpaceId = value; } } });
       });
@@ -664,9 +663,18 @@ for (const state of ['active', 'retired', 'none']) {
       await page.setViewportSize(views[2]);
       await expect(page.locator('[data-space-access="personal"]')).toBeVisible();
       await expect(page.locator('.hm-space-base-owner').filter({ hasText: personal.owner })).toHaveText(personal.owner);
-      await expect(page.locator('[data-created-by="recorded"]')).toHaveText('System');
       await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
       await page.screenshot({ path: info.outputPath('personal-space-detail-mobile.png'), animations: 'disabled' });
+      // #3325: who created the space is read in Settings, "About this space", once, never in the header.
+      const createdBy = page.getByRole('region', { name: 'About this space', exact: true }).locator('[data-created-by="recorded"]');
+      for (const view of [views[2], views[0]]) {
+        await page.setViewportSize(view);
+        await page.getByRole('tab', { name: 'Settings', exact: true }).click();
+        await expect(page).toHaveURL(`${ORIGIN}/#/spaces/${personal.space_id}/settings`);
+        await expect(createdBy).toHaveText('System');
+        await expect(page.locator('[data-created-by]')).toHaveCount(1);
+        await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+      }
     }
   });
 }

@@ -505,9 +505,12 @@ class FakeAuthority:
 
     _checkpoint_metadata = AuditOperations._checkpoint_metadata
     _anchor = AuditOperations._anchor
+    _projection = AuditOperations._projection
+    _verify_state = AuditOperations._verify_state
+    _checkpoint_path = None  # the fake never shortens verification (#3433)
 
-    def verify_audit(self):
-        result = AuditOperations._verify_current(self)
+    def verify_audit(self, *, full=False):
+        result = AuditOperations._verify_current(self, full=full)
         self._verified_changes = self._db.total_changes
         return result
 

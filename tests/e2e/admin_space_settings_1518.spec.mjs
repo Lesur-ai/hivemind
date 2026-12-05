@@ -52,6 +52,12 @@ test('1948 compact reading keeps complete rules and scoped definitions without a
   const headings = root.getByRole('heading', { level: 2 });
   await expect(headings.first()).toHaveText('Display name');
   await expect(headings.nth(1)).toHaveText('Description');
+  // #3325: who created the space and when is read here, not in the header repeated on every tab.
+  await expect(headings.nth(2)).toHaveText('About this space');
+  const about = root.getByRole('region', { name: 'About this space', exact: true });
+  await expect(about.locator('dt')).toHaveText(['Created by', 'Created']);
+  await expect(about.locator('[data-created-by="recorded"]')).toHaveText('julien');
+  await expect(about.locator('[data-created-by] [data-slot="avatar"]')).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'Eligible notes', exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: 'Edit automatic policy', exact: true }).click();
   await expect(root).toContainText('may incur costs');
@@ -159,6 +165,8 @@ test('backup failure and concurrent change preserve the draft and receipt; opt-o
 test('read-only Settings never requests access inventory or shows mutation controls', async ({ page }) => {
   const s = await open(page, { permissions: ['read'] });
   await expect(page.locator('[data-space-settings]')).toContainText('Token metadata requires an admin session');
+  // #3325: a read-only session still reads who created the space.
+  await expect(page.getByRole('region', { name: 'About this space', exact: true }).locator('[data-created-by="recorded"]')).toHaveText('julien');
   expect(calls(s, 'admin_list_tokens')).toHaveLength(0);
   await expect(page.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Check size', exact: true })).toHaveCount(0);

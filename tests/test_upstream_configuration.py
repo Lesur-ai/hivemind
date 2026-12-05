@@ -299,6 +299,12 @@ def test_repository_caddy_golden_mesh_on_off_and_body_exclusions():
     root = Path(__file__).resolve().parents[1]
     golden = json.loads((root / 'tests/fixtures/upstream-caddy.json').read_text())
     assert golden['caddyfile_sha256'] == hashlib.sha256((root / 'waf/Caddyfile').read_bytes()).hexdigest()
+    first_route = golden['adapted']['apps']['http']['servers']['srv0']['routes'][0]
+    limits = first_route['handle'][0]['rate_limits']
+    assert limits['oauth_registration'] == {
+        'match': [{'path': ['/oauth/register']}], 'key': '{http.request.remote.host}',
+        'max_events': 30, 'window': 60_000_000_000,
+    }
     routes = extract_routes(golden['adapted'], host='memory.example.com', listener_port=8080, mesh_enabled=True)
     mesh = routes['mesh']['metrics']
     assert routes['mesh']['enabled'] is True and mesh['body_bytes'] == 262144

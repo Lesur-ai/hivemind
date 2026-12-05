@@ -47,17 +47,21 @@ def _directives(path: Path) -> list[str]:
 
 
 def test_rate_limit_zones_load_only_through_the_profile_selector() -> None:
-    """#2883: the four zones keep today's values and load only via the enforcing selector."""
+    """#2883: the zones keep their values and load only via the enforcing selector.
+
+    #2645 adds the oauth_registration zone (30 per minute on /oauth/register) to the same snippet.
+    """
     source = _source()
     assert source.count("rate_limit {") == 1
     snippet = source.split("(hivemind_rate_limits) {\n", 1)[1].split("\n}\n", 1)[0]
     assert "rate_limit {" in snippet
     zones = dict(re.findall(r"\t\tzone (\w+) \{(.*?)\n\t\t\}", snippet, re.S))
-    assert set(zones) == {"mesh", "mcp", "api", "global"}
-    for name, events in {"mesh": 120, "mcp": 600, "api": 120, "global": 1500}.items():
+    assert set(zones) == {"mesh", "mcp", "api", "oauth_registration", "global"}
+    for name, events in {"mesh": 120, "mcp": 600, "api": 120, "oauth_registration": 30, "global": 1500}.items():
         assert f"events {events}\n" in zones[name]
         assert "window 1m" in zones[name] and "key {remote_host}" in zones[name]
     assert "match" not in zones["global"]
+    assert "path /oauth/register\n" in zones["oauth_registration"]
     site = source.split("{$SITE_ADDRESS::8080} {", 1)[1]
     assert source.count("import rate-limits.caddy") == 1 and "\timport rate-limits.caddy\n" in site
     assert site.index("import rate-limits.caddy") < site.index("handle /mcp* {")

@@ -74,9 +74,10 @@ export function verifySpaceGraph() {
   assert.deepEqual(nodeDetails(view, 'n3').documents, []);
   // Placed labels never overlap; the dropped one keeps its node title.
   const labels = placeLabels([{ id: 'a', label: 'Alpha', x: 50, y: 50, r: 4 }, { id: 'b', label: 'Bravo', x: 52, y: 52, r: 4 },
-    { id: 'c', label: 'Charlie', x: 46, y: 51, r: 4 }, { id: 'd', label: 'Delta', x: 200, y: 50, r: 4 }], 12);
+    { id: 'c', label: 'Charlie', x: 46, y: 51, r: 4 }, { id: 'd', label: 'Delta', x: 200, y: 50, r: 4 }], 12, { W: 400, H: 120 });
   assert.deepEqual(labels.map(label => label.id), ['a', 'b', 'd']);
   assert.deepEqual(labels.map(label => label.anchor), ['start', 'end', 'start']);
+  verifyHeaderLabelBounds();
   const shapes = [{ id: 'a', x: 80, y: 50, r: 8 }, { id: 'b', x: 100, y: 50, r: 8 }];
   const caption = selectedCaption(shapes[0], shapes, { W: 180, H: 120 });
   assert(caption && caption.x >= 0 && caption.y >= 0 && caption.x + caption.w <= 180 && caption.y + caption.h <= 120);
@@ -88,6 +89,32 @@ export function verifySpaceGraph() {
     { id: 'off', label: 'Outside', x: -1, y: 50, r: 4 }], [{ id: 'a', x: 50, y: 50, r: 4 }], 12, { W: 200, H: 120 });
   assert.deepEqual(bounded.map(label => label.id), ['a']);
   assert(bounded.every(label => label.bounds.x >= 0 && label.bounds.x + label.bounds.w <= 200));
+}
+// #3103: a header name is painted wholly inside the drawing area, never on the caption or past the screen edge.
+function verifyHeaderLabelBounds() {
+  const measure = value => value.length * 6;
+  const place = (node, area = { W: 300, H: 200 }) => placeLabels([{ id: 'n', r: 4, y: 100, ...node }], 12, area, measure)
+    .map(({ label, anchor }) => [label, anchor]);
+  // A name too long for the preview ends with "…", never with a missing last letter.
+  assert.deepEqual(place({ label: 'Lantern staging cluster', x: 20 }), [['Lantern staging clust…', 'start']]);
+  // No room on the right: the left side. No full-name room on either side: the longest shortening that fits.
+  assert.deepEqual(place({ label: 'Lantern', x: 270 }), [['Lantern', 'end']]);
+  assert.deepEqual(place({ label: 'Lantern staging cluster', x: 60 }, { W: 120, H: 200 }), [['Lantern…', 'start']]);
+  // A node outside the area keeps its name only if the name itself lies inside.
+  assert.deepEqual(place({ label: 'Lantern', x: 320 }), []);
+  // Neither side can hold even "L…": left out. So is a name that would reach above or below the area.
+  assert.deepEqual(place({ label: 'Lantern', x: 12 }, { W: 24, H: 200 }), []);
+  assert.deepEqual(place({ label: 'Lantern', x: 20, y: 8 }), []);
+  assert.deepEqual(place({ label: 'Lantern', x: 20, y: 192 }), []);
+  assert.deepEqual(place({ label: 'Lantern', x: 20, y: 9 }), [['Lantern', 'start']]);
+  assert.deepEqual(place({ label: 'Lantern', x: 20, y: 191 }), [['Lantern', 'start']]);
+  // Both edges keep the same 2 px margin: "Lyon" is 24 px wide, 8 px from its node's centre.
+  assert.deepEqual(place({ label: 'Lyon', x: 266 }), [['Lyon', 'start']]);
+  assert.deepEqual(place({ label: 'Lyon', x: 267 }), [['Lyon', 'end']]);
+  assert.deepEqual(place({ label: 'Lyon', x: 34 }, { W: 60, H: 200 }), [['Lyon', 'end']]);
+  assert.deepEqual(place({ label: 'Lyon', x: 33 }, { W: 60, H: 200 }), [['Ly…', 'end']]);
+  // A one-letter name is still shown.
+  assert.deepEqual(place({ label: 'X', x: 20 }), [['X', 'start']]);
 }
 // #2702: a LONG reader opens the header graph on an entity or a file. The graph finds the target in its own view, by
 // document_id for a file, else by label and type; an id from another read is never looked up.

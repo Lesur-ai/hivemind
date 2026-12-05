@@ -269,6 +269,14 @@ def _matching_grants(q, subjects, resources):
 
 def store_user_actions(q, user_id, space_id, *, allow_pending=False, without_grant=None):
     """Current user grants on an active space in an already scoped view."""
+    # A view that serves one request may remember the answers it computed (#3433); a grant exclusion never is.
+    memo = getattr(q, 'memo_user_actions', None)
+    if memo is not None and without_grant is None:
+        return memo(user_id, space_id, allow_pending)
+    return _user_actions(q, user_id, space_id, allow_pending, without_grant)
+
+
+def _user_actions(q, user_id, space_id, allow_pending, without_grant):
     user, space = q.get('users', (user_id,)), q.get('spaces', (space_id,))
     if (user is None or user['status'] not in (('active', 'pending') if allow_pending else ('active',))
             or space is None or space['status'] != 'active' or space['retired_at'] is not None):
@@ -299,6 +307,11 @@ def store_user_actions(q, user_id, space_id, *, allow_pending=False, without_gra
 
 def store_project_actions(q, kind, identifier, project_id):
     """Expand a principal's current direct and group grants on one project."""
+    memo = getattr(q, 'memo_project_actions', None)
+    return memo(kind, identifier, project_id) if memo is not None else _project_actions(q, kind, identifier, project_id)
+
+
+def _project_actions(q, kind, identifier, project_id):
     if q.get('projects', (project_id,)) is None or kind not in ('user', 'agent'):
         return frozenset()
     subjects = {(kind, identifier)}
@@ -352,6 +365,13 @@ def store_group_manageable(q, user_id, group_id):
 
 def store_agent_actions(instance, tenant_id, agent_id, space_id, *, without_grant=None):
     """Resolve current agent rights in one coherent authority-store view."""
+    memo = getattr(instance, 'memo_agent_actions', None)
+    if memo is not None and without_grant is None:
+        return memo(tenant_id, agent_id, space_id)
+    return _agent_actions(instance, tenant_id, agent_id, space_id, without_grant)
+
+
+def _agent_actions(instance, tenant_id, agent_id, space_id, without_grant):
     tenant = instance.get('tenants', (tenant_id,))
     if tenant is None or tenant['status'] != 'active':
         return frozenset()

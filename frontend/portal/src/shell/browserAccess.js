@@ -67,13 +67,21 @@ export async function request(path, body, signal, onStepUp) {
     // Core's access-action refusals carry a JSON error code. A bare 403 can come from the edge.
     const edgeRefusal = path === 'access/actions' && response.status === 403
       && (typeof code !== 'string' || !code.trim());
+    // #3124: a 429 is a rate limit (the edge's, or Core's before any write): the request was not run. A write is
+    // therefore refused, never unconfirmed. A read stays an unavailable read: there, a refusal means "this session
+    // may not read it".
+    const rateLimited = response.status === 429;
+    const wait = response.headers?.get?.('retry-after')?.trim();
     const route = path.split('?')[0];
     const error = new Error(edgeRefusal
       ? 'This request may have been blocked before reaching Hivemind. Ask your operator to check the proxy or web application firewall logs.'
+      : rateLimited ? `Too many requests were sent in a short time, so this request was not run. ${/^\d{1,5}$/.test(wait || '')
+        ? `Try again in ${Number(wait) || 1} second${Number(wait) > 1 ? 's' : ''}.` : 'Wait a moment, then try again.'}`
       : PATH_CODE_MESSAGES[route]?.[code] || CODE_MESSAGES[code] || PATH_STATUS_MESSAGES[route]?.[response.status]
         || messages[response.status] || 'The result could not be confirmed. Check the current state before retrying.');
     error.code = code;
-    error.refused = response.status === 400 || response.status === 403;
+    error.refused = response.status === 400 || response.status === 403 || (rateLimited && body !== undefined);
+    error.rateLimited = rateLimited;
     error.sessionLost = response.status === 403 && !edgeRefusal;
     error.status = response.status;
     throw error;

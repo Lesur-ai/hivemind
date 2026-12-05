@@ -395,16 +395,20 @@ def test_owned_agent_create_interactive_defaults_and_confirmation(monkeypatch, s
         assert "Agent creation cancelled" in result.stderr and calls == []
 
 
-def test_complete_backup_and_immutable_ontology_arguments_match_in_click_and_shell(monkeypatch,tmp_path):
+def test_complete_backup_and_immutable_ontology_arguments_match_in_click_and_shell(monkeypatch,tmp_path,capsys):
     import asyncio
     from click.testing import CliRunner
     from cli import commands, shell, user_session
     calls=[]
+    answers={}
     class Human(user_session.UserSessionClient):
         def __init__(self,*args,**kwargs):
             pass
         async def call_tool(self,name,args):
-            calls.append((name,args));return {'status':'accepted' if name=='backup_create' else 'created', 'state':'preparing'}
+            calls.append((name,args))
+            if name in answers:
+                return answers[name](args)
+            return {'status':'accepted' if name=='backup_create' else 'created', 'state':'preparing'}
     monkeypatch.setattr(user_session,'UserSessionClient',Human)
     runner=CliRunner()
     created=runner.invoke(commands.cli,['--url',ORIGIN,'--user','backup','create','mine'])
@@ -439,6 +443,54 @@ def test_complete_backup_and_immutable_ontology_arguments_match_in_click_and_she
         assert '--owner' not in runner.invoke(commands.cli,['space',command,'--help']).output
     failed=runner.invoke(commands.cli,['--url',ORIGIN,'--user','backup','create','--all'])
     assert failed.exit_code!=0
+    # #3430: the display name is an explicit option of space create and space update, the
+    # same in Click and the shell. Search: this test is the only one that drives both
+    # surfaces for space create/update arguments (test_cli_surface_sync covers create's
+    # recovery and help text only, never a display name), so it is extended here.
+    answers['space_create']=lambda a:{'status':'created','space_id':a['space_id'],'description':a['description'],
+        'rules_size':0,**({'display_name':a['display_name']} if a.get('display_name') else {})}
+    answers['space_update']=lambda a:{'status':'ok','space_id':a['space_id'],
+        'updated_fields':[k for k in ('description','display_name') if k in a],'description':a.get('description','old'),
+        **({'display_name':a['display_name']} if 'display_name' in a else {})}
+    user=['--url',ORIGIN,'--user']
+    named={'space_id':'mine','description':'','rules':'','display_name':'Équipe Recherche'}
+    cases=(
+        (['space','create','mine','--display-name','Équipe Recherche'],'space create mine --display-name "Équipe Recherche"',
+         ('space_create',named),'Display name : Équipe Recherche'),
+        (['space','create','mine','-n','Équipe Recherche'],'space create mine -n "Équipe Recherche"',('space_create',named),'Équipe Recherche'),
+        (['space','create','mine'],'space create mine',('space_create',{'space_id':'mine','description':'','rules':''}),'mine'),
+        (['space','update','team','--display-name','New name'],'space update team --display-name "New name"',
+         ('space_update',{'space_id':'team','display_name':'New name'}),'Display name → New name'),
+        (['space','update','team','-d','new','-n','New name'],'space update team -d new -n "New name"',
+         ('space_update',{'space_id':'team','description':'new','display_name':'New name'}),'Description → new'),
+        (['space','update','team','-n',''],'space update team -n ""',
+         ('space_update',{'space_id':'team','display_name':''}),'Display name → (cleared)'),
+    )
+    for argv,line,call,shown in cases:
+        result=runner.invoke(commands.cli,[*user,*argv])
+        assert result.exit_code==0,result.output
+        assert calls[-1]==call and shown in result.output
+        capsys.readouterr()
+        asyncio.run(shell.dispatch(Human(),line,False))
+        assert calls[-1]==call and shown in capsys.readouterr().out
+    # Without the option the create call is exactly what it was before #3430.
+    assert 'Display name' not in runner.invoke(commands.cli,[*user,'space','create','mine']).output
+    # Neither option: nothing is sent and both options are named.
+    sent=len(calls)
+    nothing=runner.invoke(commands.cli,[*user,'space','update','team'])
+    assert '--description' in nothing.output and '--display-name' in nothing.output
+    asyncio.run(shell.dispatch(Human(),'space update team',False))
+    assert '--display-name' in capsys.readouterr().out and len(calls)==sent
+    # The CLI does not judge the name: the server's refusal is shown with its message.
+    refusal='Enter a display name of up to 120 printable characters.'
+    answers['space_update']=lambda a:{'status':'error','code':'space_display_name_invalid','message':refusal}
+    refused=runner.invoke(commands.cli,[*user,'space','update','team','-n','x'*200])
+    assert calls[-1]==('space_update',{'space_id':'team','display_name':'x'*200}) and refusal in refused.output
+    asyncio.run(shell.dispatch(Human(),'space update team -n bad',False))
+    assert calls[-1]==('space_update',{'space_id':'team','display_name':'bad'}) and refusal in capsys.readouterr().out
+    for command in ('create','update'):
+        assert '--display-name' in runner.invoke(commands.cli,['space',command,'--help']).output
+        assert '--display-name' in shell.SHELL_COMMANDS['space '+command]
 
 
 @pytest.mark.parametrize('created_by,shown', [

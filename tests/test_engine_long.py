@@ -93,11 +93,11 @@ class FakeGraphBridge:
         )
         return self.connect_result
 
-    async def push(self, space_id: str, *, include_volatile: bool = False) -> dict:
+    async def push(self, space_id: str, *, include_volatile: bool = False, **requester) -> dict:
         # P4-8: the engine forwards include_volatile VERBATIM (keyword-only), so
         # the fake mirrors the bridge signature and records it for exact-args
-        # assertions.
-        self.calls.append(("push", (space_id,), {"include_volatile": include_volatile}))
+        # assertions. #3098: an optional requested_by is recorded only when sent.
+        self.calls.append(("push", (space_id,), {"include_volatile": include_volatile, **requester}))
         return self.push_result
 
     async def status(self, space_id: str) -> dict:
@@ -268,6 +268,9 @@ async def test_long_engine_push_passes_through() -> None:
     # P4-8: include_volatile is forwarded VERBATIM (default False) — the engine
     # adds no other transformation.
     assert bridge.calls == [("push", ("space-b",), {"include_volatile": False})]
+    # #3098: the tool layer's requester is forwarded verbatim, never invented.
+    await engine.push("space-b", requested_by="codex")
+    assert bridge.calls[1] == ("push", ("space-b",), {"include_volatile": False, "requested_by": "codex"})
 
 
 @pytest.mark.asyncio

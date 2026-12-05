@@ -12,7 +12,7 @@ from typing import NamedTuple
 from hivemind_identity.values import canonical_uuid
 
 from .job_diagnostics import INTERVENTION, safe_diagnostic, safe_quarantine_counts, stops_retries
-from .protocol import Audit, StoreError, canonical_utc
+from .protocol import Audit, StoreError, canonical_utc, normalize_instant
 from .repository import WORKER_EFFECT_TIMEOUT_SECONDS, validate_worker_space
 
 BATCH_FAILURE_CODES = frozenset(('batch_llm_failed', 'batch_prompt_failed', 'batch_write_failed',
@@ -132,6 +132,8 @@ class JobRepository:
                 if fullmatch(escape(row['space_id']) +
                         r'/\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-[a-f0-9]{32})?', preimage):
                     followup['preimage_id'] = preimage
+            if followup.get('status') in ('ok', 'error', 'partial', 'cancelled'):
+                followup.update(JobRepository._compaction_timings(report))
             safe['auto_compaction'] = followup
         if row['kind'] == 'compaction':
             reason = result.get('failure_reason')
@@ -156,6 +158,21 @@ class JobRepository:
                 raise StoreError('constraint')
             safe['deleted_note_keys'] = keys
         return safe
+
+    @staticmethod
+    def _compaction_timings(report):
+        """UTC start and end of an attempted compaction (#3121), or nothing.
+
+        The observer writes ``datetime.isoformat()``; only its canonical UTC form
+        is kept, so the sanitizer stays idempotent on what it stored.
+        """
+        try:
+            started, finished = (normalize_instant(report[key]) for key in ('started_at', 'finished_at'))
+        except (KeyError, ValueError, TypeError, OverflowError):
+            return {}
+        if not (canonical_utc(started) and canonical_utc(finished)) or started > finished:
+            return {}
+        return {'started_at': started, 'finished_at': finished}
 
     @staticmethod
     def _safe_progress(value):
@@ -360,9 +377,31 @@ class JobRepository:
         return self._owned_change(tenant, job_id, owner, term, now, 'job.consolidated', update)
 
     @staticmethod
+    def _automatic_trigger(work):
+        """The note-threshold trigger the worker admitted (#3121), or ``None``.
+
+        Same shape check as the durable worker before it runs an automatic job;
+        anything else is dropped, never raised, so completion cannot fail on it.
+        """
+        trigger, identity = work.get('trigger'), work.get('identity')
+        if (type(trigger) is not dict or type(identity) is not dict
+                or work.get('requested_by') != 'automatic' or work.get('selected') != ''
+                or set(trigger) != {'kind', 'threshold', 'source', 'eligible_notes', 'space_created_at'}
+                or trigger['kind'] != 'note_threshold' or trigger['source'] not in ('instance', 'space')
+                or type(trigger['threshold']) is not int or not 1 <= trigger['threshold'] <= 2**63 - 1
+                or type(trigger['eligible_notes']) is not int or not 0 <= trigger['eligible_notes'] <= 2**63 - 1
+                or type(trigger['space_created_at']) is not str
+                or trigger['space_created_at'] != identity.get('space_created_at')):
+            return None
+        return dict(trigger)
+
+    @staticmethod
     def _completed_work(work, result):
-        """Keep only status provenance and any GC keys already in the result."""
+        """Keep only status provenance, the admitted trigger and any GC keys already in the result."""
         kept = {key: work[key] for key in ('requested_by', 'selected') if key in work}
+        trigger = JobRepository._automatic_trigger(work)
+        if trigger is not None:
+            kept['trigger'] = trigger
         if type(result) is dict and 'deleted_note_keys' in result:
             kept['options'] = {'selected_keys': list(result['deleted_note_keys'])}
         return kept

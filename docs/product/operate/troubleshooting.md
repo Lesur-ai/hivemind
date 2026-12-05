@@ -346,6 +346,40 @@ a retry look clean.
       --store-path /data/core/authority.sqlite --confirm-core-stopped
     ```
 
+### Core logs `authority verify failed code=…`
+
+- **Likely cause:** the daily full audit verification failed. Core starts,
+  snapshots, exports and prunes from a verification checkpoint and replays
+  only the audit events added since. Once a day, a separate process re-reads
+  every audit export object and the whole local trail, then renews that
+  checkpoint. `code=audit` means the trail or an export object does not
+  verify; `code=verification_timeout` means the pass took more than an hour;
+  `code=conflict` or `code=verification_failed` covers anything else. Core
+  retries every 15 minutes. After `code=audit`, Core also removes the
+  checkpoint, so its next start, export or prune verifies in full and
+  refuses as before.
+- **What it means:** an alteration of an old audit event is detected by this
+  daily pass, 24 hours at most after it happened, not at the next start. A
+  checkpoint 23 hours old or more is never used: until a full verification
+  succeeds again, every start, snapshot, export and prune verifies in full,
+  logs `authority audit checkpoint expired; verifying in full`, and a damaged
+  trail makes them fail closed as before.
+- **Next step:** with Core stopped, run the full verification yourself in a
+  one-off Core container and keep its output for the investigation:
+
+    ```bash
+    docker compose run --rm --no-deps hivemind \
+      python -m live_mem.core.maintenance_cli verify-audit \
+      --store-path /data/core/authority.sqlite
+    ```
+
+  If it fails, recover as in [Back up and restore](backup-restore.md#restore-the-instance).
+  The checkpoint is a local cache, never authority state:
+  `/data/core/authority.sqlite.verified.json` for SQLite, or
+  `authority-postgres-<schema>.verified.json` in the directory of
+  `AUTHORITY_STORE_PATH` for PostgreSQL. Deleting it only makes the next
+  passes verify in full.
+
 ### Core refuses to start: `operational_binding_missing` or `operational_instance_mismatch`
 
 - **Likely cause:** the bucket or the operational volume is not the one this

@@ -675,8 +675,8 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
       setConfirmation(null); setAcknowledged(false); setRevision(old => old + 1);
     } catch (failure) {
       if (alive.current) {
-        if (retrySame && failure.stepUp) {
-          // Confirmation blocked this retry, but the original result is still unknown.
+        if (retrySame && (failure.stepUp || failure.rateLimited)) {
+          // Confirmation or a rate limit (#3124) blocked this retry, but the original result is still unknown.
           setError(failure.message);
           return;
         }
@@ -708,7 +708,8 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
           // A later bump than this one leaves the claim unmatched: the sentence is then never added (the safe side).
           setClaim(shownStateRefused ? { revision: revisionNow.current + 1, message: failureMessage, access: false, operations: false } : null);
           setRevision(old => old + 1);
-          setMessage(parent ? `Request ${parent} was refused. Check current state before submitting a corrected request. Already admitted work is not cancelled.` : '');
+          // #3124: a rate limit asks for the same request later, not a corrected one; its own message says so.
+          setMessage(parent && !failure.rateLimited ? `Request ${parent} was refused. Check current state before submitting a corrected request. Already admitted work is not cancelled.` : '');
           settled({ refused: true, message: failureMessage });
         } else settled({ refused: false });
         setError(continuation && failure.stepUp ? 'Your confirmation expired before the agent could be created. Open Create agent to try again.' : failureMessage);
@@ -829,6 +830,9 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
   // Groups the user belongs to now: a membership being removed no longer gives access.
   const userGroups = user => view.memberships.filter(row => row.member_kind === 'user' && row.member_id === user.user_id && row.status === 'active')
     .map(row => ({ key: row.membership_id || row.group_id, name: view.groups.find(group => group.group_id === row.group_id)?.display_name || row.group_id }));
+  // #3326: the groups Create local user offers, those this person may add a member to, as the group drawer's Add member.
+  const memberGroups = view.groups.filter(group => group.status === 'active' && group.can_manage_members)
+    .sort((a, b) => a.display_name.localeCompare(b.display_name));
   // The operator inventory also contains resources the person cannot delegate as an owner.
   const ownResources = rows => account && view.operator ? rows.filter(row => row.actions?.includes('read')) : rows;
   const disabled = busy || loading || !!secret || switching;
@@ -1216,7 +1220,7 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
       </TabsPanel>}
       {!account && operator && <TabsPanel value="users">
         <ConfigSection title="Users" description="People sign in with a configured identity provider, with a local password and authenticator, or both: one account and the same rights. A matching name or email never merges accounts."
-          action={<CreateLocalUser accounts={localAccounts} disabled={disabled} />}>
+          action={<CreateLocalUser accounts={localAccounts} disabled={disabled} groups={memberGroups} />}>
           {/* With a user drawer open, a local-access refusal or notice shows inside it. */}
           {!managedUser && localAccounts.error && !localAccounts.creating && <p role="alert" className="hm-shell-error">{localAccounts.error}</p>}{!managedUser && localAccounts.notice && <p role="status">{localAccounts.notice}</p>}
           {/* A user is managed in a drawer (#2228), like a group: profile, sign-in, deployment role, rights and the account actions. */}

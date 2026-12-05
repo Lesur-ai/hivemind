@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readActivity, readActivityMonitor, captureOperation, selectRecentActivity, operation, laneOperations, journalWindow, validJournal } from '../../frontend/portal/src/shell/space-base/activity-data.js';
+import { readActivity, readActivityMonitor, selectActivityMonitor, captureOperation, selectRecentActivity, operation, laneOperations, journalWindow, validJournal } from '../../frontend/portal/src/shell/space-base/activity-data.js';
 import { activityCriteria, activityHash, operationActivity } from '../../frontend/portal/src/shell/space-base/activity-route.js';
 import { publicSpaceRoute, publicSpaceHash } from '../../frontend/portal/src/shell/space-base/public-route.js';
 import { createActivityActions } from '../../frontend/portal/src/shell/space-base/activity-actions.js';
@@ -214,4 +214,54 @@ for (const malformed of [{ status: 'error', outcome: 'refused', resumed: true },
   assert.equal((await guarded.captureRetry.run(malformedContext, retryReceipt())).status, 'unknown', 'a contradictory or incomplete refusal is not proof that no effect ran');
   assert.equal((await guarded.captureRetry.run(refusedContext, retryReceipt())).status, 'blocked', 'an ambiguous refusal cannot be replayed after a successful-looking reply becomes available');
 }
+// #3156: Graph jobs carry no requester; the operations ledger records it
+// (#3098). Additional oracle: the join, its read budget and degraded modes.
+const dest = n => n.repeat(32);
+const ledgerRow = (job, requested_by, more = {}) => ({ family: 'long_document', op_id: `${dest('d')}:${job}`, space_id: 'demo', requested_by, ...more });
+const ledgerRows = [ledgerRow('index', 'codex'), ledgerRow('twice', 'a'), ledgerRow('twice', 'b', { op_id: `${dest('e')}:twice` }),
+  ledgerRow('other-space', 'x', { space_id: 'other' }), ledgerRow('bad-op', 'x', { op_id: 'bad-op' }), ledgerRow('archived', 'x', { family: 'long_archive' }), 'junk'];
+const indexJobs = ['index', 'twice', 'other-space', 'bad-op', 'archived', 'anonymous'].map(job_id => ({ job_id, status: 'succeeded' }));
+let ledger = async () => ({ status: 'ok', rows: ledgerRows });
+const joinContext = { ...ctx, call: async (tool, args) => {
+  if (['space_info', 'long_ingest_status'].includes(tool)) return ctx.call(tool, args);
+  calls.push({ tool, args });
+  if (tool === 'space_activity_operations') return ledger();
+  if (tool === 'graph_status') return { status: 'ok', connected: true, mid_archive_projection: {} };
+  if (tool === 'long_ingest_list') return { status: 'ok', jobs: indexJobs, count: indexJobs.length, total: indexJobs.length, offset: 0 };
+  throw Error(`unexpected ${tool}`);
+} };
+const actors = result => Object.fromEntries(result.rows.filter(row => row.family === 'indexing').map(row => [`${row.scope}:${row.id}`, row.actor]));
+calls = [];
+const joined = await readActivity(joinContext, { limit: 10 });
+assert.deepEqual(calls.filter(c => c.tool === 'space_activity_operations').map(c => c.args), [{ window: '30d', families: 'long_document', limit: 100 }],
+  'one ledger page, no cursor; the controller pins space_ids');
+assert.equal(calls.length, 9, 'budget: space_info + graph_status + 3 pages per LONG scope + one ledger page');
+assert.equal(actors(joined)['primary:index'], 'codex', 'the recorded caller of the indexing operation');
+for (const id of ['twice', 'other-space', 'bad-op', 'archived', 'anonymous']) assert.equal(actors(joined)[`primary:${id}`], null, `${id} keeps an unknown requester`);
+assert.equal(actors(joined)['archive:index'], null, 'Vault jobs are never joined to document operations');
+assert.equal(joined.status, 'ok');
+assert(joined.coverage.some(c => c.source === 'requesters' && !c.partial && /30 days/.test(c.description)));
+for (const answer of [async () => ({ status: 'unavailable', reason: 'index_warming' }), async () => { throw Error('down'); },
+  async () => ({ status: 'ok', rows: 'none' }), () => new Promise(() => {})]) {
+  ledger = answer;
+  const started = Date.now();
+  const degraded = await readActivity(joinContext, { limit: 10 });
+  assert(Date.now() - started < 6000, 'a slow ledger is abandoned after its deadline');
+  assert.equal(degraded.status, 'ok', 'the ledger never makes the history partial');
+  assert.equal(degraded.rows.filter(row => row.family === 'indexing').length, 12, 'every indexing row is still shown');
+  assert(Object.values(actors(degraded)).every(actor => actor === null));
+  assert(degraded.coverage.some(c => c.source === 'requesters' && /unavailable/.test(c.description)));
+}
+ledger = async () => ({ status: 'ok', rows: ledgerRows });
+calls = [];
+await readActivityMonitor({ ...joinContext, route: { activity: { source: 'vault', family: 'indexing' } } }, { limit: 50 });
+await readActivity({ ...joinContext, call: async (tool, args) => tool === 'graph_status' ? { status: 'error' } : joinContext.call(tool, args) }, { limit: 10 });
+assert(!calls.some(c => c.tool === 'space_activity_operations'), 'no ledger read without a document scope read');
+const route = { activity: { source: 'documents', family: 'indexing', job: 'index' } };
+const selection = await readActivityMonitor({ ...joinContext, route }, { limit: 50 });
+assert.equal(selection.selected.row.actor, 'codex');
+const refreshed = await selectActivityMonitor({ ...joinContext, route, call: async (tool, args) => tool === 'long_ingest_status'
+  ? { job_id: 'index', status: 'running' } : joinContext.call(tool, args) }, selection, { refresh: true });
+assert.equal(refreshed.selected.row.status, 'running');
+assert.equal(refreshed.selected.row.actor, 'codex', 'a refreshed job keeps the joined requester');
 console.log('SV-ACTIVITY selector/action guards passed');

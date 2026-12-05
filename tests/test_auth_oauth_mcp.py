@@ -51,10 +51,56 @@ def policy(**changes):
     return value
 
 
+def test_dcr_request_preserves_only_registration_metadata():
+    from live_mem.core.auth_oauth_values import dcr_registration_metadata
+
+    base = {'redirect_uris': [CHATGPT_REDIRECT]}
+    minimal = dcr_registration_metadata(json.dumps(base).encode())
+    assert minimal.redirect_uris == (CHATGPT_REDIRECT,)
+    assert minimal.grant_types == ('authorization_code',)
+    assert minimal.response_types == ('code',)
+    assert minimal.token_endpoint_auth_method is None
+    assert minimal.scope is None
+
+    extended = base | {'client_name': 'Hosted test client', 'logo_uri': 'https://client.test/logo', 'future': {'item': 2}}
+    assert dcr_registration_metadata(json.dumps(extended).encode()) == minimal
+    for method in ('none', 'client_secret_post'):
+        request = base | {'token_endpoint_auth_method': method, 'grant_types': ['authorization_code', 'refresh_token'],
+                          'scope': 'hivemind:read'}
+        result = dcr_registration_metadata(json.dumps(request).encode())
+        assert result.token_endpoint_auth_method == method
+        assert result.grant_types == ('authorization_code', 'refresh_token')
+        assert result.scope == 'hivemind:read'
+
+
+def test_dcr_request_validates_json_and_redirects_before_policy_matching():
+    from live_mem.core.auth_oauth_values import MAX_DCR_BYTES, dcr_registration_metadata
+
+    base = {'redirect_uris': [CHATGPT_REDIRECT]}
+    minimal = json.dumps(base).encode()
+    largest = minimal.ljust(MAX_DCR_BYTES, b' ')
+    assert dcr_registration_metadata(largest).redirect_uris == (CHATGPT_REDIRECT,)
+    for body in (b'[]', minimal[:-1] + b',"redirect_uris":[]}', largest + b' '):
+        with pytest.raises(ValueError, match='^invalid_client_metadata$'):
+            dcr_registration_metadata(body)
+
+    redirects = (None, [], [CHATGPT_REDIRECT, CHATGPT_REDIRECT], ['http://client.test/callback'], [False])
+    for uris in redirects:
+        with pytest.raises(ValueError, match='^invalid_redirect_uri$'):
+            dcr_registration_metadata(json.dumps({'redirect_uris': uris}).encode())
+
+    for invalid in ({'client_id': 'caller-selected'}, {'client_secret': 'synthetic'},
+                    {'token_endpoint_auth_method': None}, {'scope': 16},
+                    {'grant_types': ['authorization_code', 'authorization_code']}, {'response_types': [[]]}):
+        with pytest.raises(ValueError, match='^invalid_client_metadata$'):
+            dcr_registration_metadata(json.dumps(base | invalid).encode())
+
+
 def test_policy_and_cimd_document_are_closed():
     from live_mem.core.auth_oauth_values import load_policy, cimd_document, CimdDocumentPolicy, rules_for, redirect_allowed
     from live_mem.core.control_errors import ControlError
     assert load_policy(json.dumps(policy()).encode()).resource == ISSUER + '/mcp'
+    assert load_policy(json.dumps(policy()).encode()).dcr is None
     for change in (dict(issuer='http://core.test'), dict(issuer='https://core.test/path'), dict(code_lifetime_seconds=601),
                    dict(access_lifetime_seconds=90000), dict(extra=1),
                    dict(cimd_documents=[dict(client_id='https://a.test/', client_kind='native_public')]),
@@ -64,6 +110,15 @@ def test_policy_and_cimd_document_are_closed():
                    dict(family_lifetime_seconds=7776000.0), dict(max_active_families='500')):
         with pytest.raises(ControlError):
             load_policy(json.dumps(policy(**change)).encode())
+    profile = {'client_id': '00000000-0000-4000-8000-000000000021', 'redirect_uri': CHATGPT_REDIRECT}
+    dcr = {'tenant_id': '00000000-0000-4000-8000-000000000020', 'clients': [profile]}
+    assert load_policy(json.dumps(policy(dcr=dcr)).encode()).dcr.clients[0].redirect_uri == CHATGPT_REDIRECT
+    for changes in (dict(dcr=None), dict(dcr=dcr, static_clients=False),
+                    dict(dcr=dcr | {'clients': [profile, profile]}),
+                    dict(dcr=dcr | {'clients': [profile | {'extra': True}]}),
+                    dict(dcr=dcr | {'clients': [profile | {'redirect_uri': 'http://localhost/callback'}]})):
+        with pytest.raises(ControlError):
+            load_policy(json.dumps(policy(**changes)).encode())
     # #3055: no product ceiling on the family lifetime or the family quotas. The documented defaults
     # (90 d / 500 / 16), the former maxima exceeded, a per-agent quota above the tenant one, and values
     # far above (10 years, 100000 families) all load with the declared values.

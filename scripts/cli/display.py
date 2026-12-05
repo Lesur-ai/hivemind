@@ -277,7 +277,9 @@ def show_space_created(result: dict):
     console.print(
         Panel.fit(
             f"[bold]Space ID :[/bold] [cyan]{result.get('space_id', '?')}[/cyan]\n"
-            f"[bold]Description :[/bold] {result.get('description', '')}\n"
+            + (f"[bold]Display name :[/bold] {escape_markup(result['display_name'])}\n"
+               if isinstance(result.get('display_name'), str) and result['display_name'] else "")
+            + f"[bold]Description :[/bold] {result.get('description', '')}\n"
             f"[bold]Rules :[/bold] {result.get('rules_size', 0)} bytes\n"
             f"[bold]Created:[/bold] {_format_local_timestamp(result.get('created_at'))}",
             title="✅ Space Created",
@@ -375,6 +377,11 @@ def show_space_updated(result: dict):
     panel_content = f"[bold]{result.get('space_id', '?')}[/bold]\n"
     if "description" in updated:
         panel_content += f"Description → {result.get('description', '')}\n"
+    if "display_name" in updated:
+        # #3430: the server answers an empty display name when it was cleared.
+        name = result.get("display_name")
+        shown = escape_markup(name) if isinstance(name, str) and name else "(cleared)"
+        panel_content += f"Display name → {shown}\n"
     panel_content += f"Updated fields: {', '.join(updated)}"
     console.print(
         Panel(panel_content, title="✏️ Space Updated", border_style="green")

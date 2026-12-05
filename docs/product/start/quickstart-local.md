@@ -169,7 +169,7 @@ Check the three layers separately.
     curl -sS http://localhost:8080/health
     ```
 
-    The JSON shows `"version": "1.7.0"` and `"auth_mode": "off"`.
+    The JSON shows `"version": "1.7.2"` and `"auth_mode": "off"`.
     Its `status` is `healthy` when the chat and embedding providers are
     configured, and `degraded` with "LLMaaS not configured" when they are not;
     both are expected at this point.

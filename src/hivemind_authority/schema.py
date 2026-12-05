@@ -99,14 +99,37 @@ SQLITE_MIGRATIONS = {
 }
 
 
-def open_configured(settings):
-    """Open the configured existing authority, without creating or logging credentials."""
+def checkpoint_path(settings):
+    """Core's verification checkpoint file for the configured store (#3433), or None.
+
+    SQLite keeps it beside the store; PostgreSQL in the directory of
+    AUTHORITY_STORE_PATH, Core's data volume in every Compose file.
+    """
     backend = getattr(settings, 'authority_backend', None)
+    path = getattr(settings, 'authority_store_path', None)
+    if type(path) is not str or not path or not Path(path).is_absolute():
+        return None
+    if backend == 'sqlite':
+        return Path(path).with_name(Path(path).name + '.verified.json')
+    schema = getattr(settings, 'authority_postgres_schema', None)
+    if backend == 'postgres' and type(schema) is str and re.fullmatch(r'[a-z][a-z0-9_]{0,62}', schema):
+        return Path(path).parent / f'authority-postgres-{schema}.verified.json'
+    return None
+
+
+def open_configured(settings):
+    """Open the configured existing authority, without creating or logging credentials.
+
+    Only this Core path gives the store its verification checkpoint (#3433);
+    operator, install and migration commands keep full verification.
+    """
+    backend = getattr(settings, 'authority_backend', None)
+    checkpoint = checkpoint_path(settings)
     if backend == 'sqlite':
         path = getattr(settings, 'authority_store_path', None)
         if type(path) is not str or not path or not Path(path).is_absolute():
             raise SchemaError('authority_schema_input')
-        return open_sqlite(Path(path), supported_version=AUTHORITY_SCHEMA_VERSION)
+        return open_sqlite(Path(path), supported_version=AUTHORITY_SCHEMA_VERSION, verification_checkpoint=checkpoint)
     if backend == 'postgres':
         path = getattr(settings, 'authority_postgres_dsn_file', None)
         try:
@@ -125,7 +148,7 @@ def open_configured(settings):
         except (OSError, UnicodeError, ValueError, TypeError):
             raise SchemaError('authority_schema_input') from None
         return open_postgres(dsn, getattr(settings, 'authority_postgres_schema', None),
-                             supported_version=AUTHORITY_SCHEMA_VERSION)
+                             supported_version=AUTHORITY_SCHEMA_VERSION, verification_checkpoint=checkpoint)
     raise SchemaError('authority_schema_input')
 
 
@@ -224,14 +247,15 @@ def migrate_sqlite(path, target_version, *, at, event_id, snapshot_directory):
     return info.schema_version, target_version
 
 
-def open_sqlite(path: Path, *, supported_version: int, store_factory=None):
+def open_sqlite(path: Path, *, supported_version: int, store_factory=None, verification_checkpoint=None):
     """Open an existing store only after a guarded version check and recheck."""
     expected = inspect_sqlite(path, supported_version=supported_version)
     if store_factory is None:
         from .sqlite import SQLiteAuthority
         store_factory = SQLiteAuthority
+    options = {} if verification_checkpoint is None else {'verification_checkpoint': verification_checkpoint}
     try:
-        store = store_factory(path, expected.deployment_id)
+        store = store_factory(path, expected.deployment_id, **options)
     except Exception as exc:
         # Preserve the version-specific refusal if the image changed during open.
         inspect_sqlite(path, supported_version=supported_version)
@@ -268,14 +292,15 @@ def inspect_postgres(dsn, schema, *, supported_version, connect=None):
     return SchemaInfo(deployment, version)
 
 
-def open_postgres(dsn, schema, *, supported_version, store_factory=None, connect=None):
+def open_postgres(dsn, schema, *, supported_version, store_factory=None, connect=None, verification_checkpoint=None):
     """Open only a pre-existing schema and recheck it in a backend transaction."""
     expected = inspect_postgres(dsn, schema, supported_version=supported_version, connect=connect)
     if store_factory is None:
         from .postgres import PostgresAuthority
         store_factory = PostgresAuthority
+    options = {} if verification_checkpoint is None else {'verification_checkpoint': verification_checkpoint}
     try:
-        store = store_factory(dsn, expected.deployment_id, schema=schema)
+        store = store_factory(dsn, expected.deployment_id, schema=schema, **options)
     except Exception as exc:
         inspect_postgres(dsn, schema, supported_version=supported_version, connect=connect)
         if isinstance(exc, StoreError) and str(exc) == 'schema_mismatch':

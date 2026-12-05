@@ -5,6 +5,7 @@ Batch reservations preserve exact ranges across unknown/late object PUTs.
 """
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from hashlib import sha256
 import asyncio
 import json
@@ -13,6 +14,7 @@ from typing import Protocol
 from uuid import UUID, uuid5
 
 from .audit import ANCHOR_COLUMNS, AUDIT_COLUMNS, EMPTY_ANCHOR, checkpoint, encode, validate_audit, valid_receipt_detail, verify_chain
+from . import checkpoint as verification
 from .protocol import StoreError
 
 def _worker_prune_limit(store, rows, last, anchor_seq):
@@ -24,7 +26,9 @@ def _worker_prune_limit(store, rows, last, anchor_seq):
     """
     with store._session():
         states = {}
-        for row in rows[:last]:
+        for row in rows:
+            if row['seq'] > last:
+                break
             if row['action'] not in ('short.write', 'mid.write') or row['outcome'] not in ('attempted', 'uncertain'):
                 continue
             try:
@@ -101,11 +105,62 @@ class StorageAuditSink:
         return True
 
 
-def _audit_view(store):
+def _audit_view(store, *, full=False):
     with store._session():
-        store._verify_current()
+        store._verify_current(full=full)
         return ([dict(row) for row in store._db.execute('SELECT * FROM audit_events ORDER BY seq')],
                 store._checkpoint_metadata())
+
+
+class _Rows:
+    """Audit rows ``base+1..tip`` addressed by sequence (#3433).
+
+    The full assembly holds the whole history (``base`` 0); the checkpoint
+    window holds only the local rows after the verified export prefix.
+    """
+    def __init__(self, rows, base=0):
+        self.rows, self.base = rows, base
+        self.tip = base + len(rows)
+
+    def at(self, seq):
+        if not self.base < seq <= self.tip:
+            raise StoreError('audit')
+        return self.rows[seq - self.base - 1]
+
+    def span(self, first, last):
+        if not self.base < first or last > self.tip:
+            raise StoreError('audit')
+        return self.rows[first - self.base - 1:last - self.base]
+
+
+def _view(rows):
+    return rows if isinstance(rows, _Rows) else _Rows(rows)
+
+
+_DATA_KEY = r'(\d{4}-\d{2}-\d{2})/([1-9]\d*)-([1-9]\d*)\.ndjson'
+
+
+async def _listing(sink, keys=None):
+    """Classify one complete listing: data objects by range, claims by first sequence."""
+    prefix = getattr(sink, 'prefix', PREFIX)
+    keys = await sink.keys() if keys is None else keys
+    if type(keys) is not list or len(set(keys)) != len(keys):
+        raise StoreError('audit')
+    data, claims = {}, {}
+    for key in keys:
+        if key.startswith(prefix+'_anchors/'):
+            continue
+        if key.startswith(prefix+'_batches/'):
+            match = re.fullmatch(re.escape(prefix+'_batches/')+r'([1-9]\d*)\.json', key)
+            if not match:
+                raise StoreError('audit')
+            claims[key] = int(match[1])
+            continue
+        match = re.fullmatch(re.escape(prefix)+_DATA_KEY, key)
+        if not match:
+            raise StoreError('audit')
+        data[key] = match
+    return keys, data, claims
 
 
 def _events(store):
@@ -129,18 +184,13 @@ def _export_batch(data, match):
     return [{k: row[k] for k in AUDIT_COLUMNS} for row in rows]
 
 
-async def _exports(sink):
+async def _exports(sink, keys=None, *, select=None):
+    """Read and check export objects; ``select`` limits the reads to some data keys (#3433)."""
     events = {}
-    prefix = getattr(sink, 'prefix', PREFIX)
-    keys = await sink.keys()
-    if type(keys) is not list or len(set(keys)) != len(keys):
-        raise StoreError('audit')
-    for key in keys:
-        if key.startswith((prefix+'_batches/',prefix+'_anchors/')):
+    _, objects, _ = await _listing(sink, keys)
+    for key, match in objects.items():
+        if select is not None and not select(match):
             continue
-        match = re.fullmatch(re.escape(prefix)+r'(\d{4}-\d{2}-\d{2})/([1-9]\d*)-([1-9]\d*)\.ndjson', key)
-        if not match:
-            raise StoreError('audit')
         try:
             data = await sink.get(key)
             # #3104: a batch holds up to max_bytes of rows and Core reads every one
@@ -173,20 +223,25 @@ def _verify_assembled(deployment_id, exported, local, anchor):
             raise StoreError('audit')
         combined[row['seq']] = row
     rows = [combined[k] for k in sorted(combined)]
-    verify_chain(deployment_id,rows)
     if sorted(exported) != list(range(1,len(exported)+1)):
         raise StoreError('audit')
-    if anchor != EMPTY_ANCHOR:
-        seq = anchor['audit_anchor_seq']
-        if seq > len(exported) or checkpoint(deployment_id,verify_chain(deployment_id,rows[:seq]),
-                [(n,rows[n-1]['hash']) for n,h in json.loads(anchor['audit_anchor_pins'])], at_utc=rows[seq-1]['at_utc']) != anchor:
-            raise StoreError('audit')
+    # #3433: one pass over the whole history, split at the prune anchor so the
+    # anchor is checked against the state at its row (the same fold as before,
+    # without hashing the prefix twice).
+    seq = 0 if anchor == EMPTY_ANCHOR else anchor['audit_anchor_seq']
+    if seq > len(exported):
+        raise StoreError('audit')
+    prefix = verify_chain(deployment_id,rows[:seq]) if seq else None
+    verify_chain(deployment_id,rows[seq:],state=prefix)
+    if anchor != EMPTY_ANCHOR and checkpoint(deployment_id,prefix,
+            [(n,rows[n-1]['hash']) for n,h in json.loads(anchor['audit_anchor_pins'])], at_utc=rows[seq-1]['at_utc']) != anchor:
+        raise StoreError('audit')
     return rows
 
 
-async def _assemble(store, sink):
-    exported = await _exports(sink)
-    local,anchor = await asyncio.to_thread(_audit_view,store)
+async def _assemble(store, sink, *, full=False, listing=None):
+    exported = await _exports(sink, listing)
+    local,anchor = await asyncio.to_thread(partial(_audit_view, store, full=full))
     rows = await asyncio.to_thread(_verify_assembled,store._deployment_id,exported,local,anchor)
     if anchor != EMPTY_ANCHOR:
         seq = anchor['audit_anchor_seq']
@@ -197,21 +252,119 @@ async def _assemble(store, sink):
 
 
 async def verify_store_and_exports(store, sink):
+    """Full verification: every export object and the whole chain, never the checkpoint.
+
+    On a store that has a verification checkpoint (Core's daily process,
+    #3433) it records the chain and export prefix it proved.
+    """
     with store._export_lock():
-        rows,exported,anchor = await _assemble(store,sink)
-        await _claims(store,sink,rows,len(exported))
-        return verify_chain(store._deployment_id,rows)[0]
+        rows = (await _full_assembly(store, sink, full=True))[0]
+        # The assembly verified exactly these rows from the genesis: return their head.
+        return rows[-1]['hash'] if rows else store._deployment_id
+
+
+async def _full_assembly(store, sink, *, full=False):
+    """Today's complete assembly; record the export prefix it proved on a checkpointed store."""
+    started = verification.now(store) if verification.path(store) is not None else None
+    listing = await sink.keys()
+    rows,exported,anchor = await _assemble(store, sink, full=full, listing=listing)
+    claims = await _claims(store,sink,rows,len(exported),keys=listing)
+    if started is not None:
+        _, data, claims = await _listing(sink, listing)
+        tip = len(exported)
+        def record():
+            covered = [key for key, match in data.items() if int(match[3]) <= tip]
+            covered += [key for key, first in claims.items() if first <= tip]
+            verification.record_exports(store, getattr(sink, 'prefix', PREFIX), tip, covered, started)
+        await asyncio.to_thread(record)
+    return rows,exported,anchor,claims
+
+
+def _window_view(store, base):
+    """Verify the store (from its checkpoint) and read the local rows after ``base``."""
+    with store._session():
+        state = store._verify_state()
+        anchor = store._checkpoint_metadata()
+        if base < anchor['audit_anchor_seq'] or base > state[2]:
+            return None
+        rows = [dict(row) for row in store._db.execute('SELECT * FROM audit_events WHERE seq>? ORDER BY seq', (base,))]
+        if [row['seq'] for row in rows] != list(range(base + 1, state[2] + 1)):
+            raise StoreError('audit')
+        return rows, anchor, state
+
+
+def _window_tip(part, data, claims):
+    """The exported tip when the listing still matches the export checkpoint, else None."""
+    base = part['tip']
+    covered = [key for key, match in data.items() if int(match[3]) <= base]
+    covered += [key for key, first in claims.items() if first <= base]
+    if verification.keys_digest(covered) != (part['keys'], part['keys_sha256']):
+        return None
+    tip = 0
+    for first, last in sorted((int(match[2]), int(match[3])) for match in data.values()):
+        if first > last or first > tip + 1:
+            raise StoreError('audit')
+        tip = max(tip, last)
+    if base > tip or any(int(match[2]) <= base < int(match[3]) for match in data.values()):
+        return None
+    return tip
+
+
+class _Window:
+    def __init__(self, rows, exported_tip, anchor, state, data, listing):
+        self.rows, self.exported_tip, self.anchor, self.state = rows, exported_tip, anchor, state
+        self.data, self.listing = data, listing
+
+
+async def _assemble_window(store, sink):
+    """Assemble only what follows the verified export prefix, or None for a full assembly (#3433).
+
+    Usable only with a fresh export checkpoint whose covered key set is
+    unchanged; every object after it is read and compared with the local rows
+    exactly as the full assembly does. Object ranges are still parsed from the
+    listing and must be contiguous from the first sequence.
+    """
+    if verification.path(store) is None:
+        return None
+    prefix = getattr(sink, 'prefix', PREFIX)
+    # The checkpoint and the listing can be large: parse and scan them off the
+    # event loop that renews Core's lease (#3104, #3433 round 2).
+    part = await asyncio.to_thread(lambda: verification.exports_state(store, verification.load(store), prefix))
+    if part is None:
+        return None
+    base = part['tip']
+    listing, data, claims = await _listing(sink)
+    tip = await asyncio.to_thread(_window_tip, part, data, claims)
+    if tip is None:
+        return None
+    viewed = await asyncio.to_thread(_window_view, store, base)
+    if viewed is None:
+        return None
+    local, anchor, state = viewed
+    rows = _Rows(local, base)
+    if tip > rows.tip:
+        raise StoreError('audit')
+    exported = await _exports(sink, listing, select=lambda match: int(match[2]) > base)
+    for seq, row in exported.items():
+        if rows.at(seq) != row:
+            raise StoreError('audit')
+    if anchor != EMPTY_ANCHOR:
+        key = prefix+'_anchors/'+str(anchor['audit_anchor_seq'])+'-'+anchor['audit_anchor_digest']+'.json'
+        if await sink.get(key) != encode(dict(deployment_id=store._deployment_id,schema_version=1,**anchor)):
+            raise StoreError('audit')
+    return _Window(rows, tip, anchor, state, data, listing)
 
 
 def _claim(store, data, rows):
+    rows = _view(rows)
     try:
         claim = json.loads(data)
         if (set(claim) != {'deployment_id','first','last','hour','sha256'} or encode(claim) != data
                 or claim['deployment_id'] != store._deployment_id
                 or type(claim['first']) is not int or type(claim['last']) is not int
-                or not 1 <= claim['first'] <= claim['last'] <= len(rows)):
+                or not 1 <= claim['first'] <= claim['last'] <= rows.tip):
             raise StoreError('audit')
-        group = rows[claim['first']-1:claim['last']]
+        group = rows.span(claim['first'], claim['last'])
         if (any(r['at_utc'][:13] != claim['hour'] for r in group)
                 or sha256(_ndjson(group)).hexdigest() != claim['sha256']):
             raise StoreError('audit')
@@ -220,15 +373,18 @@ def _claim(store, data, rows):
         raise StoreError('audit') from None
 
 
-async def _claims(store, sink, rows, exported):
+async def _claims(store, sink, rows, exported, *, keys=None, after=0):
+    """Check claims; a checkpoint window skips the ones starting in its verified prefix (#3433)."""
     result = {}
     batches = getattr(sink, 'prefix', PREFIX)+'_batches/'
-    for key in await sink.keys():
+    for key in (await sink.keys() if keys is None else keys):
         if not key.startswith(batches):
             continue
         match = re.fullmatch(re.escape(batches)+r'([1-9]\d*)\.json',key)
         if not match:
             raise StoreError('audit')
+        if int(match[1]) <= after:
+            continue
         # #3104: hashing the claimed rows is linear in the batch; keep it off the loop.
         claim, group = await asyncio.to_thread(_claim,store,await sink.get(key),rows)
         if claim['first'] != int(match[1]) or claim['first'] > exported+1:
@@ -277,8 +433,52 @@ def _short_receipt(row):
         return False
 
 
-def _pin_state(store, last, live_notes=None, cutoff=None):
-    """Keep publications and unresolved attempts until their exact settlement."""
+def _pin_candidates(rows, last):
+    """Rows whose retention depends on authority tables, read once in the pin snapshot (#3433)."""
+    maintenance = tuple((r['seq'], r['hash'], r['target_id'], r['detail']) for r in rows
+                        if r['seq'] <= last and r['action'] in ('maintenance.pause', 'maintenance.drain'))
+    prepare = tuple((r['seq'], r['hash'], r['target_id'], r['actor_kind'], r['credential_kind'], r['detail'])
+                    for r in rows if r['seq'] <= last and r['action'] == 'space_prepare' and r['target_kind'] == 'space')
+    return maintenance, prepare
+
+
+def _table_pins(db, last, candidates):
+    """Pins decided by authority tables; cheap enough to recompute under the writer lock (#3433)."""
+    maintenance, prepare = candidates
+    pinned = {r[0]: r[1] for r in db.execute('SELECT a.seq,a.hash FROM publications p '
+        'JOIN audit_events a ON a.event_id=p.receipt_event_id WHERE a.seq<=?', (last,))}
+    pinned.update({r[0]: r[1] for r in db.execute('SELECT a.seq,a.hash FROM spaces s '
+        'JOIN audit_events a ON a.event_id=s.mesh_transition_id WHERE a.seq<=?', (last,))})
+    # Retain the audit provenance of every active maintenance controller.
+    active_operations = {(row['tenant_id'], row['operation_id']) for table in
+                         ('space_maintenance', 'tenant_maintenance')
+                         for row in db.execute('SELECT tenant_id,operation_id FROM ' + table)}
+    for seq, hash_, target_id, detail in maintenance:
+        try:
+            operation = json.loads(detail)['operation_id']
+            if (target_id, operation) in active_operations:
+                pinned[seq] = hash_
+        except (ValueError, TypeError, KeyError):
+            # Unparseable critical evidence is never silently pruned.
+            pinned[seq] = hash_
+    preparing = {row[0] for row in db.execute("SELECT space_id FROM spaces WHERE status='preparing'")}
+    for seq, hash_, target_id, actor_kind, credential_kind, detail in prepare:
+        if target_id not in preparing:
+            continue
+        reason = json.loads(detail).get('reason')
+        if (credential_kind == 'local_declared'
+                or actor_kind == 'agent' and credential_kind == 'credential'
+                or isinstance(reason, str) and reason.startswith('backup.restore:')):
+            pinned[seq] = hash_
+    return pinned
+
+
+def _pin_state(store, last, live_notes=None, cutoff=None, guard=None):
+    """Keep publications and unresolved attempts until their exact settlement.
+
+    ``guard``, a list, receives the table-dependent candidates and pins so a
+    later writer transaction can prove they did not change (#3433).
+    """
     from uuid import UUID, uuid5
     rows = [dict(r) for r in store._db.execute('SELECT * FROM audit_events ORDER BY seq')]
     committed = {r['event_id']: r for r in rows if r['outcome'] == 'committed'}
@@ -294,34 +494,13 @@ def _pin_state(store, last, live_notes=None, cutoff=None):
                  else uncertain.add(target_id))
         except (ValueError, TypeError, AttributeError):
             pass
-    pinned = {r[0]: r[1] for r in store._db.execute('SELECT a.seq,a.hash FROM audit_events a '
-        'WHERE a.seq<=? AND EXISTS (SELECT 1 FROM publications p WHERE p.receipt_event_id=a.event_id)', (last,))}
-    pinned.update({r[0]: r[1] for r in store._db.execute('SELECT a.seq,a.hash FROM spaces s '
-        'JOIN audit_events a ON a.event_id=s.mesh_transition_id WHERE a.seq<=?', (last,))})
-    # Retain the audit provenance of every active maintenance controller.
-    active_operations = {(row['tenant_id'], row['operation_id']) for table in
-                         ('space_maintenance', 'tenant_maintenance')
-                         for row in store._db.execute('SELECT tenant_id,operation_id FROM ' + table)}
-    for row in rows:
-        if row['seq'] > last or row['action'] not in ('maintenance.pause', 'maintenance.drain'):
-            continue
-        try:
-            operation = json.loads(row['detail'])['operation_id']
-            if (row['target_id'], operation) in active_operations:
-                pinned[row['seq']] = row['hash']
-        except (ValueError, TypeError, KeyError):
-            # Unparseable critical evidence is never silently pruned.
-            pinned[row['seq']] = row['hash']
+    candidates = _pin_candidates(rows, last)
+    tabled = _table_pins(store._db, last, candidates)
+    if guard is not None:
+        guard.append((candidates, dict(tabled)))
+    pinned = dict(tabled)
     if cutoff is not None:
         pinned.update({r['seq']: r['hash'] for r in rows if r['seq'] <= last and r['at_utc'] >= cutoff})
-    for row in store._db.execute('SELECT a.seq,a.hash,a.actor_kind,a.credential_kind,a.detail FROM audit_events a '
-        "WHERE a.seq<=? AND a.action='space_prepare' AND a.target_kind='space' "
-        "AND EXISTS (SELECT 1 FROM spaces s WHERE s.space_id=a.target_id AND s.status='preparing')", (last,)):
-        reason = json.loads(row['detail']).get('reason')
-        if (row['credential_kind'] == 'local_declared'
-                or row['actor_kind'] == 'agent' and row['credential_kind'] == 'credential'
-                or isinstance(reason, str) and reason.startswith('backup.restore:')):
-            pinned[row['seq']] = row['hash']
     pinned.update({r[0]: r[1] for r in store._db.execute('SELECT seq,hash FROM audit_events WHERE seq<=? AND '
         "seq=(SELECT max(seq) FROM audit_events WHERE action='authority.auth_mode')", (last,))})
     for row in rows:
@@ -417,8 +596,8 @@ def _pin_state(store, last, live_notes=None, cutoff=None):
     return [[seq, pinned[seq]] for seq in sorted(pinned)], settled, unsettled
 
 
-def _retained_pins(store, last, live_notes=None, cutoff=None):
-    pins, settled, _ = _pin_state(store, last, live_notes, cutoff)
+def _retained_pins(store, last, live_notes=None, cutoff=None, guard=None):
+    pins, settled, _ = _pin_state(store, last, live_notes, cutoff, guard)
     return pins, settled
 
 
@@ -587,6 +766,93 @@ def unsettled_space(store, space_id):
     return unsettled_scopes(store, None if space_id is None else {space_id})
 
 
+def _eligible_last(store, anchor_seq, exported_tip, cutoff):
+    """The full assembly's retention scan as one indexed query (#3433).
+
+    Like that scan, it stops at the first row after the anchor that is
+    recent or not exported yet; every row before it is eligible.
+    """
+    with store._session():
+        row = store._db.execute('SELECT seq FROM audit_events WHERE seq>? AND (at_utc>=? OR seq>?) ORDER BY seq LIMIT 1',
+                                (anchor_seq, cutoff, exported_tip)).fetchone()
+        if row is not None:
+            return row[0] - 1
+        tip = store._db.execute('SELECT max(seq) FROM audit_events').fetchone()[0]
+        return max(anchor_seq, tip or 0)
+
+
+def _local_attempts(store, last):
+    with store._session():
+        return [dict(row) for row in store._db.execute(
+            "SELECT * FROM audit_events WHERE seq<=? AND action IN ('short.write','mid.write') "
+            "AND outcome IN ('attempted','uncertain') ORDER BY seq", (last,))]
+
+
+def _window_prefix(store, old_anchor, last, released):
+    """Replay the rows a window prune may delete; return state, time and every candidate row.
+
+    The candidates are the rows after the old anchor up to ``last`` and the
+    old anchor's retained rows whose pins this prune releases (#3433 round 1).
+    """
+    with store._session():
+        if store._checkpoint_metadata() != old_anchor:
+            raise StoreError('conflict')
+        start = store._anchor()
+        rows = [dict(row) for row in store._db.execute('SELECT * FROM audit_events WHERE seq>? AND seq<=? ORDER BY seq',
+                                                       (start[2], last))]
+        kept = {seq: pin for seq, pin in json.loads(old_anchor['audit_anchor_pins'])}
+        pinned = [dict(row) for row in store._db.execute('SELECT * FROM audit_events WHERE seq<=? ORDER BY seq', (start[2],))
+                  if row['seq'] in released]
+    verified = verify_chain(store._deployment_id, rows, state=start)
+    if (verified[2] != last or [row['seq'] for row in pinned] != sorted(released)
+            or any(kept.get(row['seq']) != row['hash'] for row in pinned)):
+        raise StoreError('audit')
+    return verified, rows[-1]['at_utc'] if rows else old_anchor['audit_anchor_at_utc'], pinned + rows
+
+
+def _covering(data, seqs):
+    """Keys of the export objects whose range holds one of the sorted ``seqs``.
+
+    One binary search per object (#3433 round 2): the candidates can number
+    in the hundreds of thousands and the listing in the tens of thousands.
+    """
+    from bisect import bisect_left
+    keys = []
+    for key, match in data.items():
+        first, last = int(match[2]), int(match[3])
+        index = bisect_left(seqs, first)
+        if index < len(seqs) and seqs[index] <= last:
+            keys.append(key)
+    return keys
+
+
+def _compare_exported(local, data, match, seen):
+    for event in _export_batch(data, match):
+        if event['seq'] in local:
+            if local[event['seq']] != event:
+                raise StoreError('audit')
+            seen.add(event['seq'])
+
+
+async def _confirm_exported(sink, data, rows):
+    """Never-drop: re-read every export object covering a row the prune may delete (#3433).
+
+    ``rows`` holds every local row the commit can delete; each must be found,
+    byte-for-byte, in the exports before any deletion. Work linear in the
+    candidates or the listing runs off the event loop (#3104).
+    """
+    local = await asyncio.to_thread(lambda: {row['seq']: row for row in rows})
+    keys = await asyncio.to_thread(lambda: _covering(data, sorted(local)))
+    seen = set()
+    for key in keys:
+        try:
+            await asyncio.to_thread(_compare_exported, local, await sink.get(key), data[key], seen)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            raise StoreError('audit') from None
+    if await asyncio.to_thread(lambda: seen != set(local)):
+        raise StoreError('audit')
+
+
 class AuditExporter:
     def __init__(self, store, sink, *, max_bytes=32*1024*1024):
         if type(max_bytes) is not int or max_bytes < 1:
@@ -609,24 +875,29 @@ class AuditExporter:
             raise StoreError('input')
         hour = now.astimezone(timezone.utc).strftime('%Y-%m-%dT%H')
         with self.store._export_lock():
-            rows,exported,anchor = await _assemble(self.store,self.sink)
-            claims = await _claims(self.store,self.sink,rows,len(exported))
-            first, written = len(exported)+1, []
-            while first <= len(rows):
+            window = await _assemble_window(self.store, self.sink)
+            if window is None:
+                rows,exported,anchor,claims = await _full_assembly(self.store, self.sink)
+                rows, exported_tip = _Rows(rows), len(exported)
+            else:
+                rows, exported_tip = window.rows, window.exported_tip
+                claims = await _claims(self.store, self.sink, rows, exported_tip, keys=window.listing, after=rows.base)
+            first, written = exported_tip+1, []
+            while first <= rows.tip:
                 if first in claims:
                     claim = claims[first]
                 else:
-                    bucket, size, last = rows[first-1]['at_utc'][:13], 0, first-1
+                    bucket, size, last = rows.at(first)['at_utc'][:13], 0, first-1
                     if not shutdown and bucket >= hour:
                         break
-                    for row in rows[first-1:]:
+                    for row in rows.span(first, rows.tip):
                         length = len(encode(row))+1
                         if row['at_utc'][:13] != bucket or size+length > self.max_bytes:
                             break
                         size, last = size+length, row['seq']
                     if last < first:
                         raise StoreError('audit')
-                    group = rows[first-1:last]
+                    group = rows.span(first, last)
                     candidate = dict(deployment_id=self.store._deployment_id,first=first,last=last,hour=bucket,
                                      sha256=sha256(_ndjson(group)).hexdigest())
                     key = getattr(self.sink, 'prefix', PREFIX)+'_batches/'+str(first)+'.json'
@@ -641,7 +912,7 @@ class AuditExporter:
                         claim, group = _claim(self.store,await self.sink.get(key),rows)
                         if claim['first'] != first:
                             raise StoreError('audit')
-                group = rows[first-1:claim['last']]
+                group = rows.span(first, claim['last'])
                 key = f"{getattr(self.sink, 'prefix', PREFIX)}{group[0]['at_utc'][:10]}/{first}-{claim['last']}.ndjson"
                 data = _ndjson(group)
                 if not await self.sink.create(key, data) and await self.sink.get(key) != data:
@@ -658,14 +929,27 @@ class AuditExporter:
             raise StoreError('input')
         cutoff = (now.astimezone(timezone.utc)-timedelta(days=retention_days)).isoformat(timespec='microseconds').replace('+00:00','Z')
         with self.store._export_lock():
-            rows,exported,old_anchor = await _assemble(self.store,self.sink)
-            await _claims(self.store,self.sink,rows,len(exported))
-            last = old_anchor['audit_anchor_seq']
-            for row in rows[last:]:
-                if row['seq'] > len(exported) or row['at_utc'] >= cutoff:
-                    break
-                last = row['seq']
-            last = await asyncio.to_thread(_worker_prune_limit, self.store, rows, last, old_anchor['audit_anchor_seq'])
+            window = await _assemble_window(self.store, self.sink)
+            if window is None:
+                rows,exported,old_anchor,_ = await _full_assembly(self.store, self.sink)
+                last = old_anchor['audit_anchor_seq']
+                for row in rows[last:]:
+                    if row['seq'] > len(exported) or row['at_utc'] >= cutoff:
+                        break
+                    last = row['seq']
+                attempts = rows
+            else:
+                # #3433: only what follows the verified export prefix was read and compared.
+                await _claims(self.store, self.sink, window.rows, window.exported_tip, keys=window.listing,
+                              after=window.rows.base)
+                old_anchor = window.anchor
+                last = await asyncio.to_thread(_eligible_last, self.store, old_anchor['audit_anchor_seq'],
+                                               window.exported_tip, cutoff)
+                attempts = await asyncio.to_thread(_local_attempts, self.store, last)
+            last = await asyncio.to_thread(_worker_prune_limit, self.store, attempts, last, old_anchor['audit_anchor_seq'])
+            if last == old_anchor['audit_anchor_seq'] and old_anchor['audit_anchor_pins'] == '[]':
+                # Nothing is eligible and nothing is retained: the pin pass could only return [].
+                return PruneResult(0,last,())
             # Only old, exported receipt rows are candidates. Their PUT preceded
             # their audit row; one complete per-space LIST happens before any
             # deletion. Later creates have fresh rows and consumed notes seen
@@ -683,27 +967,48 @@ class AuditExporter:
                 # #3187: the linear pin pass runs here, in one read snapshot, never
                 # under the writer lock; adopt() re-checks only the rows added since.
                 with self.store._session():
-                    retained, settled = _retained_pins(self.store, last, live_notes, cutoff)
-                    return retained, settled, settled_mark(self.store, None, pending_upto=last)
-            retained_pins, settled, mark = await asyncio.to_thread(pins)
+                    guard = []
+                    retained, settled = _retained_pins(self.store, last, live_notes, cutoff, guard)
+                    return retained, settled, settled_mark(self.store, None, pending_upto=last), guard[0]
+            retained_pins, settled, mark, (candidates, tabled) = await asyncio.to_thread(pins)
             if last == old_anchor['audit_anchor_seq'] and retained_pins == json.loads(old_anchor['audit_anchor_pins']):
                 return PruneResult(0,last,(n for n,h in retained_pins))
-            # #3104: both verifications below are linear in the chain and run under
-            # the Core lease; keep them off the loop that renews it.
-            verified = await asyncio.to_thread(verify_chain,self.store._deployment_id,rows[:last])
-            state = checkpoint(self.store._deployment_id,verified,retained_pins,at_utc=rows[last-1]['at_utc'])
+            # #3104: the verification below is linear in the pruned rows and runs under
+            # the Core lease; keep it off the loop that renews it.
+            if window is None:
+                verified = await asyncio.to_thread(verify_chain,self.store._deployment_id,rows[:last])
+                at_utc = rows[last-1]['at_utc']
+            else:
+                # Round 1 (#3433): the commit also deletes old retained rows whose
+                # pins this prune releases; re-read their exports as well.
+                released = ({seq for seq, _ in json.loads(old_anchor['audit_anchor_pins'])}
+                            - {seq for seq, _ in retained_pins})
+                verified, at_utc, doomed = await asyncio.to_thread(_window_prefix, self.store, old_anchor, last, released)
+                await _confirm_exported(self.sink, window.data, doomed)
+            state = checkpoint(self.store._deployment_id,verified,retained_pins,at_utc=at_utc)
             key = getattr(self.sink, 'prefix', PREFIX)+'_anchors/'+str(last)+'-'+state['audit_anchor_digest']+'.json'
             data = encode(dict(deployment_id=self.store._deployment_id,schema_version=1,**state))
             if not await self.sink.create(key,data) and await self.sink.get(key) != data:
                 raise StoreError('audit')
+            refused = []
+            def refuse():
+                refused.append(True)
+                raise StoreError('conflict')
             def adopt(tx):
                 if self.store._checkpoint_metadata() != old_anchor or mark.anchor != old_anchor:
-                    raise StoreError('conflict')
-                # The expected store version already refuses any table change the
-                # pins read; a row appended since that names a pending effect
-                # could change its settlement, so the snapshot is then stale.
+                    refuse()
+                # A row appended since that names a pending effect could change
+                # its settlement, so the snapshot is then stale.
                 if settled_since(self.store, mark, pending=False) is not None:
-                    raise StoreError('conflict')
+                    refuse()
+                # #3433: the commit no longer expects the store version read before
+                # the long pass, so prove here, under the writer lock, that nothing
+                # the pins read from tables or later rows has changed since.
+                if self.store._db.execute("SELECT 1 FROM audit_events WHERE seq>? AND action='authority.auth_mode' LIMIT 1",
+                                          (mark.seq,)).fetchone() is not None:
+                    refuse()
+                if _table_pins(self.store._db, last, candidates) != tabled:
+                    refuse()
                 self.store._db.execute('UPDATE deployment SET '+','.join(f'{k}=?' for k in ANCHOR_COLUMNS)+' WHERE singleton=1',
                                        tuple(state[k] for k in ANCHOR_COLUMNS))
                 pinned = {seq for seq, _ in retained_pins}
@@ -713,8 +1018,16 @@ class AuditExporter:
                 for offset in range(0, len(deletable), 500):
                     chunk = deletable[offset:offset + 500]
                     self.store._db.execute('DELETE FROM audit_events WHERE seq IN (' + ','.join('?' for _ in chunk) + ')', chunk)
-            expected = (await asyncio.to_thread(verify_chain,self.store._deployment_id,rows))[1]
-            await self.store.atransact(None,expected,audit,adopt)
+            # #3433: concurrent appends only move the version; adopt() re-proves what
+            # the pins depend on, so a version race costs a cheap retry, never a pass.
+            for attempt in range(4):
+                expected = await asyncio.to_thread(lambda: self.store.store_version)
+                try:
+                    await self.store.atransact(None,expected,audit,adopt)
+                    break
+                except StoreError as error:
+                    if str(error) != 'conflict' or refused or attempt == 3:
+                        raise
             old_pins = len(json.loads(old_anchor['audit_anchor_pins']))
             retained = json.loads(state['audit_anchor_pins'])
             return PruneResult(last-old_anchor['audit_anchor_seq']+old_pins-len(retained),last,(n for n,h in retained))

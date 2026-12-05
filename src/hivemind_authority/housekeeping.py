@@ -167,6 +167,16 @@ def prune_oauth_credentials(store, at):
         cursor[0] = following
 
 
+async def _retry_conflict(attempt, retries=3):
+    from .protocol import StoreError
+    for remaining in range(retries, -1, -1):
+        try:
+            return await attempt()
+        except StoreError as error:
+            if str(error) != 'conflict' or not remaining:
+                raise
+
+
 async def _settle(tasks, stop=None):
     try:
         return await asyncio.shield(tasks)
@@ -182,16 +192,26 @@ async def _settle(tasks, stop=None):
         raise
 
 
+# #3433: jobs that take the store's export lock share one in-process lock, so
+# Core never collides with itself on it (the prune used to fail at every start
+# while the export held it) and their audit passes never overlap.
+AUDIT_JOBS = frozenset({'export', 'prune', 'verify'})
+
+
 class Housekeeping:
     def __init__(self, snapshot, export, *, clock=time.monotonic,
                  snapshot_interval=86400, export_interval=3600, retry_interval=60,
-                 prune=None, prune_interval=86400, reconcile=None, mesh_reconcile=None, operational=None):
+                 prune=None, prune_interval=86400, reconcile=None, mesh_reconcile=None, operational=None,
+                 verify=None, verify_interval=900):
         if any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
-               for value in (snapshot_interval, export_interval, retry_interval, prune_interval)):
+               for value in (snapshot_interval, export_interval, retry_interval, prune_interval, verify_interval)):
             raise ValueError('housekeeping_interval')
         self._jobs = (('snapshot', snapshot, snapshot_interval), ('export', export, export_interval))
         if prune is not None:
             self._jobs += (('prune', prune, prune_interval),)
+        if verify is not None:
+            # #3433: the daily full verification; its action decides whether one is due.
+            self._jobs += (('verify', verify, verify_interval),)
         if reconcile is not None:
             self._jobs += (('reconcile', reconcile, 86400),)
         if mesh_reconcile is not None:
@@ -202,7 +222,9 @@ class Housekeeping:
         self._clock, self._retry = clock, retry_interval
         self._due = {name: float('-inf') for name, _, _ in self._jobs}
         self._lock = asyncio.Lock()
+        self._audit_lock = asyncio.Lock()
         self._job_locks = {name: asyncio.Lock() for name, _, _ in self._jobs}
+        self._retries = {'verify': verify_interval}
 
     async def tick(self):
         """Run each due task once; failures retry independently without secret logs."""
@@ -214,20 +236,25 @@ class Housekeeping:
             if self._clock() < self._due[name]:
                 return
             try:
-                await action()
+                if name in AUDIT_JOBS:
+                    async with self._audit_lock:
+                        await action()
+                else:
+                    await action()
             except Exception as error:
                 from .protocol import StoreError
                 from .snapshot_remote import SnapshotError
                 from live_mem.core.exact_io import ExactStorageIOError
                 allowed = {'audit', 'conflict', 'input', 'snapshot', 'audit_tip_ahead',
                            'snapshot_format', 'snapshot_input', 'snapshot_integrity',
-                           'snapshot_manifest', 'snapshot_verification'}
+                           'snapshot_manifest', 'snapshot_verification',
+                           'verification_failed', 'verification_timeout'}
                 from hivemind_storage.sqlite import StoreError as LocalStoreError
                 code = str(error) if isinstance(error, (StoreError, SnapshotError, ExactStorageIOError)) and str(error) in allowed else 'unexpected_error'
                 if isinstance(error, LocalStoreError) and str(error).startswith(('operational_', 'store_')):
                     code = str(error)
                 logging.getLogger(__name__).warning('authority %s failed code=%s; retry scheduled', name, code)
-                self._due[name] = self._clock() + self._retry
+                self._due[name] = self._clock() + self._retries.get(name, self._retry)
             else:
                 self._due[name] = self._clock() + interval
 
@@ -249,7 +276,7 @@ class AuthorityJobs:
     """Own Core's snapshot, audit export and retention jobs through shutdown."""
     def __init__(self, store, storage, *, exporter=None, snapshot=None, clock=time.monotonic,
                  wall=lambda: datetime.now(timezone.utc), retention_days=90, audit_prefix='_system/audit/', mesh_reconcile=None,
-                 operational=None):
+                 operational=None, full_verification=None):
         if type(retention_days) is not int or retention_days < 1:
             raise ValueError('housekeeping_retention')
         if exporter is None:
@@ -262,10 +289,12 @@ class AuthorityJobs:
         self.wall, self.retention_days = wall, retention_days
         self._mesh_reconcile = mesh_reconcile
         self._operational = operational
+        self._full_verification = full_verification
         self.reconciler = None
         self.schedule = Housekeeping(self._snapshot, self._export, prune=self._prune,
                                      reconcile=self._reconcile, mesh_reconcile=mesh_reconcile, clock=clock,
-                                     operational=None if operational is None else self._operational_snapshot)
+                                     operational=None if operational is None else self._operational_snapshot,
+                                     verify=None if full_verification is None else self._verify)
         self._stop, self._task, self._stop_task, self._close_task = asyncio.Event(), None, None, None
 
     def _now(self):
@@ -284,6 +313,45 @@ class AuthorityJobs:
     async def _export(self):
         await self.exporter.export(now=self._now())
 
+    async def _verify(self):
+        """Run the full verification in a separate process once the checkpoint is 20 hours old (#3433).
+
+        A missing or unusable checkpoint part is due at once. Past 23 hours no
+        pass uses it, so a run that keeps failing degrades to full in-process
+        verification, never to a checkpoint that stands longer. A run that
+        finds damage (``audit``) removes the checkpoint at once.
+        """
+        from .checkpoint import REFRESH_AGE, age
+        current = await asyncio.to_thread(age, self.store)
+        if current is not None and current < REFRESH_AGE:
+            return
+        # Shutdown must not wait for a long child: stopping cancels it, and
+        # run_full_verification kills the process before returning.
+        child = asyncio.create_task(self._full_verification())
+        stopped = asyncio.create_task(self._stop.wait())
+        try:
+            await asyncio.wait({child, stopped}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stopped.cancel()
+            if not child.done():
+                child.cancel()
+                try:
+                    await child
+                except asyncio.CancelledError:
+                    pass
+        if child.cancelled():
+            return
+        try:
+            child.result()
+        except Exception as error:
+            from .checkpoint import discard
+            from .protocol import StoreError
+            if isinstance(error, StoreError) and str(error) == 'audit':
+                # Evidence of damage: no pass may start from the checkpoint any
+                # more, so the next start, export or prune fails closed.
+                await asyncio.to_thread(discard, self.store)
+            raise
+
     async def _prune(self):
         from .protocol import Audit
         now = self._now()
@@ -292,10 +360,15 @@ class AuthorityJobs:
         audit = Audit(str(uuid4()), at, 'system', deployment, 'system', deployment,
                       'audit.prune', 'deployment', deployment, 'success')
         await self.exporter.prune(audit, now=now, retention_days=self.retention_days)
-        await prune_command_receipts(self.store, now)
+        # #3433: these short transactions read a version and commit at once; a
+        # concurrent authority write between the two is retried here, cheaply,
+        # instead of failing the whole job and repeating the audit prune.
+        await _retry_conflict(lambda: prune_command_receipts(self.store, now))
         if getattr(self.store, 'dialect', None) in ('sqlite', 'postgres'):
-            await _settle(asyncio.create_task(asyncio.to_thread(prune_claude_credentials, self.store, at)))
-            await _settle(asyncio.create_task(asyncio.to_thread(prune_oauth_credentials, self.store, at)))
+            await _retry_conflict(lambda: _settle(asyncio.create_task(
+                asyncio.to_thread(prune_claude_credentials, self.store, at))))
+            await _retry_conflict(lambda: _settle(asyncio.create_task(
+                asyncio.to_thread(prune_oauth_credentials, self.store, at))))
 
     async def reconcile(self):
         if self._mesh_reconcile is not None:

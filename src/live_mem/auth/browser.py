@@ -727,6 +727,21 @@ async def store_portal_action(runtime, scope, receive, send):
             raise ControlError('control_authority') from None
         return await response(send, 200, dict(status='committed', parent_request_id=parent,
             **{kind: {kind + '_id': identifier, 'display_name': normalize_display_name(request['display_name']), 'status': 'active'}}))
+    if value['route'] == 'oauth-clients':
+        # #2645: the current deployment operator provisions a static client; a
+        # fresh installation has no imported system operator for the native route.
+        if type(request) is not dict or set(request) != {'client_kind', 'redirect_uris', 'scope'}:
+            raise ControlError('control_input')
+        oauth = getattr(runtime.native, 'oauth', None)
+        if oauth is None:
+            return await response(send, 503, {'error': 'auth_runtime_adapter'})
+        from ..core.auth_oauth import store_human_register_client
+        try:
+            result = store_human_register_client(runtime.authority, secret, csrf, runtime.clock(), parent, oauth.policy,
+                                                 request['client_kind'], request['redirect_uris'], request['scope'])
+        except RuntimeRefusal:
+            raise ControlError('control_authority') from None
+        return await response(send, 200, dict(result, parent_request_id=parent))
     if value['route'] == 'deployment-grants':
         if (type(request) is not dict or set(request) != {'target_kind', 'target_id', 'purpose'}
                 or request['target_kind'] != 'user' or type(request['target_id']) is not str

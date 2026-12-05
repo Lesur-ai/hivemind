@@ -275,6 +275,30 @@ class ReadSurface:
         return store
 
     # ── space_activity_summary ────────────────────────────────────────
+    @staticmethod
+    async def _agent_names(token_info, families):
+        """Agent UUID bytes -> the current name this caller may see (#3382), or ``None``.
+
+        Only the SHORT sections (Home and the per-minute agent activity) name agents, so a read without
+        ``short`` asks the authority store for nothing.
+        """
+        if "short" not in families:
+            return None
+        from uuid import UUID
+        from ..consolidation_identity import current_agent_names
+
+        current = await current_agent_names(token_info)
+        if current is None:
+            return None
+        names = {}
+        for agent_id, name in current.items():
+            try:
+                if type(name) is str and name:
+                    names[UUID(agent_id).bytes] = name
+            except (ValueError, TypeError, AttributeError):
+                continue  # not an identity an admission can carry
+        return names
+
     async def summary(self, token_info, *, window="7d", space_ids="", families="",
                       outcomes="", rank_by="operations", compare=True) -> dict:
         if not _has_read(token_info):
@@ -307,6 +331,9 @@ class ReadSurface:
         usage_families = (*fams, "consolidation") if window == "1h" else fams
         maintenance_source = self._maintenance_source(usage_families, authorized, generations, unverified)
         expected_scope = (admin, authorized, denied)
+        # Read on every call and before the scope is checked again: an agent's name
+        # must not outlive a rename or the right to see it in a cached answer.
+        names = await self._agent_names(token_info, fams)
 
         def still_authorized():
             return (epoch == self._epoch
@@ -332,6 +359,7 @@ class ReadSurface:
             states,
             json.dumps(filters, sort_keys=True),
             int(as_of.timestamp() // CACHE_SECONDS),
+            hashlib.sha256(repr(None if names is None else sorted(names.items())).encode()).digest(),
         )
         cached = self._cache.get(key)
         if cached is not None:
@@ -383,7 +411,7 @@ class ReadSurface:
                            if self._writer.last_maintenance_at else None},
             usage=maintenance.usage, usage_unknown=maintenance.usage_unknown,
             usage_starts={s: gen.started_at for s, gen in generations.items()},
-            live_dropped=live_dropped,
+            live_dropped=live_dropped, agent_names=names,
         )
         body = await asyncio.to_thread(aggregate.summary, view, req, unverified=unverified)
         if not still_authorized():

@@ -887,7 +887,8 @@ def neutral_factory(neutral_conditioned, tmp_path, monkeypatch):
     return SimpleNamespace(backend=b, settings=settings, secret=secret)
 
 
-async def run_store_admission(neutral_factory, tmp_path, monkeypatch, imported, *, carrier=None, expect_invalid_oauth=False, mesh=None):
+async def run_store_admission(neutral_factory, tmp_path, monkeypatch, imported, *, carrier=None, expect_invalid_oauth=False,
+                              mesh=None, dcr=False):
     from live_mem import server
     import hashlib
     from live_mem.core import auth_runtime
@@ -918,6 +919,15 @@ async def run_store_admission(neutral_factory, tmp_path, monkeypatch, imported, 
         now = datetime.now(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')
         expiry = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(timespec='microseconds').replace('+00:00', 'Z')
         agent, credential, grant, session = (str(uuid4()) for _ in range(4))
+        if dcr:
+            from pathlib import Path
+            registration_client = str(uuid4())
+            registration_redirect = 'https://connector.example/callback'
+            oauth_file = Path(f.settings.auth_runtime_oauth_policy_file)
+            oauth_policy = json.loads(oauth_file.read_text())
+            oauth_policy['dcr'] = dict(tenant_id=tenant, clients=[dict(client_id=registration_client,
+                                                                       redirect_uri=registration_redirect)])
+            oauth_file.write_text(json.dumps(oauth_policy))
         def seed(tx):
             user = dict(tx.get('users', (owner,)))
             tx.put('users', user | {'status':'active', 'updated_at':now})
@@ -930,6 +940,11 @@ async def run_store_admission(neutral_factory, tmp_path, monkeypatch, imported, 
                 cookie_hash=hashed('cookie'), csrf_hash=hashed('csrf'), auth_profile='local', connection_id=None,
                 subject=None, authentication_at=now, issued_at=now, expires_at=expiry, original_not_after=expiry,
                 updated_at=now, revoked_at=None, parent_session_id=None))
+            if dcr:
+                q.put('oauth_clients', dict(client_id=registration_client, tenant_id=tenant, protocol_client_id=registration_client,
+                    client_kind='web_public', registration_mode='static', redirect_uris=registration_redirect,
+                    scope='hivemind:read', resource_uri='https://core.test/mcp', policy_sha256='a' * 64,
+                    metadata_sha256=None, revision=1, status='active'))
         store.transact(None, store.store_version, Audit(str(uuid4()), now, 'system', deployment,
             'system', deployment, 'fixture', 'deployment', deployment, 'success'), seed)
         store_owned_agent(store, 'cookie', 'csrf', now, str(uuid4()), agent, 'agent0',
@@ -1084,6 +1099,17 @@ async def run_store_admission(neutral_factory, tmp_path, monkeypatch, imported, 
                     # #2295: grants a client document may declare never widen what Hivemind issues.
                     assert metadata.json()['grant_types_supported'] == ['authorization_code', 'refresh_token']
                     assert runtime.native.oauth is not None
+                    clients = [('client', 'https://client.example/cb')]
+                    if dcr:
+                        assert metadata.json()['registration_endpoint'] == 'https://core.test/oauth/register'
+                        registered = await client.post('https://core.test/oauth/register', json={
+                            'redirect_uris': [registration_redirect], 'token_endpoint_auth_method': 'none',
+                        })
+                        assert registered.status_code == 201, registered.text
+                        assert registered.json()['client_id'] == registration_client
+                        clients.append((registered.json()['client_id'], registration_redirect))
+                    else:
+                        assert 'registration_endpoint' not in metadata.json()
                     refused = await client.post('https://core.test/oauth/token', data={'grant_type': 'authorization_code'})
                     assert refused.status_code == 400 and refused.json()['error'] == 'invalid_request'
                     from hivemind_identity.authority_values import ResourceCeilingValue
@@ -1100,20 +1126,21 @@ async def run_store_admission(neutral_factory, tmp_path, monkeypatch, imported, 
                     runtime.authority.transact(None, runtime.authority.store_version,
                         Audit(str(uuid4()), stamp, 'system', deployment, 'system', deployment,
                               'fixture', 'deployment', deployment, 'success'), register)
-                    params = dict(response_type='code', client_id='client', redirect_uri='https://client.example/cb',
-                                  code_challenge=code_verifier('x'*43), code_challenge_method='S256',
-                                  resource=policy.resource, scope='hivemind:read')
-                    consent = await runtime.native.oauth.consent(str(uuid4()), 'cookie', params,
-                        {'new_agent_name': 'oauth-agent'}, (ResourceCeilingValue('space', 'team0', ('read',)),), csrf='csrf')
-                    code = parse_qs(urlsplit(consent['redirect']).query)['code'][0]
-                    exchanged = await client.post('https://core.test/oauth/token', data=dict(grant_type='authorization_code',
-                        code=code, code_verifier='x'*43, client_id='client', redirect_uri='https://client.example/cb'))
-                    assert exchanged.status_code == 200, exchanged.text
-                    oauth_bearer = exchanged.json()['access_token']
-                    oauth_init = await client.post('/mcp', headers={'Accept':headers['Accept'], 'Authorization':'Bearer '+oauth_bearer},
-                        json={'jsonrpc':'2.0', 'id':7, 'method':'initialize', 'params':{'protocolVersion':'2025-06-18',
-                              'capabilities':{}, 'clientInfo':{'name':'oauth-test', 'version':'1'}}})
-                    assert oauth_init.status_code == 200, oauth_init.text
+                    for index, (client_id, callback) in enumerate(clients):
+                        params = dict(response_type='code', client_id=client_id, redirect_uri=callback,
+                                      code_challenge=code_verifier('x'*43), code_challenge_method='S256',
+                                      resource=policy.resource, scope='hivemind:read')
+                        consent = await runtime.native.oauth.consent(str(uuid4()), 'cookie', params,
+                            {'new_agent_name': f'oauth-agent-{index}'}, (ResourceCeilingValue('space', 'team0', ('read',)),), csrf='csrf')
+                        code = parse_qs(urlsplit(consent['redirect']).query)['code'][0]
+                        exchanged = await client.post('https://core.test/oauth/token', data=dict(grant_type='authorization_code',
+                            code=code, code_verifier='x'*43, client_id=client_id, redirect_uri=callback))
+                        assert exchanged.status_code == 200, exchanged.text
+                        oauth_bearer = exchanged.json()['access_token']
+                        oauth_init = await client.post('/mcp', headers={'Accept':headers['Accept'], 'Authorization':'Bearer '+oauth_bearer},
+                            json={'jsonrpc':'2.0', 'id':7, 'method':'initialize', 'params':{'protocolVersion':'2025-06-18',
+                                  'capabilities':{}, 'clientInfo':{'name':'oauth-test', 'version':'1'}}})
+                        assert oauth_init.status_code == 200, oauth_init.text
                 before_denials = dict(f.backend.objects)
                 for candidate in ((carrier,) if carrier else ('cookie', 'query')):
                     denied_headers = {'Accept':headers['Accept']}
@@ -1215,7 +1242,8 @@ async def test_create_app_starts_authority_store_without_legacy_registry(neutral
 
 
 @pytest.mark.asyncio
-async def test_store_runtime_loads_oauth_policy_and_serves_real_http(neutral_factory, tmp_path, monkeypatch):
+@pytest.mark.parametrize('dcr', [False, True], ids=['existing-policy', 'dcr-with-cimd'])
+async def test_store_runtime_loads_oauth_policy_and_serves_real_http(neutral_factory, tmp_path, monkeypatch, dcr):
     # #3055: the documented defaults (90 days, 500 families, 16 per agent) start the server.
     policy = {'version': 1, 'issuer': 'https://core.test', 'code_lifetime_seconds': 60,
               'access_lifetime_seconds': 3600, 'family_lifetime_seconds': 7776000,
@@ -1224,7 +1252,7 @@ async def test_store_runtime_loads_oauth_policy_and_serves_real_http(neutral_fac
     path = tmp_path / 'oauth.json'
     path.write_text(json.dumps(policy))
     neutral_factory.settings = neutral_factory.settings.model_copy(update={'auth_runtime_oauth_policy_file': str(path)})
-    await run_store_admission(neutral_factory, tmp_path, monkeypatch, 'installer')
+    await run_store_admission(neutral_factory, tmp_path, monkeypatch, 'installer', dcr=dcr)
 
 
 @pytest.mark.asyncio

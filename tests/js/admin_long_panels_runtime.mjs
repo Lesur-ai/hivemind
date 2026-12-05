@@ -277,7 +277,7 @@ assert.doesNotMatch(elements.sdLongSnapshot.innerHTML, /sd-graph-push|sd-long-re
 const absent = { status: 'ok', archive: true, connected: false, reachable: false, reason: 'archive_not_configured' };
 for (const [documentary, wording] of [
     [{ ...primaryGraph, connected: true, bound: undefined }, /No Memory Vault yet/],
-    [{ status: 'ok', connected: false, bound: false, embedded: true }, /LONG is not bound yet/],
+    [{ status: 'ok', connected: false, bound: false, embedded: true }, /The long-memory graph is generated automatically at the first MID memory compaction\. You can already start ingesting documents\./],
     [{ status: 'ok', connected: false }, /LONG memory is not connected/],
     [{ status: 'error', message: 'down' }, /No Memory Vault yet/],
 ]) {

@@ -487,6 +487,28 @@ const LANES = { status: 'ok', parallelism_model: 'one_worker_per_space', service
     assert.equal(raw.lanes.active[0].job_id, 'j1', 'a copy, not the controller state');
 }
 
+// #3101: the published history rows of the QA 1.7.0 RC2 shape. A run that
+// completed no batch is not partial; the cause comes from `diagnostic` only.
+{
+    const h = reactHarness();
+    const quota = { cause: 'provider_quota_exhausted', category: 'permanent', phase: 'generation',
+        acquired: { notes: 0, batches: 0 }, remaining: { notes: 5, batches: 1 } };
+    const rc2 = { job_id: 'jq', status: 'failed', space_id: 'demo', finished_at: '2026-10-11T09:00:00Z',
+        error: 'Consolidation stopped at batch 1/1 (batch_llm_failed): 0/1 batches completed.', diagnostic: quota,
+        result: { status: 'error', failure_reason: 'batch_llm_failed', notes_total: 5, notes_processed: 0, batches_total: 1, batches_completed: 0 } };
+    const nested = { ...rc2, job_id: 'jn', diagnostic: undefined, result: { ...rc2.result, diagnostic: { ...quota, cause: 'future_cause' } } };
+    const lanes = { ...LANES, lanes: [{ ...LANES.lanes[0], latest_jobs: [rc2, nested, FAILED_JOB] }] };
+    h.setResponse(name => name === 'bank_consolidation_queues' ? JSON.parse(JSON.stringify(lanes)) : {});
+    h.ctx.__live.render(h.root, {}, { epoch: 1, identity: { token_hash: 'a', permissions: ['admin'] } });
+    await settle(); await settle();
+    const s = h.snapshot();
+    assert.deepEqual(s.lanes.history.map(r => [r.job_id, r.severity, r.partial, r.cause]), [
+        ['jq', 'error', false, { code: 'provider_quota_exhausted', label: 'The AI provider refused the request: the account quota is used up.' }],
+        ['jn', 'error', false, { code: 'future_cause', label: 'future_cause' }],
+        ['jf', 'error', true, null],
+    ]);
+}
+
 // A failed refresh keeps the last lanes and marks them stale with the reason.
 {
     const h = reactHarness();

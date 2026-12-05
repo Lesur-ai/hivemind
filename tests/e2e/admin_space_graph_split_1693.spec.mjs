@@ -23,7 +23,7 @@ const UNBOUND = { status: 'ok', connected: false, embedded: true, bound: false, 
 // What each situation must say on each surface. `header` is the Overview preview, `long` the Memory → Long layer.
 const STATES = {
     none: { documents: 0, count: '—', documentary: UNBOUND, vault: ABSENT, catalogue: { status: 'not_configured', code: 'long_not_bound' },
-        header: 'LONG is not bound yet', long: 'LONG is not bound yet', docs: 'Waiting for LONG indexing',
+        header: 'The long-memory graph is generated automatically at the first MID memory compaction', long: 'No long-memory graph yet', docs: 'Waiting for LONG indexing',
         docsHeader: 'The knowledge graph appears after the first LONG indexing.' },
     empty: { documents: 0, count: '0', documentary: bound(0), vault: ABSENT,
         header: 'No Memory Vault yet', long: 'No Memory Vault yet', docs: 'No LONG documents yet', docsHeader: 'No document is indexed yet' },
@@ -439,7 +439,7 @@ for (const name of ['none', 'documents']) {
         const count = page.locator('.hm-space-base-properties > div').nth(3);
         await expect(count).toHaveText(`DocumentsDOCS${state.count}`);
         await expect(page.locator('.hm-space-base-properties > div').nth(2)).toHaveText(`Memory vaultLONG${state.vault === VAULT ? '927' : '0'}`);
-        if (name === 'none') await expect(page.locator('[data-graph-state]')).toContainText('LONG is not bound yet');
+        if (name === 'none') await expect(page.locator('[data-graph-state]')).toContainText('The long-memory graph is generated automatically at the first MID memory compaction');
         else await expect(page.locator('.hm-space-graph-caption')).toContainText('40 entities · 55 relations');
         // The unrelated read was requested and is still held (released below) while all of this is on screen.
         expect(s.calls.some(call => call.tool === 'long_pending_list')).toBe(true);

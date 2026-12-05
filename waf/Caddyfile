@@ -235,6 +235,15 @@
 			events 120
 			window 1m
 		}
+		# OAuth registration is occasional and public when enabled.
+		zone oauth_registration {
+			match {
+				path /oauth/register
+			}
+			key {remote_host}
+			events 30
+			window 1m
+		}
 		zone global {
 			key {remote_host}
 			events 1500

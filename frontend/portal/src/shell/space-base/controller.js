@@ -120,10 +120,11 @@ export function createSpaceController(options) {
         if (owns(args, 'space_id') && args.space_id !== spaceId) return Promise.reject(new Error('Space scope mismatch'));
         // The analytics facade takes a plural filter, not space_id. Never
         // permit this single-space composition to widen that scope.
-        if (tool === 'space_activity_summary' && owns(args, 'space_ids') && args.space_ids !== spaceId) {
+        const plural = tool === 'space_activity_summary' || tool === 'space_activity_operations';
+        if (plural && owns(args, 'space_ids') && args.space_ids !== spaceId) {
           return Promise.reject(new Error('Space scope mismatch'));
         }
-        const scoped = tool === 'space_activity_summary' ? { ...args, space_ids: spaceId } : { ...args, space_id: spaceId };
+        const scoped = plural ? { ...args, space_ids: spaceId } : { ...args, space_id: spaceId };
         // Only identical observation reads in this refresh share transport.
         // No result survives the refresh and effects never enter this map.
         const shared = signals?.reads && ['space_info', 'graph_status', 'long_pending_list'].includes(tool);

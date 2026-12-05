@@ -79,12 +79,13 @@ for (const rendering of RENDERINGS.slice(0, 3)) for (const theme of ['light', 'd
         await expect(frame.locator('.hm-space-base-title [data-slot="badge"]')).toHaveText('Shared · Project Mesh');
         await expect(frame.locator('.hm-space-base-heading > [data-slot="badge"]')).toHaveCount(0);
         await expect(frame.getByRole('button', { name: 'Back', exact: true })).toBeVisible();
-        // #2810: a common space has no owner; it shows who created it, as the server recorded it.
-        await expect(frame.locator('dl dt')).toHaveText(['Live notes', 'Bank files', 'Memory vault', 'Documents', 'Created by', 'Created']);
+        // #3325: a common space has no owner, and "Created by" and "Created" are read in Settings, never in the header
+        // (admin_space_settings_1518, admin_space_switch_1520): the header keeps the four counts.
+        await expect(frame.locator('dl dt')).toHaveText(['Live notes', 'Bank files', 'Memory vault', 'Documents']);
         await expect(frame.locator('dl [data-slot="badge"]')).toHaveText(['SHORT', 'MID', 'LONG', 'DOCS']);
         expect(await frame.locator('dl [data-slot="badge"]').evaluateAll(nodes => nodes.map(node => node.dataset.color))).toEqual(['blue', 'purple', 'teal', 'orange']);
-        await expect(frame.locator('[data-created-by]')).toHaveText('julien');
-        await expect(frame.locator('[data-created-by] [data-slot="avatar"]')).toBeVisible();
+        await expect(frame.locator('.hm-space-base-header [data-created-by]')).toHaveCount(0);
+        await expect(frame.locator('.hm-space-base-header')).not.toContainText(/Created/);
         await expect(page.locator('#portalTopbarCrumbs').getByRole('link', { name: 'Spaces' })).toHaveAttribute('href', '#/spaces');
         const avatar = frame.locator('.hm-space-base-hero > [data-slot="avatar"]');
         await expect(avatar).toHaveCSS('width', '56px'); await expect(avatar).toHaveCSS('height', '56px');
@@ -99,8 +100,11 @@ for (const rendering of RENDERINGS.slice(0, 3)) for (const theme of ['light', 'd
             return { identity:box('.hm-space-base-identity'), graph:box('.hm-space-base-graph'), tabs:box('.hm-space-base-tabs'),
                 frame:rect(node), content:rect(document.getElementById('content')), main:rect(document.querySelector('[data-slot="app-shell-main"]')),
                 avatar:box('.hm-space-base-hero > [data-slot="avatar"]'), title:box('h1'),
-                properties:[...node.querySelectorAll('dl > div')].map(rect) };
+                list:box('.hm-space-base-properties'), properties:[...node.querySelectorAll('dl > div')].map(rect) };
         });
+        // #3325: the strip ends with its last row of counts; no empty row stays where the two properties were.
+        expect(geometry.list.y).toBeCloseTo(Math.min(...geometry.properties.map(p => p.y)), 0);
+        expect(geometry.list.bottom).toBeCloseTo(Math.max(...geometry.properties.map(p => p.bottom)), 0);
         expect(geometry.frame.x).toBe(geometry.main.x);
         expect(geometry.frame.right).toBe(geometry.main.right);
         expect(geometry.identity.x - geometry.frame.x, 'reference band gutter at every width').toBe(24);
@@ -123,10 +127,9 @@ for (const rendering of RENDERINGS.slice(0, 3)) for (const theme of ['light', 'd
             expect(geometry.graph.y).toBeGreaterThanOrEqual(geometry.tabs.bottom);
         } else {
             expect(geometry.graph.x).toBeGreaterThan(geometry.identity.x);
-            // OV-1 restores the narrower source identity column: Created wraps,
-            // while the inventory values remain together (#2810: Created by replaces Owner for a common space).
-            expect(new Set(geometry.properties.slice(0, 4).map(p => p.y)).size).toBe(1);
-            expect(geometry.properties[4].y).toBeGreaterThan(geometry.properties[0].y);
+            // OV-1 restores the narrower source identity column: the inventory values remain together, alone since #3325.
+            expect(geometry.properties).toHaveLength(4);
+            expect(new Set(geometry.properties.map(p => p.y)).size).toBe(1);
         }
         if (process.env.HIVEMIND_QA1510_DIR) {
             fs.mkdirSync(process.env.HIVEMIND_QA1510_DIR, { recursive: true });

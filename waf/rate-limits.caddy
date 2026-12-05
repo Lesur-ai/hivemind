@@ -1,6 +1,6 @@
 # Rate-limit selector, imported by waf/Caddyfile at /etc/caddy/rate-limits.caddy.
 # This enforcing selector is baked into the WAF image and bound by
-# docker-compose.yml: it loads the four zones of (hivemind_rate_limits) with
-# their values unchanged. Only docker-compose.local.yml mounts
+# docker-compose.yml: it loads the five zones of (hivemind_rate_limits) with
+# their values unchanged (#2645 added oauth_registration). Only docker-compose.local.yml mounts
 # waf/rate-limits.local.caddy here instead (#2883).
 import hivemind_rate_limits

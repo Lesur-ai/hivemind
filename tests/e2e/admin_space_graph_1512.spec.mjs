@@ -125,7 +125,7 @@ test(`the header graph follows the route and the content, with no source selecto
     await expect(front.locator('.hm-space-graph-caption')).toContainText('40 entities · 55 relations');
     status = () => ({ status: 'ok', connected: false, embedded: true, bound: false });
     await page.locator('#portalRefresh').click();
-    await expect(page.locator('.hm-lmem')).toContainText('LONG is not bound yet');
+    await expect(page.locator('.hm-lmem')).toContainText('No long-memory graph yet');
     await expect(page.locator('.hm-lmem')).not.toContainText('No Memory Vault yet');
     await expect(vaultLayer.locator('.hm-space-graph-stage, .hm-space-graph-caption, [data-graph-state]')).toHaveCount(0);
     await capture(page, info, `vault-unbound-${rendering.name}-${theme}`);
@@ -490,6 +490,58 @@ test('header motion pauses on hover, stays still with reduced motion, and keeps 
     await expect(page.locator('.hm-space-graph-caption')).toContainText('199 entities · 328 relations');
     expect(graphReads(state).length).toBe(before);
     expect(state.errors).toEqual([]);
+});
+
+// #3103 and #3437: a still graph redraws for nothing, yet its names are measured in the web font. When that font arrives
+// late, they are placed again: the result is the one of a load that had the font from the start. Which font the machine
+// falls back to differs between platforms, so the width of a name is fixed by the test while Instrument Sans is not
+// loaded (wide enough that the fixture cannot place the same names), and is the real one once it is.
+test('header names are placed again when the web font arrives after a still graph', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.addInitScript(() => {
+        const measure = CanvasRenderingContext2D.prototype.measureText;
+        CanvasRenderingContext2D.prototype.measureText = function (value) {
+            return document.fonts.check('12px "Instrument Sans"') ? measure.call(this, value) : { width: String(value).length * 9 };
+        };
+    });
+    const names = ['Quarterly invoicing reconciliation', 'Multi-currency settlement ledger', 'Tax migration working group'];
+    await serveSpace(page, { responses: { graph_status: graphStatus({ label: index => names[index] ?? null }) } });
+    let release;
+    let held = new Promise(resolve => { release = resolve; });
+    await page.route('**/InstrumentSans*.woff2', async route => { await held; await route.fallback(); });
+    const drawn = () => page.locator('[data-graph-depth="front"] .hm-space-graph-label').allTextContents();
+    const mount = async () => {
+        await expect(page.locator('#loginOverlay')).toHaveCSS('opacity', '0');
+        expect(await mountSpaceBase(page, { modules: ['graph'] })).toBe(true);
+        await expect(page.locator('[data-graph-depth="front"] .hm-space-graph-stage svg path').first()).toBeAttached();
+    };
+    // The names of the drawing, and whether each lies wholly inside its drawing area.
+    const inside = () => page.evaluate(() => {
+        const area = document.querySelector('[data-graph-depth="front"] .hm-space-graph-stage').getBoundingClientRect();
+        return [...document.querySelectorAll('[data-graph-depth="front"] .hm-space-graph-label')].map(label => {
+            const box = label.getBoundingClientRect();
+            return box.left >= area.left && box.right <= area.right && box.top >= area.top && box.bottom <= area.bottom;
+        });
+    });
+    await page.goto(`${ORIGIN}/#/dashboard`, { waitUntil: 'domcontentloaded' });
+    await mount();
+    expect(await page.evaluate(() => document.fonts.status)).toBe('loading');
+    const fallback = await drawn();
+    release();
+    await page.evaluate(() => document.fonts.ready);
+    await expect.poll(drawn).not.toEqual(fallback);
+    const late = await drawn();
+    const lateInside = await inside();
+    held = Promise.resolve();
+    await page.reload();
+    await page.evaluate(() => document.fonts.ready);
+    await mount();
+    await expect.poll(async () => (await drawn()).length).toBeGreaterThan(0);
+    const early = await drawn();
+    expect(fallback, 'the names measured wide must not be the ones of the loaded font').not.toEqual(early);
+    expect(late).toEqual(early);
+    expect(lateInside).toEqual(late.map(() => true));
 });
 
 // PR #1561 R1-F1: with Activity composed alongside, an automatic cycle never

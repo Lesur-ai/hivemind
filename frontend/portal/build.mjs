@@ -52,11 +52,17 @@ async function compileEntry(input, script, style, outDir) {
         input,
         output: {
           codeSplitting: shell ? { groups: [
-            // The Space graph's layout engines (#1512) join its partition, never
-            // the shared DS/runtime chunk, which therefore excludes them.
-            { name: 'shell-space', test: /\/src\/shell\/space-base\/|\/node_modules\/d3-[a-z0-9-]+\//, priority: 5 },
-            { name: 'shell-react', test: /\/node_modules\/(?:react|react-dom|scheduler)\//, priority: 20 },
-            { name: 'shell-ui', test: /\/node_modules\/(?!d3-[a-z0-9-]+\/)/, priority: 10 },
+            // #3386: every chunk keeps at least 32768 bytes under the limit.
+            // A group also captures what its modules import, so a module shared by
+            // the shell and space-base/ follows the Space partition unless a
+            // higher-priority group claims it. Hence: self-contained libraries that
+            // import nothing but each other and React (the Space graph's d3 layout
+            // engines, #1512, and the leaves of Base UI and the shell) sit with
+            // React; leaf shell utilities shared with space-base/ sit with the DS.
+            // Chunk imports stay acyclic: react <- ui <- space <- shell.
+            { name: 'shell-space', test: /\/src\/shell\/space-base\//, priority: 5 },
+            { name: 'shell-react', test: /\/node_modules\/(?:react|react-dom|scheduler|d3-[a-z0-9-]+|qr|@floating-ui\/[a-z0-9-]+|use-sync-external-store)\//, priority: 20 },
+            { name: 'shell-ui', test: /\/node_modules\/|\/src\/shell\/(?:browserAccess|stepUp|requestId|legacy|sessionDrafts)\.js$/, priority: 10 },
           ] } : false,
           entryFileNames: script, chunkFileNames: shell ? chunk => chunk.name === 'rolldown-runtime' ? 'shell-runtime.js' : '[name].js' : 'FORBIDDEN-[name].js',
           assetFileNames(asset) {

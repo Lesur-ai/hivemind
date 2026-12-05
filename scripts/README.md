@@ -1,7 +1,7 @@
 # 🖥️ Hivemind CLI, Shell & Tests
 
 > Scriptable CLI, interactive shell, and operational test scripts for Hivemind
-> `1.7.1`.
+> `1.7.2`.
 
 🇫🇷 [Version française](README.fr.md)
 
@@ -86,12 +86,14 @@ uv run python scripts/mcp_cli.py about                               # Service v
 ```bash
 uv run python scripts/mcp_cli.py space list                          # List accessible spaces
 uv run python scripts/mcp_cli.py space create my-proj -d "Desc" --rules-file RULES/live-mem.standard.memory.bank.md  # manage
+uv run python scripts/mcp_cli.py space create my-proj -d "Desc" --display-name "Research team"  # manage; optional display name
 uv run python scripts/mcp_cli.py space invite my-proj sha256:<64-lowercase-hex>  # manage + access; add-only
 uv run python scripts/mcp_cli.py space info my-proj                  # Details (counts, owner, dates, queue summary)
 uv run python scripts/mcp_cli.py space status my-proj                # SHORT → MID → LONG progress and next action
 uv run python scripts/mcp_cli.py space rules my-proj                 # Memory Bank rules of this space
 uv run python scripts/mcp_cli.py space summary my-proj               # Full synthesis (rules + bank + notes counts)
-uv run python scripts/mcp_cli.py space update my-proj -d "New desc"  # Update description / owner
+uv run python scripts/mcp_cli.py space update my-proj -d "New desc"  # Update the description
+uv run python scripts/mcp_cli.py space update my-proj -n "Research team"  # Set or change the display name; -n "" clears it
 uv run python scripts/mcp_cli.py space update-rules my-proj -f rules.md  # Replace rules (manage)
 uv run python scripts/mcp_cli.py space auto-consolidation my-proj --threshold 75  # manage; 0 disables, default inherits
 uv run python scripts/mcp_cli.py space export my-proj                # Export as tar.gz
@@ -426,4 +428,4 @@ scripts/
 
 ---
 
-*Hivemind CLI — 1.7.1*
+*Hivemind CLI — 1.7.2*

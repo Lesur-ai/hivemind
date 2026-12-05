@@ -26,6 +26,7 @@ const agentCount = count => `${count} ${count === 1 ? 'agent' : 'agents'}`;
 // Why "Add all my agents" stopped at an agent, in the words of the single-grant outcomes.
 const stopReason = (failure, name) => failure.stepUp ? `Confirm your identity, then add the remaining agents.`
   : failure.code === 'control_conflict' ? `${name} or its access changed.`
+  : failure.rateLimited ? `${failure.message} ${name} was not added.`
   : failure.refused ? `Your current session refused access for ${name}.`
   : `The result for ${name} could not be confirmed.`;
 const sameLevelHelp = 'Fixed at this level, and never above your own access.';
@@ -292,7 +293,7 @@ function CommonAccess({ spaceId, sessionId, metadataReady }) {
           settled({ refused: false });
           setNotice({ status: 'warning', text: failure.code === 'control_conflict'
             ? 'The grant or recipient changed. Review current access before trying again.'
-            : failure.refused ? 'Your current session refused this change.' : 'The result could not be confirmed. Review current access before trying again.' });
+            : failure.rateLimited ? failure.message : failure.refused ? 'Your current session refused this change.' : 'The result could not be confirmed. Review current access before trying again.' });
           refresh();
         }
       } finally {

@@ -44,8 +44,8 @@ export function LongMemory({ snapshot, lead, renderArchives }) {
         {state.kind === 'error' ? <Banner status="danger" title="Could not read the Memory Vault">The status read did not answer. Nothing is shown as empty.</Banner> : null}
         {state.kind === 'none' && !state.stale ? <EmptyState headingLevel={2} title="No Memory Vault yet"
           description="The first retained MID capture creates it. Documents you ingest are listed in the Documents tab." /> : null}
-        {state.kind === 'unbound' && !state.stale ? <EmptyState headingLevel={2} title="LONG is not bound yet"
-          description="LONG connects automatically at the first ingestion, from MID or from a document." /> : null}
+        {state.kind === 'unbound' && !state.stale ? <EmptyState headingLevel={2} title="No long-memory graph yet"
+          description="The long-memory graph is generated automatically at the first MID memory compaction. You can already start ingesting documents." /> : null}
         {state.kind === 'unconfigured' && !state.stale ? <EmptyState headingLevel={2} title="LONG is not connected"
           description="LONG memory is not connected for this space." /> : null}
         {state.kind === 'unavailable' ? <Banner status="warning" title="Memory Vault unavailable">LONG is unreachable, so the Memory Vault cannot be read now.</Banner> : null}

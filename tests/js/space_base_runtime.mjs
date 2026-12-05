@@ -432,6 +432,7 @@ assert.equal(knownCount(undefined), null); assert.equal(knownCount(-1), null); a
     if (tool === 'graph_status') return { status: 'ok', connected: true, reachable: true, mid_archive_projection: {} };
     if (tool === 'long_pending_list') return inventory;
     if (tool === 'long_ingest_list') { if (args.offset === 100 && heldPage) await heldPage.promise; return { status: 'ok', jobs: [], count: 0, total: 0, offset: args.offset }; }
+    if (tool === 'space_activity_operations') return { status: 'ok', rows: [], next_cursor: 'more' };
     if (tool === 'long_ingest_status') { if (heldJob) { const gate = heldJob; heldJob = null; jobReadStarted?.resolve(); await gate.promise; } return { status: 'not_found' }; }
     throw Error(`unexpected ${tool}`);
   } }, snapshot => published.push(snapshot));
@@ -447,7 +448,8 @@ assert.equal(knownCount(undefined), null); assert.equal(knownCount(-1), null); a
   assert.equal(calls.length, 0, 'closing costs zero requests');
   assert(published.every(snapshot => snapshot.sections.activity.data?.rows.some(row => row.id === 'observed')), 'selection never withdraws the table');
   await h.controller.select('activity', null, { source: 'documents', family: 'indexing', status: 'failed', offset: 50 });
-  assert.deepEqual(calls.map(([tool]) => tool).sort(), ['long_ingest_list', 'space_info'], 'one source page and queue metadata only: no graph/header/alert/capture reread');
+  assert.deepEqual(calls.map(([tool]) => tool).sort(), ['long_ingest_list', 'space_activity_operations', 'space_info'], 'one source page, one requester ledger page (#3156) and queue metadata only: no graph/header/alert/capture reread');
+  assert.deepEqual(calls.find(([tool]) => tool === 'space_activity_operations')[1], { window: '30d', families: 'long_document', limit: 100, space_ids: 'billing-api' }, 'the ledger page is the first one: its cursor is never followed');
   calls.length = 0;
   await h.controller.select('activity', null, { source: 'documents', family: 'indexing', status: 'failed', offset: 50, job: 'missing' });
   assert.equal(h.frame.sections.activity.data.selected.status, 'unknown');

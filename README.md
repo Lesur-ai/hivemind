@@ -15,7 +15,7 @@ Agents notice what others are doing, inherit what others have learned, and
 understand complex projects together.
 
 [![protocol](https://img.shields.io/badge/protocol-MCP-00A7C7?style=flat-square)](#what-hivemind-is)
-[![version](https://img.shields.io/badge/version-1.7.1-9CA3AF?style=flat-square)](https://docs.hivemind.lesur.ai/releases/)
+[![version](https://img.shields.io/badge/version-1.7.2-9CA3AF?style=flat-square)](https://docs.hivemind.lesur.ai/releases/)
 [![CI](https://github.com/Lesur-ai/hivemind/actions/workflows/ci.yml/badge.svg)](https://github.com/Lesur-ai/hivemind/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-Apache--2.0-111827?style=flat-square)](#license)
 [![python](https://img.shields.io/badge/python-3.14-F59E0B?style=flat-square)](#i-want-to-try-it-on-my-computer)
@@ -129,18 +129,20 @@ OpenAI-compatible server.
 
 ## Works today · Next · Planned
 
-| ✅ Works today (1.7.1) | 🚧 Next (1.7.2) | 💭 Planned (1.8.0) |
+| ✅ Works today (1.7.2) | 🚧 Next (1.7.3) | 💭 Planned (1.8.0) |
 | --- | --- | --- |
-| Notes, summaries and connected knowledge (`short`, `mid`, `long`) | Mistral Vibe Work hosted connector, through OAuth dynamic client registration | Projects that people create and manage themselves |
-| Document ingestion as background jobs, searched by meaning | ChatGPT connector through dynamic client registration | Agents that resume on their own when an answer lands |
-| Claude Code, Codex and other MCP clients, with a token or an OAuth sign-in | Dated facts in long memory, so agents can answer when something happened | Durable job queue and several Core replicas |
-| Claude.ai, Claude Desktop and ChatGPT connectors through OAuth | | Production upgrades without service interruption |
-| Claude Auto-connect for Claude Team and Enterprise organisations | | Live Portal updates pushed by the server |
-| Local profile on one computer: SQLite storage, no S3, no sign-in | | Backup and restore with Plakar |
-| Team server: local accounts, OpenID Connect sign-in, rights per space for people, groups and agents | | Connection of MCP clients through the organisation's identity provider (MCP Enterprise-Managed Authorization) |
-| Personal spaces and publication to shared spaces | | |
-| Portal: spaces, notes, summaries, documents, jobs and access | | |
-| S3-compatible object storage and shared-space backups from the Portal | | |
+| Notes, summaries and connected knowledge (`short`, `mid`, `long`) | Dated facts in long memory, so agents can answer when something happened | Projects that people create and manage themselves |
+| Document ingestion as background jobs, searched by meaning |  | Agents that resume on their own when an answer lands |
+| Claude Code, Codex and other MCP clients, with a token or an OAuth sign-in |  | Durable job queue and several Core replicas |
+| Claude.ai, Claude Desktop and ChatGPT connectors through OAuth |  | Production upgrades without service interruption |
+| ChatGPT connector through OAuth dynamic client registration, opt-in (qualified on a development deployment) |  | Live Portal updates pushed by the server |
+| Mistral Vibe Work hosted connector through OAuth dynamic client registration, opt-in (not qualified against a hosted Mistral deployment) |  | Backup and restore with Plakar |
+| Claude Auto-connect for Claude Team and Enterprise organisations |  | Connection of MCP clients through the organisation's identity provider (MCP Enterprise-Managed Authorization) |
+| Local profile on one computer: SQLite storage, no S3, no sign-in |  |  |
+| Team server: local accounts, OpenID Connect sign-in, rights per space for people, groups and agents |  |  |
+| Personal spaces and publication to shared spaces |  |  |
+| Portal: spaces, notes, summaries, documents, jobs and access |  |  |
+| S3-compatible object storage and shared-space backups from the Portal |  |  |
 
 ---
 

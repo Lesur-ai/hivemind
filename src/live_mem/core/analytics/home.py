@@ -114,7 +114,10 @@ def build(total, req, cov, unverified):
         # The exact union can contain far more than 256 IDs across hours and
         # spaces. Keep all counts, but select only five instead of sorting it.
         ranked = heapq.nsmallest(AGENT_LIMIT, agents, key=lambda ident: (-agents[ident], ident))
-        ranking["rows"] = [{"agent_id": str(UUID(bytes=ident)), "display_name": labels.get(ident),
+        # The current name this caller may see (#3382), else the first label stored with the notes. ``total``
+        # is shared by other sections of the read: names are applied here, never written into it.
+        ranking["rows"] = [{"agent_id": str(UUID(bytes=ident)),
+                            "display_name": req.agent_name(ident, labels.get(ident)),
                             "notes": agents[ident]} for ident in ranked]
         ranking["others"] = {"agents": len(agents) - len(ranked),
                              "notes": sum(agents.values()) - sum(agents[ident] for ident in ranked)}

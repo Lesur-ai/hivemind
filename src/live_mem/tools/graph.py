@@ -132,6 +132,22 @@ def _emit_long_ingest_volatile_optin_audit(
         pass
 
 
+def _long_requester() -> Optional[str]:
+    """#3098: the caller recorded on a LONG indexing operation.
+
+    Same rule as consolidation (``tools/bank.py``): a browser session records
+    its user ID, never its email; any other caller its ``client_name``. Read
+    from this request's effective identity at the tool layer only.
+    """
+    from ..auth.context import get_effective_token_info, is_browser
+
+    info = get_effective_token_info()
+    if not info:
+        return None
+    value = info.get("user_id") if is_browser(info) else info.get("client_name")
+    return value if isinstance(value, str) and value else None
+
+
 def _ontology_access(space_id: str):
     """Shared models need current space-read or precreation operator authority."""
     from ..auth.context import (check_access, check_manage_permission,
@@ -343,7 +359,8 @@ def register(mcp: MCPServer) -> int:
 
             # P3-7: downstream-derived (ADR-0010) — no resolve_sink gate.
             return await get_engine_registry().long_engine().push(
-                space_id, include_volatile=include_volatile
+                space_id, include_volatile=include_volatile,
+                requested_by=_long_requester(),
             )
         except Exception as e:
             from ..auth.context import safe_error
@@ -1039,6 +1056,7 @@ def register(mcp: MCPServer) -> int:
                 space_id=space_id,
                 documents=documents,
                 options=options,
+                requested_by=_long_requester(),
             )
         except Exception as e:
             return safe_error(e, "graph")

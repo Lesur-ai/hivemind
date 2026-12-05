@@ -143,19 +143,29 @@ export function topEntities(graph, count = 10) {
     .sort((a, b) => (b.mentions || 0) - (a.mentions || 0)).slice(0, count);
 }
 
-// Labels go right of their node, else left; a label that would overlap one
-// already placed is dropped (the node keeps its title and list entries).
-export function placeLabels(nodes, size, max = 22) {
-  const placed = [], out = [];
+// Labels go right of their node, else left, wholly inside the W x H drawing (#3103): a name that fits on neither
+// side is shortened with "…", else left out. One that would overlap a label already placed is dropped (the node
+// keeps its title and list entries).
+export function placeLabels(nodes, size, { W, H }, measure = value => value.length * size * 0.56, max = 22) {
+  const placed = [], out = [], height = size * 1.2;
   for (const node of nodes) {
-    const label = text(node.label).slice(0, max), width = label.length * size * 0.56, height = size * 1.2;
-    const options = [{ x: node.x + node.r + 4, anchor: 'start', x0: node.x + node.r + 4 },
-      { x: node.x - node.r - 4, anchor: 'end', x0: node.x - node.r - 4 - width }];
-    const fit = options.find(o => !placed.some(p => o.x0 < p.x1 && o.x0 + width > p.x0
-      && node.y - height / 2 < p.y1 && node.y + height / 2 > p.y0));
-    if (!fit) continue;
-    placed.push({ x0: fit.x0, x1: fit.x0 + width, y0: node.y - height / 2, y1: node.y + height / 2 });
-    out.push({ id: node.id, label, x: fit.x, y: node.y + size * 0.35, anchor: fit.anchor });
+    // Glyphs and their halo reach slightly further than the box compared between labels.
+    if (node.y < size * 0.75 || node.y > H - size * 0.75) continue;
+    const original = text(node.label);
+    for (let length = Math.min(max, original.length); length >= Math.min(2, original.length); length -= 1) {
+      const label = original.length > length ? `${original.slice(0, length - 1)}…` : original, width = measure(label);
+      const options = [{ x: node.x + node.r + 4, anchor: 'start', x0: node.x + node.r + 4 },
+        { x: node.x - node.r - 4, anchor: 'end', x0: node.x - node.r - 4 - width }]
+        .filter(o => o.x0 >= 2 && o.x0 + width <= W - 2);
+      if (!options.length) continue;
+      const fit = options.find(o => !placed.some(p => o.x0 < p.x1 && o.x0 + width > p.x0
+        && node.y - height / 2 < p.y1 && node.y + height / 2 > p.y0));
+      if (fit) {
+        placed.push({ x0: fit.x0, x1: fit.x0 + width, y0: node.y - height / 2, y1: node.y + height / 2 });
+        out.push({ id: node.id, label, x: fit.x, y: node.y + size * 0.35, anchor: fit.anchor });
+      }
+      break;
+    }
   }
   return out;
 }

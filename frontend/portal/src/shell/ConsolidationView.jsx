@@ -123,6 +123,12 @@ function Metrics({ result }) {
   </>;
 }
 
+// #3101: the closed stop cause of a job (label from the view model, exact code beside it).
+function StopCause({ cause, className = 'consol-stop-cause body-small' }) {
+  if (!cause) return null;
+  return <p className={className}>Stop cause: {cause.label !== cause.code ? <>{cause.label} </> : null}<code>{cause.code}</code></p>;
+}
+
 function Advisory({ items }) {
   if (!items.length) return null;
   return <div className="consol-size-advisory">
@@ -246,15 +252,17 @@ function Inspector({ view, CopyComponent }) {
     <AutoCompaction auto={view.auto} />
   </>;
   let outcome = null;
-  if (view.status === 'succeeded') outcome = result;
+  if (view.status === 'succeeded') outcome = <><StopCause cause={view.cause} />{result}</>;
   else if (view.status === 'failed') {
     outcome = <>
       {ds ? <Banner status="danger" title="Failed">{text(view.error)}</Banner> : <div className="state state-error" role="alert"><AlertGlyph /><div>
         <div className="micro-label">Failed</div><ServerMessage message={view.error} />
       </div></div>}
+      <StopCause cause={view.cause} />
       {result}
     </>;
-  } else if (view.message) outcome = <ServerMessage message={view.message} />;
+  } else if (view.message) outcome = <><StopCause cause={view.cause} /><ServerMessage message={view.message} /></>;
+  else outcome = <StopCause cause={view.cause} />;
   const compactReceipt = ds && view.consolidation;
   const identifiers = <>
     {view.space_id ? <MetaRow label="Space"><CopyValue value={view.space_id} /></MetaRow> : null}
@@ -330,6 +338,7 @@ function JobRow({ row }) {
     {row.tiles ? <ConsolidationTiles view={row.tiles} /> : null}
     {row.partial ? <Lozenge status="warning" className="hm-consolidation-partial">Partial completion</Lozenge> : null}
     {row.error ? <Banner status={row.status === 'Failed' ? 'danger' : 'information'} title="Server message">{row.error}</Banner> : null}
+    <StopCause cause={row.cause} className="hm-consolidation-muted consol-stop-cause" />
     {row.code ? <p className="hm-consolidation-muted">Status code: <code>{row.code}</code></p> : null}
   </article>;
 }

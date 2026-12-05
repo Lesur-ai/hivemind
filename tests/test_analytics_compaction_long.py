@@ -78,11 +78,11 @@ def config(memory='memory-1',url='http://graph/mcp'):
     return SimpleNamespace(url=url,memory_id=memory,token='SECRET')
 
 
-def submit(writer, space='alpha', *, job='ingest_1', state='queued', memory='memory-1'):
+def submit(writer, space='alpha', *, job='ingest_1', state='queued', memory='memory-1', **requester):
     writer.long_activity.submitted(space,config(memory),
         [dict(source_path='PRIVATE/path',content_base64='aMOp')],
         dict(status='ok',items=[dict(status=state,job_id=job,source_path='PRIVATE/path')]),
-        queued_at=writer.started_at)
+        queued_at=writer.started_at, **requester)
     return operations(writer,'long_document')[-1]
 
 
@@ -104,7 +104,8 @@ def test_document_coalescing_destinations_and_measured_utf8(writer):
 
 
 def test_document_terminal_real_creation_counts_and_missing_is_null(writer):
-    submit(writer)
+    # #3098: the tool layer's requester is written on the row and kept by its revisions.
+    assert submit(writer, requested_by='codex')['requested_by'] == 'codex'
     row, = writer.long_activity.rows.values()
     job = dict(job_id='ingest_1',status='succeeded',created_entities=3,created_relations=2,
                started_at=writer.started_at,finished_at=writer.started_at)
@@ -113,6 +114,10 @@ def test_document_terminal_real_creation_counts_and_missing_is_null(writer):
     assert terminal['state']=='succeeded'
     assert (terminal['created_entities'],terminal['created_relations'])==(3,2)
     assert terminal['rev']==1
+    assert terminal['requested_by']=='codex'
+    # An unrecordable requester leaves the field empty; it never drops the operation.
+    assert submit(writer, job='ingest_2', requested_by='bad\x00label')['requested_by'] is None
+    assert submit(writer, job='ingest_3')['requested_by'] is None
 
 
 def test_document_history_loss_and_persisted_proof(writer):
@@ -150,6 +155,7 @@ def test_archive_attempts_survive_ack_retry_counter_reset(writer):
     record.update(failures=0,error=None)
     worker.archive('alpha',record,state='succeeded')
     row=operations(writer,'long_archive')[-1]
+    assert row['requested_by'] is None  # #3098: automatic captures keep no requester.
     assert row['attempts']==3
     assert row['failed_passes']==2
     assert row['documents']==1 and row['bytes']==12
@@ -159,7 +165,7 @@ def test_archive_attempts_survive_ack_retry_counter_reset(writer):
 
 async def test_restart_restores_active_only_current_generation(writer):
     from live_mem.core.analytics.long_activity import LongActivity
-    submit(writer)
+    submit(writer, requested_by='codex')
     await writer.registry.for_write('alpha')
     await writer._form()
     await writer._send(writer._now(),ignore_backoff=True)
@@ -168,6 +174,9 @@ async def test_restart_restores_active_only_current_generation(writer):
     row,=resumed.rows.values()
     assert row['state']=='queued'
     assert row['measures']['bytes_submitted']==3
+    assert row['requested_by']=='codex'  # #3098: a Core restart keeps the requester.
+    revised=resumed._revise(row,state='succeeded')
+    assert revised['requested_by']=='codex' and operations(writer,'long_document')[-1]['requested_by']=='codex'
     await writer.registry.start_new('alpha','2026-10-13T00:00:00+00:00')
     resumed=LongActivity(writer)
     await resumed.restore()
@@ -250,9 +259,13 @@ async def test_submission_real_bridge_records_receipt_not_paths(writer,monkeypat
     client=SimpleNamespace(call_tool=AsyncMock(return_value=dict(status='ok',items=[
         dict(job_id='ingest_1',status='queued',source_path='PRIVATE/path')])) )
     monkeypatch.setattr(bridge,'_make_bound_client',lambda *args,**kwargs:client)
-    result=await bridge.ingest_async('alpha',documents=[dict(source_path='PRIVATE/path',content_base64='aMOp')])
+    result=await bridge.ingest_async('alpha',documents=[dict(source_path='PRIVATE/path',content_base64='aMOp')],
+                                     requested_by='codex')
     assert result['status']=='ok'
     assert operations(writer,'long_document')[0]['bytes_submitted']==3
+    assert operations(writer,'long_document')[0]['requested_by']=='codex'  # #3098
+    # The requester is recorded by Core only: Graph receives no requester argument.
+    assert 'codex' not in json.dumps(client.call_tool.await_args.args, default=str)
     assert 'PRIVATE' not in json.dumps(list(writer._buffer))
 
 

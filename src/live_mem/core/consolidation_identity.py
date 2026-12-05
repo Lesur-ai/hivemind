@@ -127,9 +127,24 @@ def _viewer(info):
     def note_authors(refs):
         return list(dict(author(tuple(ref) if ref is not None else None) for ref in refs).values())
 
+    def agent_names():
+        """``agent_id -> current name`` of the agents this caller may name now (#3382).
+
+        The rule of ``author`` (#2863): a browser member of the tenant gets the
+        name of every active agent of the tenant, a credential only its own.
+        The caller applies a name only to an agent whose notes it may already
+        read, where that agent's name is already shown (roster, SHORT, lanes).
+        One scan of the tenant's agents; no owner and no other field leaves here.
+        """
+        if browser:
+            return {agent['agent_id']: agent['name'] for agent in scoped.scan('agents')
+                    if agent['status'] == 'active' and agent['name']}
+        own = active_agent(principal)
+        return {principal: own['name']} if own is not None and own['name'] else {}
+
     return SimpleNamespace(actions=actions, identity=identity, owned_identity=owned_identity,
                            note_authors=note_authors, principal=principal,
-                           sees_every_owner=browser and operator)
+                           sees_every_owner=browser and operator, agent_names=agent_names)
 
 
 def _read_selected_agents(info, jobs):
@@ -192,6 +207,26 @@ async def project_lane_identities(info, lanes):
         }
         for lane in lanes
     ]
+
+
+def _read_agent_names(info):
+    viewer = _viewer(info)
+    return None if viewer is None else viewer.agent_names()
+
+
+async def current_agent_names(info):
+    """``agent_id -> current name`` for one caller, read now in one authority read, or ``None`` (#3382).
+
+    Analytics shows an agent under this name instead of the label stored with
+    its notes. Names are optional: a caller outside the store (legacy token,
+    local mode) or a failed read gives ``None`` and the stored labels stay.
+    """
+    if not is_native(info):
+        return None
+    try:
+        return await read_authority(_read_agent_names, info)
+    except Exception:
+        return None
 
 
 PERSON_FIELDS = ('owned_by_viewer', 'owner_display_name')

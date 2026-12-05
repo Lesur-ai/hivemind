@@ -79,7 +79,8 @@ Create a **web application** client with these properties:
   public origin works, as long as the provider and the connections file name
   the same one. For Google, use `/auth/oidc/google/callback`: the bundled WAF
   carries a path-exact exception for Google's `scope` echo on that path only.
-- Scopes: at least `openid` and `email`.
+- Scopes: at least `openid` and `email`, plus `profile` for the person's name
+  (step 3).
 - Client authentication: a client secret (`client_secret_basic` or
   `client_secret_post`), a private-key JWT, or none for a public client.
 - The provider must return a verified email claim. Keep the client secret in
@@ -121,25 +122,34 @@ network_policy = { allowed_origins = ["https://idp.example.org:443"], allowed_pr
 client_id = "<client-id>"
 redirect_uri = "https://hivemind.example.org/auth/oidc/callback"
 token_endpoint_auth_method = "client_secret_basic"
-scopes = ["openid", "email"]
+scopes = ["openid", "email", "profile"]
 response_type = "code"
 pkce_method = "S256"
 id_token_signing_algorithms = ["RS256"]
 
 [connections."<connection-id>".claims]
 email = { source = "id_token", pointer = "/email" }
+display_name = { source = "id_token", pointer = "/name" }
 email_attestation = { kind = "verified_claim", selector = { source = "id_token", pointer = "/email_verified" }, encoding = "boolean_true" }
 required_claims = []
 ```
 
-Every key shown is mandatory, even when empty: a missing key, like an unknown
-one, refuses provisioning and startup with `oidc_config_invalid`. The only
-keys that may be left out are `display_name` in `claims`, `evidence` (required
-on a documented issuer variant, see below), `userinfo_endpoint` of the static
-endpoint form, and the client's `client_assertion_alg`,
-`client_assertion_kid` and `id_token_symmetric_secret`. `required_claims` lists
-signed claims that must hold one of the permitted values; leave it empty when
-the allowed email domains are your only restriction.
+The `profile` scope and the `display_name` selector ask the provider for the
+person's name, which fills the account's name at sign-in when the account has
+none; a name already set is kept. Both are optional. Hivemind 1.7.0 refuses a
+sign-in whose mapped name is missing or unusable: map `display_name` only on a
+later release whose [release notes](../releases/index.md) say the claim is
+optional. There, a missing name never refuses sign-in.
+
+Apart from `display_name` in `claims`, every key shown is mandatory, even
+when empty: a missing key, like an unknown one, refuses provisioning and
+startup with `oidc_config_invalid`. The only keys that may be left out are
+`display_name` in `claims`, `evidence` (required on a documented issuer
+variant, see below), `userinfo_endpoint` of the static endpoint form, and the
+client's `client_assertion_alg`, `client_assertion_kid` and
+`id_token_symmetric_secret`. `required_claims` lists signed claims that must
+hold one of the permitted values; leave it empty when the allowed email
+domains are your only restriction.
 
 Every endpoint origin must appear in `allowed_origins`, written with its
 explicit port (`https://idp.example.org:443`). The file holds no secret: the

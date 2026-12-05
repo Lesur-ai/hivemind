@@ -59,16 +59,21 @@ in the Portal (see [OpenID Connect sign-in](../install/oidc.md)).
 
 1. Open **Users & Groups → Users**.
 2. Select **Create local user** and enter the person's email.
-3. Copy the one-use setup access from **Hand over this setup access** and send
+3. Optionally, under **Groups**, tick the groups the person joins. The list
+   shows the active groups you can add members to. The person gets the access
+   of these groups from their first sign-in.
+4. Copy the one-use setup access from **Hand over this setup access** and send
    it to the person privately. It is shown once and expires after 24 hours.
-   Whoever holds it can set a password and sign in as this user.
-4. The person opens the Portal, pastes the setup access, chooses a password,
+   Whoever holds it can set a password and sign in as this user. If a group
+   could not be added, this dialog names it: add the person from that group's
+   drawer with **Add member**.
+5. The person opens the Portal, pastes the setup access, chooses a password,
    scans the authenticator code and saves the eight recovery codes, which are
    shown once.
 
 The account is **Pending** until its first completed sign-in, then
-**Active**. Creating an account grants nothing: once it is Active, give it access
-with the tasks below. An email conflict creates or links nothing: use **Add local sign-in** on
+**Active**. Creating an account grants nothing beyond the groups chosen at
+creation: give it other access with the tasks below. An email conflict creates or links nothing: use **Add local sign-in** on
 the existing user instead. Hivemind never merges two accounts because their
 names or emails match.
 

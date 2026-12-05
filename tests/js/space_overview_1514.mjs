@@ -282,13 +282,18 @@ const controller = createSpaceController({ mount, spaceId: 'demo', identity, pub
   callTool: async (tool, args) => { transport.push([tool, args]); return { status: 'ok', space_id: 'demo' }; },
   readers: { conditions: { tab: '*', read: async context => {
     await assert.rejects(context.call('space_activity_summary', { space_ids: 'another' }), /scope mismatch/);
-    return context.call('space_activity_summary', { window: '30d' });
+    const summary = await context.call('space_activity_summary', { window: '30d' });
+    // #3156: the Activity reader's ledger page is fenced the same way.
+    await assert.rejects(context.call('space_activity_operations', { space_ids: 'demo,another' }), /scope mismatch/);
+    await context.call('space_activity_operations', { families: 'long_document' });
+    return summary;
   } } } });
 await controller.refresh(); const switching = controller.select('settings');
 assert(snapshot.sections.conditions.data, 'common observations survive the tab read');
 await switching;
 assert.equal(transport.filter(c => c[0] === 'space_activity_summary').length, 2);
 assert.deepEqual(transport[1], ['space_activity_summary', { window: '30d', space_ids: 'demo' }]);
+assert.deepEqual(transport.filter(c => c[0] === 'space_activity_operations'), Array(2).fill(['space_activity_operations', { families: 'long_document', space_ids: 'demo' }]));
 assert.equal(snapshot.sections.conditions.status, 'ready'); controller.dispose();
 
 // #2157 live Overview: paced readers, the call budget of one open page, and "—" for every unmeasured value.

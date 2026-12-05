@@ -145,6 +145,7 @@ GUARDED_ROUTES = frozenset({
     'agents',              # operator agent creation and association
     'credentials',         # operator credential issuance for any agent
     'providers',           # OIDC provider installation and secrets
+    'oauth-clients',       # static OAuth client registration (#2645)
     'groups', 'projects', 'members', 'grants', 'deployment-grants',  # rights changes
     'operator-archive-rebuild',
     'space-settings',      # operator settings without a grant, incl. consent revocation (#2196)

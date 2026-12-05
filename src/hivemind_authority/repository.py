@@ -846,6 +846,7 @@ class Repository(AuditOperations):
         self._deployment_id, self._columns, self._keys = deployment_id, columns, keys
         self.schema_version = schema_version
         self._context = ContextVar(f'authority-{id(self)}', default=None)
+        self._checkpoint_path = None  # #3433: only Core's configured stores shorten verification
 
     @property
     def _db(self):
@@ -975,9 +976,10 @@ class Repository(AuditOperations):
         finally:
             AUDIT_FENCE.reset(token)
 
-    def verify_audit(self):
+    def verify_audit(self, *, full=False):
+        """Verify the store; ``full`` ignores the verification checkpoint (#3433)."""
         with self._session():
-            return self._verify_current()
+            return self._verify_current(full=full)
 
     def _set_operational_time(self, at_utc):
         db, pending, _, deleted, audit = self._context.get()

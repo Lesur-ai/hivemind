@@ -776,7 +776,8 @@ test('an unconfirmed mutation is retried explicitly with the identical prepared 
   await page.route(`${ORIGIN}/api/auth17/browser/access/actions`, route => {
     requests.push(route.request().postDataJSON());
     if (requests.length === 1) return route.fulfill({ status: 503, json: { error: 'control_state' } });
-    if (requests.length === 2) return route.fulfill({ status: 403, json: { error: 'step_up_required' } });
+    if (requests.length === 2) return route.fulfill({ status: 429, body: '', headers: { 'Retry-After': '30' } });
+    if (requests.length === 3) return route.fulfill({ status: 403, json: { error: 'step_up_required' } });
     return route.fulfill({ json: { status: 'committed', credential_id: id(8), secret: null } });
   });
   await openIdentity(page);
@@ -788,13 +789,19 @@ test('an unconfirmed mutation is retried explicitly with the identical prepared 
   expect(requests).toHaveLength(1);
   await expect(page.locator('#logoutBtn')).toBeEnabled();
   const retry = page.getByRole('button', { name: 'Retry the same unconfirmed request', exact: true });
+  // #3124: a rate-limited retry ran nothing, but the first attempt may have: the request stays unconfirmed.
+  await retry.click();
+  await expect(page.getByRole('alert')).toContainText('Too many requests were sent in a short time, so this request was not run. Try again in 30 seconds.');
+  await expect(page.getByText(`Unconfirmed request ${requests[0].parent_request_id}.`, { exact: true })).toBeVisible();
+  await expect(page.getByText(/was refused. Check current state/)).toHaveCount(0);
+  await expect(retry).toBeEnabled();
   await retry.click();
   const stepUp = page.getByRole('dialog', { name: 'Confirm it is you', exact: true });
   await stepUp.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(retry).toBeEnabled();
   await retry.click();
   await expect(page.getByText(/one-time secret is unavailable/)).toBeVisible();
-  expect(requests).toEqual([requests[0], requests[0], requests[0]]);
+  expect(requests).toEqual([requests[0], requests[0], requests[0], requests[0]]);
   await expect(page.getByRole('dialog', { name: 'Save this credential now' })).toHaveCount(0);
   await page.route(`${ORIGIN}/api/auth17/browser/access/actions`, route => route.fulfill({ status: 503, json: { error: 'control_conflict' } }));
   const again = await chooseAgent(page);
@@ -1055,12 +1062,22 @@ test('self revocation explains a missing independent phase worker', async ({ pag
   await expect(page.getByRole('table', { name: 'API tokens', exact: true }).getByRole('button', { name: /^Actions for / })).toHaveCount(0);
 });
 
-test('an external WAF refusal keeps self credential issuance available', async ({ page }) => {
+// #1860: a bare 403 from the edge, and #3124: a 429 rate limit (empty body, from the WAF), ran nothing: each is a
+// refusal and a new request can start at once. A 502, a network failure and a timeout have an unknown outcome:
+// the request stays unconfirmed and only its identical retry is offered.
+const edgeAnswers = [
+  { name: 'an external WAF refusal', answer: route => route.fulfill({ status: 403, body: '' }), refusal: ['blocked before reaching Hivemind', 'firewall logs'] },
+  { name: 'a WAF rate limit', answer: route => route.fulfill({ status: 429, body: '' }), refusal: ['Too many requests were sent in a short time, so this request was not run.', 'Wait a moment, then try again.'] },
+  { name: 'a 502 answer', answer: route => route.fulfill({ status: 502, body: '' }) },
+  { name: 'a network failure', answer: route => route.abort('failed') },
+  { name: 'a timeout', answer: route => route.abort('timedout') },
+];
+for (const { name, answer, refusal } of edgeAnswers) test(`${name} ${refusal ? 'keeps self credential issuance available' : 'leaves self credential issuance unconfirmed'}`, async ({ page }) => {
   const { calls, view } = await portal(page, 'read', 'light', { store: true });
   const requests = [];
   await page.route(`${ORIGIN}/api/auth17/browser/access/actions`, route => {
     requests.push(route.request().postDataJSON());
-    if (requests.length === 1) return route.fulfill({ status: 403, body: '' });
+    if (requests.length === 1) return answer(route);
     return route.fallback();
   });
   await openIdentity(page, 'account');
@@ -1070,24 +1087,37 @@ test('an external WAF refusal keeps self credential issuance available', async (
   const issue = form.getByRole('button', { name: 'Issue API token', exact: true });
   const description = form.getByRole('textbox', { name: 'Description', exact: true });
   const delivery = page.getByRole('dialog', { name: 'Save this credential now', exact: true });
+  const retry = page.getByRole('button', { name: 'Retry the same unconfirmed request', exact: true });
   await description.fill('Reporting');
   await issue.click();
-  await expect(form.getByRole('alert')).toContainText('blocked before reaching Hivemind');
-  await expect(form.getByRole('alert')).toContainText('firewall logs');
-  await expect(form.getByRole('alert')).not.toContainText('Sign in again');
-  await expect(description).toHaveValue('Reporting');
-  await expect(issue).toBeEnabled();
-  await expect(delivery).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Retry the same unconfirmed request', exact: true })).toHaveCount(0);
-  expect(requests).toHaveLength(1);
-  expect(calls).toHaveLength(0);
-  expect(view.credentials).toHaveLength(0);
-
-  await issue.click();
+  if (refusal) {
+    for (const text of refusal) await expect(form.getByRole('alert')).toContainText(text);
+    await expect(form.getByRole('alert')).not.toContainText('Sign in again');
+    await expect(form.getByRole('alert')).not.toContainText('could not be confirmed');
+    // A rate limit asks for the same request later, never a corrected one.
+    await expect(page.getByText(/was refused. Check current state/)).toHaveCount(name === 'a WAF rate limit' ? 0 : 1);
+    await expect(description).toHaveValue('Reporting');
+    await expect(issue).toBeEnabled();
+    await expect(delivery).toHaveCount(0);
+    await expect(page.getByText('Unconfirmed operation', { exact: true })).toHaveCount(0);
+    await expect(retry).toHaveCount(0);
+    expect(requests).toHaveLength(1);
+    expect(calls).toHaveLength(0);
+    expect(view.credentials).toHaveLength(0);
+    await issue.click();
+  } else {
+    await expect(page.getByText('Unconfirmed operation', { exact: true })).toBeVisible();
+    await expect(page.getByText(`Unconfirmed request ${requests[0].parent_request_id}.`, { exact: true })).toBeVisible();
+    await expect(form).toHaveCount(0);
+    expect(requests).toHaveLength(1);
+    await retry.click();
+  }
   await expect(delivery.getByLabel('One-time token', { exact: true })).toHaveValue('hm_test_only_713');
   expect(requests).toHaveLength(2);
   expect(requests[0]).toMatchObject({ route: 'self.credentials', request: { agent_id: id(2), description: 'Reporting' } });
-  expect(requests[1].parent_request_id).not.toBe(requests[0].parent_request_id);
+  // A refused request is corrected by a new one; an unconfirmed one is only retried identically.
+  if (refusal) expect(requests[1].parent_request_id).not.toBe(requests[0].parent_request_id);
+  else expect(requests[1].parent_request_id).toBe(requests[0].parent_request_id);
   expect(requests[1].request).toEqual(requests[0].request);
   expect(calls).toEqual([requests[1]]);
   expect(view.credentials).toHaveLength(1);

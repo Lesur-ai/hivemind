@@ -273,4 +273,54 @@ assert.match(progressTiles(job('succeeded', { phase: 'done', batch_size: 3, note
     assert.equal(progressTiles(running), legacyHtml, 'the legacy document keeps its markup');
 }
 
+// #3101: a failed run that completed no batch is not partial, and the stop cause
+// comes only from the closed `diagnostic` (top level, then result.diagnostic).
+{
+    const model = value => JSON.parse(JSON.stringify(value));
+    const quota = { cause: 'provider_quota_exhausted', category: 'permanent', phase: 'generation',
+        acquired: { notes: 0, batches: 0 }, remaining: { notes: 5, batches: 1 } };
+    const stopped = 'Consolidation stopped at batch 1/1 (batch_llm_failed) before changing any live bank file, note, or metadata.';
+    // The QA 1.7.0 RC2 job shape.
+    const rc2 = job('failed', { phase: 'failed', batch_size: 5, notes_total: 5, notes_done: 0, batches_total: 1, batches_done: 0, current_batch: 1 },
+        { error: stopped, diagnostic: quota, result: { status: 'error', failure_reason: 'batch_llm_failed', failed_batch: 1,
+            notes_total: 5, notes_processed: 0, notes_remaining: 5, batches_total: 1, batches_completed: 0 } });
+    const quotaLabel = 'The AI provider refused the request: the account quota is used up.';
+    const row = jobRow(rc2);
+    assert.doesNotMatch(row, /Partial completion/, 'no batch completed: not partial');
+    assert.match(row, /Stop cause/);
+    assert.ok(row.includes(quotaLabel), 'plain-language cause in the row');
+    assert.match(row, /<code>provider_quota_exhausted<\/code>/, 'exact code in the row');
+    const view = model(jobView(rc2));
+    assert.equal(view.result.partial, '', 'no partial line in Details');
+    assert.deepEqual(view.cause, { code: 'provider_quota_exhausted', label: quotaLabel });
+    const details = renderJob(rc2);
+    assert.doesNotMatch(details, /Partial completion/);
+    assert.ok(details.includes(quotaLabel) && details.includes('<code>provider_quota_exhausted</code>'));
+    // A batch acquired in the diagnostic alone, out of more than one, is partial.
+    const acquired = { ...rc2, diagnostic: { ...quota, acquired: { notes: 2, batches: 1 }, remaining: { notes: 3, batches: 1 } },
+        result: { ...rc2.result, batches_total: 2, batches_completed: undefined } };
+    assert.match(jobRow(acquired), /Partial completion/);
+    assert.equal(model(jobView(acquired)).result.partial, 'Partial completion: 1 of 2 batches.');
+    // Every batch completed: not partial.
+    const complete = { ...rc2, result: { ...rc2.result, batches_total: 2, batches_completed: 2 } };
+    assert.doesNotMatch(jobRow(complete), /Partial completion/);
+    // The result's own diagnostic is read when the job has none; the top level wins.
+    const nested = { ...rc2, diagnostic: undefined, result: { ...rc2.result, diagnostic: { ...quota, cause: 'provider_timeout', category: 'transient' } } };
+    assert.deepEqual(model(jobView(nested)).cause, { code: 'provider_timeout', label: 'The AI provider did not answer in time.' });
+    assert.equal(model(jobView({ ...nested, diagnostic: quota })).cause.code, 'provider_quota_exhausted');
+    // An unknown code is shown as the code; no diagnostic, no cause line.
+    const future = { ...rc2, diagnostic: { ...quota, cause: 'future_cause' } };
+    assert.deepEqual(model(jobView(future)).cause, { code: 'future_cause', label: 'future_cause' });
+    assert.match(jobRow(future), /Stop cause: <code>future_cause<\/code>/);
+    const bare = { ...rc2, diagnostic: undefined };
+    assert.equal(model(jobView(bare)).cause, null);
+    assert.doesNotMatch(jobRow(bare) + renderJob(bare), /Stop cause/);
+    // Only the closed cause code is read: never error, message or any other field.
+    const leaky = { ...rc2, error: 'quota exceeded for key sk-123', message: 'provider said <x>',
+        diagnostic: { cause: 'provider says: key sk-123 <b>', phase: 'generation', detail: 'sk-123' } };
+    assert.equal(model(jobView(leaky)).cause, null, 'a cause that is not a closed code is not shown');
+    assert.doesNotMatch(jobRow({ ...leaky, error: '' }), /sk-123|Stop cause/);
+    assert.equal(model(jobView({ ...bare, error: 'provider_quota_exhausted' })).cause, null, 'error text is never a cause');
+}
+
 console.log('admin consolidation tiles runtime: ok');

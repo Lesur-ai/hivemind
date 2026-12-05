@@ -640,3 +640,43 @@ provider with that subject. If you cannot, suspend or delete the account under
 sign-in; see
 [offboard a person](product/administer/identity-access.md#offboard-a-person).
 Nothing is revoked automatically.
+
+### Ask the provider for the person's name
+
+At OIDC sign-in Hivemind fills an account's empty name from the claim that the
+connection maps as `display_name`. A connection without that mapping supplies no
+name, so its accounts, such as those imported from 1.6 with an email only, stay
+unnamed.
+
+**Hivemind 1.7.0 refuses every sign-in whose mapped name claim is missing or
+unusable.** Add the two settings below only on a later release whose release
+notes say that a mapped display-name claim is optional.
+
+1. Allow the client registered at your provider to request the `profile` scope.
+   For Google, first make sure the connection's redirect URI uses the
+   `/auth/oidc/google/callback` path, in the connections file and at Google:
+   Google echoes the granted scopes on the callback, and the bundled WAF accepts
+   the echo of `profile` only on that path.
+2. In the [connections file](AUTH17_OIDC_CONNECTIONS_FILE.md#file-format), add
+   `profile` to the connection's existing `scopes` and add `display_name` to its
+   existing `claims` table:
+
+    ```toml
+    # in [connections."<connection-id>".client]
+    scopes = ["openid", "email", "profile"]
+
+    # in [connections."<connection-id>".claims]
+    display_name = { source = "id_token", pointer = "/name" }
+    ```
+
+3. Restart Core, which reads the file at startup. The connection needs no new
+   provisioning.
+
+After the restart:
+
+- Each unnamed account is named at its next sign-in through that connection,
+  when the provider sends a usable name. A session that is already open stays
+  signed in and names nothing.
+- A name already set, by an operator or by an earlier sign-in, is kept.
+- A sign-in or identity confirmation started before the restart cannot finish:
+  the person sees **This sign-in cannot be completed** and starts it again.

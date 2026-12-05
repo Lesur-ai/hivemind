@@ -713,13 +713,96 @@
         return selection.summary || selection.label;
     }
 
+    // #3101: why a job stopped, read only from the closed `diagnostic` object
+    // (docs/MCP_TOOLS_SPEC.md): the job's own, else its result's. Its cause is
+    // a closed code; free text (error, message) is never a cause. A known code
+    // has a plain-language label; any other code is shown as the code.
+    const STOP_CAUSES = Object.freeze({
+        provider_timeout: 'The AI provider did not answer in time.',
+        provider_rate_limited: 'The AI provider limited the request rate.',
+        provider_unavailable: 'The AI provider was unavailable.',
+        provider_auth: 'The AI provider refused the credentials.',
+        provider_quota_exhausted: 'The AI provider refused the request: the account quota is used up.',
+        provider_unsupported: 'The AI provider does not support this request.',
+        provider_invalid_request: 'The AI provider rejected the request as invalid.',
+        provider_content_rejected: 'The AI provider rejected the content.',
+        provider_invalid_response: 'The AI provider returned an invalid response.',
+        provider_unconfigured: 'No AI provider is configured.',
+        cooldown_active: 'A cool-down after earlier failures was still active.',
+        context_window_exhausted: 'A batch is larger than the model context window.',
+        correction_window_exhausted: 'A correction prompt was larger than the model context window.',
+        model_invalid_json: 'The model answer was not valid JSON.',
+        model_empty_response: 'The model returned an empty answer.',
+        model_truncated: 'The model answer was cut off.',
+        model_invalid_encoding: 'The model answer had an invalid encoding.',
+        model_invalid_plan: 'The model answer was not a valid plan.',
+        batch_budget_exhausted: 'The batch allowance is used up.',
+        batch_budget_invalid: 'The batch allowance is invalid.',
+        metadata_invalid: 'The space metadata is invalid.',
+        capacity_exceeded: 'The stored content exceeds a size limit.',
+        write_capacity_exceeded: 'The planned write exceeds a size limit.',
+        automation_capacity: 'The automatic consolidation quota is paused.',
+        journal_selection_required: 'The consolidation journal needs a note selection.',
+        journal_recovery_required: 'The consolidation journal needs recovery.',
+        journal_refused: 'The consolidation journal refused the change.',
+        authority_refused: 'The authority store refused the change.',
+        space_unavailable: 'The space is unavailable.',
+        maintenance_paused: 'A backup or import of the space paused writes.',
+        oauth_policy_missing: 'The worker was started without the OAuth policy.',
+        effect_unsettled: 'A write is not settled: an operator must act.',
+        recovery_required: 'Bank recovery is required: an operator must act.',
+        storage_conflict: 'A storage write conflicted with another change.',
+        storage_failed: 'A storage write failed.',
+        metadata_update_failed: 'The metadata update failed.',
+        finalization_failed: 'The run could not be finalized.',
+        provenance_refused: 'The provenance record was refused.',
+        authorization_revoked: 'The authorization of the request was revoked.',
+        authorization_expired: 'The authorization of the request expired.',
+        plan_refused: 'The plan was refused.',
+        prompt_failed: 'The prompt could not be built.',
+        unknown: 'The cause was not observed.',
+    });
+    const CAUSE_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/;
+    const plainObject = value => !!value && typeof value === 'object' && !Array.isArray(value);
+
+    function jobDiagnostic(job) {
+        if (plainObject(job?.diagnostic)) return job.diagnostic;
+        return plainObject(job?.result) && plainObject(job.result.diagnostic) ? job.result.diagnostic : null;
+    }
+
+    function stopCause(job) {
+        const code = jobDiagnostic(job)?.cause;
+        if (typeof code !== 'string' || !CAUSE_CODE_RE.test(code)) return null;
+        return { code, label: Object.hasOwn(STOP_CAUSES, code) ? STOP_CAUSES[code] : code };
+    }
+
+    // Batches a run completed and planned. A run is partial only when its result
+    // says so, or when at least one batch completed and fewer than all did.
+    function batchCounts(result, diagnostic) {
+        const count = value => (Number.isSafeInteger(value) && value >= 0 ? value : null);
+        const reported = count(result?.batches_completed);
+        const acquired = count(diagnostic?.acquired?.batches);
+        const completed = reported === null ? acquired : acquired === null ? reported : Math.max(reported, acquired);
+        return { completed, total: count(result?.batches_total), remaining: count(diagnostic?.remaining?.batches) };
+    }
+
+    function partialRun(result, diagnostic) {
+        if (plainObject(result) && (result.status === 'partial' || result.partial === true)) return true;
+        const { completed, total, remaining } = batchCounts(result, diagnostic);
+        return completed !== null && completed > 0 && (total !== null ? completed < total : remaining > 0);
+    }
+
+    function stopCauseLine(cause) {
+        if (!cause) return '';
+        const text = cause.label === cause.code ? '' : `${esc(cause.label)} `;
+        return `<p class="consol-stop-cause body-small">Stop cause: ${text}<code>${esc(cause.code)}</code></p>`;
+    }
+
     // One job row, display-ready for either document.
     function rowView(job) {
         const jid = String(job.job_id || '');
         const sid = String(job.space_id || '');
-        const partial = !!(job.result && (job.result.status === 'partial' || job.result.partial === true
-            || (Number.isFinite(job.result.batches_completed) && Number.isFinite(job.result.batches_total)
-                && job.result.batches_completed < job.result.batches_total)));
+        const partial = partialRun(job.result, jobDiagnostic(job));
         const labels = { running: 'Running', queued: 'Queued', succeeded: 'Completed', failed: 'Failed' };
         const status = Object.hasOwn(labels, job.status) ? labels[job.status] : 'Unknown';
         const severity = job.status === 'failed' ? 'error' : partial || ['running', 'queued'].includes(job.status) ? 'warn' : job.status === 'succeeded' ? 'ok' : 'neutral';
@@ -732,6 +815,7 @@
             position: job.status === 'queued' && Number.isSafeInteger(job.queue_position) && job.queue_position >= 2 ? job.queue_position : null,
             scope_label: scopeLabel(job), requested_by: job.requested_by ? String(job.requested_by) : '',
             error: job.error ? String(job.error) : '', code: status === 'Unknown' ? String(job.status || 'Not reported') : '',
+            cause: stopCause(job),
             tiles: owned() && active ? tilesView(job) : null,
         };
     }
@@ -748,6 +832,7 @@
             ${row.active ? progressTiles(job) : ''}
             ${row.partial ? '<p class="consol-partial body-small">Partial completion</p>' : ''}
             ${row.error ? serverMessage(row.error) : ''}
+            ${stopCauseLine(row.cause)}
             ${row.code ? `<p class="body-small">Status code: <code>${esc(row.code)}</code></p>` : ''}
         </article>`;
     }
@@ -838,7 +923,7 @@
     }
 
     // Result of a finished job as display-ready rows; null without a result.
-    function resultView(result) {
+    function resultView(result, diagnostic = null) {
         if (!result || typeof result !== 'object') return null;
         // Zero-notes short form: only when the run had zero notes.
         // A stop at the first batch leaves notes_processed at 0 with notes_total > 0
@@ -876,15 +961,16 @@
             ['Duration (s)', result.duration_seconds],
         ].filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => [k, String(v)]);
         let partial = '';
-        if (typeof result.batches_completed === 'number' && typeof result.batches_total === 'number'
-            && result.batches_completed < result.batches_total) {
-            partial = `Partial completion: ${result.batches_completed} of ${result.batches_total} batches.`;
+        const batches = batchCounts(result, diagnostic);
+        if (batches.completed !== null && batches.total !== null && batches.completed < batches.total
+            && partialRun(result, diagnostic)) {
+            partial = `Partial completion: ${batches.completed} of ${batches.total} batches.`;
         }
         return { nothing: '', rows, partial };
     }
 
     function renderResultMetrics(result) {
-        const view = resultView(result);
+        const view = resultView(result, jobDiagnostic({ result }));
         if (!view) return '';
         if (view.nothing) return `<div class="consol-nothing"><span class="micro-label">Nothing to do</span>${serverMessage(view.nothing)}</div>`;
         const cells = view.rows.map(([k, v]) => `<tr><th scope="row">${esc(k)}</th><td class="num mono">${esc(v)}</td></tr>`).join('');
@@ -923,7 +1009,8 @@
                 .filter(pair => pair[1]).map(pair => [pair[0], String(pair[1])]),
             queue_position: Number(job.queue_position), error: text(job.error), message: text(job.message),
             tiles: job.kind === 'manual_compaction' && !active ? null : tilesView(job),
-            result: resultView(job.result), advisory: advisoryItems(job.result),
+            result: resultView(job.result, jobDiagnostic(job)), advisory: advisoryItems(job.result),
+            cause: stopCause(job),
             auto: auto ? {
                 status: text(auto.status), recovery_required: auto.recovery_required === true,
                 started_at: typeof auto.started_at === 'string' ? auto.started_at : '',
@@ -979,6 +1066,7 @@
             ${automaticTrigger(job) ? `<div class="state" role="status">${esc(automaticTrigger(job))}</div>` : ''}
             ${job.kind === 'manual_compaction' && !['running', 'queued'].includes(job.status) ? '' : progressTiles(job)}
             <div class="consol-jobmeta">${meta.join('')}${posLine ? `<div class="consol-jobmeta-row">${posLine}</div>` : ''}</div>
+            ${stopCauseLine(stopCause(job))}
             ${statusBlock}
         </div>`;
     }
