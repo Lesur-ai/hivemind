@@ -20,6 +20,143 @@ linked guides when installing or upgrading.
   coherent capture and guarded restore. Align roadmap references; no backup
   implementation, runtime qualification or release is delivered by this plan.
 
+## [1.7.3] — 2026-12-16
+
+Hivemind 1.7.3 is a maintenance release for the 1.7 line.
+**Release identity.** Hivemind now reports runtime version `1.7.3`.
+The Python package version is also `1.7.3`.
+
+**Upgrade.** From 1.7.2, stop Core and its workers, keep a complete recovery
+point and switch to the Hivemind, embedded Graph Memory and WAF images built
+from the same source. Run `migrate --to-version 7` once before starting Core.
+It saves one snapshot at schema 5 and applies steps 6 and 7 in order. See
+[Upgrade the authority store to schema 7](docs/product/operate/upgrade.md#upgrade-the-authority-store-to-schema-7).
+Returning to 1.7.2 means restoring the original schema 5 snapshot and loses
+what was written after it. A complete space archive is imported only by the
+product version that created it: import the archives you downloaded from 1.7.2
+before the upgrade, and take new backups after it.
+
+**Automatic consolidation.** After the upgrade, every space without its own
+automatic consolidation setting, personal spaces included, consolidates on its
+own once it holds `AUTO_CONSOLIDATION_THRESHOLD` waiting notes, which calls the
+language model. To avoid that, set `AUTO_CONSOLIDATION_THRESHOLD=0` in `.env`
+before starting Core: see
+[Automatic consolidation after 1.7.3](docs/product/operate/upgrade.md#automatic-consolidation-after-173).
+A space backup does not carry that setting in 1.7.3: a restored space follows
+the instance setting until its own automatic consolidation setting is set
+again.
+
+A leftover `HIVEMIND_MESH_INVITATION_TTL_SECONDS` in `.env` must be removed or
+equal `3600`; any other value stops startup.
+
+From 1.7.0 or 1.7.1, check first the points listed under those versions below.
+
+A 1.6 deployment still follows the
+[1.6 to 1.7 upgrade guide](docs/UPGRADE_1_6_TO_1_7.md).
+
+Hivemind OSS is strictly mono-tenant; the `space_id` allowlist is not a tenant
+boundary; the Portal extension seam is described in
+[`docs/EXTENSION_POINTS.md`](docs/EXTENSION_POINTS.md). Upgrading from
+separate Live Memory and Graph Memory services is covered by the
+[migration guide](docs/MIGRATION_LIVE_GRAPH_TO_HIVEMIND.md).
+
+### Changes
+
+- Spaces shows short-term memory, mid-term memory, Memory Vault captures and indexed documents in separate columns, including for your personal space.
+
+- Large spaces no longer replay their entire history of confirmed memory writes while
+  claiming a job. Audit retention releases the writer lock between batches.
+
+- Operators can now set up hosted connector registration (ChatGPT, Mistral Vibe Work) in the Portal, under Users &
+  Groups › OAuth clients: create the connector's client, add it to the registration profile, and see the callback a
+  refused connector sent. No policy file edit or restart is needed. The offline upgrade to schema 7 includes this change.
+  An existing `dcr` entry in the OAuth policy file keeps working until a profile is saved in the Portal.
+
+- When the Memory Vault index needs rebuilding, for example after an embedding profile change, Memory → Long now shows
+  the reason and the rebuild button above the archives. Documents also points to it, because reindexing documents does
+  not rebuild the Memory Vault index.
+
+- Agents connected with an API token or OAuth now see `long_push` in their tool list, so they can send a space's
+  memory bank to long-term memory when they have write access to it.
+
+- Full audit checks and export catch-up use bounded memory for historical events.
+  Allow temporary disk space for the history being checked.
+
+- Preparing audit retention batches uses less memory when a large history is eligible for deletion.
+
+- Drafting, revising, submitting or withdrawing a publication now needs write
+  access to your personal space. An agent or connection that can only read it
+  can still list and read its publications.
+
+- Operators can let every pending installed or imported account of an email domain sign in for the first
+  time through one chosen OIDC connection, instead of assigning each account by its user ID. A per-account
+  assignment still takes precedence. The rule covers operator accounts too, so enable it only if your
+  identity provider's organization controls who receives the domain's addresses.
+
+- Automatic consolidation now runs in every space under the instance setting `AUTO_CONSOLIDATION_THRESHOLD`, without anyone having to turn it on and without a limit on the number of runs. A space can still set its own threshold or turn it off, and an operator can stop it; removing the person who set it changes nothing. After the upgrade from 1.7.2, every space without its own setting starts consolidating automatically, including personal spaces and spaces an operator stopped or whose consenting member was removed under 1.7.2; a space with its own explicit threshold or `0` keeps it. Set `AUTO_CONSOLIDATION_THRESHOLD=0` before starting Core to avoid the automatic start.
+
+- An OIDC connection can now declare that its provider guarantees the e-mail addresses it issues (`email_attestation` kind `documented_provider_guarantee`, with a written `evidence`). For such a connection the provider's address counts as verified without an `email_verified` field, which lets providers that never send that field be used. It is off unless you write it for a connection; read what it accepts in the connections file reference and `docs/SECURITY.md` before using it. Every other sign-in check is unchanged.
+
+- Tenant managers can now create shared spaces from the Portal, not only deployment operators. An operator gives the manager role in **Platform Ops → Tenants**. Importing an archive and deleting a space remain operator actions.
+
+- A Core volume too full for an authority snapshot now logs `authority snapshot failed code=snapshot_disk_full`
+  instead of filling up, and the scratch copy a killed snapshot left beside `authority.sqlite` is removed by the
+  next snapshot. An unexpected housekeeping failure also logs its exception type, such as
+  `code=unexpected_error type=OperationalError`.
+
+- The Mesh invitation lifetime is fixed at 3,600 seconds and is no longer shown as a setting. An old
+  `HIVEMIND_MESH_INVITATION_TTL_SECONDS=3600` line in `.env` is harmless; remove it when convenient.
+
+- If hourly summaries are switched on but cannot run (analytics off, local mode, no chat profile), Hivemind now
+  logs a warning at startup and the Configuration view shows the real state and the reason.
+
+- Backing up a large space as a complete archive no longer fails once it holds more than 10,000 files, and the backup
+  can be restored.
+
+- The activity views now reach every space however many there are, spaces with thousands of pending notes show
+  their gauges, and analytics maintenance keeps working after years of history.
+  Slow archive reads no longer hide completed SHORT and MID counts.
+
+- The Mesh page lists every space's readiness again however many spaces the instance holds, and stays correct if
+  spaces are created or deleted while it loads.
+
+- Agents can now read every consolidation record and every agent of a space, page by page.
+
+- The maintenance part of the activity views no longer turns empty on large instances (more than 10,000
+  maintenance jobs in the range, or more than 1,000 spaces).
+
+- Closed publications no longer limit how many drafts you can create. Lists show recent drafts and
+  submissions first after an upgrade. Use “Show older” to reach earlier publications.
+
+- Upgrading from 1.6, switching authentication off and pruning the audit trail now work on
+  instances of any size. They no longer fail once storage holds more than 100,000 objects.
+
+- Consolidation now works through a backlog of any size: a space with thousands of pending notes is consolidated in
+  successive runs, without a capacity error and without a setting to raise.
+
+- Expired entries of the SHORT trash are now removed automatically every day, in every space, as the retention
+  setting says, even in spaces that are no longer consolidated.
+
+- A failed archive capture is no longer paused for good after three failures: it is tried again automatically, with
+  longer and longer pauses, and the status says when.
+
+- Agents can now read every SHORT note and every trash entry of a space, page by page, however many there are.
+
+- Agents can always write a note to a space they may write to, however many notes are waiting for consolidation.
+
+- Microsoft Entra ID: a new installation page shows how to sign in the
+  members of one organization by configuration alone, with the optional
+  claims to add in Entra and the complete connection to write.
+
+- Upgrade from 1.7.2 with one offline command on SQLite or PostgreSQL.
+  If step 7 fails, correct the cause and repeat the command from schema 6.
+  Keep the original snapshot and manifest for rollback.
+
+- The worker checks the audit trail once when it starts. It uses the existing
+  checkpoint when available and verifies the full retained history otherwise.
+
+- Space managers can retry a saved capture with a previous indexing job. Graph requests only allowed types from the frozen catalogue and can repair missing links after a format correction within the existing call limit.
+
 ## [1.7.2] — 2026-12-05
 
 Hivemind 1.7.2 is a maintenance release for the 1.7 line.

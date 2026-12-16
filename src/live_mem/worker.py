@@ -687,7 +687,8 @@ async def start_worker_runtime():
     reservation_guard.register_reservation_checker(check_reservation)
     reservation_guard.register_direct_local_checker(check_provenance)
     try:
-        local_mode.admit_store_mode(store, settings.hivemind_auth)
+        # open_configured has just verified the audit trail for this worker.
+        local_mode.admit_store_mode(store, settings.hivemind_auth, worker=True)
         runtime = auth_runtime.AuthRuntime(settings, storage, get_lock_manager(), clock, authority=store)
         runtime._authority_private_root = None
         runtime._oidc_connections_file = None
@@ -695,7 +696,7 @@ async def start_worker_runtime():
             storage_mode=settings.storage_backend, audit_prefix=settings.authority_audit_prefix,
             jobs_factory=_NoHousekeeping)
         auth_runtime._runtime = runtime
-        await runtime.start(authority_context=context)
+        await runtime.start(authority_context=context, worker=True)
         await _check_oauth_policy(runtime, store, clock)
         return runtime
     except BaseException:

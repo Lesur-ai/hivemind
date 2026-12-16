@@ -70,15 +70,15 @@ for (const rendering of RENDERINGS.slice(0, 3)) {
         if (REACT_ENTRY) await compareDashboardDesignSystem(page, `626-running-${rendering.name}`, null,
             { scope: '#sdShortPanel .hm-coss', minimum: 5, screen: 'space', outputDir: process.env.HIVEMIND_QA626_DS_DIR });
         for (const policy of [
-            { threshold: 0, source: 'space', state: 'disabled', reason: 'disabled_by_policy' },
-            { threshold: 75, source: 'space', state: 'queued', reason: 'note_threshold' },
+            { threshold: 0, source: 'space', state: 'disabled', reason: 'disabled_by_space' },
+            { threshold: 75, source: 'space', state: 'ready', reason: 'note_threshold' },
             { threshold: null, source: null, state: 'not_applicable', reason: 'native_maintenance_unqualified' },
             { threshold: null, source: null, state: 'blocked', reason: 'automatic_state_invalid' },
             { threshold: 50, source: 'instance', state: 'blocked', reason: 'automatic_run_needs_attention' },
         ]) {
             await refresh(policy);
             const expected = policy.state === 'disabled' ? 'Automatic consolidation disabled'
-                : policy.state === 'queued' ? 'Automatic consolidation queued'
+                : policy.state === 'ready' ? 'Automatic consolidation queued'
                 : policy.state === 'not_applicable' ? 'Automatic consolidation unavailable' : 'Automatic consolidation needs attention';
             await expect(panel).toContainText(expected);
             await expect(panel.getByRole('button', { name: 'Start a consolidation' })).toBeEnabled();

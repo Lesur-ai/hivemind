@@ -18,15 +18,25 @@ def test_signature_claims_and_recorded_connection_are_verified(exchange):
     assert result==dict(issuer=connection.issuer,subject='exact_subject',email='user@example.org',display_name=None,email_verified=True)
 
 
-@pytest.mark.parametrize('attestation', ['documented', 'other-source', 'other-object'])
+@pytest.mark.parametrize('attestation', ['documented', 'documented-absent', 'documented-userinfo', 'other-source', 'other-object'])
 def test_email_verified_requires_attestation_for_selected_email(exchange, attestation):
     from dataclasses import replace
     from hivemind_identity.directory_values import DocumentedEmailAttestation, ClaimSelector
     from live_mem.core.auth_oidc_secrets import encoded
     from live_mem.core.auth_oidc_verifier import verified
     connection, key, claims, proof = exchange
-    if attestation == 'documented':
+    if attestation.startswith('documented'):
+        # #3728 (owner decision 2026-12-15, "Oui, on fait ça" / "ok on part là dessus"): the operator's declared
+        # provider guarantee admits the provider's address. Until then this case asserted email_verified False.
         policy = replace(connection.claims, email_attestation=DocumentedEmailAttestation('documented_provider_guarantee', 'provider policy'))
+        if attestation == 'documented-absent':
+            del claims['email_verified']
+            proof['id_token'] = jwt.encode({'alg': 'RS256', 'kid': 'key1'}, claims, key)
+        elif attestation == 'documented-userinfo':
+            del claims['email_verified']
+            proof['id_token'] = jwt.encode({'alg': 'RS256', 'kid': 'key1'}, claims, key)
+            policy = replace(policy, email=ClaimSelector('userinfo', '/email'))
+            proof['userinfo'] = {'sub': claims['sub'], 'email': 'other@example.org'}
     elif attestation == 'other-source':
         policy = replace(connection.claims, email=ClaimSelector('userinfo', '/email'))
         proof['userinfo'] = {'sub': claims['sub'], 'email': 'other@example.org'}
@@ -37,27 +47,42 @@ def test_email_verified_requires_attestation_for_selected_email(exchange, attest
     connection = replace(connection, claims=policy)
     proof['connection_sha256'] = hashlib.sha256(encoded(asdict(connection))).hexdigest()
     result = verified(connection, proof)
-    assert result['email_verified'] is False
-    assert result['email'] == ('other@example.org' if attestation in ('other-source', 'other-object') else 'user@example.org')
+    assert result['email_verified'] is attestation.startswith('documented')
+    assert result['email'] == ('other@example.org' if attestation in ('other-source', 'other-object', 'documented-userinfo') else 'user@example.org')
 
 
+@pytest.mark.parametrize('attestation', ['verified_claim', 'documented'])
 @pytest.mark.parametrize('display', ['unmapped', 'unusable'])
-@pytest.mark.parametrize('change', ['signature','nonce','issuer','audience','expiry','email_false','email_number','userinfo_subject','config_digest','remote_key_header'])
-def test_forged_or_wrong_claims_never_produce_a_verified_identity(exchange,change,display):
+@pytest.mark.parametrize('change', ['signature','nonce','issuer','sibling_issuer','audience','expiry','email_false','email_number',
+                                    'email_string_false','email_null','userinfo_email_false','userinfo_subject','config_digest',
+                                    'remote_key_header','email_absent'])
+def test_forged_or_wrong_claims_never_produce_a_verified_identity(exchange,change,display,attestation):
     from live_mem.core.auth_oidc_verifier import verified
     connection,key,claims,proof=exchange;header={'alg':'RS256','kid':'key1'}
+    if attestation=='documented':
+        # #3728: a guaranteed connection receives a token without email_verified; every refusal still holds.
+        if change=='email_absent':pytest.skip('admitted on a guaranteed connection: test_email_verified_requires_attestation_for_selected_email')
+        from hivemind_identity.directory_values import DocumentedEmailAttestation
+        connection=remap(connection,proof,email_attestation=DocumentedEmailAttestation('documented_provider_guarantee','provider policy'))
+        del claims['email_verified']
     # #3310: an unusable mapped display name never relaxes these refusals.
     if display=='unusable':connection=with_display_name(connection,key,claims,proof,'id_token','/name','')
     if change=='signature':key=jwk.RSAKey.generate_key(2048,parameters={'kid':'key1'})
     elif change=='nonce':claims['nonce']='foreign'
     elif change=='issuer':claims['iss']='https://foreign.example'
+    # Another organization of the same provider: same origin, another tenant path, another exact issuer.
+    elif change=='sibling_issuer':claims['iss']=connection.issuer.rsplit('/',1)[0]+'/other-organization'
     elif change=='audience':claims['aud']='foreign'
     elif change=='expiry':proof['at']=3000
     elif change=='email_false':claims['email_verified']=False
     elif change=='email_number':claims['email_verified']=1
+    elif change=='email_string_false':claims['email_verified']='false'
+    elif change=='email_null':claims['email_verified']=None
+    elif change=='userinfo_email_false':proof['userinfo']={'sub':claims['sub'],'email_verified':False}
     elif change=='userinfo_subject':proof['userinfo']={'sub':'foreign'}
     elif change=='config_digest':proof['connection_sha256']='f'*64
     elif change=='remote_key_header':header['jku']='https://foreign.example/keys'
+    elif change=='email_absent':claims.pop('email_verified')
     proof['id_token']=jwt.encode(header,claims,key)
     from joserfc.errors import JoseError
     from live_mem.core.auth_oidc_transport import FetchRefusal
@@ -167,6 +192,37 @@ async def test_unselected_oidc_extension_numbers_are_finite_json_not_registry_sc
     try:
         assert await verifier.get('https://id.example/userinfo')=={'sub':'exact_subject','ignored':1.5}
     finally:await verifier.close()
+
+ABSENT = object()
+
+
+@pytest.mark.parametrize('encoding,value,accepted', [
+    ('boolean_true', True, True), ('boolean_true', False, False), ('boolean_true', ABSENT, False),
+    ('boolean_true', 'true', False), ('boolean_true', 1, False),
+    ('string_true', 'true', True), ('string_true', True, False), ('string_true', 'True', False)])
+@pytest.mark.parametrize('standard_field', ['absent', 'true'])
+def test_verified_claim_reads_the_field_its_selector_names(exchange, encoding, value, accepted, standard_field):
+    """A provider that proves the address under another name (Microsoft Entra ID sends `xms_edov`, never
+    `email_verified`) is configured, not coded: only the selected field decides, a true `email_verified`
+    does not stand in for it."""
+    from hivemind_identity.directory_values import ClaimSelector, VerifiedEmailAttestation
+    from live_mem.core.auth_oidc_transport import FetchRefusal
+    from live_mem.core.auth_oidc_verifier import verified
+    connection, key, claims, proof = exchange
+    connection = remap(connection, proof, email_attestation=VerifiedEmailAttestation(
+        'verified_claim', ClaimSelector('id_token', '/xms_edov'), encoding))
+    if standard_field == 'absent':
+        del claims['email_verified']
+    if value is not ABSENT:
+        claims['xms_edov'] = value
+    proof['id_token'] = jwt.encode({'alg': 'RS256', 'kid': 'key1'}, claims, key)
+    if accepted:
+        assert verified(connection, proof) == dict(issuer=connection.issuer, subject='exact_subject',
+            email='user@example.org', display_name=None, email_verified=True)
+    else:
+        with pytest.raises(FetchRefusal, match='^oidc_network_refused$'):
+            verified(connection, proof)
+
 
 @pytest.mark.parametrize('display', ['unmapped', 'unusable'])
 @pytest.mark.parametrize('field', ['email','email_verified','sub'])

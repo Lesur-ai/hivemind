@@ -38,7 +38,7 @@ def record_startup(store, *, deployment_id, image_digest, now, event_id, audit_p
 
 async def start_authority(store: AuthorityStore, storage, loader, *, deployment_id: str,
                           image_digest: str, now: str, event_id: str, storage_mode: str, probe=None,
-                          audit_prefix='_system/audit/', auth_mode='on', defer_audit=False):
+                          audit_prefix='_system/audit/', auth_mode='on', defer_audit=False, worker=False):
     """Run only after the backend has opened and enforced its schema guard."""
     if type(image_digest) is not str or not re.fullmatch(r'sha256:[0-9a-f]{64}', image_digest):
         raise StartupError('startup_image_digest')
@@ -60,7 +60,8 @@ async def start_authority(store: AuthorityStore, storage, loader, *, deployment_
     # #3104: verification is linear in the audit chain and Core already holds
     # its lease here. On the event loop it would starve the lease heartbeat
     # and fail-stop Core once it outlasts the lease window.
-    await offload_read(store, store.verify_audit)
+    if not worker:
+        await offload_read(store, store.verify_audit)
     if auth_mode not in ('on', 'off') or store.read(None, lambda q: q.auth_mode) != auth_mode:
         raise StartupError('auth_mode_mismatch')
     binding = store.read(None, lambda q: q.get('audit_bindings', ('current',)))

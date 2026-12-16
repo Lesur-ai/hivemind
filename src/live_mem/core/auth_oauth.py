@@ -7,10 +7,11 @@ CSRF, page) belongs to #707.
 """
 from hivemind_authority.loader import offload_read
 from .auth_policy import store_current_operator_grant
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import timedelta, timezone
 from hashlib import sha256
 import hmac
+import json
 import secrets
 from urllib.parse import urlsplit
 from uuid import uuid4, uuid5
@@ -214,23 +215,505 @@ def store_human_register_client(store, cookie, csrf, now, parent, policy, client
     return result
 
 
-def _active_dcr_profile(instance, tenant_id, resource, profiles):
-    tenant = instance.get('tenants', (tenant_id,))
-    if tenant is None or tenant['status'] != 'active':
-        return None
-    q = instance.scoped(tenant_id)
-    for profile in profiles:
-        client = q.get('oauth_clients', (profile.client_id,))
-        if (client is None or client['status'] != 'active' or client['client_kind'] != 'web_public'
-                or client['registration_mode'] != 'static' or client['protocol_client_id'] != profile.client_id
-                or client['redirect_uris'] != profile.redirect_uri or client['resource_uri'] != resource
-                or type(client['scope']) is not str):
-            continue
-        try:
-            return profile, scope_actions(client['scope'])
-        except ValueError:
-            continue
+@dataclass(frozen=True, slots=True)
+class EffectiveDcr:
+    """The hosted DCR profile in force for this deployment (#2655), from one store read.
+
+    ``source`` is ``store`` once any tenant has an ``oauth_dcr_profiles`` row (enabled or
+    disabled); the policy file's ``dcr`` is then ignored. With no row anywhere, it is
+    ``file`` when the policy file has ``dcr``, else ``none``. ``state`` is ``served``
+    (one tenant's entries), ``disabled``, ``none`` or ``conflict`` (more than one active
+    tenant has an enabled row: registration matches on the callback alone, so it is not
+    served at all).
+    """
+    source: str
+    state: str
+    tenant_id: str | None
+    clients: tuple
+    file_ignored: bool
+
+
+def effective_dcr(instance, file_dcr):
+    from hivemind_authority.oauth_dcr import dcr_clients
+    from .auth_oauth_values import DcrClientProfile
+    rows = []
+    for tenant in instance.scan('tenants'):
+        row = instance.scoped(tenant['tenant_id']).get('oauth_dcr_profiles', (tenant['tenant_id'],))
+        if row is not None:
+            rows.append((tenant, row))
+    if not rows:
+        if file_dcr is None:
+            return EffectiveDcr('none', 'none', None, (), False)
+        return EffectiveDcr('file', 'served', file_dcr.tenant_id, tuple(file_dcr.clients), False)
+    ignored = file_dcr is not None
+    enabled = [(tenant, row) for tenant, row in rows if tenant['status'] == 'active' and row['clients'] != '[]']
+    if len(enabled) > 1:
+        return EffectiveDcr('store', 'conflict', None, (), ignored)
+    if not enabled:
+        return EffectiveDcr('store', 'disabled', None, (), ignored)
+    (tenant, row), = enabled
+    try:
+        clients = tuple(DcrClientProfile(client_id, redirect_uri) for client_id, redirect_uri in dcr_clients(row['clients']))
+    except (ValueError, ControlError, IdentityValidationError):
+        return EffectiveDcr('store', 'conflict', None, (), ignored)  # Unreadable: never served (fail closed).
+    return EffectiveDcr('store', 'served', tenant['tenant_id'], clients, ignored)
+
+
+def dcr_entry_problem(q, profile, resource):
+    """Why one profile entry cannot serve, inside the caller's tenant-scoped read; ``None`` when usable."""
+    client = q.get('oauth_clients', (profile.client_id,))
+    if client is None:
+        return 'client_missing'
+    if client['status'] != 'active':
+        return 'client_disabled'
+    if (client['client_kind'] != 'web_public' or client['registration_mode'] != 'static'
+            or client['protocol_client_id'] != profile.client_id):
+        return 'client_kind'
+    if client['redirect_uris'] != profile.redirect_uri:
+        return 'callback_mismatch'
+    if client['resource_uri'] != resource:
+        return 'resource_mismatch'
+    try:
+        scope_actions(client['scope'] if type(client['scope']) is str else None)
+    except ValueError:
+        return 'scope_invalid'
     return None
+
+
+def _usable_dcr_profiles(instance, effective, resource):
+    """Every usable entry of the served profile with its client's scope ceiling."""
+    if effective.state != 'served':
+        return ()
+    tenant = instance.get('tenants', (effective.tenant_id,))
+    if tenant is None or tenant['status'] != 'active':
+        return ()
+    q = instance.scoped(effective.tenant_id)
+    return tuple((profile, scope_actions(q.get('oauth_clients', (profile.client_id,))['scope']))
+                 for profile in effective.clients if dcr_entry_problem(q, profile, resource) is None)
+
+
+def _printable(value, limit):
+    if type(value) is not str:
+        return None
+    text = ''.join(character for character in value if ' ' <= character <= '~')[:limit]
+    return text or None
+
+
+class RefusedRegistrations:
+    """Recent refused hosted registrations, in Core's memory only (#2655).
+
+    The endpoint is unauthenticated, so this never reaches the store or the audit
+    chain: it is bounded in count and size, keeps printable ASCII only, and holds no
+    address, header other than the user agent, or other body field. It is lost at
+    restart. A deployment operator reads it to learn which callback a connector sent.
+    """
+    CAPACITY = 16
+    MAX_CALLBACKS = 4
+    MAX_CALLBACK = 512
+
+    def __init__(self):
+        self.rows = {}
+
+    def record(self, error, body, user_agent, now):
+        from hivemind_identity.strict_json import _decode_registry_document
+        try:
+            value = _decode_registry_document(body)
+        except (ValueError, UnicodeError, IdentityValidationError):
+            return
+        if type(value) is not dict:
+            return
+        uris = value.get('redirect_uris')
+        uris = uris if type(uris) is list else []
+        shown = tuple(uri for uri in uris[:self.MAX_CALLBACKS] if type(uri) is str and 0 < len(uri) <= self.MAX_CALLBACK
+                      and all('!' <= character <= '~' for character in uri))
+        hidden = len(uris) - len(shown)
+        name = _printable(value.get('client_name'), 64)
+        agent = _printable(user_agent.decode('latin-1') if type(user_agent) is bytes else user_agent, 128)
+        key = (error, shown, hidden, name, agent)
+        row = self.rows.pop(key, None)
+        if row is None:
+            row = dict(error=error, redirect_uris=list(shown), hidden_redirect_uris=hidden, client_name=name,
+                       user_agent=agent, first_seen=now, last_seen=now, count=0)
+        row['last_seen'], row['count'] = now, min(row['count'] + 1, 10**9)
+        self.rows[key] = row  # Most recently seen last.
+        while len(self.rows) > self.CAPACITY:
+            del self.rows[next(iter(self.rows))]
+
+    def entries(self):
+        return [dict(row, redirect_uris=list(row['redirect_uris'])) for row in reversed(self.rows.values())]
+
+
+def warn_ignored_file_dcr(runtime):
+    """At startup, say once that the policy file's ``dcr`` is ignored because the store holds the profile (#2655).
+
+    Diagnostics only: a failed read never blocks startup, and the Portal shows the same warning.
+    """
+    import logging
+    from hivemind_authority.protocol import StoreError
+    oauth = getattr(getattr(runtime, 'native', None), 'oauth', None)
+    file_dcr = None if oauth is None else getattr(oauth.policy, 'dcr', None)
+    if file_dcr is None:
+        return False
+    try:
+        ignored = runtime.authority.read(None, lambda q: effective_dcr(q, file_dcr)).file_ignored
+    except (StoreError, RuntimeRefusal):
+        return False
+    if ignored:
+        logging.getLogger(__name__).warning('OAuth policy key dcr is ignored: the hosted DCR profile is managed in '
+                                            'the Portal (authority store); remove the key from the policy file')
+    return ignored
+
+
+MAX_PORTAL_CLIENTS = 200
+# The largest client the screen shows without its callbacks: a CIMD document URL cut to 2048 encoded bytes plus
+# its other fields. Room for it is kept before refusals are added, so a page always carries at least one client.
+CLIENT_RESERVE = 2048 + 512
+# The cursor and the encoding of the lists.
+LIST_SLACK = 160
+
+
+def _client_order(row):
+    return (row['status'] != 'active', row['registration_mode'], row['client_id'])
+
+
+def _encoded(text):
+    """Bytes a string takes in the answer (JSON, ASCII-escaped, without its quotes)."""
+    return len(json.dumps(text).encode()) - 2
+
+
+def _cut(text, limit):
+    """``text`` cut to at most ``limit`` encoded bytes (a non-ASCII character costs up to 12), and whether it was cut."""
+    if _encoded(text) <= limit:
+        return text, False
+    low, high = 0, min(len(text), limit)
+    while low < high:  # The longest prefix that fits.
+        middle = (low + high + 1) // 2
+        if _encoded(text[:middle]) <= limit:
+            low = middle
+        else:
+            high = middle - 1
+    return text[:low], True
+
+
+def _import_preview(scoped, effective, own, tenant_id, resource):
+    """The import preview of this tenant's policy-file profile: how many entries it leaves out, and the digest that
+    ``import`` must carry. Absent unless an import is possible."""
+    if own is not None or effective.source != 'file' or effective.tenant_id != tenant_id:
+        return dict(import_left_out=None, import_preview=None)
+    _kept, left, digest = _dcr_import_plan(scoped, effective, resource)
+    return dict(import_left_out=len(left), import_preview=digest)
+
+
+def _dcr_too_large(scoped, effective, own, tenant_id, resource):
+    """The policy-file entries an import would leave out only because the stored profile would exceed its size."""
+    if own is not None or effective.source != 'file' or effective.tenant_id != tenant_id:
+        return frozenset()
+    return _dcr_import_decisions(scoped, effective, resource)[3]
+
+
+def _view_entry(scoped, entry, resource, too_large=frozenset()):
+    """One profile entry as the screen shows it, bounded in encoded bytes (#2655 R1-F2).
+
+    A policy-file entry may name a callback of up to 2048 characters, non-ASCII ones included, which a stored
+    profile cannot keep (printable ASCII, at most ``MAX_DCR_CALLBACK``). Such an entry is marked
+    ``callback_not_storable`` and its callback is shown cut to ``MAX_DCR_CALLBACK`` encoded bytes. A storable
+    callback is always shown whole, whatever its escaping costs (R5): a save rebuilds the profile from what is
+    shown, so cutting it would drop a valid entry. When the profile does not fit, the final measured fit leaves
+    whole entries out instead, and the screen then offers no save that rebuilds the profile.
+    """
+    from hivemind_authority.oauth_dcr import MAX_DCR_CALLBACK
+    storable = len(entry.redirect_uri) <= MAX_DCR_CALLBACK and all('!' <= c <= '~' for c in entry.redirect_uri)
+    shown, cut = (entry.redirect_uri, False) if storable else _cut(entry.redirect_uri, MAX_DCR_CALLBACK)
+    return dict(client_id=entry.client_id, redirect_uri=shown, redirect_uri_truncated=cut,
+                problem=(dcr_entry_problem(scoped, entry, resource)
+                         or ('profile_too_large' if (entry.client_id, entry.redirect_uri) in too_large else None))
+                if storable else 'callback_not_storable')
+
+
+def store_oauth_clients_view(q, secret, now, policy, refused, *, clients_after=None, budget=None, measure=None):
+    """The Portal's OAuth clients screen for the session's tenant (#2655): deployment operator only.
+
+    Lists the tenant's clients (public clients only exist, so there is no secret to show),
+    the hosted DCR status computed exactly as discovery computes it, and the recent refused
+    registrations. Another tenant's profile is named as ``other``, never shown.
+    """
+    from hivemind_authority.oauth_dcr import dcr_clients
+    from .auth_browser import hashed
+    from .auth_claude_trust import _operator_tenant_view
+    from .auth_oauth_values import DcrClientProfile
+    from .auth_policy import deny, store_admit
+    identity = store_admit(q, 'session', hashed(secret), now)
+    if identity.tenant_id is None:
+        deny()
+    session = q.scoped(identity.tenant_id).get('browser_sessions', (identity.credential_id,))
+    if session is None:
+        deny()
+    scoped = _operator_tenant_view(q, session)
+    tenant_id = identity.tenant_id
+    rows = sorted(scoped.scan('oauth_clients'), key=_client_order)
+    if clients_after is not None:
+        # A page starts after the named client, in the same order; a cursor naming no client of this tenant is refused.
+        last = scoped.get('oauth_clients', (clients_after,)) if type(clients_after) is str else None
+        if last is None:
+            raise ControlError('control_input')
+        rows = [row for row in rows if _client_order(row) > _client_order(last)]
+    static_clients = policy is not None and policy.static_clients is True
+    file_dcr = None if policy is None else getattr(policy, 'dcr', None)
+    effective = effective_dcr(q, file_dcr)
+    own = scoped.get('oauth_dcr_profiles', (tenant_id,))
+    if own is not None:
+        entries = tuple(DcrClientProfile(client_id, uri) for client_id, uri in dcr_clients(own['clients']))
+    elif effective.source == 'file' and effective.tenant_id == tenant_id:
+        entries = effective.clients
+    else:
+        entries = ()
+    serving = None if effective.tenant_id is None else 'this' if effective.tenant_id == tenant_id else 'other'
+    resource = None if policy is None else policy.resource
+    advertised = static_clients and bool(_usable_dcr_profiles(q, effective, resource))
+    if not static_clients:
+        reason = 'static_clients_disabled'
+    elif serving == 'other':
+        reason = 'other_tenant'  # Discovery may advertise registration, but not for this tenant's clients.
+    elif advertised:
+        reason = None
+    elif effective.state in ('none', 'disabled', 'conflict'):
+        reason = 'no_profile' if effective.state == 'none' else effective.state
+    else:
+        reason = 'no_usable_client'
+    too_large = _dcr_too_large(scoped, effective, own, tenant_id, resource)
+    result = dict(tenant_id=tenant_id, static_clients=static_clients, clients=[], clients_next=None,
+                dcr=dict(source=effective.source, state=effective.state, serving=serving,
+                         **_import_preview(scoped, effective, own, tenant_id, resource),
+                         revision=0 if own is None else own['revision'], file_ignored=effective.file_ignored,
+                         advertised=advertised, reason=reason,
+                         entries=[_view_entry(scoped, entry, resource, too_large) for entry in entries]),
+                refused_registrations=[], refused_registrations_omitted=0)
+    # One budget for the whole answer (#2655 R1-F2), allocated in a fixed order so that no part can crowd out another:
+    # 1. the status and the profile, always whole: at most 16 entries whose callbacks are shown cut to 512 characters;
+    # 2. a reserve for the largest single client without its callbacks (a CIMD document URL of 2048 characters);
+    # 3. the most recent refusals, within a quarter of the budget and what 1 and 2 leave, the rest counted;
+    # 4. the client page, with what remains, cut by count and bytes; a client alone on its page keeps the callbacks
+    #    that fit and counts the others. Below the floor these leave (see the plan), the read is refused as capacity.
+    # `measure` is the route's own size check (`browser._json_bytes`): every step below counts the bytes it will be
+    # judged on, never an estimate from characters.
+    measure = measure or (lambda value: len(json.dumps(value).encode()))
+    used = lambda: measure(result)
+    refusals_cap = None if budget is None else min(budget // 4, budget - used() - CLIENT_RESERVE - LIST_SLACK)
+    recent = refused.entries()  # Most recent first.
+    spent = 0
+    for entry in recent:
+        size = measure(entry) + 2
+        if refusals_cap is not None and spent + size > refusals_cap:
+            break
+        result['refused_registrations'].append(entry)
+        spent += size
+    result['refused_registrations_omitted'] = len(recent) - len(result['refused_registrations'])
+    clients_budget = None if budget is None else budget - used() - LIST_SLACK
+    clients, spent = [], 0
+    for row in rows[:MAX_PORTAL_CLIENTS]:
+        # The protocol ID is the client ID (static) or the document URL (CIMD): it is not sent twice.
+        client = dict(client_id=row['client_id'],
+                      registration_mode=row['registration_mode'], client_kind=row['client_kind'],
+                      redirect_uris=(row['redirect_uris'] or '').splitlines(), scope=row['scope'], status=row['status'],
+                      revision=row['revision'],
+                      document_uri=None, document_uri_truncated=False)
+        if row['registration_mode'] == 'cimd':
+            # A document URL may hold 2048 characters, non-ASCII ones included: shown within 2048 encoded bytes.
+            client['document_uri'], client['document_uri_truncated'] = _cut(row['protocol_client_id'], 2048)
+        client['redirect_uris_omitted'] = 0
+        size = measure(client) + 2
+        if clients and clients_budget is not None and spent + size > clients_budget:
+            break
+        # A single client may hold 16 callbacks of 2048 characters: alone on its page, it shows the callbacks that fit
+        # and says how many it leaves out, so no client can make the screen unavailable.
+        while clients_budget is not None and size > clients_budget and client['redirect_uris']:
+            client['redirect_uris'] = client['redirect_uris'][:-1]
+            client['redirect_uris_omitted'] += 1
+            size = measure(client) + 2
+        clients.append(client)
+        spent += size
+    result['clients'] = clients
+    result['clients_next'] = clients[-1]['client_id'] if len(clients) < len(rows) else None
+    result['clients_hidden'] = 0
+    result['dcr']['entries_omitted'] = 0
+    # Last, the answer as it will be judged: while it is over the budget, give back a client (the page then continues
+    # after the last one kept), a refusal, a callback of a lone client, the lone client itself (the list is then not
+    # shown and not paged), then profile entries from the end (the screen then offers no save that needs the whole
+    # profile). Each is counted. Only the bare status (about 350 bytes) is never cut: below it, the read is refused.
+    while budget is not None and used() > budget:
+        if len(clients) > 1:
+            clients.pop()
+            result['clients_next'] = clients[-1]['client_id']
+        elif result['refused_registrations']:
+            result['refused_registrations'].pop()
+            result['refused_registrations_omitted'] += 1
+        elif clients and clients[0]['redirect_uris']:
+            clients[0]['redirect_uris'].pop()
+            clients[0]['redirect_uris_omitted'] += 1
+        elif clients:
+            clients.pop()
+            result['clients_next'] = None
+            result['clients_hidden'] = len(rows)
+        elif result['dcr']['entries']:
+            result['dcr']['entries'].pop()
+            result['dcr']['entries_omitted'] += 1
+        elif result['dcr']['import_preview'] is not None:
+            result['dcr']['import_preview'] = None  # The import is then not offered at this size; its count stays.
+        else:
+            raise ControlError('control_capacity')
+    return result
+
+
+def _dcr_storable(entry):
+    """Whether the store can keep this profile entry (``hivemind_authority.oauth_dcr``: printable ASCII, <= 512)."""
+    from hivemind_authority.oauth_dcr import MAX_DCR_CALLBACK
+    return len(entry.redirect_uri) <= MAX_DCR_CALLBACK and all('!' <= c <= '~' for c in entry.redirect_uri)
+
+
+def _dcr_import_plan(scoped, effective, resource):
+    """What ``import`` would do with this tenant's policy-file profile: (kept, left out, digest).
+
+    The digest binds the file entries, each one's decision and the reason, so an import confirmed from an older
+    preview is refused when the file, the clients behind it or the outcome changed in between.
+    """
+    kept, left, digest, _too_large = _dcr_import_decisions(scoped, effective, resource)
+    return kept, left, digest
+
+
+def _dcr_import_decisions(scoped, effective, resource):
+    """The import plan, plus the entries left out only because the stored profile would exceed its size.
+
+    Entries are taken in file order; a usable entry that would push the canonical encoding past
+    ``MAX_DCR_PROFILE_TEXT`` is left out as ``profile_too_large`` (escaping can double a callback,
+    so 16 storable callbacks do not always fit), and later smaller entries may still be kept.
+    """
+    from hivemind_authority.oauth_dcr import canonical_dcr_clients
+    kept, left, decided, too_large = [], [], [], set()
+    for entry in effective.clients:
+        problem = 'callback_not_storable' if not _dcr_storable(entry) else dcr_entry_problem(scoped, entry, resource)
+        if problem is None:
+            try:
+                canonical_dcr_clients([dict(client_id=e.client_id, redirect_uri=e.redirect_uri)
+                                       for e in (*kept, entry)])
+            except ValueError:
+                problem = 'profile_too_large'
+                too_large.add((entry.client_id, entry.redirect_uri))
+        (left if problem else kept).append(entry)
+        decided.append([entry.client_id, entry.redirect_uri, problem])
+    return kept, left, sha256(encode(['oauth-dcr-import', decided])).hexdigest(), frozenset(too_large)
+
+
+DCR_PROFILE_OPS = {'add': {'op', 'expected_revision', 'client_id'}, 'remove': {'op', 'expected_revision', 'client_id'},
+                   'off': {'op', 'expected_revision'}, 'import': {'op', 'expected_revision', 'preview'}}
+
+
+def store_set_dcr_profile(store, cookie, csrf, now, parent, policy, tenant_id, request, *, retry):
+    """Change the session tenant's hosted DCR profile by one server-side operation (#2655).
+
+    The browser never sends back a profile or a callback it was shown, so what the screen
+    cut, paged or left out cannot change what is stored (round 5). Each operation is applied
+    to the complete stored profile, inside one transaction audited as ``oauth_dcr_profile_set``,
+    with compare-and-set on ``expected_revision``:
+
+    - ``add``: the named client's own callback, read from the store, is appended; the client
+      must be an active static ``web_public`` client of this tenant with one callback, not in
+      the profile, its callback unused, and at most 16 entries result whose canonical encoding
+      fits the stored size (``MAX_DCR_PROFILE_TEXT``), else ``control_input``;
+    - ``remove``: exactly the named client's entry goes;
+    - ``off``: the profile becomes ``[]``;
+    - ``import``: done from the policy file Core holds, only while this tenant's file profile
+      serves and no row exists: the entries the store can keep and use are stored, the others
+      (including ``profile_too_large`` ones, which would exceed the stored size) are named in
+      ``left_out``.
+
+    While the policy file still serves this tenant's profile, ``add`` and ``remove`` are refused
+    (``control_conflict``): import first, so no operation drops a file entry silently. Enabling
+    needs ``static_clients`` and no other tenant serving. Deployment operator only; the tenant is
+    the session's.
+    """
+    from hivemind_authority.oauth_dcr import MAX_DCR_PROFILE_CLIENTS, canonical_dcr_clients, dcr_clients
+    from .auth_native import _store_human_transaction
+    from .auth_oauth_values import DcrClientProfile
+    from .auth_policy import deny
+    op = request.get('op') if type(request) is dict else None
+    if (type(tenant_id) is not str or op not in DCR_PROFILE_OPS or set(request) != DCR_PROFILE_OPS[op]
+            or type(request['expected_revision']) is not int or not 0 <= request['expected_revision'] < 2**62
+            or 'client_id' in request and (type(request['client_id']) is not str or len(request['client_id']) != 36)
+            or 'preview' in request and (type(request['preview']) is not str or len(request['preview']) != 64)):
+        raise ControlError('control_input')
+    outcome = {}
+
+    storable = _dcr_storable
+
+    def command(tx, session):
+        # The caller passes the session's own tenant, read before this transaction; a changed session is refused.
+        operator = store_current_operator_grant(tx, session)
+        if operator is None or operator['revoked_at'] is not None or session['tenant_id'] != tenant_id:
+            deny()
+        scoped = tx.scoped(tenant_id)
+        if scoped.get('tenant_members', (tenant_id, session['user_id'])) is None:
+            deny()
+        own = scoped.get('oauth_dcr_profiles', (tenant_id,))
+        revision = 0 if own is None else own['revision']
+        if revision != request['expected_revision']:
+            raise ControlError('control_conflict')
+        effective = effective_dcr(tx, getattr(policy, 'dcr', None))
+        if effective.source == 'file' and effective.tenant_id != tenant_id:
+            raise ControlError('control_conflict')  # Saving would silently retire another tenant's file profile.
+        file_serves = own is None and effective.source == 'file'
+        current = [] if own is None else [DcrClientProfile(c, u) for c, u in dcr_clients(own['clients'])]
+        enabling = False
+        if op == 'off':
+            entries = []
+        elif op == 'import':
+            if not file_serves:
+                raise ControlError('control_conflict')
+            entries, left, digest = _dcr_import_plan(scoped, effective, policy.resource)
+            if not hmac.compare_digest(digest, request['preview']):
+                raise ControlError('control_conflict')  # The file, its clients or the outcome changed since the preview.
+            outcome['left_out'] = [e.client_id for e in left]
+            enabling = bool(entries)
+        elif file_serves:
+            raise ControlError('control_conflict')  # Import the file profile first; nothing is dropped silently.
+        elif op == 'remove':
+            if not any(e.client_id == request['client_id'] for e in current):
+                raise ControlError('control_conflict')
+            entries = [e for e in current if e.client_id != request['client_id']]
+        else:  # add
+            client = scoped.get('oauth_clients', (request['client_id'],))
+            uris = [] if client is None else (client['redirect_uris'] or '').splitlines()
+            if len(uris) != 1:
+                raise ControlError('control_input')
+            try:
+                entry = DcrClientProfile(request['client_id'], uris[0])
+            except (ControlError, IdentityValidationError, ValueError):
+                raise ControlError('control_input') from None
+            if not storable(entry) or dcr_entry_problem(scoped, entry, policy.resource) is not None:
+                raise ControlError('control_input')
+            if (any(e.client_id == entry.client_id or e.redirect_uri == entry.redirect_uri for e in current)
+                    or len(current) >= MAX_DCR_PROFILE_CLIENTS):
+                raise ControlError('control_conflict')
+            entries = current + [entry]
+            enabling = True
+        if enabling:
+            if not policy.static_clients:
+                deny()
+            for other in tx.scan('tenants'):
+                row = tx.scoped(other['tenant_id']).get('oauth_dcr_profiles', (other['tenant_id'],))
+                if (other['tenant_id'] != tenant_id and other['status'] == 'active' and row is not None
+                        and row['clients'] != '[]'):
+                    raise ControlError('control_conflict')  # One tenant serves hosted registration at a time.
+        try:
+            stored = canonical_dcr_clients([dict(client_id=e.client_id, redirect_uri=e.redirect_uri) for e in entries])
+        except ValueError:
+            raise ControlError('control_input') from None  # The profile would exceed the stored size (16384).
+        scoped.put('oauth_dcr_profiles', dict(tenant_id=tenant_id, clients=stored, revision=revision + 1))
+        outcome['revision'] = revision + 1
+
+    detail = encode(dict(dcr_op=op, **({'client_id': request['client_id']} if 'client_id' in request else {}))).decode()
+    _store_human_transaction(store, cookie, csrf, now, parent, 'oauth_dcr_profile_set', 'tenant', tenant_id, command,
+                             retry=retry, detail=detail)
+    return dict(status='committed', **outcome)
 
 
 def store_revoke_family(store, token, client_id, now):
@@ -379,9 +862,9 @@ def _tenant_authorization(instance, tenant_id, policy, params, document, request
     granted = tuple(sorted(requested & allowed))
     if not granted:
         raise OAuthError(400, 'invalid_scope')
-    dcr = getattr(policy, 'dcr', None)
     client_name = None
-    if (mode == 'static' and kind == 'web_public' and dcr is not None and dcr.tenant_id == tenant_id
+    dcr = effective_dcr(instance, getattr(policy, 'dcr', None)) if mode == 'static' and kind == 'web_public' else None
+    if (dcr is not None and dcr.state == 'served' and dcr.tenant_id == tenant_id
             and record_id == params['client_id'] and uris == (params['redirect_uri'],)
             and any(profile.client_id == record_id and profile.redirect_uri == uris[0] for profile in dcr.clients)):
         # Consent identifies the operator-approved destination without trusting the registration body.
@@ -858,6 +1341,7 @@ class OAuthAuthority:
         self.runtime, self.policy, self.proxy_url = runtime, policy, proxy_url
         self.fetch = fetch or self._fetch
         self.claude_verifier = ClaudeAssertionVerifier(proxy_url)
+        self.refused = RefusedRegistrations()
         runtime.native.oauth = self
 
     @property
@@ -1046,56 +1530,71 @@ class OAuthAuthority:
                 raise OAuthError(503, 'temporarily_unavailable') from None
         raise OAuthError(503, 'temporarily_unavailable')
 
-    @property
-    def dcr_enabled(self):
-        return self.policy.static_clients and getattr(self.policy, 'dcr', None) is not None
-
-    async def _dcr_profile(self, policy, profiles):
+    async def _dcr_read(self, policy):
+        """The effective profile and its usable entries, from one store read (#2655)."""
         from hivemind_authority.protocol import StoreError
 
         store = getattr(self.runtime, 'authority', None)
         if store is None:
             raise OAuthError(503, 'temporarily_unavailable')
+
+        def read(instance):
+            effective = effective_dcr(instance, getattr(policy, 'dcr', None))
+            return effective, _usable_dcr_profiles(instance, effective, policy.resource)
         try:
-            return await offload_read(store, store.read, None, lambda instance: _active_dcr_profile(
-                instance, policy.dcr.tenant_id, policy.resource, profiles))
+            return await offload_read(store, store.read, None, read)
         except (StoreError, RuntimeRefusal):
             raise OAuthError(503, 'temporarily_unavailable') from None
 
+    async def dcr_served(self):
+        """Whether ``/oauth/register`` exists right now: a profile is served (usable or not)."""
+        return self.policy.static_clients and (await self._dcr_read(self.policy))[0].state == 'served'
+
     async def dcr_registration_available(self):
-        if not self.dcr_enabled:
-            return False
         policy = self.policy
+        if not policy.static_clients:
+            return False
         try:
-            return await self._dcr_profile(policy, policy.dcr.clients) is not None
+            return bool((await self._dcr_read(policy))[1])
         except OAuthError:
             return False  # Discovery can still describe the established OAuth modes.
 
-    async def dcr_register(self, body):
-        if not self.dcr_enabled:
-            raise OAuthError(404, 'not_found')
+    async def dcr_register(self, body, *, user_agent=None):
         policy = self.policy
+        if not policy.static_clients:
+            raise OAuthError(404, 'not_found')
+        effective, usable = await self._dcr_read(policy)
+        if effective.state != 'served':
+            raise OAuthError(404, 'not_found')
         try:
-            request = dcr_registration_metadata(body)
-        except ValueError as error:
-            raise OAuthError(400, str(error)) from None
-        if (request.token_endpoint_auth_method not in (None, 'none')
-                or 'authorization_code' not in request.grant_types or not set(request.grant_types) <= set(DCR_GRANTS)
-                or request.response_types != ('code',)):
-            raise OAuthError(400, 'invalid_client_metadata')
-        profiles = tuple(profile for profile in policy.dcr.clients if (profile.redirect_uri,) == request.redirect_uris)
-        found = await self._dcr_profile(policy, profiles) if profiles else None
-        if found is None:
-            raise OAuthError(400, 'invalid_redirect_uri')
-        profile, actions = found
-        if request.scope is not None:
             try:
-                requested_actions = scope_actions(request.scope)
-            except ValueError:
-                raise OAuthError(400, 'invalid_client_metadata') from None
-            # This public client is shared. Advertise only its durable scope ceiling.
-            if requested_actions != actions:
+                request = dcr_registration_metadata(body)
+            except ValueError as error:
+                raise OAuthError(400, str(error)) from None
+            if (request.token_endpoint_auth_method not in (None, 'none')
+                    or 'authorization_code' not in request.grant_types or not set(request.grant_types) <= set(DCR_GRANTS)
+                    or request.response_types != ('code',)):
                 raise OAuthError(400, 'invalid_client_metadata')
+            found = next(((profile, actions) for profile, actions in usable
+                          if (profile.redirect_uri,) == request.redirect_uris), None)
+            if found is None:
+                raise OAuthError(400, 'invalid_redirect_uri')
+            profile, actions = found
+            if request.scope is not None:
+                try:
+                    requested_actions = scope_actions(request.scope)
+                except ValueError:
+                    raise OAuthError(400, 'invalid_client_metadata') from None
+                # This public client is shared. Advertise only its durable scope ceiling.
+                if requested_actions != actions:
+                    raise OAuthError(400, 'invalid_client_metadata')
+        except OAuthError as error:
+            if error.error in ('invalid_redirect_uri', 'invalid_client_metadata'):
+                try:
+                    self.refused.record(error.error, body, user_agent, self.now())
+                except Exception:  # Diagnostics only: recording never changes the refusal the connector receives.
+                    pass
+            raise
         return dict(client_id=profile.client_id, redirect_uris=[profile.redirect_uri],
             token_endpoint_auth_method='none', grant_types=list(DCR_GRANTS), response_types=['code'],
             scope=scope_text(actions))

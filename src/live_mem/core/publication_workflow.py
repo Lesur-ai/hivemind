@@ -25,16 +25,65 @@ import json
 import weakref
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import base64
+import re
 from typing import Any, Mapping, Protocol
-from uuid import uuid4
+from uuid import uuid7
 
 from . import publication_values as v
 from .publication_values import PublicationRefusal, refuse
 
 PREFIX = '_publication-workflow/'
-MAX_LIST = 200
-# Records are never deleted, so one owner's drafts are bounded; at the bound a new one is refused.
-MAX_PER_OWNER = 500
+MAX_LIST = 200  # one page of a listing; the cursor reaches every record (#3746)
+# Abuse bound on one owner's simultaneously open (non-terminal) publications. Terminal records are
+# history and never count, so a person can keep publishing for as long as they use Hivemind.
+MAX_OPEN_PER_OWNER = 500
+
+
+# ── listing pages ─────────────────────────────────────────────────────────────
+
+def _encode_cursor(publication_id):
+    return base64.urlsafe_b64encode(publication_id.encode()).decode().rstrip('=')
+
+
+def _decode_cursor(cursor):
+    """The publication id an opaque cursor names, or ``None`` for the first page."""
+    if cursor in (None, ''):
+        return None
+    if type(cursor) is not str or len(cursor) > 64 or not re.fullmatch(r'[A-Za-z0-9_-]+', cursor):
+        refuse('publication_input')
+    try:
+        return v.uuid(base64.urlsafe_b64decode(cursor + '=' * (-len(cursor) % 4)).decode('ascii'))
+    except (ValueError, UnicodeError):
+        refuse('publication_input')
+
+
+async def _listing(page, after, load, accept, summarize):
+    """``(rows, next_cursor)``: pages newest first, strictly after ``after``; the rows of one page are
+    ordered by last update, newest first.
+
+    ``page(after, limit)`` is the store's bounded id page; only the page's records are loaded, so a page
+    reads a bounded number of records whatever the length of the history (#3746). Records filtered out
+    after loading do not count: the next bounded id page is read until the page is full or the ids end.
+    """
+    rows, size = [], MAX_LIST + 1
+    while len(rows) <= MAX_LIST:
+        ids = await page(after, size)
+        for pid in ids:
+            try:
+                record = await load(pid)
+            except PublicationRefusal:
+                continue
+            if record is not None and await accept(record):
+                rows.append((pid, summarize(record)))
+                if len(rows) > MAX_LIST:
+                    break
+        if len(ids) < size:
+            break
+        after = ids[-1]
+    nxt = _encode_cursor(rows[MAX_LIST - 1][0]) if len(rows) > MAX_LIST else None
+    page_rows = sorted(rows[:MAX_LIST], key=lambda p: (p[1]['updated_at'], p[0]), reverse=True)
+    return [row for _, row in page_rows], nxt
 
 
 # ── caller and authority contracts ────────────────────────────────────────────
@@ -61,7 +110,7 @@ class Source:
 
 
 class Authority(Protocol):
-    async def source(self, caller: Caller, *, human_only: bool = False) -> Source: ...
+    async def source(self, caller: Caller, *, human_only: bool = False, write: bool = False) -> Source: ...
     async def source_current(self, source: dict, author: dict, submitter: dict | None = None) -> None: ...
     async def destination(self, space: str) -> None: ...
     async def recipients(self, user_id: str) -> frozenset: ...
@@ -164,11 +213,24 @@ class Store:
         elif existing.encode('utf-8') != data:
             refuse('publication_recovery_required')
 
+    async def page(self, kind, owner, after, limit):
+        """At most ``limit`` identifiers, newest first, strictly after ``after``; the object index orders by identifier."""
+        return [pid for pid in reversed(await self.ids(kind, owner)) if after is None or pid < after][:limit]
+
     async def ids(self, kind, owner):
         prefix = f'{PREFIX}index/{kind}/{owner}/'
         rows = await self.storage.list_objects(prefix)
         # Complete listing: callers filter first and only then bound what they return (F5).
         return sorted({r['Key'][len(prefix):] for r in rows if r['Key'].startswith(prefix)})
+
+    async def open_count(self, owner):
+        """The owner's records that are not terminal (the abuse bound counts only these, #3746)."""
+        count = 0
+        for pid in await self.ids('source', owner):
+            record = await self.get(pid)
+            if record is not None and record['source']['user_id'] == owner and record['state'] not in v.TERMINAL:
+                count += 1
+        return count
 
     @staticmethod
     def _policy_key(space, generation):
@@ -254,7 +316,7 @@ def _sync_steps(state, facts):
 
 class PublicationService:
     def __init__(self, store: Store, authority: Authority, reader: Reader, *, clock=_now,
-                 new_id=lambda: str(uuid4()), applier: Applier | None = None):
+                 new_id=lambda: str(uuid7()), applier: Applier | None = None):
         self.store, self.auth, self.reader, self.clock, self.new_id = store, authority, reader, clock, new_id
         self.applier = applier
 
@@ -463,12 +525,12 @@ class PublicationService:
     # -- source side -----------------------------------------------------------
 
     async def draft(self, caller, *, destination, selection):
-        source = await self.auth.source(caller)
+        source = await self.auth.source(caller, write=True)
         v.space_id(destination)
         if destination == source.space_id:
             refuse('publication_input')
         payload = await self._capture(source, selection)
-        if len(await self.store.ids('source', source.user_id)) >= MAX_PER_OWNER:
+        if await self.store.open_count(source.user_id) >= MAX_OPEN_PER_OWNER:
             refuse('publication_capacity')
         record = v.new_record(publication_id=self.new_id(),
                               source={'user_id': source.user_id, 'space_id': source.space_id},
@@ -478,7 +540,7 @@ class PublicationService:
         return v.source_view(record)
 
     async def revise(self, caller, publication_id, *, expected_revision, destination=None, selection=None):
-        source = await self.auth.source(caller)
+        source = await self.auth.source(caller, write=True)
         async with self.store.lock(publication_id):
             record = await self._load(publication_id)
             self._owned(record, source)
@@ -507,7 +569,7 @@ class PublicationService:
             return v.source_view(new)
 
     async def submit(self, caller, publication_id, expected):
-        source = await self.auth.source(caller)
+        source = await self.auth.source(caller, write=True)
         async with self.store.lock(publication_id):
             record = await self._load(publication_id)
             self._owned(record, source)
@@ -544,7 +606,7 @@ class PublicationService:
         return self._with(v.source_view(new), application)
 
     async def cancel(self, caller, publication_id):
-        source = await self.auth.source(caller)
+        source = await self.auth.source(caller, write=True)
         async with self.store.lock(publication_id):
             record = await self._load(publication_id)
             self._owned(record, source)
@@ -561,16 +623,18 @@ class PublicationService:
         return self._with(v.source_view(record), await self._application(record))
 
     async def list_source(self, caller):
+        """The newest page of the caller's publications (see ``list_source_page``)."""
+        return (await self.list_source_page(caller))[0]
+
+    async def list_source_page(self, caller, cursor=None):
+        """``(rows, next_cursor)``: newest first, at most MAX_LIST rows; ``next_cursor`` is ``None`` at the end."""
         source = await self.auth.source(caller)
-        rows = []
-        for pid in await self.store.ids('source', source.user_id):
-            try:
-                record = await self.store.get(pid)
-            except PublicationRefusal:
-                continue
-            if record is not None and record['source']['user_id'] == source.user_id:
-                rows.append(self._summary(record))
-        return sorted(rows, key=lambda r: (r['updated_at'], r['publication_id']), reverse=True)[:MAX_LIST]
+        after = _decode_cursor(cursor)
+
+        async def accept(record):
+            return record['source']['user_id'] == source.user_id
+        return await _listing(lambda cursor, limit: self.store.page('source', source.user_id, cursor, limit), after,
+                              self.store.get, accept, self._summary)
 
     # -- target side -----------------------------------------------------------
 
@@ -595,18 +659,19 @@ class PublicationService:
         return new
 
     async def list_target(self, caller, space):
+        """The newest page of the snapshots submitted to ``space`` (see ``list_target_page``)."""
+        return (await self.list_target_page(caller, space))[0]
+
+    async def list_target_page(self, caller, space, cursor=None):
         await self.auth.reviewer(caller, space)
-        rows = []
-        for pid in await self.store.ids('target', v.space_id(space)):
-            try:
-                record = await self.store.get(pid)
-            except PublicationRefusal:
-                continue
-            if (record is not None and record['destination']['space_id'] == space
-                    and record['state'] in v.TARGET_VISIBLE and record['submission'] is not None
-                    and await self.store.target_current(record)):
-                rows.append(self._summary(record))
-        return sorted(rows, key=lambda r: (r['updated_at'], r['publication_id']), reverse=True)[:MAX_LIST]
+        after = _decode_cursor(cursor)
+        space = v.space_id(space)
+
+        async def accept(record):
+            return (record['destination']['space_id'] == space and record['state'] in v.TARGET_VISIBLE
+                    and record['submission'] is not None and await self.store.target_current(record))
+        return await _listing(lambda cursor, limit: self.store.page('target', space, cursor, limit), after,
+                              self.store.get, accept, self._summary)
 
     async def _load_visible(self, publication_id):
         record = await self._load(publication_id)

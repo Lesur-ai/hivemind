@@ -42,7 +42,7 @@ logger = logging.getLogger("live_mem.analytics")
 
 SEAL_DELAY = timedelta(hours=2)
 SEAL_WRITE_ATTEMPTS = 3
-MAX_DAYS_LISTED = 1000
+MAX_DAYS_LISTED = 100_000  # runaway guard only (about 270 years of days); the listing pages itself (#3752)
 
 
 @dataclass

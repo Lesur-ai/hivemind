@@ -17,8 +17,8 @@ see [AUTH17_PUBLICATION_APPLY](AUTH17_PUBLICATION_APPLY.md).
 
 | Role | Who | May |
 | --- | --- | --- |
-| Source owner | the human whose committed personal binding holds the content, in an authenticated #707 browser session that has opened its personal space (first use grants that session the fixed personal profile, including `publish`) | confirm, submit, withdraw, read their own publications |
-| Delegate | an agent linked to that user, with the credential `publish` scope and personal read | draft, revise, submit, withdraw, read; **never confirm** |
+| Source owner | the human whose committed personal binding holds the content, in an authenticated #707 browser session that has opened its personal space; submitting and withdrawing need **Write** on that personal space (#2782) | confirm, submit, withdraw, read their own publications |
+| Delegate | an agent linked to that user whose calling credential holds **Write** on the personal space (scope and grants) to draft, revise, submit or withdraw, and Read to read (#2782); there is no `publish` scope | draft, revise, submit, withdraw, read; **never confirm** |
 | Proposer | a user or group admitted by the destination manager | have a snapshot submitted to that destination; gains no read or write there |
 | Destination manager | a principal holding `manage` on the destination (a user in a browser session, or a managed agent with `manage` in its credential ceiling) | read the submitted snapshot only, approve or reject, set the policy |
 
@@ -122,8 +122,10 @@ Rights are read from the current registry on every step, never from the record:
   committed and is the recorded space, no drain fence (user, groups, the personal
   space itself) is blocking, and every stored delegate (the author agent and the
   submitting agent) is active, auth17, linked to that user (the author at the
-  recorded association revision) **and still holds a live credential with the
-  `publish` scope and personal read inside its ceiling**. Any current credential
+  recorded association revision) **and still holds a live credential that reads
+  the personal space**. The source tools that change a publication (draft,
+  revise, submit, withdraw) also need **Write** on the personal space for the
+  calling credential or session at the call (#2782). Any current credential
   of the agent suffices, so a credential rotation keeps the delegation, while a
   revoked or expired credential, a removed scope or a reduced ceiling stops it.
 - **Destination:** a committed space that is not a personal space.
@@ -148,7 +150,7 @@ delegation rule is shared code rather than a PUB-1 convention:
 `core/publication.py` (`live_credentials`, `credential_actions`, `fenced`) is used
 by PUB-1's authority adapter and by the applier's `check_authority`, at every
 apply step, at SHORT ticket registration and in the final commit decision. An
-authoring agent must still hold a live `publish` credential with personal read;
+authoring agent must still hold a live credential with personal read;
 an agent approver or direct submitter must hold a live credential carrying the
 needed target right; the personal space's deny-first fence must be ready.
 Revoking the credential, dropping the scope or lowering the ceiling after
@@ -157,7 +159,7 @@ the applier because `approved.json` and the target marker do not carry them: the
 submitting agent when it differs from the author and the approver (a proposer
 holds no authority over the target; the person's confirmation and the approver's
 decision bind the effect), and the author's association revision (a re-link to
-the same owner with a new live `publish` credential is treated as the same
+the same owner with a new live credential is treated as the same
 delegate; an unlink always fails the linkage check). Since #1531 the workflow's
 own revalidation, which checks both, runs as the applier's `gate` immediately
 before the destination commit.
@@ -225,7 +227,13 @@ applies only to ledger mode, which #1731 removes.
   the source owner is an active, live member of an active tenant with exactly
   one personal space; a delegate is the owner's active `owned` agent with a live
   credential that reads that space (the store has no `publish` flag, ceiling or
-  fence). A removed member's history grants nothing. A draft names a delegate
+  fence). `publication_draft`, `publication_revise`, `publication_submit` and
+  `publication_cancel`, and the browser **Submit** and **Withdraw**, need
+  **Write** on the personal space for the calling credential (its scope
+  included) or the owner's session; reading and confirming need Read (#2782).
+  The stored delegate's re-check at application still asks for Read only, so an
+  owner-confirmed and approved snapshot does not depend on the agent's later
+  write right. A removed member's history grants nothing. A draft names a delegate
   agent and a destination that exists in the publication's tenant
   (`publication_destination` otherwise); the destination is an active `common`
   space at submission and approval. Destination policies stay under
@@ -243,7 +251,15 @@ Workflow state lives under `_publication-workflow/` (records, advisory index
 pointers, per-space policy), outside every space prefix. The destination's
 pointer is written only when a snapshot is submitted to it (a draft is never
 announced to its destination) and listings are filtered before any limit is
-applied. Nothing is written to
+applied. A listing is paged newest first by the time of a record's latest successful transition (the
+audit event committed with it, read by the indexed target lookup; the identifier only breaks a tie, so records
+made before time-ordered identifiers stay in chronological order) with 200 records a page, read in
+bounded database pages that filter by owner or destination, ordered inside a page by
+last update, newest first, with an opaque cursor
+(`next_cursor`, `has_more`; the Portal shows "Show older"), so every record is
+reachable. A person has no lifetime count of publications: only 500 open
+(non-terminal) records at once are refused with `publication_capacity`, as an
+abuse bound; closed records never count. Nothing is written to
 a source or destination space. Each record is validated on load (closed keys,
 recomputed hash, state invariants); a corrupt or hand-edited record fails closed
 as `publication_recovery_required`. Updates use one lock per record and a

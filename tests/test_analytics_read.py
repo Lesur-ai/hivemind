@@ -451,7 +451,11 @@ async def test_document_indexing_real_idle_inventory_without_graph_and_recovery(
         assert restarted["values"][-2:] == [None, None], "restart-inventory-timeout"
         assert not any(b["complete"] for b in restarted["coverage"]["buckets"][-2:])
         monkeypatch.setattr(env.storage, "list_objects", original_list)
-        await worker.cycle()
+        for _ in range(4):  # #3752: the interrupted rotation finishes over one-minute cycles ...
+            env.clock.advance(seconds=61)
+            await worker.cycle()
+        env.clock.advance(hours=1)
+        await worker.cycle()  # ... and the next hourly rotation observes the space that was left out
         await env.flush()
         env.clock.advance(hours=2)
         recovered = await env.summary(reader("alpha"))
@@ -464,6 +468,7 @@ async def test_document_indexing_real_idle_inventory_without_graph_and_recovery(
     from unittest.mock import AsyncMock
     from live_mem.core.analytics import long_activity as observer
     monkeypatch.setattr(observer, "MAX_SPACES", 2)
+    monkeypatch.setattr(observer, "MAX_SAMPLES", 12)  # the dedup cache cap this test evicts from (#3752)
     names = ["alpha", "beta"] + [f"over{i}" for i in range(4)]
     for name in names:
         if name not in ("alpha", "beta"):
@@ -478,7 +483,7 @@ async def test_document_indexing_real_idle_inventory_without_graph_and_recovery(
         return await original_list(prefix, **kw)
     monkeypatch.setattr(env.storage, "list_objects", stalled_pending)
     monkeypatch.setattr(observer, "CYCLE_SECONDS", .01)
-    for _ in range(2):
+    for _ in range(4):  # #3752: the rotation (2 spaces a cycle) reaches alpha again on the fourth pass
         env.clock.advance(hours=1)
         await worker.cycle()  # over-cap loop evicts alpha, then pending LIST times out
         await env.flush()

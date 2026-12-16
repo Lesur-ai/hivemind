@@ -310,7 +310,7 @@ async def test_non_hivemind_info_local_only_and_golden(patched_storage, stub_con
         "total_notes_processed": 0,
         "consolidation_queue": {"pending": 0, "spaces": []},
         "automatic_consolidation": AUTOMATIC_STATUS,
-        "agents": {"status": "partial", "history_from": None, "total": 0, "truncated": False,
+        "agents": {"status": "partial", "history_from": None, "total": 0, "truncated": False, "next_cursor": "",
                    "notes_pending": 0, "users_count": None, "agents": [], "queue": []},
         "synthesis_exists": False,
     }
@@ -937,3 +937,150 @@ async def test_space_agents_reads_each_note_once_and_bounds_new_reads(patched_st
     # A failure never breaks space_info: the block says unavailable.
     monkeypatch.setattr(space_agents, "build", lambda *args: 1 / 0)
     assert await space_agents.space_agents(patched_storage, SPACE, objects, None) == {"status": "unavailable"}
+
+
+
+# ── #3780: every agent is reachable page by page ────────────────────────────
+
+def _roster_refs(count, *, names=None):
+    from live_mem.core.space_agents import NoteRef
+    return [NoteRef("agent", f"agent-{index:04}", (names or "name-{:04}").format(index), 1_700_000_000.0 + index)
+            for index in range(count)]
+
+
+def _page(refs, space, cursor=""):
+    """What get_info does for a roster read: the page, its next_cursor, no private fields."""
+    import asyncio
+    from live_mem.core import space_agents as roster
+
+    class Storage:
+        async def get(self, key):
+            return None
+
+    async def read():
+        return await roster.space_agents(Storage(), space, [], None, now=1_800_000_000.0,
+                                         after=roster.decode_cursor(cursor) if cursor else None)
+    original = roster.short_refs
+
+    async def refs_of(storage, space_id, keys):
+        return refs, False
+    roster.short_refs = refs_of
+    try:
+        return asyncio.run(read())
+    finally:
+        roster.short_refs = original
+
+
+def test_roster_pages_reach_every_agent_without_duplicate_or_gap():
+    refs = _roster_refs(250)
+    pages, cursor = [], ""
+    while True:
+        page = _page(refs, "space-a", cursor)
+        pages.append(page)
+        if not page["truncated"]:
+            break
+        assert page["next_cursor"]
+        cursor = page["next_cursor"]
+    names = [agent["name"] for page in pages for agent in page["agents"]]
+    assert [len(p["agents"]) for p in pages] == [100, 100, 50]
+    assert names == [f"name-{index:04}" for index in range(249, -1, -1)]  # most recent first
+    assert all(page["total"] == 250 for page in pages) and pages[-1]["next_cursor"] == ""
+    assert "_order" not in pages[0]
+    assert _page(refs, "space-a")["agents"] == pages[0]["agents"]  # no cursor: today's first page
+
+
+def test_roster_paging_is_stable_when_an_unseen_agent_writes_between_pages():
+    from live_mem.core.space_agents import NoteRef
+    refs = _roster_refs(150)
+    first = _page(refs, "space-a")
+    # agent-0000 (oldest, still unseen) writes the newest note, and a brand new agent appears
+    moved = [NoteRef("agent", "agent-0000", "name-0000", 1_800_000_000.0)] + refs[1:] + [
+        NoteRef("agent", "agent-new", "name-new", 1_800_000_001.0)]
+    second = _page(moved, "space-a", first["next_cursor"])
+    names = [a["name"] for a in first["agents"]] + [a["name"] for a in second["agents"]]
+    assert len(names) == len(set(names)) == 150 and "name-0000" in names and "name-new" not in names
+    assert second["truncated"] is False
+
+
+def test_roster_cursor_is_short_for_the_longest_names_and_forgeries_are_refused():
+    from live_mem.core import space_agents as roster
+    refs = _roster_refs(150, names="名" * 126 + "{:02}")
+    cursor = _page(refs, "space-a")["next_cursor"]
+    assert len(cursor) < 100 and _page(refs, "space-a", cursor)["agents"]
+    other = "space-b"
+    with pytest.raises(roster.AgentsCursorError):  # an order issued for another space
+        _page(refs, other, cursor)
+    for forged in ("!!", "e30", "x" * 2000, "eyJ2IjoxLCJzIjoiYWJjZGVmZ2hpIiwibyI6MX0",
+                   "eyJ2IjoyLCJzIjoiYWJjZGVmZ2hpIiwibyI6MX0"):  # bad charset, empty, huge, v1, unknown order id
+        with pytest.raises(roster.AgentsCursorError):
+            _page(refs, "space-a", forged)
+    roster._snapshots.clear()
+    with pytest.raises(roster.AgentsCursorError):  # expired
+        _page(refs, "space-a", cursor)
+
+
+# ── #3846: a continuation belongs to one space lifecycle ────────────────────
+
+async def _lifecycle_roster(monkeypatch, refs, space="space-a", *, hold=None, cursor="", incarnation="2026-01-01T00:00:00+00:00",
+                            catalog="c1", read_from=None):
+    """One roster read as get_info makes it; ``hold`` (an awaitable) suspends it while its notes are read."""
+    from live_mem.core import analytics, space_agents as roster
+
+    async def refs_of(storage, space_id, keys):
+        if hold is not None:
+            await hold
+        return refs, False
+    monkeypatch.setattr(roster, "short_refs", refs_of)
+    monkeypatch.setattr(analytics, "read_surface", lambda: None)
+    return await roster.space_agents(
+        None, space, [], None, now=1_800_000_000.0, incarnation=incarnation, catalog=catalog,
+        read_from=roster.lifecycle(space) if read_from is None else read_from,
+        after=roster.decode_cursor(cursor) if cursor else None)
+
+
+async def test_a_first_page_read_across_a_restore_issues_no_cursor_and_the_restored_roster_pages_completely(monkeypatch):
+    """Search: test_roster_pages_reach_every_agent_without_duplicate_or_gap (paging) and
+    test_space_agents_forgets_agents_on_an_effective_lifecycle (suspended read, no agents): extended with
+    paged rosters; the in-flight read finishes after forget() and must not store an obsolete order."""
+    import asyncio
+    from live_mem.core import space_agents as roster
+    gate = asyncio.Event()
+    stale = asyncio.create_task(_lifecycle_roster(monkeypatch, _roster_refs(150), hold=gate.wait()))
+    await asyncio.sleep(0)
+    roster.forget("space-a")  # restore
+    gate.set()
+    first = await stale
+    assert first["status"] == "partial" and first["next_cursor"] == ""
+    assert not [held for held in roster._snapshots.values() if held[0] == "space-a"]
+    restored, pages, cursor = _roster_refs(300), [], ""
+    while True:
+        page = await _lifecycle_roster(monkeypatch, restored, cursor=cursor)
+        pages.append(page)
+        if not page["truncated"]:
+            break
+        cursor = page["next_cursor"]
+    assert sum(len(page["agents"]) for page in pages) == 300 and all(page["status"] == "partial" for page in pages)
+
+
+async def test_a_continuation_is_refused_after_a_restore_a_changed_incarnation_or_a_read_that_spanned_one(monkeypatch):
+    import asyncio
+    from live_mem.core import space_agents as roster
+    refs = _roster_refs(250)
+    first = await _lifecycle_roster(monkeypatch, refs)
+    cursor = first["next_cursor"]
+    assert (await _lifecycle_roster(monkeypatch, refs, cursor=cursor))["agents"]  # same lifecycle: continues
+    for changed in (dict(catalog="c2"), dict(incarnation="2026-02-01T00:00:00+00:00")):
+        with pytest.raises(roster.AgentsCursorError):  # the space was restored or recreated under the same id
+            await _lifecycle_roster(monkeypatch, refs, cursor=cursor, **changed)
+    gate = asyncio.Event()
+    spanning = asyncio.create_task(_lifecycle_roster(monkeypatch, refs, cursor=cursor, hold=gate.wait()))
+    await asyncio.sleep(0)
+    roster.forget("space-a")
+    gate.set()
+    with pytest.raises(roster.AgentsCursorError):  # a page that spanned the restore is never served
+        await spanning
+    with pytest.raises(roster.AgentsCursorError):  # the order went with the lifecycle
+        await _lifecycle_roster(monkeypatch, refs, cursor=cursor)
+    again = await _lifecycle_roster(monkeypatch, refs)
+    with pytest.raises(roster.AgentsCursorError):  # a read that began before the next one
+        await _lifecycle_roster(monkeypatch, refs, cursor=again["next_cursor"], read_from=roster.lifecycle("space-a") - 1)

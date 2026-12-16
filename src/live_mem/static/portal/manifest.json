@@ -126,9 +126,9 @@
     "probe.html": "28e881dd33cee1f264244ff49b7a094296449f09b88bc63e55cdf7822de7d2dc",
     "shell-react.js": "126f4d2d84d9d5b24f1851d8ff26bb772d46315745cfec5474b98945b9d61d22",
     "shell-runtime.js": "2629f2ad3cb75a57d98de697127f5af7d777ef572bbcdfa6e3ce8f438cd4527e",
-    "shell-space.js": "bc1237dc17e89af63bae502535b4e58855ebf2ffa2452c0d406b4a073f87f83e",
+    "shell-space.js": "ba26944d8b5a9007fd8ff2f057dee15540cf7ad213c8e68fc9cfe4df3a599842",
     "shell-ui.js": "8a8e429ff6f3d1bd617f2daa13b28680e63deb351745d3984299347a6c2e8dcb",
-    "shell.css": "183262e290e57efb4514cef00cdddc21ef78620df6e64fcd1aef91841a044724",
-    "shell.js": "efd3027177f117b4731a81a66946f2f79da396e196d57a392440e02feb3701be"
+    "shell.css": "6be0bb7fbd63151ee3e9c9fa5a801f8fd84a38b0f1458bd813bebc187a627a59",
+    "shell.js": "07d77e4845b55c2400fe77bbd81d0d49c8bd9a2e82d5abcb51b302d26994f389"
   }
 }

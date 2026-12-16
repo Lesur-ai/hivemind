@@ -37,12 +37,16 @@ consolidation lanes).
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import re
+import secrets
+import time
 from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import NamedTuple
 
-MAX_AGENTS = 100          # rows returned; ``total`` keeps the exact count
+MAX_AGENTS = 100          # rows in one page; ``total`` keeps the exact count, ``next_cursor`` reaches the rest (#3780)
 MAX_NEW_READS = 5000      # SHORT notes read for the first time in one call
 CACHE_KEYS = 50_000       # parsed note keys kept by the process, all spaces together
 READ_CONCURRENCY = 16
@@ -73,6 +77,70 @@ _written: OrderedDict[str, dict] = OrderedDict()
 _lifecycles: dict[str, int] = {}
 # space -> the scan in progress; concurrent polls of a space wait for it rather than start over.
 _scans: dict[str, list] = {}  # space -> [lock, callers]
+
+
+class AgentsCursorError(ValueError):
+    """The cursor is not one this server issued, or its page order has expired."""
+
+
+def _order(entry) -> tuple:
+    """The roster order: most recent first, agents without a known time last, then name."""
+    return ((0, -entry["last"]) if entry["last"] is not None else (1, 0), entry["name"], entry["ident"] or "")
+
+
+# A paged read keeps the order of its first page so that agents who write between
+# two pages are neither skipped nor repeated:
+# id -> (space, taken at, [(kind, ident)], lifecycle, incarnation, catalog).
+# It belongs to one space lifecycle and incarnation: a continuation read under another
+# is refused, never answered from an obsolete roster (#3846).
+# Process memory only, small and short lived; an expired order is refused, never guessed.
+SNAPSHOTS = 64
+SNAPSHOT_SECONDS = 600
+_snapshots: OrderedDict[str, tuple] = OrderedDict()
+
+
+def _identity(generation: int, incarnation, catalog) -> tuple:
+    return (generation, incarnation if type(incarnation) is str else "", catalog if type(catalog) is str else "")
+
+
+def _keep_order(space_id: str, keys: list, identity: tuple) -> str:
+    now = time.monotonic()
+    for stale in [i for i, held in _snapshots.items() if now - held[1] > SNAPSHOT_SECONDS]:
+        _snapshots.pop(stale, None)
+    identifier = secrets.token_urlsafe(12)
+    _snapshots[identifier] = (space_id, now, keys, *identity)
+    while len(_snapshots) > SNAPSHOTS:
+        _snapshots.popitem(last=False)
+    return identifier
+
+
+def encode_cursor(identifier: str, offset: int) -> str:
+    raw = json.dumps({"v": 2, "s": identifier, "o": offset}, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def decode_cursor(cursor: str) -> tuple[str, int]:
+    """The ``(order id, offset)`` a cursor stands for; anything else is refused."""
+    try:
+        if type(cursor) is not str or not 1 <= len(cursor) <= 128 or not re.fullmatch(r"[A-Za-z0-9_-]+", cursor):
+            raise ValueError
+        value = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+        if (type(value) is not dict or set(value) != {"v", "s", "o"} or value["v"] != 2
+                or type(value["s"]) is not str or re.fullmatch(r"[A-Za-z0-9_-]{8,32}", value["s"]) is None
+                or type(value["o"]) is not int or not 0 < value["o"] <= 10_000_000):
+            raise ValueError
+    except (ValueError, TypeError):
+        raise AgentsCursorError("invalid_cursor") from None
+    return value["s"], value["o"]
+
+
+def _ordered_keys(space_id: str, identifier: str, identity: tuple) -> list:
+    held = _snapshots.get(identifier)
+    if (held is None or held[0] != space_id or time.monotonic() - held[1] > SNAPSHOT_SECONDS
+            or held[3:] != identity or identity[0] != lifecycle(space_id)):
+        raise AgentsCursorError("invalid_cursor")
+    _snapshots.move_to_end(identifier)
+    return held[2]
 
 
 def _seconds(value) -> float | None:
@@ -370,12 +438,14 @@ def forget(space_id: str) -> None:
         _written.pop(space_id, None)
         for key in [key for key in _seen if key[0] == space_id]:
             _seen.pop(key, None)
+        for identifier in [i for i, held in _snapshots.items() if held[0] == space_id]:
+            _snapshots.pop(identifier, None)
     except Exception:
         pass
 
 
 def build(refs: list[NoteRef], complete: bool, history: dict | None, lane, now: float,
-          seen: dict | None = None) -> dict:
+          seen: dict | None = None, window: tuple | None = None) -> dict:
     """The ``space_info.agents`` block, without any person field.
 
     ``seen`` is the space's memory of agents already parsed from SHORT: it is
@@ -433,11 +503,20 @@ def build(refs: list[NoteRef], complete: bool, history: dict | None, lane, now: 
             # analytics buffer, so a total is never below what waits.
             entry["total"] = (None if not counted or entry.get("unknown")
                               else max(entry["total"] or 0, entry["pending"]))
-    # Most recent first; agents without a known time last, then by name.
-    ordered = sorted(rows.values(), key=lambda e: ((0, -e["last"]) if e["last"] is not None else (1, 0),
-                                                   e["name"], e["ident"] or ""))
+    # Most recent first; agents without a known time last, then by name. A page is
+    # MAX_AGENTS rows. ``window`` is ``(order, offset)``: the order kept by the
+    # first page of a paged read and where this page starts in it; an agent that
+    # left the roster since is skipped, one that appeared since waits for the
+    # next read.
+    if window is None:
+        ordered = sorted(rows.values(), key=_order)
+        order, offset = [(entry["kind"], entry["ident"]) for entry in ordered], 0
+    else:
+        order, offset = window
+        ordered = [rows[key] for key in order if key in rows]
+    page = [rows[key] for key in order[offset:offset + MAX_AGENTS] if key in rows]
     agents = []
-    for entry in ordered[:MAX_AGENTS]:
+    for entry in page:
         item = {"name": entry["name"]}
         if entry["kind"] == "agent":
             item["agent_id"] = entry["ident"]
@@ -451,7 +530,9 @@ def build(refs: list[NoteRef], complete: bool, history: dict | None, lane, now: 
         "as_of": _iso(now),
         "history_from": history["from"] if history is not None else None,
         "total": len(rows),
-        "truncated": len(rows) > MAX_AGENTS,
+        "truncated": len(order) > offset + MAX_AGENTS,
+        "next_cursor": "",
+        "_order": order,
         "notes_pending": len(refs) if complete else None,
         "users_count": None,
         "agents": agents,
@@ -491,7 +572,7 @@ def _evict() -> None:
 
 
 async def space_agents(storage, space_id: str, objects, lane, *, now=None, incarnation=None,
-                       catalog=None, read_from=None) -> dict:
+                       catalog=None, read_from=None, after=None) -> dict:
     """Never raises: an unreadable roster is ``{"status": "unavailable"}``.
 
     ``incarnation`` is the space's ``created_at`` and ``catalog`` its
@@ -499,7 +580,14 @@ async def space_agents(storage, space_id: str, objects, lane, *, now=None, incar
     for a space later recreated or restored under the same id. ``read_from`` is
     ``lifecycle(space_id)`` taken before the metadata was read: a read that
     spans a delete, restore or import neither remembers nor takes any agent.
+    ``after`` is the ``(order id, offset)`` of a paged read (#3780); an order that
+    was not issued for this space or has expired raises ``AgentsCursorError``
+    (the only exception) before anything is read.
     """
+    generation = lifecycle(space_id) if read_from is None else read_from
+    identity = _identity(generation, incarnation, catalog)
+    window = None if after is None else (_ordered_keys(space_id, after[0], identity), after[1])
+    spanned = False
     try:
         moment = datetime.now(timezone.utc).timestamp() if now is None else now
         refs, complete = await short_refs(storage, space_id, short_keys(space_id, objects))
@@ -512,8 +600,19 @@ async def space_agents(storage, space_id: str, objects, lane, *, now=None, incar
                 history = await surface.agent_history(space_id)
             except Exception:
                 history = None
-        roster = build(refs, complete, history, lane, moment, _space_memory(space_id, incarnation, catalog, read_from))
+        roster = build(refs, complete, history, lane, moment, _space_memory(space_id, incarnation, catalog, read_from), window)
+        order = roster.pop("_order")
+        # A delete, restore or import while this page was read: its order is obsolete (#3846).
+        spanned = generation != lifecycle(space_id)
+        if spanned:
+            if after is None:
+                roster["status"] = "partial"  # no cursor is issued: read the first page again
+        elif roster["truncated"]:
+            identifier = after[0] if after is not None else _keep_order(space_id, order, identity)
+            roster["next_cursor"] = encode_cursor(identifier, (after[1] if after is not None else 0) + MAX_AGENTS)
         _evict()
-        return roster
     except Exception:
         return {"status": "unavailable"}
+    if spanned and after is not None:
+        raise AgentsCursorError("invalid_cursor")
+    return roster

@@ -1,5 +1,6 @@
 """Request-bound MID storage on the authority store; each effect is audited before and after."""
 from hivemind_authority.loader import offload_read
+from hivemind_authority import effect_window
 from .core_catalog import catalog_mutation
 from hivemind_inference.selective_maintenance import spawn_owned
 from hivemind_authority.audit import append_memory_audit
@@ -18,11 +19,23 @@ from .ticket_request import TicketRequest
 from .auth_policy import RequestIdentity
 from .control_errors import ControlError, LocalCommitError
 from .auth_session_ticket import SessionIdentity, SessionTicketRequest
-from .auth_automation_values import AutomaticIdentity, AutomationTicketRequest
-from .auth_compaction_policy import PolicyCompactionIdentity, policy_ticket_request, store_admit_policy
+from .auth_compaction_policy import PolicyMaintenanceIdentity, policy_ticket_request, store_admit_policy
+from .auth_trash_retention import TrashRetentionIdentity, retention_ticket_request, store_admit_retention
 from .exact_io import ExactStorageIOError
 
 LIMIT = 1024 * 1024
+# One consolidation run reads a bounded window of selected SHORT notes; the
+# rest of the backlog follows in successive runs (#3722). Nothing above these
+# numbers is ever refused: they only decide where one run stops.
+NOTE_WINDOW = 480
+NOTE_WINDOW_BYTES = 16 * 1024 * 1024
+# Retained observations, counted separately for SHORT notes and for every
+# other read of the same job (bank, metadata, synthesis).
+OBSERVATION_COUNT = 512
+OBSERVATION_BYTES = 32 * LIMIT
+_PAGE_KEYS = 1000
+# #3759: system purposes admitted as background work (a background-only pause stops them).
+SYSTEM_BACKGROUND_PURPOSES = ('trash-retention',)
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,7 +156,8 @@ class MidCommitAdapter:
                         worker_fence = current_effect_fence()
                         append_memory_attempt(self.runtime.authority, spaces[0]['tenant_id'], space,
                                            replace(item, at_utc=self.runtime.clock()), mode_epoch=mode_epoch,
-                                           core_fence=None if worker_fence else runtime_core_fence(self.runtime), worker_fence=worker_fence)
+                                           core_fence=None if worker_fence else runtime_core_fence(self.runtime), worker_fence=worker_fence,
+                                           background=payload.maintenance_purpose in SYSTEM_BACKGROUND_PURPOSES)
                     except RuntimeRefusal as exc:
                         if str(exc) == 'write_pending':
                             raise WritePending() from None
@@ -199,7 +213,8 @@ class MidCommitAdapter:
                 if mode_epoch is not None and (await offload_read(getattr(self.runtime, 'authority', None), self.runtime.authority_snapshot)).deployment.get('auth_mode_epoch', 0) != mode_epoch:
                     raise ControlError('control_authority')
                 # #1826: reserve the target first; the preimage is read only after it.
-                append_or_match(replace(event, event_id=ids['attempted'], outcome='attempted', detail=unsettled_detail))
+                await effect_window.admit(self.runtime.authority, append_or_match,
+                                          replace(event, event_id=ids['attempted'], outcome='attempted', detail=unsettled_detail))
             fresh = await self.runtime.storage.read_exact_observation(payload.key, max_bytes=LIMIT)
             expected = (None if payload.preimage is None else
                         self.content_bytes(replace(payload, content=payload.preimage)))
@@ -311,18 +326,16 @@ class MidCommitAdapter:
     async def authorize(self, identity, space, selected):
         from .auth_maintenance import MaintenanceIdentity
         if (getattr(self.runtime, 'authority', None) is None
-                or type(identity) not in (RequestIdentity, SessionIdentity, MaintenanceIdentity, AutomaticIdentity,
-                                          PolicyCompactionIdentity)
+                or type(identity) not in (RequestIdentity, SessionIdentity, MaintenanceIdentity, PolicyMaintenanceIdentity,
+                                          TrashRetentionIdentity)
                 or self.runtime.state != 'ready' or not self.runtime.native_route_ready):
             raise ControlError('control_authority')
         (await offload_read(getattr(self.runtime, 'authority', None), self._store_authorize, identity, space, selected))
         instance_id = (await offload_read(getattr(self.runtime, 'authority', None), self.runtime.authority_snapshot)).deployment['instance_id']
-        if type(identity) is PolicyCompactionIdentity:
+        if type(identity) is PolicyMaintenanceIdentity:
             return policy_ticket_request(identity, space, instance_id)
-        if type(identity) is AutomaticIdentity:
-            return AutomationTicketRequest(identity.user_id, identity.authorization_id, identity.space_created_at,
-                (ResourceCeilingValue('space', space, ('manage', 'read', 'write')),),
-                CoreWorkerValue('core', instance_id), identity.purpose)
+        if type(identity) is TrashRetentionIdentity:
+            return retention_ticket_request(identity, space, instance_id)
         if isinstance(identity, SessionIdentity):
             return SessionTicketRequest(identity.user_id, identity.session_id, identity.binding_id,
                 (ResourceCeilingValue('space', space, identity.actions),), CoreWorkerValue('core', instance_id))
@@ -334,23 +347,12 @@ class MidCommitAdapter:
         try:
             if type(identity) is RequestIdentity and identity.mode not in ('managed', 'job'):
                 raise ControlError('control_authority')
-            if type(identity) is PolicyCompactionIdentity:
+            if type(identity) is PolicyMaintenanceIdentity:
                 store_admit_policy(self.runtime.authority_reader(), identity, space, selected,
                                    require_manage=require_manage)
-            elif type(identity) is AutomaticIdentity:
-                from types import SimpleNamespace
-                from .auth_automation import store_ticket_rights
-                from ..config import get_settings
-                if selected or identity.space_id != space:
-                    raise ControlError('control_authority')
-                reader = self.runtime.authority_reader()
-                tenants = [row['tenant_id'] for row in reader.scan('tenants')
-                           if reader.scoped(row['tenant_id']).get('spaces', (space,)) is not None]
-                if len(tenants) != 1:
-                    raise ControlError('control_authority')
-                frozen = SimpleNamespace(read=lambda scope, fn: fn(reader))
-                store_ticket_rights(frozen, tenants[0], identity,
-                                    default_threshold=get_settings().auto_consolidation_threshold)
+            elif type(identity) is TrashRetentionIdentity:
+                store_admit_retention(self.runtime.authority_reader(), identity, space, selected,
+                                      require_manage=require_manage)
             elif isinstance(identity, SessionIdentity):
                 from .auth_policy import store_admit, store_user_actions
                 reader = self.runtime.authority_reader()
@@ -386,7 +388,7 @@ class MidCommitAdapter:
     async def facade(self, identity, space, selected):
         await self.authorize(identity, space, selected)
         from .auth_maintenance import MaintenanceIdentity
-        if type(identity) in (MaintenanceIdentity, AutomaticIdentity, PolicyCompactionIdentity):
+        if type(identity) in (MaintenanceIdentity, PolicyMaintenanceIdentity):
             from .auth_maintenance_storage import MaintenanceStorage
             return MaintenanceStorage(self, identity, space, selected)
         return (await offload_read(getattr(self.runtime, 'authority', None), MidStorage, self, identity, space, selected))
@@ -395,7 +397,7 @@ class MidCommitAdapter:
         from hivemind_identity.values import canonical_uuid
         from .storage import StorageService
         from .auth_native_values import _session_key, long_metadata_delta
-        from .auth_maintenance import PURPOSES, maintenance_scope
+        from .auth_maintenance import PURPOSES, SYSTEM_PURPOSES, maintenance_scope
         try:
             StorageService._exact_inputs(payload.key, LIMIT)
             canonical_uuid(payload.attempt_id)
@@ -440,7 +442,7 @@ class MidCommitAdapter:
                     or payload.operation == 'delete' and payload.content != payload.preimage):
                 raise ValueError
             if payload.maintenance_purpose is not None:
-                if (payload.maintenance_purpose not in PURPOSES or payload.trash_entry is not None
+                if (payload.maintenance_purpose not in PURPOSES + SYSTEM_PURPOSES or payload.trash_entry is not None
                         and (type(payload.trash_entry) is not str or len(payload.trash_entry.encode('utf8')) > LIMIT)):
                     raise ValueError
                 maintenance_scope(request, payload)
@@ -521,8 +523,8 @@ class MidCommitAdapter:
         # purpose (ledger-only personal LONG) is refused, never re-routed (#1731).
         if (getattr(self.runtime, 'authority', None) is None or gc_context is not None
                 or personal_purpose is not None
-                or not (type(identity) in (SessionIdentity, MaintenanceIdentity, AutomaticIdentity,
-                                           PolicyCompactionIdentity)
+                or not (type(identity) in (SessionIdentity, MaintenanceIdentity, PolicyMaintenanceIdentity,
+                                           TrashRetentionIdentity)
                         or type(identity) is RequestIdentity and identity.mode in ('managed', 'job'))):
             raise ControlError('control_authority')
         return await self._store_managed_commit(identity, space, selected, key, operation, content, etag, preimage,
@@ -541,16 +543,14 @@ class MidCommitAdapter:
         if type(key) is not str or type(mode_epoch) is not int or mode_epoch < 0:
             raise ControlError('control_authority')
         browser = isinstance(identity, SessionIdentity)
-        automatic = type(identity) is AutomaticIdentity
-        policy = type(identity) is PolicyCompactionIdentity
+        retention = type(identity) is TrashRetentionIdentity
+        policy = type(identity) is PolicyMaintenanceIdentity or retention
         require_manage = key == space + '/_rules.md'
         instance_id = deployment['instance_id']
-        if policy:
+        if retention:
+            request = retention_ticket_request(identity, space, instance_id)
+        elif policy:
             request = policy_ticket_request(identity, space, instance_id)
-        elif automatic:
-            request = AutomationTicketRequest(identity.user_id, identity.authorization_id, identity.space_created_at,
-                (ResourceCeilingValue('space', space, ('manage', 'read', 'write')),),
-                CoreWorkerValue('core', instance_id), identity.purpose)
         elif browser:
             request = SessionTicketRequest(identity.user_id, identity.session_id, identity.binding_id,
                 (ResourceCeilingValue('space', space, identity.actions),), CoreWorkerValue('core', instance_id))
@@ -572,7 +572,7 @@ class MidCommitAdapter:
                         str(uuid4()) if attempt_id is None else attempt_id, etag, preimage)
         if copy_source is not None or retirement_prefix is not None:
             payload = StoreMidPayload(*payload_args)
-        elif automatic or policy or type(identity) is MaintenanceIdentity:
+        elif policy or type(identity) is MaintenanceIdentity:
             payload = StoreMidPayload(*payload_args, maintenance_purpose=identity.purpose, trash_entry=trash_entry)
         else:
             if trash_entry is not None:
@@ -617,17 +617,18 @@ class MidCommitAdapter:
                     digest = sha256(self.content_bytes(payload)).hexdigest()
                     event_id = store_audit_event_id(deployment_id, space, key, digest, 'mid', etag, operation=operation, attempt_id=payload.attempt_id)
                     if policy:
-                        # #2287: the instance policy, not the job's caller, owns this effect.
+                        # #2287, #3721: the instance policy, not a caller, owns this effect.
                         actor = ('system', deployment_id, 'system', deployment_id)
                     else:
-                        actor = ('user' if browser or automatic else 'agent',
-                                 identity.user_id if browser or automatic else identity.agent_id,
-                                 'consent' if automatic else 'session' if browser else 'credential',
-                                 identity.authorization_id if automatic else identity.session_id if browser else identity.credential_id)
+                        actor = ('user' if browser else 'agent',
+                                 identity.user_id if browser else identity.agent_id,
+                                 'session' if browser else 'credential',
+                                 identity.session_id if browser else identity.credential_id)
                     audit = Audit(event_id, self.runtime.clock(), *actor, 'mid.write', 'object', key, 'committed')
                     try:
                         try:
-                            (await offload_read(getattr(self.runtime, 'authority', None), admit_memory_effect, self.runtime, space, 'mid'))
+                            (await offload_read(getattr(self.runtime, 'authority', None), admit_memory_effect, self.runtime, space,
+                                                'background' if retention else 'mid'))
                         except MaintenanceRefusal as denied:
                             if str(denied) != 'maintenance_paused':
                                 raise
@@ -720,7 +721,11 @@ class MidStorage:
         self.note_sources = {}
         self.synthesis_sources = []
         self.author_context = None
-        if isinstance(identity, SessionIdentity) or type(identity) in (AutomaticIdentity, PolicyCompactionIdentity):
+        # #3722: where this run's note window starts, and where the next one
+        # starts (None: nothing listed beyond this window).
+        self.scan_after = ''
+        self.more_after = None
+        if isinstance(identity, SessionIdentity) or type(identity) is PolicyMaintenanceIdentity:
             return
         if getattr(adapter.runtime, 'authority', None) is None:
             raise ControlError('control_authority')
@@ -738,7 +743,7 @@ class MidStorage:
             author = read_author(content)
         except ControlError:
             return False
-        if type(self.identity) is not AutomaticIdentity and not isinstance(self.identity, SessionIdentity) and self.selected == self.identity.agent_id:
+        if type(self.identity) is not PolicyMaintenanceIdentity and not isinstance(self.identity, SessionIdentity) and self.selected == self.identity.agent_id:
             return author is not None and author.context() == self.author_context
         self.adapter._store_authorize(self.identity, self.space, self.selected)
         return not self.selected or author is not None and author.agent_id == self.selected
@@ -757,9 +762,32 @@ class MidStorage:
         if key in self.observations and self.observations[key] != observation:
             raise ControlError('control_conflict')
         self.observations[key] = observation
-        if len(self.observations) > 512 or sum(len(v.content) for v in self.observations.values() if v) > 32 * LIMIT:
-            raise ControlError('control_capacity')
+        self._check_observations()
         return None if observation is None else observation.content.decode('utf8')
+
+    def _check_observations(self):
+        # A job's memory stays bounded: the note window keeps live notes below
+        # their budget, so this guard only stops a defect, never a backlog.
+        live = self.space + '/live/'
+        counts, sizes = [0, 0], [0, 0]
+        for key, value in self.observations.items():
+            kind = int(key.startswith(live))
+            counts[kind] += 1
+            sizes[kind] += len(value.content) if value else 0
+        if max(counts) > OBSERVATION_COUNT or max(sizes) > OBSERVATION_BYTES:
+            raise ControlError('control_capacity')
+
+    async def _pages(self, prefix, after=''):
+        """Every listed object after ``after``, one exact page at a time."""
+        while True:
+            await self.guard()
+            rows, more = await self.adapter.runtime.storage.list_exact_page(
+                prefix, start_after=after, max_keys=_PAGE_KEYS)
+            for row in rows:
+                yield row
+            if not more:
+                return
+            after = rows[-1].key
 
     async def get_json(self, key):
         text = await self.get(key)
@@ -772,16 +800,16 @@ class MidStorage:
 
     async def list_objects(self, prefix, max_keys=0):
         self.key(prefix)
-        await self.guard()
-        objects = await self.adapter.runtime.storage.list_exact_objects(prefix, max_objects=512)
-        return [dict(Key=o.key, Size=o.size) for o in objects][:max_keys or None]
+        result = []
+        async for row in self._pages(prefix):
+            result.append(dict(Key=row.key, Size=row.size))
+            if max_keys and len(result) >= max_keys:
+                break
+        return result
 
     async def list_and_get(self, prefix, exclude_keep=True, *, nested=None):
-        continuation = getattr(self, 'continuation', None)
-        if continuation is not None and prefix == self.space + '/live/':
-            retained = await continuation.sources()
-            if retained is not None:
-                return retained
+        if prefix == self.space + '/live/':
+            return await self._live_window(exclude_keep, nested)
         rows = await self.list_objects(prefix)
         result = []
         for row in rows:
@@ -791,13 +819,75 @@ class MidStorage:
                 nested.append(row['Key'])  # #1408: never read
                 continue
             content = await self.get(row['Key'])
-            if prefix == self.space + '/live/':
-                if not self.selected_note(content):
-                    continue
             result.append(dict(key=row['Key'], size=row['Size'], content=content))
-            if prefix == self.space + '/live/':
-                from .auth_authorship import source_reference
-                self.note_sources[row['Key']] = source_reference(row['Key'], content)
+        return result
+
+    async def _live_window(self, exclude_keep, nested):
+        """The next window of selected SHORT notes, in key order (#3722).
+
+        Unfinished journal sources come first, by exact key, so no window can
+        strand a batch that already holds the bank. Other notes follow from
+        ``scan_after``. A note of another selection is read only to be
+        filtered, never retained. When the window is full and a further note
+        is listed, ``more_after`` names the last key examined: the next run
+        starts after it. Nothing is refused because of the backlog size.
+        """
+        live = self.space + '/live/'
+        self.more_after = None
+        continuation = getattr(self, 'continuation', None)
+        if continuation is not None:
+            retained = await continuation.sources()
+            if retained is not None:
+                # A retried window may hold unfinished journal sources far
+                # beyond its scan frontier, which is not persisted. When any
+                # other note is listed, the next job scans again from this
+                # job's own start: nothing between is ever skipped.
+                kept = {row['key'] for row in retained}
+                async for row in self._pages(live, self.scan_after):
+                    if (row.key not in kept and not row.key.endswith('/.keep')
+                            and '/' not in row.key[len(live):]):
+                        self.more_after = self.scan_after
+                        break
+                return retained
+        from .auth_authorship import source_reference
+        from .consolidation_journal import Journal
+        result, size = [], 0
+
+        async def take(key, listed_size):
+            nonlocal size
+            content = await self.get(key)
+            if content is None:
+                self.observations.pop(key, None)
+                return
+            if not self.selected_note(content):
+                self.observations.pop(key, None)
+                return
+            result.append(dict(key=key, size=listed_size, content=content))
+            size += len(content.encode('utf8'))
+            self.note_sources[key] = source_reference(key, content)
+
+        priority = sorted(await Journal(self, self.space).pending_source_keys())
+        for key in priority:
+            self.key(key)
+            await take(key, None)
+        for row in result:
+            row['size'] = len(row['content'].encode('utf8'))
+        held = set(priority)
+        last = None
+        async for row in self._pages(live, self.scan_after):
+            key = row.key
+            if key in held or exclude_keep and key.endswith('/.keep'):
+                continue
+            if nested is not None and '/' in key[len(live):]:
+                nested.append(key)  # #1408: never read
+                continue
+            if len(result) >= NOTE_WINDOW or result and size + row.size > NOTE_WINDOW_BYTES:
+                # '' (only unfinished journal sources filled this window): the
+                # next run scans from the start once they are consumed.
+                self.more_after = last or self.scan_after
+                break
+            await take(key, row.size)
+            last = key
         return result
 
     def capture_selection(self, keys):

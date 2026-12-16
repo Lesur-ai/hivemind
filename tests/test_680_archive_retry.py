@@ -91,7 +91,8 @@ async def test_manual_backoff_retry_is_one_schedule_for_concurrent_requests(monk
     record = await storage.get_json(key)
     record.update(error='projection_unavailable', failures=7, next_attempt_at=now[0] + 3600)
     await storage.put_json(key, record)
-    assert (await projection_status(storage, SPACE))['blocked'] == 0
+    status = await projection_status(storage, SPACE)
+    assert status['blocked'] == 1 and status['retrying'] == 1 and status['next_attempt_at'] == record['next_attempt_at']
     read = storage.get_json
     async def interleaved_read(path):
         value = await read(path)
@@ -282,32 +283,55 @@ async def test_manual_retry_unconfirmed_write_is_unknown_and_retains_capture(mon
     assert len(long.archive_submissions) == 3
 
 
-async def test_invalid_output_pauses_durably_and_resume_preserves_sources():
+async def test_invalid_output_is_retried_by_the_system_and_a_manual_retry_retries_now():
+    from live_mem.core.mid_archive import retry_delay
     storage, docs, key, long, now, worker = await paused_case()
     record = await storage.get_json(key)
     assert record['error'] == 'invalid_output'
     assert record['rejection_reason'] == 'malformed_json'
-    for _ in range(4):
-        now[0] += 7200
-        await worker.run_space(SPACE)
-    assert len(long.archive_submissions) == 3
-    assert await storage.get_json(key) == record
+    assert record['failures'] == 3 and record['next_attempt_at'] == now[0]
     status = await projection_status(storage, SPACE)
-    assert status['blocked'] == 1 and status['next_attempt_at'] is None
+    assert status['blocked'] == 1 and status['retrying'] == 1 and status['failures'] == 3
+    assert status['next_attempt_at'] == record['next_attempt_at']  # said in the status: no "paused"
     assert status['rejection_reason'] == 'malformed_json'
     assert 'PRIVATE SOURCE' not in json.dumps(status)
-    before = deepcopy(record)
+    # No provider call before next_attempt_at; the system retries at it, without any click.
+    now[0] -= 1
+    await worker.run_space(SPACE)
+    assert len(long.archive_submissions) == 3
+    now[0] += 1
+    await worker.run_space(SPACE)
+    assert len(long.archive_submissions) == 4
+    for job in long.jobs.values():  # the retry fails too: a longer wait, then a manual retry clears it
+        job.update(status='failed', error='invalid_output', automatic_ontology={'rejection_reason': 'malformed_json'})
+    now[0] += 30
+    await worker.run_space(SPACE)
+    again = await storage.get_json(key)
+    assert again['failures'] == 4 and again['next_attempt_at'] > now[0]
+    # A manual retry still works and simply retries now: it clears the wait, calls nothing.
     reply = await worker.retry_capture(SPACE, PREIMAGE)
     assert reply['status'] == 'ok' and reply['resumed'] is True
     after = await storage.get_json(key)
-    assert after['documents'] == before['documents'] and after['jobs'] == before['jobs']
-    assert after['completed'] == before['completed'] and after['binding_sha256'] == before['binding_sha256']
-    assert len(long.archive_submissions) == 3  # Resume schedules only; no LLM/Graph call.
+    assert after['documents'] == again['documents'] and after['jobs'] == again['jobs']
+    assert after['completed'] == again['completed'] and after['binding_sha256'] == again['binding_sha256']
+    assert after['next_attempt_at'] == 0 and after['error'] is None and len(long.archive_submissions) == 4
     assert (await worker.retry_capture(SPACE, PREIMAGE))['resumed'] is False
     long.complete_immediately = True
     await worker.run_space(SPACE)
-    assert len(long.archive_submissions) == 4 and await storage.get(key) is None
+    assert len(long.archive_submissions) == 5 and await storage.get(key) is None
     assert await storage.get('_backups/' + PREIMAGE + '/bank/nested/progress.md') == TEXT
+
+
+def test_retry_delay_grows_to_a_ceiling_and_a_paid_failure_is_retried_eleven_times_then_twice_a_day():
+    from live_mem.core.mid_archive import (PAID_RETRY_CEILING_SECONDS, RETRY_CEILING_SECONDS,
+                                           retry_delay)
+    free = [retry_delay('projection_unavailable', n) for n in range(1, 40)]
+    paid = [retry_delay(code, n) for code in ('invalid_output', 'inference_timeout') for n in range(1, 40)]
+    assert free[:8] == [30, 60, 120, 240, 480, 960, 1920, 3600] and set(free[7:]) == {RETRY_CEILING_SECONDS}
+    assert paid[:12] == [30, 60, 120, 240, 480, 960, 1920, 3840, 7680, 15360, 30720, 43200]
+    assert set(paid[11:39]) == {PAID_RETRY_CEILING_SECONDS} == {43200}
+    assert 86400 // PAID_RETRY_CEILING_SECONDS == 2  # a capture that never recovers retries twice a day
+    assert retry_delay('invalid_output', 0) == 30 and all(a <= b for a, b in zip(paid, paid[1:39]))
 
 
 @pytest.mark.parametrize('tamper', ['source', 'identity', 'binding', 'space_id', 'route', 'record'])
@@ -583,14 +607,15 @@ async def test_retry_raising_route_resolver_returns_route_refused_without_change
     assert len(long.archive_submissions)==3
 
 
-@pytest.mark.parametrize('codes,paused', [
-    (('inference_timeout',) * 3, True),
-    (('inference_rate_limited',) * 3, False),
-    (('inference_unavailable',) * 3, False),
-    (('inference_unavailable', 'inference_rate_limited', 'inference_timeout'), True),
-    (('inference_timeout', 'inference_timeout', 'inference_unavailable'), False),
+@pytest.mark.parametrize('codes', [
+    ('inference_timeout',) * 3,
+    ('inference_rate_limited',) * 3,
+    ('inference_unavailable',) * 3,
+    ('inference_unavailable', 'inference_rate_limited', 'inference_timeout'),
+    ('inference_timeout', 'inference_timeout', 'inference_unavailable'),
 ])
-async def test_three_failed_transport_cycles_pause_only_latest_timeout(codes, paused):
+async def test_three_failed_transport_cycles_keep_retrying_with_the_delay_of_their_class(codes):
+    from live_mem.core.mid_archive import retry_delay
     storage, docs, key, long, now, worker = await auto_case()
     long.complete_immediately = False
     for cycle, code in enumerate(codes, 1):
@@ -601,34 +626,16 @@ async def test_three_failed_transport_cycles_pause_only_latest_timeout(codes, pa
         await worker.run_space(SPACE)
         record = await storage.get_json(key)
         assert record['failures'] == cycle
+        assert record['next_attempt_at'] == now[0] + retry_delay(code, cycle)
         now[0] = record['next_attempt_at']
     status = await projection_status(storage, SPACE)
-    assert status['error'] == code
-    assert status['blocked'] == int(paused)
-    if not paused:
-        await worker.run_space(SPACE)
-        assert len(long.archive_submissions) == 4
-        return
-    before = deepcopy(record)
-    # Restart with the same durable intent; polling cannot reopen a paused capture.
+    assert status['error'] == code and status['blocked'] == 1 and status['failures'] == 3
+    assert status['next_attempt_at'] == record['next_attempt_at']
+    # Whatever the class, the capture is tried again by the system (a restart changes nothing).
     worker = type(worker)(storage=storage, long_engine=long, registry=worker.registry,
                           locks=worker.locks, clock=lambda: now[0])
-    for _ in range(3):
-        now[0] += 7200
-        await worker.run_space(SPACE)
-    assert len(long.archive_submissions) == 3
-    assert await storage.get_json(key) == before
-    assert status['next_attempt_at'] is None
-    assert await storage.get('_backups/' + PREIMAGE + '/bank/nested/progress.md') == TEXT
-    reply = await worker.retry_capture(SPACE, PREIMAGE)
-    assert reply['resumed'] is True and len(long.archive_submissions) == 3
-    after = await storage.get_json(key)
-    for field in ['documents', 'jobs', 'completed', 'binding_sha256', 'preimage_id']:
-        assert after[field] == before[field]
-    assert after['failures'] == 0 and after['error'] is None
-    long.complete_immediately = True
     await worker.run_space(SPACE)
-    assert len(long.archive_submissions) == 4 and await storage.get(key) is None
+    assert len(long.archive_submissions) == 4
 
 
 @pytest.mark.parametrize('job_error', ['graph_relation_endpoint_missing', 'PRIVATE PROVIDER graph_relation_endpoint_missing'])
@@ -645,8 +652,38 @@ async def test_write_stage_endpoint_message_never_spends_extraction_budget(job_e
         assert record['error'] == 'projection_unavailable'
         assert record.get('invalid_output_failures', 0) == 0
         assert record.get('rejection_reason') is None
-        assert (await projection_status(storage, SPACE))['blocked'] == 0
+        assert (await projection_status(storage, SPACE))['blocked'] == int(cycle >= 3)  # warns, never pauses
         assert 'PRIVATE' not in json.dumps(record)
         now[0] = record['next_attempt_at']
     assert len(long.submissions) == 4
     assert await storage.get('_backups/' + PREIMAGE + '/bank/nested/progress.md') == TEXT
+
+
+@pytest.mark.parametrize('category,retryable,failure', [
+    ('timeout', True, 'inference_timeout'), ('timeout', False, 'inference_timeout'),
+    ('invalid_response', False, 'inference_invalid_response')])
+async def test_one_construction_request_of_a_retry_costs_at_most_four_attempts(monkeypatch, category, retryable, failure):
+    """Evidence for the cost text: a model request of one retry is attempted at most four times by LONG."""
+    from live_mem.core.mid_archive import PAID_RETRY_CEILING_SECONDS, retry_delay
+    from hivemind_inference.errors import InferenceError
+    calls = 0
+
+    async def no_wait(_):
+        pass
+    monkeypatch.setattr(core.asyncio, 'sleep', no_wait)
+
+    async def fail(_, _schema):
+        nonlocal calls
+        calls += 1
+        raise InferenceError(category=category, role='chat', provider_id='openai-compatible',
+                             adapter_id='openai-compatible', retryable=retryable, correlation_id='test')
+    with pytest.raises(core.OntologyConstructionError, match=failure):
+        await construct([document('a.md', 'A claim.')], fail)
+    assert calls <= 4
+    assert 86400 // PAID_RETRY_CEILING_SECONDS == 2  # steady state: retries a day once at the ceiling
+    times = [0]
+    for n in range(1, 40):
+        times.append(times[-1] + retry_delay('invalid_output', n))
+    assert len([t for t in times if t <= 86400]) == 12  # the initial attempt and 11 retries in the first 24 hours
+    assert times[11] == 61410 and times[12] == 104610
+    assert {times[n + 1] - times[n] for n in range(11, 39)} == {43200}  # then two a day

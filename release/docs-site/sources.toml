@@ -76,6 +76,7 @@ sources = [
   "docs/product/fr/use/sign-in.md",
   "docs/product/guides/index.md",
   "docs/product/index.md",
+  "docs/product/install/entra.md",
   "docs/product/install/inference-providers.md",
   "docs/product/install/local.md",
   "docs/product/install/oauth-connector.md",

@@ -238,14 +238,16 @@ class Housekeeping:
             try:
                 if name in AUDIT_JOBS:
                     async with self._audit_lock:
-                        await action()
+                        result = await action()
+                        if name == 'prune' and result is True:
+                            interval = self._retry  # Yield to export and verification between batches.
                 else:
                     await action()
             except Exception as error:
                 from .protocol import StoreError
                 from .snapshot_remote import SnapshotError
                 from live_mem.core.exact_io import ExactStorageIOError
-                allowed = {'audit', 'conflict', 'input', 'snapshot', 'audit_tip_ahead',
+                allowed = {'audit', 'conflict', 'input', 'snapshot', 'snapshot_disk_full', 'audit_tip_ahead',
                            'snapshot_format', 'snapshot_input', 'snapshot_integrity',
                            'snapshot_manifest', 'snapshot_verification',
                            'verification_failed', 'verification_timeout'}
@@ -253,7 +255,9 @@ class Housekeeping:
                 code = str(error) if isinstance(error, (StoreError, SnapshotError, ExactStorageIOError)) and str(error) in allowed else 'unexpected_error'
                 if isinstance(error, LocalStoreError) and str(error).startswith(('operational_', 'store_')):
                     code = str(error)
-                logging.getLogger(__name__).warning('authority %s failed code=%s; retry scheduled', name, code)
+                # The type alone says which failure an unexpected code hides; its message may hold secrets.
+                kind = f' type={type(error).__name__}' if code == 'unexpected_error' else ''
+                logging.getLogger(__name__).warning('authority %s failed code=%s%s; retry scheduled', name, code, kind)
                 self._due[name] = self._clock() + self._retries.get(name, self._retry)
             else:
                 self._due[name] = self._clock() + interval
@@ -359,7 +363,7 @@ class AuthorityJobs:
         deployment = self.store.deployment_id
         audit = Audit(str(uuid4()), at, 'system', deployment, 'system', deployment,
                       'audit.prune', 'deployment', deployment, 'success')
-        await self.exporter.prune(audit, now=now, retention_days=self.retention_days)
+        batch = await self.exporter.prune(audit, now=now, retention_days=self.retention_days)
         # #3433: these short transactions read a version and commit at once; a
         # concurrent authority write between the two is retried here, cheaply,
         # instead of failing the whole job and repeating the audit prune.
@@ -369,6 +373,8 @@ class AuthorityJobs:
                 asyncio.to_thread(prune_claude_credentials, self.store, at))))
             await _retry_conflict(lambda: _settle(asyncio.create_task(
                 asyncio.to_thread(prune_oauth_credentials, self.store, at))))
+
+        return getattr(batch, 'more', False)
 
     async def reconcile(self):
         if self._mesh_reconcile is not None:
@@ -385,7 +391,6 @@ class AuthorityJobs:
             except Exception:
                 failed = True
                 logging.getLogger(__name__).warning('authority space reconciliation failed')
-        await spaces.reconcile_personal_defaults(self.exporter)
         if failed:
             raise RuntimeError('space_reconciliation_failed')
 

@@ -52,12 +52,23 @@ expires at its recorded entry time plus the **current** setting:
   next evaluation. Shortening it can expire entries immediately; lengthening
   extends entries that still exist. Physically removed entries never return.
 - Expired entries are hidden and refused immediately by the tools.
-- Physical removal is bounded and best-effort: after each ordinary
-  consolidation run of a space (not an exact GC selection), at most 512 keys are
-  listed and a rotating window of at most 64 entries is read; only valid
-  entries proven expired are deleted. A space that is never consolidated again
-  keeps its expired objects until its next run. Invalid entries are never
-  deleted automatically.
+- Physical removal is done by the system (#3759): a Core task runs a pass a
+  few minutes after start and then every 24 hours. Each pass visits every
+  space and reads its whole trash, page by page, with no per-pass cap; it
+  deletes every entry that validates and is expired under the current setting.
+  An expired entry is therefore removed within a day, whether or not its space
+  is consolidated again. Consolidation itself no longer deletes trash entries.
+  Invalid and unexpired entries are never deleted automatically.
+- In authority-store mode each delete is a memory effect of the deployment
+  itself (audit actor `system`/`system`), admitted at every effect like other
+  system maintenance: tenant active; space active, same incarnation, not
+  Mesh-bound; no maintenance pause. Its only admitted effect is the delete of
+  one `SPACE/trash/<id>.json` entry. A space that is not admitted is skipped
+  and counted (`skipped_tenant_inactive`, `skipped_space_inactive`,
+  `skipped_mesh_bound`, `skipped_refused`); a refused delete is counted
+  (`failed`) and retried at the next pass. Under local mode `off` each delete
+  proves the admitted epoch and the maintenance pause. The pass logs one line
+  of counters, never a key or content.
 
 The trash is not secure erasure. The local consolidation journal
 (`journal/`, see [CONSOLIDATION_JOURNAL.md](CONSOLIDATION_JOURNAL.md)) keeps
@@ -73,8 +84,9 @@ nothing from the trash is ever injected into ordinary context.
   read access. Newest first, 1–50 entries, metadata plus a 240-character
   preview; `query` is a case-insensitive substring of the original note.
   Continue with `next_cursor`. A call reads at most 200 entries / 8 MiB, so
-  `has_more` can be true with few matches; `inventory_complete=false` means the
-  space holds more than 20,000 entries and the newest may be absent.
+  `has_more` can be true with few matches. Every entry is reachable page by page,
+  whatever the size of the trash: the listing keeps only keys, newest first, and
+  `inventory_complete` is always `true` (kept for existing callers).
 - `short_trash_read(space_id, entry_ids)` — read access, at most 10
   comma-separated IDs. `raw` is the exact original note file.
 - `short_trash_restore(space_id, entry_ids)` — write access; **manage** when the

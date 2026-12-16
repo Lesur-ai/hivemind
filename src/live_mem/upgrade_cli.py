@@ -90,13 +90,23 @@ async def import_v2_command(args):
         from .core.live_note_format import split_live_note_front_matter
         found = []
         metadata, created_at = {}, {}
-        objects = await storage.list_exact_objects('', max_objects=100000)
-        mesh = {match[1] for row in objects if
-                (match := re.match(r'^([A-Za-z0-9][A-Za-z0-9_-]{0,63})/_hivemind/', row.key))}
-        for row in objects:
-            match = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9_-]{0,63})/_meta\.json', row.key)
+        # One paged walk of the whole bucket (#3748): keep only what the checks
+        # below read, never the full inventory, and no object count refuses it.
+        from .core.exact_io import walk_exact
+        mesh, prefixes, meta_keys, note_keys = set(), set(), [], []
+        async for row in walk_exact(storage, ''):
+            if match := re.match(r'^([A-Za-z0-9][A-Za-z0-9_-]{0,63})/', row.key):
+                prefixes.add(match[1])
+            if match := re.match(r'^([A-Za-z0-9][A-Za-z0-9_-]{0,63})/_hivemind/', row.key):
+                mesh.add(match[1])
+            if re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9_-]{0,63})/_meta\.json', row.key):
+                meta_keys.append(row.key)
+            elif re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9_-]{0,63})/live/[^/]+', row.key) and not row.key.endswith('.keep'):
+                note_keys.append(row.key)
+        for key in meta_keys:
+            match = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9_-]{0,63})/_meta\.json', key)
             if match:
-                raw = await storage.read_exact_bytes(row.key, max_bytes=limit)
+                raw = await storage.read_exact_bytes(key, max_bytes=limit)
                 try:
                     meta = closed_json(raw)
                     if (type(meta) is not dict or meta.get('space_id') != match[1]
@@ -112,13 +122,10 @@ async def import_v2_command(args):
         if len(found) != len(set(found)) or not mesh <= set(found):
             raise ImportError('import_space')
         unresolved = {}
-        for row in objects:
-            match = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9_-]{0,63})/live/[^/]+', row.key)
-            if not match or row.key.endswith('.keep'):
-                continue
-            space = match[1]
+        for key in note_keys:
+            space = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9_-]{0,63})/live/[^/]+', key)[1]
             try:
-                raw = await storage.read_exact_bytes(row.key, max_bytes=ev.MAX_NOTE_BYTES)
+                raw = await storage.read_exact_bytes(key, max_bytes=ev.MAX_NOTE_BYTES)
                 content = raw.decode('utf-8')
                 marker = ev.note_marker(content)
                 if (marker is None and content.startswith('---') and split_live_note_front_matter(content) is None
@@ -138,19 +145,17 @@ async def import_v2_command(args):
                     meta_raw = metadata[space]
                     record = ev.parse_terminal(terminal, event_digest=marker['event_sha256'])
                     if (len(meta_raw) <= 65536 and ev.incarnation(meta_raw, space) == marker['incarnation_sha256']
-                            and record['outcome'] == 'committed' and record['note']['key'] == row.key
+                            and record['outcome'] == 'committed' and record['note']['key'] == key
                             and record['note']['body_sha256'] == ev.body_digest(content)
                             and record['note']['sha256'] == sha256(raw).hexdigest()):
                         continue
                 except (ev.ReceiptError, TypeError, ValueError):
                     pass
-            unresolved.setdefault(space, []).append(row.key)
+            unresolved.setdefault(space, []).append(key)
         if unresolved:
             error = ImportError('import_unresolved_receipts')
             error.notes = {space: sorted(notes) for space, notes in sorted(unresolved.items())}
             raise error
-        prefixes = {match[1] for row in objects if
-                    (match := re.match(r'^([A-Za-z0-9][A-Za-z0-9_-]{0,63})/', row.key))}
         orphan_spaces = tuple(sorted(prefixes - set(found)))
         return tuple(sorted(found)), tuple(sorted(mesh)), created_at, orphan_spaces
     try:

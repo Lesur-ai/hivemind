@@ -127,9 +127,9 @@ a retry look clean.
 
 ### Automatic consolidation stopped and stays paused
 
-- **Likely cause:** a run was refused permanently, could not be proven, or
-  could not be recovered. In a common space, the consent may also have used
-  its three automatic starts. Its quota persists across restarts.
+- **Likely cause:** a run stopped after changing something, or its outcome
+  could not be proven or recovered. A run that failed before changing anything
+  is not paused: it is retried after an hour.
 - **Check:** the last automatic result in the panel, and the job with
   `bank_consolidation_status(job_id)`.
 - **Next step:** inspect the job, then run a successful manual global
@@ -277,6 +277,10 @@ a retry look clean.
   `long_reindex(space_id)` in a maintenance window, as in the
   [bounded reindex procedure](https://github.com/Lesur-ai/hivemind/blob/main/docs/INFERENCE_PROVIDER_PROFILES.md#embedding-identity-and-bounded-reindex).
   Never delete the old collection as a shortcut.
+- **Memory Vault:** its index is separate, and `long_reindex` does not rebuild
+  it. When the Portal shows **Memory Vault index needs rebuilding** in
+  **Documents** or **Memory → Long**, a space manager selects **Rebuild Memory
+  Vault index…** in **Memory → Long**. Retained captures stay pending until then.
 
 ### MID archive captures are paused (`PAUSED` in the CLI)
 
@@ -379,6 +383,21 @@ a retry look clean.
   `authority-postgres-<schema>.verified.json` in the directory of
   `AUTHORITY_STORE_PATH` for PostgreSQL. Deleting it only makes the next
   passes verify in full.
+
+### Core logs `authority snapshot failed code=snapshot_disk_full`
+
+- **Likely cause:** the volume that holds `authority.sqlite` lacks room for a
+  compacted copy of the store: the pages it uses, without the free pages left
+  by deleted rows. A SQLite snapshot first copies the store into a
+  `.authority-scratch-*` folder beside it. Core checks the free space before
+  the copy and refuses instead of filling the volume.
+- **What it means:** no authority snapshot is published until the volume has
+  room. Core retries every minute. A scratch folder that a killed process left
+  behind is removed by the next snapshot, so it is not the cause once that
+  snapshot has run.
+- **Next step:** grow the Core volume or free space on it. Any other
+  unexpected failure logs `code=unexpected_error` with the exception type,
+  such as `type=OperationalError`.
 
 ### Core refuses to start: `operational_binding_missing` or `operational_instance_mismatch`
 

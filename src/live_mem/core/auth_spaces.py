@@ -216,11 +216,14 @@ def creators_from(reader, requests):
 
 
 def _space_creation_identity(q, info, runtime, now):
-    from .auth_policy import deny, store_browser_identity, store_browser_operator, store_managed_identity
+    from .auth_policy import (deny, store_browser_identity, store_browser_operator, store_managed_identity,
+                              store_tenant_manager)
     from ..auth.context import is_browser
     if is_browser(info):
         identity = store_browser_identity(q, info, now)
-        if identity.tenant_id is None or not store_browser_operator(q, info, now, runtime):
+        # #3814: a deployment operator, or a manager of the session's tenant.
+        if identity.tenant_id is None or not (store_browser_operator(q, info, now, runtime)
+                                              or store_tenant_manager(q, identity.tenant_id, identity.principal_id)):
             deny()
         return identity, identity.principal_id
     oauth = getattr(runtime.native, 'oauth', None)
@@ -311,6 +314,35 @@ def _agent_create_transition(runtime, info, space_id, *, incarnation=None):
     return store.transact(None, version, audit, change)
 
 
+def _human_creation_authority(tx, session, runtime=None):
+    """What lets this browser session create a shared space: ``'operator'``, ``'manager'`` or ``None`` (#3814).
+
+    A current deployment operator grant, as before; otherwise an active account with an unrevoked ``manager``
+    membership of the session's tenant. Read inside the transaction that uses it.
+    """
+    from .auth_policy import store_tenant_manager
+    operator = store_current_operator_grant(tx, session, runtime)
+    if operator is not None and operator['revoked_at'] is None:
+        return 'operator'
+    return 'manager' if store_tenant_manager(tx, session['tenant_id'], session['user_id']) else None
+
+
+def _manager_created(tx, space, user_id):
+    """Whether ``user_id`` is a current tenant manager who started this plain creation (#3814).
+
+    The creator of a preparation is the holder of its self-created ``manage`` grant. A restore keeps its
+    preparation in the audit (`store_space_restore.preparation`) and is never a manager's.
+    """
+    from .auth_policy import store_tenant_manager
+    from .store_space_restore import preparation
+    q = tx.scoped(space['tenant_id'])
+    return (store_tenant_manager(tx, space['tenant_id'], user_id) and preparation(tx, space) is None
+            and any(grant['scope_kind'] == 'space' and grant['scope_id'] == space['space_id']
+                    and grant['revoked_at'] is None and grant['level'] == 'manage'
+                    and (grant['subject_kind'], grant['subject_id']) == ('user', user_id)
+                    and grant['created_by'] == user_id for grant in q.scan('grants')))
+
+
 def store_prepare_space(store, cookie, csrf, now, event_id, space_id, *, info=None, restore_incarnation=None, restore_digest=None,
                         mid_file_threshold_bytes=None, mid_archive_enabled=None):
     """Commit an inert common space and its creator grant before physical I/O."""
@@ -328,12 +360,14 @@ def store_prepare_space(store, cookie, csrf, now, event_id, space_id, *, info=No
         raise ControlError('control_input')
     def prepare(tx, session):
         q = tx.scoped(session['tenant_id'])
-        operator = store_current_operator_grant(tx, session)
+        authority = _human_creation_authority(tx, session)
         if restore_incarnation is not None:
             from hivemind_authority.protocol import canonical_utc
             if not canonical_utc(restore_incarnation) or restore_incarnation > now:
                 deny()
-        if operator is None or operator['revoked_at'] is not None or _slug_reserved(tx, space_id):
+        # #3814: a tenant manager creates a plain shared space; a restore stays a deployment operator's.
+        if (authority is None or restore_incarnation is not None and authority != 'operator'
+                or _slug_reserved(tx, space_id)):
             deny()
         grants = [g for g in q.scan('grants') if g['scope_kind'] == 'space' and g['scope_id'] == space_id]
         if restore_incarnation is not None and grants:
@@ -376,6 +410,30 @@ def _store_creator_valid(q, space_id):
             agent = q.get('agents', (grant['subject_id'],))
             if agent is not None and agent['kind'] == 'system' and agent['status'] == 'active':
                 return True
+    return False
+
+
+def _store_reconciled_creator_valid(q, tenant_id, space_id):
+    """Whether unattended reconciliation may still activate a human preparation (#3815).
+
+    A human common preparation needs a current operator, or for a plain creation a manager of the tenant
+    (`store_prepare_space`), so the reconciler requires its self-granted creator to still hold the authority
+    that admitted it: this line had no such check, and a creator who lost that authority got the creation
+    finished by the next recovery. A personal reservation keeps the owner rule of `_store_creator_valid`.
+    `q` is an unscoped view, because operator grants are deployment rows.
+    """
+    from .auth_policy import store_human_operator
+    scoped = q.scoped(tenant_id)
+    space = scoped.get('spaces', (space_id,))
+    if space is None or space['kind'] != 'common':
+        return _store_creator_valid(scoped, space_id)
+    for grant in scoped.scan('grants'):
+        if (grant['scope_kind'] == 'space' and grant['scope_id'] == space_id and grant['revoked_at'] is None
+                and grant['level'] in ('write', 'manage') and grant['subject_kind'] == 'user'
+                and grant['created_by'] == grant['subject_id']
+                and (store_human_operator(q, grant['subject_id'], tenant_id)
+                     or _manager_created(q, space, grant['subject_id']))):
+            return True
     return False
 
 
@@ -443,9 +501,6 @@ def _apply_space_transition(q, space, action, now):
         for grant in q.scan('grants'):
             if grant['scope_kind'] == 'space' and grant['scope_id'] == space_id and grant['revoked_at'] is None:
                 q.put('grants', dict(grant) | {'revoked_at': now})
-        for consent in q.scan('consolidation_consents'):
-            if consent['space_id'] == space_id and consent['revoked_at'] is None:
-                q.put('consolidation_consents', dict(consent) | {'revoked_at': now})
         if q.get('space_bindings', (space_id,)) is not None:
             q.delete('space_bindings', (space_id,))
     q.put('spaces', dict(space) | {'status': after, 'status_changed_at': now, 'retired_at': now if after == 'retired' else None})
@@ -462,11 +517,16 @@ def _store_space_transition(store, cookie, csrf, now, event_id, space_id, incarn
         q = tx.scoped(session['tenant_id'])
         operator = store_current_operator_grant(tx, session)
         space = q.get('spaces', (space_id,))
-        if (operator is None or operator['revoked_at'] is not None or space is None or space['kind'] != 'common'
+        if (space is None or space['kind'] != 'common'
                 or space['status'] != before or space['created_at'] != incarnation or space['status_changed_at'] > now
                 or action == 'space_activate' and not _store_creator_valid(q, space_id)
                 or action == 'space_retire' and 'manage' not in store_user_actions(q, session['user_id'], space_id)):
             deny()
+        if operator is None or operator['revoked_at'] is not None:
+            # #3814: without operator authority, only the tenant manager who started this plain creation activates it.
+            if action != 'space_activate' or restore_audit is not None or not _manager_created(
+                    tx, space, session['user_id']):
+                deny()
         _apply_space_transition(q, space, action, now)
     if restore_audit is not None:
         if (action != 'space_activate' or restore_audit.action != 'backup.restore'
@@ -515,94 +575,6 @@ class CommonSpaces:
         if row is not None and row['status'] == 'retiring':
             return await self.reconcile_retiring(tenant_id, space_id, deployment_id)
         return False
-
-    async def reconcile_personal_defaults(self, exporter):
-        """Adopt existing active personal spaces with no earlier policy choice."""
-        import json
-        from hivemind_authority.protocol import Audit
-        from hivemind_authority.repository import space_success_events_after
-        from .auth_automation import PERSONAL_DEFAULT, personal_default_candidate, store_personal_default
-        from .locks import get_lock_manager
-        from .space import get_space_service
-
-        store, storage = self.runtime.authority, self.runtime.storage
-
-        def candidates(instance):
-            rows = []
-            for tenant in instance.scan('tenants'):
-                if tenant['status'] != 'active':
-                    continue
-                q = instance.scoped(tenant['tenant_id'])
-                rows.extend(dict(row) for row in q.scan('spaces') if personal_default_candidate(q, row))
-            return rows
-
-        def policy_event(event):
-            return (event['action'] in ('automatic_policy_configure', 'automatic_policy_stop', PERSONAL_DEFAULT)
-                    or event['action'] == 'space_activate'
-                    and json.loads(event['detail']).get('reason') == PERSONAL_DEFAULT)
-
-        rows = await offload_read(store, store.read, None, candidates)
-        history, sequence, failed = None, 0, False
-        for row in rows:
-            tenant_id, space_id, created_at = (row[key] for key in ('tenant_id', 'space_id', 'created_at'))
-            async with get_lock_manager().space_lifecycle(space_id):
-                try:
-                    try:
-                        await self._mesh_guard(space_id)
-                    except ControlError:
-                        continue
-                    state, _ = await get_space_service().inspect_committed_state(storage, space_id)
-                    if state == 'unavailable':
-                        raise ControlError('control_recovery_required')
-                    if state != 'committed':
-                        continue
-                    meta = await storage.get_json(f'{space_id}/_meta.json')
-                    if (type(meta) is not dict or meta.get('space_id') != space_id
-                            or meta.get('owner_user_id') != row['owner_user_id']
-                            or not same_instant(meta.get('created_at'), created_at)
-                            or await storage.exists(f'{space_id}/_auto_consolidation.json')):
-                        continue
-                except Exception:
-                    failed = True
-                    continue
-
-                if history is None:
-                    # A revoked row may have been pruned to release references.
-                    # Read the full proof only when storage is ready to adopt.
-                    events = await exporter.verified_events()
-                    sequence = events[-1]['seq'] if events else 0
-                    history = {event['target_id']: event['at_utc'] for event in events
-                               if event['target_kind'] == 'space' and event['outcome'] == 'success'
-                               and policy_event(event)}
-                if history.get(space_id, '') >= created_at:
-                    continue
-
-                def eligible_version(instance):
-                    # Read the targeted suffix and the CAS version in the same view.
-                    tenant = instance.get('tenants', (tenant_id,))
-                    q = instance.scoped(tenant_id)
-                    current = q.get('spaces', (space_id,))
-                    if (tenant is None or tenant['status'] != 'active' or current != row
-                            or not personal_default_candidate(q, current)):
-                        return None
-                    if any(event['at_utc'] >= created_at and policy_event(event)
-                           for event in space_success_events_after(instance, space_id, sequence)):
-                        return None
-                    return instance.store_version
-
-                try:
-                    version = await offload_read(store, store.read, None, eligible_version)
-                    if version is None:
-                        continue
-                    now, deployment = self.runtime.clock(), store.deployment_id
-                    audit = Audit(str(uuid4()), now, 'system', deployment, 'system', deployment,
-                                  PERSONAL_DEFAULT, 'space', space_id, 'success')
-                    await store.atransact(tenant_id, version, audit,
-                                          lambda q: store_personal_default(q, row, now))
-                except Exception:
-                    failed = True
-        if failed:
-            raise ControlError('control_recovery_required')
 
     async def reconcile_retiring(self, tenant_id, space_id, deployment_id):
         """Finish an old retirement only under its matching incarnation marker."""
@@ -673,7 +645,6 @@ class CommonSpaces:
         from datetime import timedelta
         from hivemind_authority.protocol import Audit
         from hivemind_identity._directory_validation import utc
-        from .auth_automation import PERSONAL_DEFAULT, store_personal_default
         from .locks import get_lock_manager
         from .space import get_space_service
         store, storage, now = self.runtime.authority, self.runtime.storage, self.runtime.clock()
@@ -813,33 +784,31 @@ class CommonSpaces:
             if agent_creation:
                 if not store.read(None, lambda q: _agent_preparation_authorized(q, row, now, self.runtime)):
                     return self._abandon_preparing(tenant_id, row, deployment_id, now, preserve=True)
-            elif not local and not store.read(tenant_id, lambda q: _store_creator_valid(q, space_id)):
+            elif not local and not store.read(None, lambda q: _store_reconciled_creator_valid(q, tenant_id, space_id)):
                 return False
             current, version = store.read(None, read)
             if current != row:
                 return False
             if local and (await storage.get(marker) != content or await storage.get_json(space_id + '/_meta.json') != meta):
                 return False
-            detail = encode({'reason': PERSONAL_DEFAULT}).decode() if row['kind'] == 'personal' else '{}'
             audit = Audit(str(uuid4()), now, 'system', deployment_id, 'system', deployment_id,
-                          'space_activate', 'space', space_id, 'success', detail)
+                          'space_activate', 'space', space_id, 'success')
             def activate(q):
-                scoped = q.scoped(tenant_id) if local or agent_creation else q
+                scoped = q.scoped(tenant_id)
                 live = scoped.get('spaces', (space_id,))
                 if local:
                     authorized = valid_local(q)
                 elif agent_creation:
                     authorized = _agent_preparation_authorized(q, row, self.runtime.clock(), self.runtime)
                 else:
-                    authorized = _store_creator_valid(scoped, space_id)
+                    authorized = _store_reconciled_creator_valid(q, tenant_id, space_id)
                 if live is None or dict(live) != row or not authorized:
                     raise ControlError('control_conflict')
                 active = row | {'status': 'active', 'status_changed_at': now}
                 scoped.put('spaces', active)
                 if row['kind'] == 'personal':
                     _store_personal_owner_grant(scoped, active)
-                    store_personal_default(scoped, active, now)
-            store.transact(None if local or agent_creation else tenant_id, version, audit, activate)
+            store.transact(None, version, audit, activate)
             if row['kind'] == 'personal':
                 notify_space_lifecycle(space_id)
             return True

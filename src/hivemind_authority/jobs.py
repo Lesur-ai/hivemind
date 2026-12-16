@@ -63,6 +63,13 @@ class _ExistingJob(Exception):
         self.row = row
 
 
+def valid_continuation(space, key):
+    """A follow-up job's scan position: a key of this space's SHORT prefix (#3722)."""
+    prefix = space + '/live/'
+    return (type(key) is str and key.startswith(prefix) and len(key.encode('utf8')) <= 1024
+            and '..' not in key.split('/') and not any(ord(char) < 32 or ord(char) == 127 for char in key))
+
+
 _RAW_CLOCK = ContextVar('job_raw_clock', default=None)
 
 
@@ -106,6 +113,9 @@ class JobRepository:
                 value = result.get(key)
                 if type(value) is int and 0 <= value <= 2**63-1:
                     safe[key] = value
+            follow_up = result.get('follow_up_job_id')
+            if type(follow_up) is str and re.fullmatch('consol_[0-9a-f]{32}', follow_up):
+                safe['follow_up_job_id'] = follow_up
             counts = safe_quarantine_counts(result.get('quarantined_notes'))
             if counts:
                 safe['quarantined_notes'] = counts
@@ -369,6 +379,11 @@ class JobRepository:
             if self._committed_consolidation(row, body.get('result')) and body['result'] != safe:
                 raise StoreError('conflict')
             body['result'] = safe
+            if 'continue_after' in result:
+                # #3722: kept with the committed window, so every way this job
+                # ends as succeeded (worker, claim recovery) queues the rest.
+                self._follow_up(row, body, result['continue_after'])
+                body['continue_after'] = result['continue_after']
             observed = self.activity_fields(activity, row['kind'])
             if observed:
                 body['activity'] = observed
@@ -398,7 +413,7 @@ class JobRepository:
     @staticmethod
     def _completed_work(work, result):
         """Keep only status provenance, the admitted trigger and any GC keys already in the result."""
-        kept = {key: work[key] for key in ('requested_by', 'selected') if key in work}
+        kept = {key: work[key] for key in ('requested_by', 'selected', 'after') if key in work}
         trigger = JobRepository._automatic_trigger(work)
         if trigger is not None:
             kept['trigger'] = trigger
@@ -709,8 +724,11 @@ class JobRepository:
                 # An earlier stop is not a description of this new attempt.
                 body.pop('diagnostic', None)
                 if self._committed_consolidation(chosen, body.get('result')):
+                    follow_up = self._take_follow_up(chosen, body, None)
                     result = self._safe_result(body['result'], chosen, body['work'])
                     result['auto_compaction'] = {'status': 'cancelled', 'recovery_required': True}
+                    if follow_up is not None:
+                        result['follow_up_job_id'] = follow_up['job_id']
                     body.update(result=result, work=self._completed_work(body['work'], result))
                     body.pop('error_code', None)
                     state = 'succeeded'
@@ -728,13 +746,15 @@ class JobRepository:
                     updated = dict(chosen) | {'state': state, 'lease_owner': None, 'lease_until': None,
                         'payload': json.dumps(body, sort_keys=True, separators=(',', ':'), ensure_ascii=False)}
                     scoped.put('jobs', updated)
+                    if state == 'succeeded':
+                        self._insert_follow_up(tx, scoped, follow_up, now)
                     return None
             if chosen['kind'] == 'compaction' and chosen['attempts']:
                 # Compaction has no per-job replay journal. Even settled
                 # effects may represent a partially or fully applied pass.
                 try:
-                    attempted = any(json.loads(event['detail']).get('job_id') == chosen['job_id']
-                                    for event in tx.worker_attempts())
+                    from .effect_window import has_attempt
+                    attempted = has_attempt(tx, chosen['job_id'])
                 except (ValueError, TypeError, KeyError, AttributeError):
                     raise StoreError('audit') from None
                 if attempted:
@@ -785,7 +805,7 @@ class JobRepository:
         except _NoJob:
             return None
 
-    def _owned_change(self, tenant, job_id, owner, term, now, action, change):
+    def _owned_change(self, tenant, job_id, owner, term, now, action, change, *, follow=None):
         if (type(job_id) is not str or not job_id or type(owner) is not str or not owner
                 or type(term) is not int or term < 1):
             raise StoreError('input')
@@ -819,6 +839,8 @@ class JobRepository:
             row = dict(row) | {'payload': json.dumps(body, sort_keys=True, separators=(',', ':'), ensure_ascii=False)}
             updated = change(row, bool(pending), now)
             scoped.put('jobs', updated)
+            if follow is not None:
+                follow(tx, scoped, updated, now)
             return updated if pending is None else updated | {'recovery_required': pending > 0}
         def check_raw(tx):
             row = tx.scoped(tenant).get('jobs', (job_id,))
@@ -874,7 +896,9 @@ class JobRepository:
             raise StoreError('input')
         # An invalid or unrecognized diagnostic is dropped; the failure is still recorded.
         stop = safe_diagnostic(diagnostic)
+        follow_up = None
         def finish(row, _pending, now):
+            nonlocal follow_up
             try:
                 body = json.loads(row['payload'])
                 if type(body) is not dict or type(body.get('work')) is not dict:
@@ -900,6 +924,12 @@ class JobRepository:
                 effective_result['status'] = 'partial'
             body['error_code'] = effective_error
             body.pop('result', None)
+            if preserved_mid:
+                follow_up = self._take_follow_up(row, body, None)
+                if follow_up is not None:
+                    effective_result = dict(effective_result, follow_up_job_id=follow_up['job_id'])
+            else:
+                body.pop('continue_after', None)
             if effective_result is not None:
                 body['result'] = self._safe_result(effective_result, row, body['work'])
             if preserved_mid:
@@ -928,14 +958,19 @@ class JobRepository:
             row.update(state='succeeded' if preserved_mid else 'dead_letter' if terminal else 'queued', lease_owner=None,
                        lease_until=None, payload=json.dumps(body, sort_keys=True, separators=(',', ':'), ensure_ascii=False))
             return self._with_usage(row, term, now, usage)
-        return self._owned_change(tenant, job_id, owner, term, now, 'job.fail', finish)
+        def queue(tx, scoped, _updated, now):
+            self._insert_follow_up(tx, scoped, follow_up, now)
+        return self._owned_change(tenant, job_id, owner, term, now, 'job.fail', finish, follow=queue)
 
     @_with_raw_clock
     def succeed(self, tenant, job_id, owner, term, now, result=None, *, activity=None, usage=None):
         # Store bounded aggregates, never source text or provider output.
         if result is not None and type(result) is not dict:
             raise StoreError('input')
+        after = None if result is None else result.get('continue_after')
+        follow_up = None
         def finish(row, _pending, now):
+            nonlocal follow_up
             try:
                 body = json.loads(row['payload'])
                 if type(body) is not dict:
@@ -946,8 +981,10 @@ class JobRepository:
             body.pop('diagnostic', None)
             body['finished_at'] = now
             body.pop('result', None)
+            follow_up = self._take_follow_up(row, body, after)
             if result is not None:
-                body['result'] = self._safe_result(result, row, body['work'])
+                body['result'] = self._safe_result(result if follow_up is None else
+                    dict(result, follow_up_job_id=follow_up['job_id']), row, body['work'])
             observed = self.activity_fields(activity, row['kind'])
             if observed:
                 body['activity'] = observed
@@ -955,4 +992,49 @@ class JobRepository:
             row.update(state='succeeded', lease_owner=None, lease_until=None,
                        payload=json.dumps(body, sort_keys=True, separators=(',', ':'), ensure_ascii=False))
             return self._with_usage(row, term, now, usage)
-        return self._owned_change(tenant, job_id, owner, term, now, 'job.succeed', finish)
+        def queue(tx, scoped, _updated, now):
+            self._insert_follow_up(tx, scoped, follow_up, now)
+        return self._owned_change(tenant, job_id, owner, term, now, 'job.succeed', finish, follow=queue)
+
+    @classmethod
+    def _take_follow_up(cls, row, body, after):
+        """The follow-up row for this job's remaining backlog, or ``None`` (#3722).
+
+        ``after`` comes from the worker's result; otherwise the cursor
+        recorded with the committed window. Either way it is consumed here,
+        before the job's work is reduced to its completed form.
+        """
+        recorded = body.pop('continue_after', None)
+        cursor = recorded if after is None else after
+        return None if cursor is None else cls._follow_up(row, body, cursor)
+
+    @staticmethod
+    def _insert_follow_up(tx, scoped, follow_up, now):
+        if follow_up is None:
+            return
+        if scoped.get('jobs', (follow_up['job_id'],)) is not None:
+            raise StoreError('constraint')
+        envelope = json.loads(follow_up['payload']) | {'created_at': now}
+        scoped.put('jobs', follow_up | {'enqueue_seq': tx.last_job_sequence() + 1, 'payload': json.dumps(
+            envelope, sort_keys=True, separators=(',', ':'), ensure_ascii=False)})
+
+    @staticmethod
+    def _follow_up(row, body, after):
+        """The queued job that continues a consolidation backlog (#3722).
+
+        Same captured identity and selection; admission, authority and the
+        space checks run again when it is claimed. It is never coalesced or
+        refused for the queue length: it is the rest of admitted work.
+        """
+        work = body.get('work')
+        if (row['kind'] != 'consolidation' or type(work) is not dict
+                or set(work) - {'after'} != {'identity', 'selected', 'requested_by'}
+                or type(after) is not str or after and not valid_continuation(row['space_id'], after)):
+            raise StoreError('input')
+        envelope = {'work': {k: work[k] for k in ('identity', 'selected', 'requested_by')} | {'after': after},
+                    'continues': row['job_id']}
+        if type(body.get('analytics_generation')) is str:
+            envelope['analytics_generation'] = body['analytics_generation']
+        return dict(job_id='consol_' + uuid4().hex, tenant_id=row['tenant_id'], space_id=row['space_id'],
+                    kind='consolidation', state='queued', lease_owner=None, lease_until=None, lease_term=0,
+                    attempts=0, payload=json.dumps(envelope, sort_keys=True, separators=(',', ':'), ensure_ascii=False))

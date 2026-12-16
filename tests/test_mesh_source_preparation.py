@@ -1499,7 +1499,7 @@ async def test_free_token_may_lag_committed_head(
     assert readiness["state"] == "ready"
 
 
-async def test_source_listing_allows_128_spaces_plus_system_prefixes_and_refuses_129() -> None:
+async def test_source_listing_pages_128_spaces_per_page_and_follows_the_cursor() -> None:
     storage = FakeStorage()
     await storage.put("_system/state.json", "{}")
     await storage.put("_backups/archive.json", "{}")
@@ -1511,13 +1511,322 @@ async def test_source_listing_allows_128_spaces_plus_system_prefixes_and_refuses
         return {"space_id": space_id, "state": "ready"}
 
     service._inspect_source_eligibility = inspected
-    listed = await service.list_source_eligibility()
-    assert len(listed) == 128
+    first, nxt, _ = await service.list_source_eligibility_page()
+    assert len(first) == 128 and nxt is None  # system prefixes never count
 
-    await storage.put("overflow/marker", "x")
+    for index in range(72):  # 200 spaces: two pages, nothing refused (#3753)
+        await storage.put(f"extra{index:03d}/marker", "x")
+    first, nxt, snap = await service.list_source_eligibility_page()
+    second, last, _ = await service.list_source_eligibility_page(offset=nxt, snapshot=snap)
+    assert (len(first), nxt, len(second), last) == (128, 128, 72, None)
+    assert {r["space_id"] for r in first} | {r["space_id"] for r in second} == {
+        r["space_id"] for r in await service.list_source_eligibility()}
+    assert len(await service.list_source_eligibility()) == 200
     with pytest.raises(MeshPairingServiceError) as exc:
-        await service.list_source_eligibility()
-    assert exc.value.code == "mesh_status_inventory_too_large"
+        await service.list_source_eligibility_page(offset=-1)
+    assert exc.value.code == "mesh_status_cursor_invalid"
+    with pytest.raises(MeshPairingServiceError) as exc:  # a continuation needs its snapshot
+        await service.list_source_eligibility_page(offset=128)
+    assert exc.value.code == "mesh_status_cursor_invalid"
+
+
+async def test_source_listing_completes_above_2048_spaces_without_refusal() -> None:
+    # #3847: no inventory-wide refusal; 2,049 spaces are read in 17 bounded pages.
+    storage = FakeStorage()
+    for index in range(2049):
+        await storage.put(f"s{index:04d}/marker", "x")
+    service = _service(storage)
+    sizes: list[int] = []
+
+    async def inspected(space_id: str):
+        return {"space_id": space_id, "state": "ready"}
+
+    service._inspect_source_eligibility = inspected
+    offset, snap = 0, None
+    seen: list[str] = []
+    while offset is not None:
+        page, offset, snap = await service.list_source_eligibility_page(
+            offset=offset, snapshot=snap
+        )
+        sizes.append(len(page))
+        seen.extend(r["space_id"] for r in page)
+    assert len(sizes) == 17 and max(sizes) == 128
+    assert seen == sorted(seen) and len(set(seen)) == 2049
+    assert len(await service.list_source_eligibility()) == 2049
+
+
+async def test_source_listing_asks_storage_for_the_whole_top_level_inventory() -> None:
+    # #3847: no 100,000-prefix scan cap; the storage owner pages and validates.
+    storage = FakeStorage()
+    for index in range(3):
+        await storage.put(f"s{index}/marker", "x")
+    calls: list[dict] = []
+    real = storage.list_prefixes
+
+    async def spy(prefix, delimiter="/", max_prefixes=0):
+        calls.append({"prefix": prefix, "max_prefixes": max_prefixes})
+        return await real(prefix, delimiter=delimiter, max_prefixes=max_prefixes)
+
+    storage.list_prefixes = spy
+    service = _service(storage)
+
+    async def inspected(space_id: str):
+        return {"space_id": space_id, "state": "ready"}
+
+    service._inspect_source_eligibility = inspected
+    rows, nxt, _ = await service.list_source_eligibility_page()
+    assert len(rows) == 3 and nxt is None
+    # One listing before the page inspection, one after it (#3847 R3).
+    assert calls == [{"prefix": "", "max_prefixes": 0}] * 2
+
+    from live_mem.core.storage import StorageInventoryLimitError
+
+    async def stalled(prefix, delimiter="/", max_prefixes=0):
+        raise StorageInventoryLimitError("prefix inventory pagination did not advance")
+
+    storage.list_prefixes = stalled
+    with pytest.raises(MeshPairingServiceError) as exc:  # a stalled listing stays explicit
+        await service.list_source_eligibility_page()
+    assert exc.value.code == "mesh_status_inventory_unavailable"
+
+
+async def test_source_listing_reports_a_changed_inventory_instead_of_skipping() -> None:
+    # #3847: deleting s000 after page one used to shift the offset and drop s128.
+    storage = FakeStorage()
+    for index in range(150):
+        await storage.put(f"s{index:03d}/marker", "x")
+    service = _service(storage)
+
+    async def inspected(space_id: str):
+        return {"space_id": space_id, "state": "ready"}
+
+    service._inspect_source_eligibility = inspected
+    first, nxt, snap = await service.list_source_eligibility_page()
+    await storage.delete("s000/marker")
+    with pytest.raises(MeshPairingServiceError) as exc:
+        await service.list_source_eligibility_page(offset=nxt, snapshot=snap)
+    assert exc.value.code == "mesh_status_inventory_changed"
+    # A restarted walk sees the live inventory, s128 included.
+    rows = await service.list_source_eligibility()
+    assert len(rows) == 149 and "s128" in {r["space_id"] for r in rows}
+    # An addition is just as explicit.
+    await storage.put("s999/marker", "x")
+    with pytest.raises(MeshPairingServiceError):
+        await service.list_source_eligibility_page(offset=128, snapshot=snap)
+
+
+async def test_source_listing_refuses_a_cursor_after_unfinished_prefixes_commit() -> None:
+    # #3847 R1: readiness filters an unfinished prefix (no _meta.json) as
+    # not_a_space. One that commits after its page was inspected must refuse
+    # the continuation, on either side of the page boundary, in any order.
+    async def build():
+        storage = FakeStorage()
+        for index in range(300):
+            await storage.put(f"s{index:03d}/_meta.json", "{}")
+        for unfinished in ("s010", "s100", "s140", "s250"):  # two per side of 128
+            await storage.delete(f"{unfinished}/_meta.json")
+            await storage.put(f"{unfinished}/_rules.md", "r")
+        service = _service(storage)
+
+        async def inspected(space_id: str):
+            committed = await storage.exists(f"{space_id}/_meta.json")
+            return {"space_id": space_id,
+                    "state": "ready" if committed else "not_a_space"}
+
+        service._inspect_source_eligibility = inspected
+        return storage, service
+
+    for order in (("s010", "s140"), ("s140", "s010"), ("s100",), ("s010",)):
+        storage, service = await build()
+        rows, nxt, snap = await service.list_source_eligibility_page()
+        assert {"s010", "s100"}.isdisjoint(r["space_id"] for r in rows)
+        for committed in order:
+            await storage.put(f"{committed}/_meta.json", "{}")
+        with pytest.raises(MeshPairingServiceError) as exc:
+            await service.list_source_eligibility_page(offset=nxt, snapshot=snap)
+        assert exc.value.code == "mesh_status_inventory_changed"
+
+    # Completed ahead of the cursor: the next page inspects it fresh, so the
+    # walk is consistent and nothing is omitted.
+    storage, service = await build()
+    _, nxt, snap = await service.list_source_eligibility_page()
+    await storage.put("s140/_meta.json", "{}")
+    page, _, _ = await service.list_source_eligibility_page(offset=nxt, snapshot=snap)
+    assert "s140" in {r["space_id"] for r in page}
+
+    # The restarted aggregate walk lists every committed space exactly once.
+    storage, service = await build()
+    real = service.list_source_eligibility_page
+    calls = {"n": 0}
+
+    async def committing(*, offset=0, snapshot=None):
+        calls["n"] += 1
+        if calls["n"] == 2:  # between page 1 and page 2: both sides commit
+            await storage.put("s010/_meta.json", "{}")
+            await storage.put("s140/_meta.json", "{}")
+        return await real(offset=offset, snapshot=snapshot)
+
+    service.list_source_eligibility_page = committing
+    rows = await service.list_source_eligibility()
+    ids = [r["space_id"] for r in rows]
+    assert len(ids) == len(set(ids))
+    assert {"s010", "s140"} <= set(ids) and {"s100", "s250"}.isdisjoint(ids)
+    assert len(ids) == 298
+
+
+async def test_source_listing_refuses_commits_landing_during_the_final_page() -> None:
+    # #3847 R3: an earlier prefix, then a prefix of the current (final) page,
+    # commit while that page is inspected. The page used to return the later
+    # one and omit the earlier one with no cursor left to refuse.
+    async def build():
+        storage = FakeStorage()
+        for index in range(150):
+            await storage.put(f"s{index:03d}/_meta.json", "{}")
+        for unfinished in ("s010", "s140"):
+            await storage.delete(f"{unfinished}/_meta.json")
+            await storage.put(f"{unfinished}/_rules.md", "r")
+        service = _service(storage)
+        hook = {"fire": None}
+
+        async def inspected(space_id: str):
+            if hook["fire"] is not None:
+                fire, hook["fire"] = hook["fire"], None
+                await fire()
+            committed = await storage.exists(f"{space_id}/_meta.json")
+            return {"space_id": space_id,
+                    "state": "ready" if committed else "not_a_space"}
+
+        service._inspect_source_eligibility = inspected
+        return storage, service, hook
+
+    for order in (("s010", "s140"), ("s010",), ("s140",)):
+        storage, service, hook = await build()
+        _, nxt, snap = await service.list_source_eligibility_page()
+
+        async def commit(order=order, storage=storage):
+            for committed in order:
+                await storage.put(f"{committed}/_meta.json", "{}")
+
+        hook["fire"] = commit
+        with pytest.raises(MeshPairingServiceError) as exc:
+            await service.list_source_eligibility_page(offset=nxt, snapshot=snap)
+        assert exc.value.code == "mesh_status_inventory_changed"
+
+    # The aggregate walk restarts and lists both spaces exactly once.
+    storage, service, hook = await build()
+    real = service.list_source_eligibility_page
+    calls = {"n": 0}
+
+    async def committing(*, offset=0, snapshot=None):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            async def commit():
+                await storage.put("s010/_meta.json", "{}")
+                await storage.put("s140/_meta.json", "{}")
+
+            hook["fire"] = commit
+        return await real(offset=offset, snapshot=snapshot)
+
+    service.list_source_eligibility_page = committing
+    ids = [r["space_id"] for r in await service.list_source_eligibility()]
+    assert len(ids) == len(set(ids)) == 150
+
+
+async def test_source_listing_marker_read_failure_stays_per_space() -> None:
+    # A failing marker read never fails the page: the source keeps its own
+    # unavailable state and the unknown marker binds the cursor.
+    storage = FakeStorage()
+    for index in range(150):
+        await storage.put(f"s{index:03d}/_meta.json", "{}")
+    service = _service(storage)
+
+    async def inspected(space_id: str):
+        return {"space_id": space_id, "state": "ready"}
+
+    service._inspect_source_eligibility = inspected
+    real = storage.exists
+    broken = {"on": True}
+
+    async def flaky(key):
+        if broken["on"] and key == "s005/_meta.json":
+            raise RuntimeError("backend down")
+        return await real(key)
+
+    storage.exists = flaky
+    rows, nxt, snap = await service.list_source_eligibility_page()
+    assert len(rows) == 128 and nxt == 128
+    broken["on"] = False  # the marker read now succeeds: the cursor is refused
+    with pytest.raises(MeshPairingServiceError) as exc:
+        await service.list_source_eligibility_page(offset=nxt, snapshot=snap)
+    assert exc.value.code == "mesh_status_inventory_changed"
+
+
+async def test_source_listing_never_omits_a_prefix_with_unknown_markers() -> None:
+    # #3847 R3 round 3: failed marker probes are unknown, not absent. Even when
+    # the inspection itself observes not_a_space, that row is reported as
+    # unavailable, so ordered commits across pages cannot silently drop it.
+    storage = FakeStorage()
+    for index in range(150):
+        await storage.put(f"s{index:03d}/_meta.json", "{}")
+    for unfinished in ("s010", "s140"):
+        await storage.delete(f"{unfinished}/_meta.json")
+        await storage.put(f"{unfinished}/_rules.md", "r")
+    service = _service(storage)
+
+    async def inspected(space_id: str):
+        committed = await storage.exists(f"{space_id}/_meta.json")
+        return {"space_id": space_id,
+                "state": "ready" if committed else "not_a_space"}
+
+    service._inspect_source_eligibility = inspected
+    real = storage.exists
+    reads = {"s010": 0}
+
+    async def flaky(key):
+        if key == "s010/_meta.json":
+            reads["s010"] += 1
+            # Only read 2 (the page inspection) works: both page probes and
+            # the later cursor recheck of s010 stay unknown.
+            if reads["s010"] != 2:
+                raise RuntimeError("backend down")
+        return await real(key)
+
+    storage.exists = flaky
+    rows, nxt, snap = await service.list_source_eligibility_page()
+    by_id = {r["space_id"]: r for r in rows}
+    assert by_id["s010"]["state"] == "unavailable"
+    assert len(rows) == 128 and by_id["s011"]["state"] == "ready"
+
+    # s140 commits between requests; s010's marker is still unknown at the
+    # continuation, so the cursor holds and the final page lists s140.
+    await storage.put("s140/_meta.json", "{}")
+    page, last, _ = await service.list_source_eligibility_page(
+        offset=nxt, snapshot=snap
+    )
+    assert last is None and "s140" in {r["space_id"] for r in page}
+
+
+async def test_source_commit_markers_run_at_most_16_reads_at_once() -> None:
+    # #3847 R1: the walked prefix can be long; its marker reads run in batches
+    # of 16, never one task per space, and the marker order is preserved.
+    storage = FakeStorage()
+    running = {"now": 0, "peak": 0}
+
+    async def exists(key):
+        running["now"] += 1
+        running["peak"] = max(running["peak"], running["now"])
+        await asyncio.sleep(0)
+        running["now"] -= 1
+        if key == "s040/_meta.json":
+            raise RuntimeError("backend down")
+        return key != "s041/_meta.json"
+
+    storage.exists = exists
+    ids = [f"s{index:03d}" for index in range(100)]
+    markers = await _service(storage)._source_commit_markers(storage, ids)
+    assert running["peak"] == 16
+    assert markers[40] is None and markers[41] is False
+    assert markers.count(True) == 98
 
 
 async def test_target_teardown_rejects_internal_id_and_oversize_before_delete() -> None:

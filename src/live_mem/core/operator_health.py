@@ -11,7 +11,7 @@ from ..auth.long_session import OPERATOR_HEALTH, OPERATOR_REBUILD
 from .analytics.snapshots import MAX_PENDING_RECORD_BYTES
 from .control_errors import ControlError
 from .graph_bridge import (_embedding_collection_view, _REINDEX_ERROR_REASONS, get_graph_bridge)
-from .mid_archive import ERRORS, INFERENCE_RETRY_LIMIT, pending_prefix, projection_paused, validate_record
+from .mid_archive import ERRORS, WARN_AFTER_FAILURES, pending_prefix, validate_record
 
 
 def timestamp(value):
@@ -108,8 +108,8 @@ async def inspect_space(runtime, space, caller):
                 raise ValueError('unverified capture incarnation')
             # A transient model error is still retried by the projection worker.
             error = record.get('error')
-            persistent = error is not None and record['failures'] >= INFERENCE_RETRY_LIMIT
-            if projection_paused(record) or persistent or error in (
+            persistent = error is not None and record['failures'] >= WARN_AFTER_FAILURES
+            if persistent or error in (
                     'invalid_record', 'identity_changed', 'route_refused', 'archive_unverified', 'document_unverified'):
                 blocked.append(record)
         if blocked:

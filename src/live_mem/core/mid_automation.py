@@ -17,6 +17,10 @@ from .storage import get_storage
 
 logger = logging.getLogger(__name__)
 
+# #3727: release/1.7 has no WORKER_MAX_CONCURRENT_LANES setting (#2560); the producer bounds the
+# automatic jobs it keeps queued or running with that setting's default on main.
+AUTOMATIC_LANES = 4
+
 
 async def automation_policy(space_id):
     """Policy as it applies to one space; archive_enabled is the effective value.
@@ -69,10 +73,11 @@ async def compact_after_consolidation(space_id, *, native_identity=None, local_s
     and the compactor's final guard retain the manual path's authority boundary.
 
     Under native authentication the follow-up runs whoever started the job
-    (#2287). A Portal session or an automatic consent keeps compacting under
-    its own purpose-bound maintenance identity. Any other caller, such as an
-    agent credential, lends nothing: the instance policy's closed identity
-    admits the compaction effects, so the caller gains no right.
+    (#2287). A Portal session keeps compacting under its own purpose-bound
+    maintenance identity. Any other caller, such as an agent credential or the
+    instance policy's automatic consolidation (#3721), lends nothing: the
+    policy's closed identity admits the compaction effects, so no caller gains
+    a right.
 
     Under local mode (#2913) the follow-up runs under the job's own captured
     ``local_declared`` submission: every compaction effect re-proves its epoch
@@ -141,8 +146,7 @@ async def compact_after_consolidation(space_id, *, native_identity=None, local_s
 async def _followup_identity(space_id, native_identity):
     from dataclasses import replace
     from .auth_maintenance import MaintenanceIdentity
-    from .auth_automation_values import AutomaticIdentity
-    if type(native_identity) in (MaintenanceIdentity, AutomaticIdentity):
+    if type(native_identity) is MaintenanceIdentity:
         return replace(native_identity, purpose='compact')
     from .auth_compaction_policy import policy_compaction_identity
     return await policy_compaction_identity(space_id)
@@ -190,7 +194,7 @@ def validate_control_record(record, *, created_at=None):
         if type(result) is dict and 'failure_reason' in result:
             result_fields.add('failure_reason')
         if (type(result) is not dict or set(result) != result_fields
-                or result.get('failure_reason') not in (None, 'automation_capacity')
+                or result.get('failure_reason') not in (None, 'automation_capacity', 'retry_scheduled')
                 or type(result['job_id']) is not str or not re.fullmatch(r'consol_[a-f0-9]{32}', result['job_id'])
                 or result['status'] not in ('ok', 'error', 'partial', 'cancelled', 'not_run')
                 or type(result['notes_processed']) is not int or result['notes_processed'] < 0
@@ -216,6 +220,9 @@ class AutoConsolidationService:
         self._task = None
         self._checks = {}
         self._mid_attempts = {}
+        self._admitted = {}  # space -> automatic job id still counted against the lane bound
+        self._thresholds = {}  # space -> (effective threshold, source) of the last store selection
+        self._cursor = ''  # the last space admitted; the next tick starts after it
 
     @staticmethod
     def _key(space_id):
@@ -258,45 +265,19 @@ class AutoConsolidationService:
             if not _same_instant(record['space_created_at'], meta['created_at']):
                 raise AutomaticConsolidationRefused('space_identity_unverified')
             record['space_created_at'] = meta['created_at']
-            from .auth_automation import store_policy_rows, store_ticket_rights, identity_of
+            from .auth_automation import store_policy
             snapshot = (await offload_read(getattr(runtime, 'authority', None), runtime.authority_snapshot))
-            space, row = store_policy_rows(snapshot, space_id)
+            space, row = store_policy(snapshot, space_id)
             if (space is None or space['status'] != 'active' or space['retired_at'] is not None
                     or not _same_instant(space['created_at'], meta['created_at'])):
                 raise AutomaticConsolidationRefused('space_identity_unverified')
-            identity = None
-            authorized = False
-            authorization_id = None
-            threshold = None
-            if row is not None and row['revoked_at'] is None:
-                authorization_id = row['authorization_id']
-                threshold = row['threshold']
-                effective_threshold = (get_settings().auto_consolidation_threshold
-                    if threshold is None else threshold)
-                authorized = True
-                # A zero threshold is a valid, explicit disabled consent. It
-                # must remain visible as policy even though it grants no run.
-                if effective_threshold > 0:
-                    candidate = type('Consent', (), dict(row, space_created_at=row['space_incarnation']))()
-                    try:
-                        checked = store_ticket_rights(runtime.authority, row['tenant_id'], candidate,
-                            default_threshold=get_settings().auto_consolidation_threshold)
-                    except Exception:
-                        checked = None
-                    if checked is not None:
-                        identity = identity_of(checked)
-                    else:
-                        authorized = False
-                        authorization_id = None
-                        threshold = None
-            record = dict(record, threshold=threshold,
-                          _authorization_id=authorization_id,
-                          _personal=space['kind'] == 'personal',
-                          _authorized=authorized, _identity=identity)
-            if identity is not None:
-                if record['version'] != 3 or record['authorization_id'] != identity.authorization_id:
-                    record.update(version=3, authorization_id=identity.authorization_id, automatic_runs_used=0)
-                record['_store_mode'] = True
+            # #3721: the override is a setting; the instance policy runs the work.
+            # v3 consent-era fields are read, never written again.
+            record.pop('authorization_id', None)
+            record.pop('automatic_runs_used', None)
+            record['version'] = 2 if 'last_result' in record else 1
+            record = dict(record, threshold=None if row is None else row['threshold'],
+                          _personal=space['kind'] == 'personal', _store_mode=True)
             from .store_effect_guard import MaintenanceRefusal, admit_memory_effect
             try:
                 (await offload_read(getattr(runtime, 'authority', None), admit_memory_effect, runtime, space_id, 'background'))
@@ -343,11 +324,32 @@ class AutoConsolidationService:
         return sink, dict(record, _local=state.origin_instance_id), meta
 
     def _policy(self, record):
+        """Effective threshold, its source and the space's override (#3721).
+
+        ``threshold`` is the value that applies: the override when the space has
+        one, otherwise ``AUTO_CONSOLIDATION_THRESHOLD``. 0 means disabled.
+        """
         inherited = record['threshold'] is None
-        return {'threshold': get_settings().auto_consolidation_threshold if inherited else record['threshold'],
-                'source': 'instance' if inherited else 'space', 'pending_job': record['pending_job'],
-                **({'authorization_id': record['_authorization_id'], 'authorized': record['_authorized']}
-                   if '_authorized' in record else {})}
+        from .auth_automation import instance_threshold
+        return {'threshold': instance_threshold(get_settings()) if inherited else record['threshold'],
+                'source': 'instance' if inherited else 'space', 'override': record['threshold'],
+                'pending_job': record['pending_job']}
+
+    @staticmethod
+    def _disabled_reason(policy):
+        return 'disabled_by_space' if policy['source'] == 'space' else 'disabled_by_instance'
+
+    @staticmethod
+    def _retry_pending(record, now):
+        """A failed run with a known outcome waits AUTOMATIC_RETRY_DELAY_SECONDS before the next one."""
+        from .auth_automation import AUTOMATIC_RETRY_DELAY_SECONDS
+        result = record.get('last_result')
+        if (type(result) is not dict or record.get('pending_job') is not None
+                or result.get('failure_reason') not in ('retry_scheduled', 'automation_capacity')):
+            return None
+        finished = datetime.fromisoformat(result['finished_at']).timestamp()
+        remaining = finished + AUTOMATIC_RETRY_DELAY_SECONDS - now
+        return remaining if remaining > 0 else None
 
     async def _write(self, space_id, sink, record, *, identity=None, phase='control'):
         from .auth_automation import AutomaticCapacityRefused, ControlError
@@ -444,8 +446,6 @@ class AutoConsolidationService:
                 current = self._policy(record)
                 current['space_created_at'] = meta['created_at']
                 fields = {'source', 'threshold', 'space_created_at'}
-                if '_authorized' in record:
-                    fields.add('authorization_id')
                 if (type(expected) is not dict or set(expected) != fields
                         or type(expected['threshold']) is not int
                         or expected != {key: current[key] for key in expected}):
@@ -465,7 +465,7 @@ class AutoConsolidationService:
                 from .auth_automation import configure
                 from ..auth.context import get_effective_token_info
                 saved = await configure(runtime, get_effective_token_info(), space_id, meta['created_at'], threshold)
-                record.update(threshold=saved.threshold, _authorization_id=saved.authorization_id, _authorized=True)
+                record.update(threshold=saved.threshold)
             else:
                 record['threshold'] = None if threshold == 'default' else threshold
                 await self._write(space_id, sink, record, phase='configure')
@@ -494,12 +494,16 @@ class AutoConsolidationService:
                 return {**policy, 'status': 'blocked', 'reason': 'automatic_run_needs_attention'}
             if record['pending_job'] is not None:
                 return {**policy, 'status': 'blocked', 'reason': 'automatic_run_needs_attention'}
-            if record.get('_authorized') is False:
-                return {**policy, 'status': 'disabled', 'reason': 'automation_not_authorized'}
             if policy['threshold'] == 0:
-                return {**policy, 'status': 'disabled', 'reason': 'disabled_by_policy'}
+                return {**policy, 'status': 'disabled', 'reason': self._disabled_reason(policy)}
+            retry = self._retry_pending(record, self.clock())
+            if retry is not None:
+                return {**policy, 'status': 'waiting', 'reason': 'retry_delay', 'retry_in_seconds': int(retry) + 1}
             storage = sink.storage
             identity = None if '_local' in record else (await read_authority(self.native_identity, space_id))
+            if record.get('_store_mode') and identity is None:
+                # The instance policy does not admit this space now (tenant, space or Mesh state).
+                return {**policy, 'status': 'blocked', 'reason': 'automation_authority_unavailable'}
             if identity is not None:
                 from .auth_runtime import get_auth_runtime
                 try:
@@ -528,9 +532,13 @@ class AutoConsolidationService:
             # still decide exact eligibility when a candidate reaches threshold.
             objects = await storage.list_objects(f'{space_id}/live/')
             pending = sum(not row['Key'].endswith('.keep') for row in objects)
-            if pending < policy['threshold']:
+            if _below(objects, policy['threshold']):
                 return {**policy, 'status': 'waiting', 'reason': 'below_threshold', 'pending_notes': pending}
             notes = await _consolidatable_notes(storage, space_id)
+            # #3721 with #3722: a run takes one note window. A full window is ready whatever
+            # the threshold, so a threshold above the window is still reached.
+            # Full: the window holds NOTE_WINDOW notes or NOTE_WINDOW_BYTES, or a later note did not fit in it.
+            window_full = _window_full(notes) or getattr(storage, 'more_after', None) is not None
             if '_local' in record:
                 # Only this deployment's local notes (§6): other kinds need an
                 # explicit common selection by a caller.
@@ -545,8 +553,9 @@ class AutoConsolidationService:
             if quarantined:
                 notes = [note for note in notes if note['key'] not in quarantined]
                 policy = {**policy, 'quarantined_notes': dict(Counter(quarantined.values()))}
-            if identity is not None and len(notes) >= policy['threshold']:
-                from .auth_automation import capacity_allows, consolidation_cost
+            reached = len(notes) >= policy['threshold'] or bool(notes) and window_full
+            if identity is not None and reached:
+                from .auth_automation import consolidation_cost
                 from .consolidation_journal import Journal
                 journal = Journal(storage, space_id, lambda: None)
                 if await journal._pending():
@@ -555,14 +564,11 @@ class AutoConsolidationService:
                 if getattr(get_auth_runtime(), 'authority', None) is None:
                     raise AutomaticConsolidationRefused('automation_authority_unavailable')
                 from .auth_automation import store_capacity
-                observation = store_capacity(identity, required=consolidation_cost(len(notes), len(batches)),
-                    runs_used=record.get('automatic_runs_used', 0), personal=record['_personal'])
-                if not capacity_allows(observation):
-                    return {**policy, 'status': 'blocked', 'reason': 'automation_capacity', 'capacity': observation}
-                policy = {**policy, 'capacity': observation}
+                # A planning preview of the selected packet; it never refuses a run (#3721).
+                policy = {**policy, 'capacity': store_capacity(required=consolidation_cost(len(notes), len(batches)))}
             return {**policy, 'space_created_at': record['space_created_at'], 'eligible_notes': len(notes),
-                    'status': 'ready' if len(notes) >= policy['threshold'] else 'waiting',
-                    'reason': 'note_threshold' if len(notes) >= policy['threshold'] else 'below_threshold'}
+                    'status': 'ready' if reached else 'waiting',
+                    'reason': 'note_threshold' if reached else 'below_threshold'}
         except AutomaticConsolidationRefused as error:
             return self._refused(str(error))
         except Exception:
@@ -570,22 +576,21 @@ class AutoConsolidationService:
 
     @staticmethod
     def native_identity(space_id):
+        """The instance policy's identity for this space, when the policy admits it now (#3721)."""
         from .auth_runtime import get_auth_runtime
-        from .auth_automation import identity_of
         if _local_mode():
-            return None  # No AUTH17 consent is ever read under ``off``.
+            return None  # Under ``off`` automatic work runs under the local submission.
         runtime = get_auth_runtime()
         if runtime is not None and getattr(runtime, 'authority', None) is not None:
-            from .auth_automation import store_policy_rows, store_ticket_rights
+            from .auth_compaction_policy import PolicyMaintenanceIdentity, store_admit_policy
             try:
-                space, row = store_policy_rows(runtime.authority_snapshot(), space_id)
-                if (space is None or row is None or row['revoked_at'] is not None
-                        or not _same_instant(space['created_at'], row['space_incarnation'])):
+                snapshot = runtime.authority_snapshot()
+                rows = [row for row in snapshot.tables['spaces'] if row['space_id'] == space_id]
+                if len(rows) != 1:
                     return None
-                candidate = type('Consent', (), dict(row, space_created_at=row['space_incarnation']))()
-                checked = store_ticket_rights(runtime.authority, row['tenant_id'], candidate,
-                    default_threshold=get_settings().auto_consolidation_threshold)
-                return identity_of(checked)
+                identity = PolicyMaintenanceIdentity(space_id, rows[0]['created_at'], 'consolidate')
+                store_admit_policy(runtime.authority_reader(), identity, space_id, '')
+                return identity
             except Exception:
                 return None
         return None
@@ -609,14 +614,17 @@ class AutoConsolidationService:
             raise
         except Exception:
             result = self._refused('automatic_state_unavailable')
+        self._remember(space_id, result)
+        return result
+
+    def _remember(self, space_id, result):
         self._checks[space_id] = {k: v for k, v in result.items()
             if k in ('status', 'reason', 'threshold', 'source', 'eligible_notes', 'pending_notes',
-                     'quarantined_notes', 'job_id', 'capacity')}
+                     'quarantined_notes', 'job_id', 'capacity', 'retry_in_seconds')}
         if isinstance(result.get('trigger'), dict):
             self._checks[space_id].update({k: result['trigger'][k]
                 for k in ('threshold', 'source', 'eligible_notes')})
         self._checks[space_id]['checked_at'] = _now()
-        return result
 
     async def begin(self, job):
         """A verified marker precedes every automatic provider or bank effect."""
@@ -659,8 +667,6 @@ class AutoConsolidationService:
             if record['space_created_at'] != job.automatic_incarnation:
                 return {'status': 'blocked', 'reason': 'space_identity_unverified'}
             record['pending_job'] = job.job_id
-            if record.get('_store_mode'):
-                record['automatic_runs_used'] = record.get('automatic_runs_used', 0) + 1
             try:
                 await self._write(job.space_id, sink, record, identity=job.native_identity, phase='begin')
             except AutomaticConsolidationRefused as error:
@@ -669,31 +675,57 @@ class AutoConsolidationService:
                 raise
         return {'status': 'ready'}
 
+    @staticmethod
+    def _known_failure(result):
+        """A returned failure that consumed nothing, so a later run can safely retry it (#3721).
+
+        The consolidator returned it (no exception), processed no note, claims no
+        uncertain apply, and its follow-up needs no recovery. A ``partial`` run
+        consumed notes: it keeps its marker for the existing manual recovery, as
+        before. A pending journal entry also still blocks the next admission.
+        """
+        auto = result.get('auto_compaction')
+        return (result.get('status') in ('error', 'not_run') and result.get('notes_processed', 0) == 0
+                and not result.get('apply_may_have_mutated')
+                and not (isinstance(auto, dict) and auto.get('recovery_required')))
+
     async def finish(self, space_id, result, *, job_id=None, compaction=False, identity=None):
-        """Known successful manual/global or automatic maintenance can resume it."""
+        """Known successful manual/global or automatic maintenance can resume it.
+
+        An automatic run that failed with a known outcome is released for a retry
+        after AUTOMATIC_RETRY_DELAY_SECONDS; an uncertain one keeps its marker and
+        stays blocked until the existing manual recovery (#3721).
+        """
         if type(result) is not dict:
             return
+        retry = False
         if job_id is not None:
             async with self.queue.space_admission_lock(space_id):
                 sink, record, _ = await self._context(space_id)
                 if await self._settle_cached_control_attempt(space_id, sink):
                     sink, record, _ = await self._context(space_id)
-                if record['pending_job'] == job_id and '_authorized' in record:
-                    record.update(version=3 if record.get('_store_mode') or record['version'] == 3 else 2,
+                if record['pending_job'] == job_id and record.get('_store_mode'):
+                    record.update(version=2,
                         last_result=dict(job_id=job_id, status=result.get('status')
                         if result.get('status') in ('ok', 'error', 'partial', 'cancelled', 'not_run') else 'error',
                         notes_processed=result.get('notes_processed') if type(result.get('notes_processed')) is int
                         and result['notes_processed'] >= 0 else 0, finished_at=_now(),
                         maintenance_status=(result.get('auto_compaction') or {}).get('status', 'not_run')))
+                    retry = result.get('status') != 'ok' and self._known_failure(result)
                     if (result.get('failure_reason') == 'automation_capacity'
                             or any(failure.get('error') == 'compaction_preimage_capacity'
                                 for failure in (result.get('auto_compaction') or {}).get('failures', []))):
                         record['last_result']['failure_reason'] = 'automation_capacity'
+                    elif retry:
+                        record['last_result']['failure_reason'] = 'retry_scheduled'
+                    if retry:
+                        # The result and the release are one control write.
+                        record['pending_job'] = None
                     await self._write(space_id, sink, record, identity=identity, phase='result')
-        capacity_preflight = (result.get('status') == 'not_run'
-            and result.get('failure_reason') == 'automation_capacity'
-            and result.get('automatic_capacity_preflight') is True and result.get('notes_processed') == 0)
-        if result.get('status') != 'ok' and not capacity_preflight:
+                    if retry:
+                        self._checks.pop(space_id, None)
+                        return
+        if result.get('status') != 'ok':
             return
         auto = result.get('auto_compaction')
         if not isinstance(auto, dict) and job_id is None and not compaction:
@@ -718,54 +750,52 @@ class AutoConsolidationService:
             self._checks.pop(space_id, None)
 
     async def status(self, space_id, *, lane=None):
+        """The space's automatic consolidation as the API, MCP and Portal show it (#3721).
+
+        ``state`` is ``disabled`` (by the space or the instance), ``waiting``,
+        ``ready`` (threshold reached, admitted or waiting for a worker lane),
+        ``running`` or ``blocked``, each with a closed ``reason``. A disabled
+        space reports threshold 0, never a threshold as if it were active.
+        """
         try:
             _, record, _ = await self._context(space_id)
             policy = self._policy(record)
             lane = lane if lane is not None else await self.queue.get_space_summary(space_id)
             active = lane.get('running_job')
-            state = 'disabled' if policy['threshold'] == 0 or record.get('_authorized') is False else 'waiting'
-            reason = ('automation_not_authorized' if record.get('_authorized') is False else
-                      'disabled_by_policy' if state == 'disabled' else 'eligibility_not_checked')
+            queued = [job for job in lane.get('queued_jobs', []) if isinstance(job, dict)]
+            state = 'disabled' if policy['threshold'] == 0 else 'waiting'
+            reason = self._disabled_reason(policy) if state == 'disabled' else 'eligibility_not_checked'
             last_check = dict(self._checks.get(space_id, {}))
-            observation = None
-            if state == 'waiting' and record.get('last_result', {}).get('status') == 'ok':
-                reason = 'last_run_completed'
-            if state == 'waiting' and last_check.get('status') in ('waiting', 'blocked', 'not_applicable'):
-                state, reason = last_check['status'], last_check['reason']
-            if state in ('waiting', 'blocked') and record.get('_authorized'):
-                from .auth_runtime import get_auth_runtime
-                try:
-                    runtime = get_auth_runtime()
-                    identity = (await read_authority(self.native_identity, space_id))
-                    from .auth_automation import capacity_allows, consolidation_cost
-                    size = max(1, get_settings().consolidation_batch_size)
-                    threshold = policy['threshold']
-                    if getattr(runtime, 'authority', None) is None:
-                        raise RuntimeError('automation_authority_unavailable')
-                    from .auth_automation import store_capacity
-                    observation = store_capacity(identity,
-                        required=consolidation_cost(threshold, (threshold + size - 1) // size),
-                        runs_used=record.get('automatic_runs_used', 0), personal=record['_personal'])
-                    if not capacity_allows(observation):
-                        state, reason = 'blocked', 'automation_capacity'
-                except Exception:
-                    state, reason = 'blocked', 'automation_authority_unavailable'
+            if state == 'waiting':
+                if record.get('last_result', {}).get('status') == 'ok':
+                    reason = 'last_run_completed'
+                if last_check.get('status') in ('waiting', 'blocked', 'not_applicable', 'ready'):
+                    state, reason = last_check['status'], last_check['reason']
+                retry = self._retry_pending(record, self.clock())
+                if retry is not None and not policy['pending_job']:
+                    state, reason = 'waiting', 'retry_delay'
             if policy['pending_job']:
                 state, reason = 'blocked', 'automatic_run_needs_attention'
             if record.get('_maintenance_reason') is not None:
                 state, reason = 'blocked', record['_maintenance_reason']
+            if state != 'disabled' and any(job.get('trigger', {}).get('kind') == 'note_threshold' for job in queued):
+                state, reason = 'ready', 'note_threshold'
             if isinstance(active, dict) and active.get('trigger', {}).get('kind') == 'note_threshold':
-                state, reason = active['status'], 'note_threshold'
-            return {**policy, 'global_threshold': get_settings().auto_consolidation_threshold,
+                state, reason = ('running' if active.get('status') == 'running' else 'ready'), 'note_threshold'
+            if state == 'disabled':
+                policy['threshold'] = 0
+            from .auth_automation import instance_threshold
+            return {**policy, 'global_threshold': instance_threshold(get_settings()),
                     'space_created_at': record['space_created_at'],
                     'state': state, 'reason': reason,
-                    'last_check': last_check, **({'capacity': observation} if observation is not None else {}), **({'last_result': record.get('last_result')} if record['version'] in (2, 3) else {})}
+                    'last_check': last_check, **({'last_result': record.get('last_result')} if record['version'] in (2, 3) else {})}
         except AutomaticConsolidationRefused as error:
             refused = self._refused(str(error))
         except Exception:
             refused = self._refused('automatic_state_unavailable')
         return {'state': refused['status'], 'reason': refused['reason'],
-                'threshold': None, 'source': None, 'pending_job': None}
+                'threshold': None, 'source': None, 'override': None, 'pending_job': None}
+
 
     async def _loop(self):
         while True:
@@ -779,34 +809,123 @@ class AutoConsolidationService:
                     from .auth_runtime import get_auth_runtime
                     runtime = get_auth_runtime()
                     if runtime is not None and getattr(runtime, 'authority', None) is not None:
-                        snapshot = await offload_read(runtime.authority, runtime.authority_snapshot)
-                        default = get_settings().auto_consolidation_threshold
-                        enabled = {(row['tenant_id'], row['space_id'], row['space_incarnation'])
-                            for row in snapshot.tables['consolidation_consents']
-                            if row['revoked_at'] is None
-                            and (default if row['threshold'] is None else row['threshold']) > 0}
-                        # Selection only avoids idle storage work. Admission and
-                        # begin still recheck live consent, rights and Mesh fences.
-                        candidates = {row['space_id'] for row in snapshot.tables['spaces']
-                            if row['status'] == 'active' and row['retired_at'] is None
-                            and (row['tenant_id'], row['space_id'], row['created_at']) in enabled}
-                        # Lost replies must remain observable after consent is disabled;
-                        # filtering them out would strand the existing recovery owner.
-                        candidates.update(space for space, _ in self._mid_attempts)
-                        candidates = sorted(candidates)
+                        candidates = await self._store_candidates(runtime)
+                        present = set(candidates)
+                        await self._serve(candidates)
                     else:
                         prefixes = await get_storage().list_prefixes('')
                         candidates = [prefix.rstrip('/') for prefix in prefixes
                                       if not prefix.rstrip('/').startswith('_')]
-                    present = set(candidates)
-                    for space_id in candidates:
-                        await self.check_space(space_id)
+                        present = set(candidates)
+                        for space_id in candidates:
+                            await self.check_space(space_id)
                     self._checks = {k: v for k, v in self._checks.items() if k in present}
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.warning('Automatic consolidation eligibility could not be checked')
             await asyncio.sleep(30)
+
+    async def _store_candidates(self, runtime):
+        """Every active, local space the instance policy enables, rotated after the last one admitted.
+
+        #3721: the space's override for its current incarnation decides, otherwise
+        AUTO_CONSOLIDATION_THRESHOLD. Selection only avoids idle storage work:
+        admission and every effect re-check the policy, the space and Mesh fences.
+        """
+        snapshot = await offload_read(runtime.authority, runtime.authority_snapshot)
+        from .auth_automation import instance_threshold
+        default = instance_threshold(get_settings())
+        overrides = {(row['tenant_id'], row['space_id']): row for row in snapshot.tables['space_auto_consolidation']}
+        tenants = {row['tenant_id'] for row in snapshot.tables['tenants'] if row['status'] == 'active'}
+        candidates, self._thresholds = set(), {}
+        for row in snapshot.tables['spaces']:
+            if (row['status'] != 'active' or row['retired_at'] is not None or row['tenant_id'] not in tenants
+                    or row['mesh_bound'] or row['mesh_transition_id'] is not None):
+                continue
+            override = overrides.get((row['tenant_id'], row['space_id']))
+            own = override is not None and override['space_incarnation'] == row['created_at']
+            threshold = override['threshold'] if own else default
+            if threshold > 0:
+                candidates.add(row['space_id'])
+                self._thresholds[row['space_id']] = (threshold, 'space' if own else 'instance')
+        # Lost replies must remain observable after a disable; filtering them
+        # out would strand the existing recovery owner.
+        candidates.update(space for space, _ in self._mid_attempts)
+        ordered = sorted(candidates)
+        cursor = self._cursor
+        return [space for space in ordered if space > cursor] + [space for space in ordered if space <= cursor]
+
+    async def _in_flight(self):
+        """Automatic jobs still queued or running.
+
+        #3727: with the durable queue the count is read from the queue itself, so a Core restart
+        (an empty ``_admitted``) does not admit beyond AUTOMATIC_LANES again; release/1.7 has no
+        worker-wide lane cap (#2560) to absorb it. An unreadable queue admits nothing this tick.
+        """
+        durable = getattr(self.queue, 'active_automatic_jobs', None)
+        if durable is not None:
+            try:
+                self._admitted = dict(await durable())
+            except Exception:
+                return AUTOMATIC_LANES
+            return len(self._admitted)
+        for space_id, job_id in list(self._admitted.items()):
+            try:
+                job = await self.queue.get_job(job_id)
+                active = isinstance(job, dict) and job.get('status') in ('queued', 'running')
+            except Exception:
+                active = True  # Unknown: keep counting it rather than over-admit.
+            if not active:
+                self._admitted.pop(space_id, None)
+        return len(self._admitted)
+
+    async def _serve(self, candidates):
+        """Admit ready spaces in rotation, within AUTOMATIC_LANES automatic jobs.
+
+        A ready space beyond the bound is reported ``ready``/``waiting_for_lane``
+        and is reached first once a lane frees, so a backlog after an upgrade
+        drains progressively and no space is starved. Manual jobs never queue
+        behind a wall of automatic ones.
+        """
+        lanes = AUTOMATIC_LANES
+        in_flight = await self._in_flight()  # Counted once per tick, then kept up to date below.
+        uncertain = {space for space, _ in self._mid_attempts}
+        for space_id in candidates:
+            if space_id not in uncertain and space_id not in self._admitted and await self._below_threshold(space_id):
+                continue  # One key listing, no object read (#3721 polling cost).
+            if space_id not in self._admitted and in_flight >= lanes:
+                eligible = await self.eligibility(space_id)
+                if eligible['status'] == 'ready':
+                    eligible = dict(eligible, reason='waiting_for_lane')
+                self._remember(space_id, eligible)
+                continue
+            result = await self.check_space(space_id)
+            if result.get('status') in ('queued', 'running') and type(result.get('job_id')) is str:
+                if space_id not in self._admitted:
+                    in_flight += 1
+                self._admitted[space_id] = result['job_id']
+                self._cursor = space_id
+
+    async def _below_threshold(self, space_id):
+        """One key-only listing of the space's SHORT prefix; below threshold, nothing else is read.
+
+        The count is an upper bound (eligibility still checks authorship and receipts), so
+        a space below it cannot be ready. Any listing failure falls back to the full check.
+        """
+        threshold, source = self._thresholds.get(space_id, (None, None))
+        if threshold is None:
+            return False
+        try:
+            objects = await get_storage().list_objects(f'{space_id}/live/')
+            pending = sum(not row['Key'].endswith('.keep') for row in objects)
+        except Exception:
+            return False
+        if not _below(objects, threshold):
+            return False
+        self._remember(space_id, {'status': 'waiting', 'reason': 'below_threshold', 'pending_notes': pending,
+                                  'threshold': threshold, 'source': source})
+        return True
 
     @staticmethod
     async def _local_candidates():
@@ -845,6 +964,36 @@ class AutoConsolidationService:
             except asyncio.CancelledError:
                 pass
             self._task = None
+
+
+def _below(objects, threshold):
+    """Whether a key listing of ``live/`` proves the space below its threshold.
+
+    The count is an upper bound. A listing that fills one note window (#3722:
+    NOTE_WINDOW notes or NOTE_WINDOW_BYTES) is never below: a run takes one window,
+    so a threshold above the window is reached once a window is full.
+    """
+    from .auth_mid import NOTE_WINDOW, NOTE_WINDOW_BYTES
+    notes = [row for row in objects if not row['Key'].endswith('.keep')]
+    size = sum(row.get('Size') or 0 for row in notes)
+    return len(notes) < min(threshold, NOTE_WINDOW) and size < NOTE_WINDOW_BYTES
+
+
+def _window_full(notes):
+    """Whether collected notes fill one run's window: NOTE_WINDOW notes or NOTE_WINDOW_BYTES."""
+    from .auth_mid import NOTE_WINDOW, NOTE_WINDOW_BYTES
+    size = sum(row['size'] if type(row.get('size')) is int else len(str(row.get('content', '')).encode())
+               for row in notes)
+    return len(notes) >= NOTE_WINDOW or size >= NOTE_WINDOW_BYTES
+
+
+def automatic_summary(threshold, source, override):
+    """A space's automatic consolidation setting for Memory Operations, from the store only (#3721).
+
+    The run state is read for the opened space only, with ``status()`` as the space page
+    reads it (auth_portal.space_automatic_state); no producer cache feeds it.
+    """
+    return dict(source=source, threshold=threshold, override=override)
 
 
 _auto_consolidation_service = None

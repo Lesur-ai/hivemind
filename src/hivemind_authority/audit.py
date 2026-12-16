@@ -2,11 +2,13 @@
 import json
 import re
 from dataclasses import fields, replace
+from itertools import batched
 from contextvars import ContextVar
 from hashlib import sha256
 from types import MappingProxyType
 from uuid import UUID, uuid5
 
+from .effect_window import current
 from .protocol import Audit, StoreError, canonical_utc
 
 AUDIT_FENCE = ContextVar('authority_audit_fence', default=None)
@@ -162,8 +164,12 @@ def operator_settlement(db, pending, original):
     if pending['action'] not in ('mid.write', 'short.write', 'long.commit', 'backup.restore'):
         return None
     matches = []
-    for row in db.execute("SELECT * FROM audit_events WHERE action=? AND target_kind=? AND target_id=?",
-                          (pending['action'].split('.')[0] + '.settle_operator', pending['target_kind'], pending['target_id'])):
+    key = (pending['action'].split('.')[0] + '.settle_operator', pending['target_kind'], pending['target_id'])
+    window = current(db)
+    rows = (window.operators.get((*key, original), ()) if window and (*key, None) not in window.operators
+            and pending['action'] in ('short.write', 'mid.write')
+            else db.execute("SELECT * FROM audit_events WHERE action=? AND target_kind=? AND target_id=?", key))
+    for row in rows:
         try:
             detail = json.loads(row['detail'])
             if detail.get('settles_event_id') != original:
@@ -191,23 +197,30 @@ def operator_settlement(db, pending, original):
     return matches[0] if matches else None
 
 
+def matches_commit(row, detail, settled):
+    short_put = row['action'] == 'short.write' and row['outcome'] == 'attempted' and detail.get('effect') == 'put'
+    return (settled['outcome'] == 'committed'
+            and all(settled[field] == row[field] for field in ('actor_kind', 'actor_id', 'credential_kind',
+                    'credential_id', 'action', 'target_kind', 'target_id'))
+            and json.loads(settled['detail']) == {k: v for k, v in detail.items()
+                if k not in ('core_instance_id', 'core_term', 'settles_event_id') and not (short_put and k == 'effect')})
+
+
 def receipt_audit_count(db, actor_id, space_id, since, *, outcomes=None, incarnation=None, unsettled_only=False, target_id=None, indexed_target=False, job_id=None):
-    entries = _memory_audit_entries(db, actor_id, space_id, since, outcomes=outcomes, incarnation=incarnation,
-                                    unsettled_only=unsettled_only, target_id=target_id, indexed_target=indexed_target,
-                                    job_id=job_id)
+    window = current(db) if unsettled_only else None
+    groups = batched(window.pending, 400) if window and window.pending else [()]
+    entries = {}
+    for group in groups:
+        cursor = (window.seq, group) if window else None
+        entries.update(_memory_audit_entries(db, actor_id, space_id, since, outcomes=outcomes,
+                       incarnation=incarnation, unsettled_only=unsettled_only, target_id=target_id,
+                       indexed_target=indexed_target, job_id=job_id, cursor=cursor))
     return len(entries), sum(entries.values())
-
-
-def live_note_reservations(db, space_id, cursor):
-    """Unresolved active note additions indexed by their audit row IDs."""
-    return _memory_audit_entries(db, None, space_id, '1970-01-01T00:00:00.000000Z',
-                                 outcomes=('attempted', 'uncertain'), unsettled_only=True,
-                                 live_puts=True, cursor=cursor)
 
 
 def _memory_audit_entries(db, actor_id, space_id, since, *, outcomes, unsettled_only,
                           incarnation=None, target_id=None, indexed_target=False, job_id=None,
-                          live_puts=False, cursor=None):
+                          cursor=None):
     if (actor_id is not None and (type(actor_id) is not str or not actor_id)
             or space_id is not None and (type(space_id) is not str or not space_id)
             or actor_id is None and space_id is None or not canonical_utc(since)
@@ -243,9 +256,6 @@ def _memory_audit_entries(db, actor_id, space_id, since, *, outcomes, unsettled_
     if indexed_target:
         sql += " AND target_kind='object' AND target_id=?"
         args.append(target_id)
-    elif live_puts:
-        sql += " AND target_kind='object' AND target_id>=? AND target_id<?"
-        args.extend((space_id + '/live/', space_id + '/live0'))
     elif space_id is not None:
         if unsettled_only:
             sql += " AND target_kind='object' AND ((target_id>=? AND target_id<?) OR (target_id>=? AND target_id<?))"
@@ -264,8 +274,6 @@ def _memory_audit_entries(db, actor_id, space_id, since, *, outcomes, unsettled_
                 raise ValueError
             if space_id is not None and detail['space_id'] != space_id:
                 raise ValueError
-            if live_puts and row['action'] == 'mid.write' and detail.get('effect') == 'delete':
-                continue
             if job_id is not None and detail.get('job_id') != job_id:
                 continue
             pending_receipt = outcomes is None and row['outcome'] in ('attempted', 'uncertain')
@@ -292,10 +300,7 @@ def _memory_audit_entries(db, actor_id, space_id, since, *, outcomes, unsettled_
                                      and not (short_registered and k == 'effect')}
                 settled = db.execute('SELECT actor_kind,actor_id,credential_kind,credential_id,action,target_kind,target_id,outcome,detail FROM audit_events WHERE event_id=?', (target,)).fetchone()
                 if settled is not None:
-                    if (settled['outcome'] != 'committed'
-                            or any(settled[field] != row[field] for field in ('actor_kind', 'actor_id', 'credential_kind',
-                                                                              'credential_id', 'action', 'target_kind', 'target_id'))
-                            or json.loads(settled['detail']) != {k: v for k, v in comparable_detail.items() if k != 'settles_event_id'}):
+                    if not matches_commit(row, detail, settled):
                         raise ValueError
                     continue
                 takeover_id = str(uuid5(UUID(target), 'takeover'))
@@ -327,14 +332,7 @@ def _memory_audit_entries(db, actor_id, space_id, since, *, outcomes, unsettled_
                             raise ValueError
                         continue
                 if unsettled_only:
-                    if live_puts:
-                        key, size = row['target_id'], detail['content_bytes']
-                        if (detail.get('object_key') != key or type(size) is not int or size < 0
-                                or detail.get('effect', 'put' if row['action'] == 'short.write' else None) != 'put'):
-                            raise ValueError
-                        events[row['event_id']] = (key, size)
-                    else:
-                        events[(row['actor_id'], detail['space_id'], target)] = 0
+                    events[(row['actor_id'], detail['space_id'], target)] = 0
                     continue
             if 'request_sha256' not in detail:
                 continue  # Ordinary SHORT notes are not receipt reservations.
@@ -380,7 +378,7 @@ def validate_audit(audit):
                 or audit.detail != encode(detail).decode() or len(audit.detail.encode()) > 2048
                 or any(type(v) not in (str, int, bool) and not (k == 'expected_prior_version' and v is None) for k, v in detail.items())
                 or not valid_receipt_detail(detail)
-                or set(detail) - {'space_id', 'object_key', 'content_sha256', 'request_sha256', 'content_bytes', 'space_incarnation', 'expected_prior_version', 'effect', 'object_digest', 'image_digest', 'imported_operator', 'dropped_space_references', 'revision', 'reason', 'mode', 'evidence_sha256', 'core_instance_id', 'core_term', 'count', 'settles_event_id', 'supersedes_event_id', 'mesh_owner', 'from_version', 'to_version', 'operation_id', 'ungranted_spaces_count', 'ungranted_spaces_digest', 'attempt_id', 'job_id', 'job_term', 'worker_id', 'worker_term', 'actions', 'worker_digest', 'operation', 'binding_id', 'preimage_id', 'capture_sha256'}
+                or set(detail) - {'space_id', 'object_key', 'content_sha256', 'request_sha256', 'content_bytes', 'space_incarnation', 'expected_prior_version', 'effect', 'object_digest', 'image_digest', 'imported_operator', 'dropped_space_references', 'revision', 'reason', 'mode', 'evidence_sha256', 'core_instance_id', 'core_term', 'count', 'settles_event_id', 'supersedes_event_id', 'mesh_owner', 'from_version', 'to_version', 'operation_id', 'ungranted_spaces_count', 'ungranted_spaces_digest', 'attempt_id', 'job_id', 'job_term', 'worker_id', 'worker_term', 'actions', 'worker_digest', 'operation', 'binding_id', 'preimage_id', 'capture_sha256', 'dcr_op', 'client_id'}
                 or bool(set(detail) & {'actions', 'worker_digest', 'operation', 'binding_id', 'preimage_id', 'capture_sha256'}) and audit.action != 'long.commit'
                 or bool(set(detail) & {'object_key', 'content_sha256', 'content_bytes'}) and audit.action not in ('short.write', 'mid.write')
                 or bool(set(detail) & {'request_sha256', 'space_incarnation'}) and audit.action not in ('short.write', 'mid.write') and not mesh
@@ -408,7 +406,13 @@ def validate_audit(audit):
                 or ('ungranted_spaces_count' in detail or 'ungranted_spaces_digest' in detail) and
                    (audit.action != 'authority.auth_mode' or type(detail.get('ungranted_spaces_count')) is not int
                     or detail['ungranted_spaces_count'] < 0 or type(detail.get('ungranted_spaces_digest')) is not str
-                    or not re.fullmatch('[a-f0-9]{64}', detail['ungranted_spaces_digest']))):
+                    or not re.fullmatch('[a-f0-9]{64}', detail['ungranted_spaces_digest']))
+                # #2655: the hosted DCR profile operation, and the client it names, only on its own audit action.
+                or ('dcr_op' in detail or 'client_id' in detail) and (
+                    audit.action != 'oauth_dcr_profile_set' or detail.get('dcr_op') not in ('add', 'remove', 'off', 'import')
+                    or ('client_id' in detail) != (detail['dcr_op'] in ('add', 'remove'))
+                    or 'client_id' in detail and (type(detail['client_id']) is not str
+                                                  or str(UUID(detail['client_id'])) != detail['client_id']))):
             raise ValueError
     except (ValueError, TypeError, AttributeError) as exc:
         raise StoreError('input') from exc
@@ -514,6 +518,46 @@ def system_memory_target(space, target):
             and all(part and not part.startswith('.') for part in relative.split('/')))
 
 
+_SYSTEM_JOURNAL = re.compile(r'journal/(?:[a-f0-9]{64}\.(?:prepare|result|partial)\.json|pending/[a-f0-9]{64}\.json'
+                             r'|recent/[0-9]{20}-[a-f0-9]{64}\.json)')
+_SYSTEM_TRASH = re.compile(r'trash/[0-9]{8}T[0-9]{6}-[a-f0-9]{64}\.json')
+_SYSTEM_NOTE = re.compile(r'live/[^/.][^/]*\.md')
+
+
+def system_consolidation_target(space, target, effect):
+    """The closed key families of the instance policy's automatic consolidation (#3721).
+
+    The same keys `auth_maintenance.maintenance_scope` admits for purpose `consolidate`: a bank
+    Markdown file (written or cleaned up), the synthesis, the space metadata, the automatic control
+    object, the consolidation journal (created once; only a pending marker retires), a trash entry,
+    and the deletion of a consumed SHORT note.
+    """
+    if type(space) is not str or not _SYSTEM_SPACE.fullmatch(space) or type(target) is not str:
+        return False
+    if not target.startswith(space + '/') or effect not in ('put', 'delete'):
+        return False
+    relative = target[len(space) + 1:]
+    if relative.startswith('bank/') and relative.endswith('.md'):
+        return all(part and not part.startswith('.') for part in relative.split('/'))
+    if relative in ('_synthesis.md', '_meta.json', '_auto_consolidation.json'):
+        return effect == 'put'
+    if _SYSTEM_JOURNAL.fullmatch(relative):
+        return effect == 'put' or relative.startswith('journal/pending/')
+    if _SYSTEM_TRASH.fullmatch(relative):
+        return True
+    return _SYSTEM_NOTE.fullmatch(relative) is not None and effect == 'delete'
+
+
+def system_trash_target(space, target):
+    """The only `system` MID delete: one SHORT trash entry, by the retention pass (#3759).
+
+    ``<space>/trash/<YYYYMMDDTHHMMSS>-<64 hex>.json``; the application also
+    confines it (`auth_maintenance.maintenance_scope`, purpose `trash-retention`).
+    """
+    return (type(space) is str and _SYSTEM_SPACE.fullmatch(space) is not None and type(target) is str
+            and re.fullmatch(re.escape(space) + r'/trash/[0-9]{8}T[0-9]{6}-[a-f0-9]{64}\.json', target) is not None)
+
+
 def validate_memory_audit(db, audit):
     if audit.action == 'backup.restore':
         detail = json.loads(audit.detail)
@@ -563,13 +607,20 @@ def validate_memory_audit(db, audit):
     if audit.action == 'short.write' and (audit.actor_kind, audit.credential_kind) != ('agent', 'credential'):
         raise StoreError('input')
     if audit.actor_kind == 'system':
-        # #2287, #2337: only the deployment writes as `system`, and only puts
-        # to the closed target families of system_memory_target.
+        # #2287, #2337: only the deployment writes as `system`: puts to the closed target families
+        # of system_memory_target, and (#3721) the instance policy's automatic consolidation keys.
+        # A consolidation deletion is admitted only inside a store-fenced job (the append's fence
+        # names a running, leased job; the deployment worker adds its own term, whose four fields
+        # the check above binds to the effect), or its takeover settlement. #3759: the retention
+        # pass deletes one SHORT trash entry.
         deployment = db.execute('SELECT deployment_id FROM deployment WHERE singleton=1').fetchone()
+        effect = detail.get('effect')
         if (audit.credential_kind != 'system' or deployment is None
                 or audit.actor_id != deployment['deployment_id'] or audit.credential_id != audit.actor_id
-                or detail.get('effect') != 'put'
-                or not system_memory_target(detail['space_id'], audit.target_id)):
+                or not (effect == 'put' and system_memory_target(detail['space_id'], audit.target_id)
+                        or effect == 'delete' and system_trash_target(detail['space_id'], audit.target_id)
+                        or system_consolidation_target(detail['space_id'], audit.target_id, effect)
+                        and (effect == 'put' or type(fence) is tuple))):
             raise StoreError('input')
     if audit.actor_kind == 'agent':
         if audit.credential_kind != 'credential':
@@ -715,6 +766,11 @@ class AuditOperations:
             raise StoreError('audit')
         return {'seq':row[0],'hash':row[1]} if row[0] and (head is None or head['seq'] < row[0]) else head
 
+    def _audit_tip(self):
+        """Under the caller's transaction, bind the deployment and schema to the last event or prune anchor."""
+        head = self._head()
+        return self.store_version, head['hash'] if head else self._deployment_id
+
     def _checkpoint_metadata(self):
         row = self._db.execute('SELECT '+','.join(ANCHOR_COLUMNS)+' FROM deployment WHERE singleton=1').fetchone()
         if row is None:
@@ -789,7 +845,7 @@ class AuditOperations:
                                            self._checkpoint_metadata()['audit_anchor_hash'], current=started)
         state = anchor if start is None else start
         previous, version, seq, expected = verify_chain(self._deployment_id,
-            (dict(r) for r in self._db.execute('SELECT * FROM audit_events WHERE seq>? ORDER BY seq',(state[2],))), state=state)
+            audit_rows_after(self._db, state[2]), state=state)
         actual = {}
         for t in self._columns:
             if t == 'core_lease':
@@ -833,6 +889,22 @@ class AuditOperations:
         if start is None and started is not None:
             checkpoint.record_chain(self, (previous, version, seq, expected), anchor[2], started)
         return previous, version, seq, expected
+
+
+AUDIT_PAGE = 512
+
+
+def audit_rows_after(db, after):
+    """Keyset pages in the caller's snapshot. PostgreSQL buffers each result."""
+    while True:
+        count = 0
+        for record in db.execute('SELECT * FROM audit_events WHERE seq>? ORDER BY seq LIMIT ?', (after, AUDIT_PAGE)):
+            row = dict(record)
+            after = row['seq']
+            yield row
+            count += 1
+        if count < AUDIT_PAGE:
+            return
 
 
 def verify_chain(deployment_id, events, *, state=None):

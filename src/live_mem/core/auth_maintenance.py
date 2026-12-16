@@ -10,6 +10,9 @@ from .control_errors import ControlError
 from .auth_session_ticket import SessionIdentity
 
 PURPOSES = ('consolidate', 'compact', 'repair', 'archive-retry', 'trash-restore')
+# #3759: only the system retention pass (``auth_trash_retention``) holds this purpose;
+# no person or agent identity can carry it.
+SYSTEM_PURPOSES = ('trash-retention',)
 TOOLS = {'mid_consolidate': 'consolidate', 'bank_consolidate': 'consolidate',
          'bank_compact': 'compact', 'bank_repair': 'repair',
          'mid_archive_retry': 'archive-retry', 'short_trash_restore': 'trash-restore'}
@@ -60,18 +63,21 @@ def _maintenance_scope(request, payload):
     from .short_trash import trash_key, validate, entry_id
     from .mid_archive import pending_prefix, validate_record
     from hivemind_identity.strict_json import _decode_registry_document
-    from .auth_automation_values import AutomationTicketRequest
-    from .auth_compaction_policy import PolicyCompactionTicketRequest
-    automatic = type(request) is AutomationTicketRequest
-    # #2287: the instance policy only ever compacts; every other purpose stays closed to it.
-    policy = type(request) is PolicyCompactionTicketRequest
-    if (automatic or policy) and (request.maintenance_purpose != payload.maintenance_purpose
-                                  or payload.selected_agent != ''):
+    from .auth_compaction_policy import POLICY_PURPOSES, PolicyMaintenanceTicketRequest
+    from .auth_trash_retention import TrashRetentionTicketRequest
+    # #3759: the retention request and its purpose bind each other, both ways.
+    retention = type(request) is TrashRetentionTicketRequest
+    if retention != (payload.maintenance_purpose == 'trash-retention'):
         raise ControlError('control_input')
-    if policy and payload.maintenance_purpose != 'compact':
+    if retention and (request.maintenance_purpose != payload.maintenance_purpose or payload.selected_agent != ''):
+        raise ControlError('control_input')
+    # #2287, #3721: the instance policy consolidates and compacts; every other purpose stays closed to it.
+    policy = type(request) is PolicyMaintenanceTicketRequest
+    if policy and (request.maintenance_purpose != payload.maintenance_purpose or payload.selected_agent != ''
+                   or payload.maintenance_purpose not in POLICY_PURPOSES):
         raise ControlError('control_input')
     scope = request.resource_scope
-    if (not (automatic or policy or is_session_request(request)) or len(scope) != 1 or scope[0].resource_kind != 'space'
+    if (not (policy or retention or is_session_request(request)) or len(scope) != 1 or scope[0].resource_kind != 'space'
             or scope[0].actions != ('manage', 'read', 'write') or request.worker_ref.kind != 'core'):
         raise ControlError('control_input')
     space = scope[0].resource_id
@@ -99,6 +105,11 @@ def _maintenance_scope(request, payload):
             after = validate_record(_decode_registry_document(payload.content.encode()), space, key)
             expected = dict(before, error=None, failures=0, invalid_output_failures=0, rejection_reason=None, next_attempt_at=0)
             allowed = after == expected
+    elif purpose == 'trash-retention':
+        # Delete exactly one stored entry that validates for its own key.
+        allowed = trash and op == 'delete' and payload.preimage is not None
+        if allowed:
+            validate(payload.preimage, space, key.rsplit('/', 1)[-1][:-5])
     else:  # restore: original content only, never a human-authored note
         allowed = journal and relative.startswith('journal/pending/') and op == 'delete'
         if live and op == 'put' or trash and op == 'delete':
@@ -160,6 +171,13 @@ async def call(handler, name, space, args, kwargs):
     # Consolidation owns its explicit worker identity; it must not inherit a writer.
     scope = _managed_commit.set((space, 'manage')) if identity.purpose != 'consolidate' else None
     try:
+        if identity.purpose == 'archive-retry':
+            # Prove the browser's read on the pinned Graph job. MID writes
+            # still require the existing maintenance identity and commit ticket.
+            from ..auth.context import graph_session_caller_scope
+            with graph_session_caller_scope(dict(session_id=identity.session_id, user_id=identity.user_id,
+                                                  binding_id=identity.binding_id, space_id=space)):
+                return await handler(*args, **kwargs)
         return await handler(*args, **kwargs)
     finally:
         if scope is not None:

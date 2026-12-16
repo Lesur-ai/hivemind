@@ -602,3 +602,26 @@ async def test_compressed_day_decompression_is_bounded_before_output_allocation(
     with pytest.raises(rec.RecordError):
         store.parse_day(D1.date(), 0, _day_envelope(header, [payload]))
     assert calls == [2]
+
+
+async def test_more_than_a_thousand_days_are_all_maintained():
+    # #3752: the day listing is not capped at 1,000 days (about 2.7 years).
+    from live_mem.core.storage import StorageInventoryLimitError
+
+    class Bounded(MaintStorage):
+        async def list_prefixes(self, prefix, delimiter="/", max_prefixes=0):
+            names = await super().list_prefixes(prefix, delimiter, 0)
+            if 0 < max_prefixes <= len(names):
+                raise StorageInventoryLimitError("bounded prefix inventory was truncated")
+            return names
+
+    storage, clock = Bounded(), Clock(datetime(2026, 10, 12, 3, 0, tzinfo=timezone.utc))
+    cache, registry = setup(storage, clock)
+    first = datetime(2022, 1, 1).date()
+    days = [first + timedelta(days=i) for i in range(1200)]
+    for day in days:
+        storage.objects[f"{store.SEGMENT_PREFIX}{day.isoformat()}/{'a' * 32}-0000000001.jsonl"] = "{}"
+    report = await run_maintenance(storage, cache, registry, now=clock.now, retention_days=60)
+    assert ("*", "listing_failed") not in report.skipped
+    assert len(report.expired_days) == len([d for d in days if d < (clock.now - timedelta(days=60)).date()])
+    assert not any(k.startswith(store.SEGMENT_PREFIX + "2022") for k in storage.objects)

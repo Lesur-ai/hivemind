@@ -29,7 +29,6 @@ MAX_PAYLOAD_BYTES = 256 * 1024  # All item texts, documents included.
 MAX_LABEL_CHARS = 1024
 MAX_RECORD_BYTES = 2 * 1024 * 1024
 MAX_MARKER_BYTES = 64 * 1024
-MAX_EVENTS = 256
 NOTE_NAMESPACE = UUID('5f0b8c4e-7e0a-5d1c-9a37-1c6f4d2b7150')
 RECOVERY_REASONS = ('corrupt', 'receipt_conflict', 'target_conflict', 'target_identity_changed',
                     'long_history_lost', 'long_failed', 'long_unavailable', 'authority_lost_after_commit',

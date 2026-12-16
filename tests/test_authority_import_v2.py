@@ -116,9 +116,14 @@ async def test_upgrade_cli_dry_run_apply_and_resume(tmp_path, monkeypatch):
             self.reads = []
             self.fail_archive = False
             self.fail_read = None
-        async def list_exact_objects(self, prefix, *, max_objects):
+            self.pages = 0
+        async def list_exact_page(self, prefix, *, start_after, max_keys):
+            # Two keys per page whatever is asked: the whole inventory below is
+            # read over many pages, never in one listing (#3748).
             assert prefix == ''
-            return [SimpleNamespace(key=key) for key in sorted(self.objects)]
+            self.pages += 1
+            rows = [SimpleNamespace(key=key) for key in sorted(self.objects) if key > start_after]
+            return rows[:min(max_keys, 2)], len(rows) > 2
         async def read_exact_bytes(self, key, *, max_bytes):
             self.reads.append(key)
             if self.fail_read == key:
@@ -209,7 +214,9 @@ async def test_upgrade_cli_dry_run_apply_and_resume(tmp_path, monkeypatch):
     args.report = str(tmp_path / 'mesh-report.json')
     storage.objects['team/_hivemind/membership.json'] = b'{}'
     storage.objects['orphan/live/note.md'] = b'preserved data'
+    pages = storage.pages
     mesh_report = await import_v2_command(args)
+    assert storage.pages - pages >= len(storage.objects) // 2  # one walk, two keys per page
     assert mesh_report['report']['mesh_spaces'] == ['team']
     assert mesh_report['report']['orphan_spaces'] == ['orphan']
     assert json.loads((tmp_path / 'mesh-report.json').read_text())['orphan_spaces'] == ['orphan']
@@ -1192,6 +1199,18 @@ def test_oidc_bindings_review_lists_unassigned_claims_without_mutation(tmp_path,
     with pytest.raises(SystemExit):
         authority_main(['pending-users', '--store-path', str(path), '--connections-file', str(connections)])
     assert '--connections-file is only valid for oidc-bindings-review' in capsys.readouterr().err
+    # #3702: the review resolves the assignment like the first sign-in does. A
+    # domain rule naming the bound connection resolves the unassigned link; a
+    # per-account entry still wins over a rule naming another connection.
+    for rule, expected in ((assigned, [claimed]),
+                           (other, [claimed, orphan | {'assigned_connection_id': other}])):
+        connections.write_text(f'version = 1\n[connections."{assigned}"]\nissuer = "a"\n[connections."{other}"]\nissuer = "b"\n'
+                               f'[pending_user_connections]\n"{imported}" = "{assigned}"\n"{install}" = "{assigned}"\n'
+                               f'[pending_domain_connections]\n"example.org" = "{rule}"\n')
+        connections.chmod(0o600)
+        authority_main(['oidc-bindings-review', '--store-path', str(path), '--connections-file', str(connections)])
+        assert json.loads(capsys.readouterr().out) == dict(status='ok', assignments_read=True,
+                                                             oidc_bindings_to_review=expected)
     reopened = SQLiteAuthority(path, deployment)
     assert reopened.store_version == 2 and reopened.verify_audit()
     assert {b['subject']: b['status'] for b in reopened.read(None, lambda q: q.scan('oidc_bindings'))}['claimed-elsewhere'] == 'active'

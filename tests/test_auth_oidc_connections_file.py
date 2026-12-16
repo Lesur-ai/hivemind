@@ -243,16 +243,31 @@ def test_configuration_file_is_bounded_and_closed(tmp_path):
     store = FakeAuthority(DEPLOYMENT)
     assert build_oidc_runtime(store, None).connections == {}
     assert build_oidc_runtime(store, None).pending_user_connections == {}
+    assert build_oidc_runtime(store, None).pending_domain_connections == {}
     runtime = build_oidc_runtime(store, write(tmp_path, sealed=False))
     assert runtime.secrets == {}
     assert runtime.pending_user_connections == {}
+    assert runtime.pending_domain_connections == {}
     cases = {'oidc_config_file': ['version = ', 'version = 1\n' + '#' * (1024 * 1024)],
              'oidc_config_invalid': ['version = 2\n', 'version = 1\nextra = 1\n', 'version = 1\n[connections.not-a-uuid]\n',
                                      'version = 1\n[sealed_store]\ndirectory = "/d"\n',
                                      'version = 1\npending_user_connections = []\n',
                                      'version = 1\n[pending_user_connections]\nnot-a-uuid = "none"\n',
                                      f'version = 1\n[pending_user_connections]\n"{uid(40)}" = 42\n',
-                                     f'version = 1\n[pending_user_connections]\n"{uid(40)}" = "{STATIC}"\n']}
+                                     f'version = 1\n[pending_user_connections]\n"{uid(40)}" = "{STATIC}"\n',
+                                     # #3702: a key is an allowed e-mail domain (lowercase A-label), a value a
+                                     # connection of this file; one key per domain, so no alias spelling.
+                                     'version = 1\npending_domain_connections = []\n',
+                                     'version = 1\npending_domain_connections = "example.org"\n',
+                                     *(f'version = 1\n[pending_domain_connections]\n"{key}" = "{STATIC}"\n{STATIC_TOML}'
+                                       for key in ('', 'Example.org', 'example.org.', 'exämple.org', 'xn--exmple-cua.org.',
+                                                   'user@example.org', 'example org', 'a' * 254, '*.example.org',
+                                                   'example.org\\u0000')),
+                                     f'version = 1\n[pending_domain_connections]\n"example.org" = 42\n',
+                                     f'version = 1\n[pending_domain_connections]\n"example.org" = "{STATIC.upper()}"\n{STATIC_TOML}',
+                                     f'version = 1\n[pending_domain_connections]\n"example.org" = "{STATIC}"\n',
+                                     f'version = 1\n[pending_domain_connections]\n"example.org" = "{DISCOVERY}"\n{STATIC_TOML}',
+                                     f'version = 1\n[pending_domain_connections.example]\norg = "{STATIC}"\n{STATIC_TOML}']}
     for code, contents in cases.items():
         for content in contents:
             path = tmp_path / 'case.toml'
@@ -274,12 +289,16 @@ def test_pending_user_connections_are_loaded_immutably(tmp_path):
     store = FakeAuthority(DEPLOYMENT)
     seed(store, row(STATIC, 'https://static.example', 'static-rp', 'env:STATIC_OIDC_SECRET'))
     user_id = uid(40)
-    assignment = f'[pending_user_connections]\n"{user_id}" = "{STATIC}"\n'
+    assignment = (f'[pending_user_connections]\n"{user_id}" = "{STATIC}"\n'
+                  f'[pending_domain_connections]\n"example.org" = "{STATIC}"\n"xn--exmple-cua.org" = "{STATIC}"\n')
     path = write(tmp_path, assignment, STATIC_TOML, sealed=False)
     runtime = build_oidc_runtime(store, path, environ={'STATIC_OIDC_SECRET': 'fixture'})
     assert runtime.pending_user_connections == {user_id: STATIC}
+    assert runtime.pending_domain_connections == {'example.org': STATIC, 'xn--exmple-cua.org': STATIC}
     with pytest.raises(TypeError):
         runtime.pending_user_connections[user_id] = DISCOVERY
+    with pytest.raises(TypeError):
+        runtime.pending_domain_connections['example.org'] = DISCOVERY
 
 
 @pytest.mark.parametrize('backend', ['fake', 'sqlite', 'postgres'])
@@ -644,8 +663,8 @@ def test_installer_preflights_all_oidc_connections_before_any_row(tmp_path, caps
         store.close()
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('initial_state', ['fresh', 'imported'])
-async def test_fresh_install_oidc_first_login_through_real_runtime(tmp_path, monkeypatch, capsys, initial_state):
+@pytest.mark.parametrize(('initial_state', 'assignment'), [('fresh', 'user'), ('imported', 'user'), ('fresh', 'domain')])
+async def test_fresh_install_oidc_first_login_through_real_runtime(tmp_path, monkeypatch, capsys, initial_state, assignment):
     """Install or import, then verify signed OIDC admission through the real runtime."""
     import asyncio
     import json
@@ -682,6 +701,9 @@ async def test_fresh_install_oidc_first_login_through_real_runtime(tmp_path, mon
         async def close_legacy_io(self): pass
         async def list_exact_objects(self, prefix, *, max_objects):
             return [SimpleNamespace(key=key) for key in sorted(self.objects) if key.startswith(prefix)]
+        async def list_exact_page(self, prefix, *, start_after, max_keys):
+            rows = [SimpleNamespace(key=k) for k in sorted(self.objects) if k.startswith(prefix) and k > start_after]
+            return rows[:max_keys], len(rows) > max_keys
         async def read_exact_bytes(self, key, *, max_bytes): return self.objects.get(key)
         def begin_conditional_put(self, key, content, *, max_bytes, content_type, if_none_match):
             async def wait_local():
@@ -720,7 +742,10 @@ async def test_fresh_install_oidc_first_login_through_real_runtime(tmp_path, mon
         installed = dict(owner_id=user['user_id'], tenant_id=imported.read(None, lambda q: q.default_tenant_id))
         imported.close()
     owner_id = installed['owner_id']
-    assignment = f'[pending_user_connections]\n"{owner_id}" = "{DISCOVERY}"\n'
+    # #3702: the same first link through the runtime, assigned by the rule
+    # for the owner's address domain instead of a per-account entry.
+    assignment = (f'[pending_user_connections]\n"{owner_id}" = "{DISCOVERY}"\n' if assignment == 'user'
+                  else f'[pending_domain_connections]\n"example.org" = "{DISCOVERY}"\n')
     configuration = write(tmp_path, assignment, DISCOVERY_TOML.replace('https://memory.example/auth/oidc/callback',
                                                                        'https://memory.example/callback'), sealed=False)
     assert main(['oidc', 'provision', '--store-path', str(path), '--connections-file', str(configuration),
@@ -1207,3 +1232,38 @@ def test_rotation_can_replace_lost_uncommitted_candidate(rotation_install, tmp_p
     finally:
         private.close()
         store.close()
+
+
+def test_entra_guide_connection_is_the_one_the_parser_accepts():
+    """The Microsoft Entra ID guide's own example goes through the configuration parser: it reads the
+    address proof from `xms_edov`, admits one tenant only and requests no directory permission."""
+    import re
+    import tomllib
+    from pathlib import Path
+    from hivemind_identity.directory_values import ClaimSelector, DiscoveryEndpoints, VerifiedEmailAttestation
+    from live_mem.core.auth_oidc_secrets import _configured
+    page = (Path(__file__).resolve().parents[1] / 'docs/product/install/entra.md').read_text(encoding='utf-8')
+    examples = re.findall(r'```toml\n(.*?)```', page, re.S)
+    assert len(examples) == 1
+    tenant, connection_id = str(UUID(int=(4 << 76) | (2 << 62) | 70)), str(UUID(int=(4 << 76) | (2 << 62) | 71))
+    text = examples[0]
+    for placeholder, value in (('<tenant-id>', tenant), ('<client-id>', 'entra-client'), ('<connection-id>', connection_id)):
+        assert placeholder in text
+        text = text.replace(placeholder, value)
+    assert '<' not in text
+    document = tomllib.loads(text)
+    assert set(document) == {'version', 'connections'} and document['version'] == 1
+    issuer = f'https://login.microsoftonline.com/{tenant}/v2.0'
+    row = dict(status='active', secret_ref='env:ENTRA_OIDC_SECRET', issuer=issuer, client_id='entra-client')
+    connection, _, symmetric = _configured(connection_id, document['connections'][connection_id], row)
+    assert symmetric is None
+    assert connection.endpoint_source == DiscoveryEndpoints('discovery', issuer + '/.well-known/openid-configuration')
+    assert connection.client.scopes == ('openid', 'email', 'profile')
+    assert connection.claims.email == ClaimSelector('id_token', '/email')
+    assert connection.claims.email_attestation == VerifiedEmailAttestation(
+        'verified_claim', ClaimSelector('id_token', '/xms_edov'), 'boolean_true')
+    assert [(r.selector, r.permitted_values) for r in connection.claims.required_claims] == [
+        (ClaimSelector('id_token', '/tid'), (tenant,))]
+    assert connection.network_policy.allowed_origins == (
+        'https://login.microsoftonline.com:443', 'https://graph.microsoft.com:443')
+    assert connection.network_policy.redirect_limit == 0

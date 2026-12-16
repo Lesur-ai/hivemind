@@ -607,7 +607,7 @@ async def test_constructor_failure_categories_reach_every_sibling_job(product, m
 @pytest.mark.parametrize('mode', ['auto', 'frozen'])
 @pytest.mark.parametrize('cleanup_failed', [False, True])
 @pytest.mark.parametrize('rejection', ['vocabulary', 'endpoints'])
-async def test_real_invalid_ingestion_job_pauses_archive_after_three_cycles(product, monkeypatch, mode, cleanup_failed, rejection, capsys):
+async def test_real_invalid_ingestion_job_is_retried_by_the_system_after_three_cycles(product, monkeypatch, mode, cleanup_failed, rejection, capsys):
     from unittest.mock import AsyncMock
     from live_mem.core.graph_bridge import GraphBridgeService
     from live_mem.core.mid_archive import projection_status
@@ -724,14 +724,24 @@ async def test_real_invalid_ingestion_job_pauses_archive_after_three_cycles(prod
             assert pending['diagnostic']['reason'] == 'unresolved_relation_endpoints'
             operational = {'error', 'failures', 'invalid_output_failures', 'rejection_reason', 'diagnostic', 'next_attempt_at', 'jobs', 'completed'}
             assert all(pending[k] == value for k, value in original_capture.items() if k not in operational)
-            assert (await projection_status(storage, SPACE))['blocked'] == int(cycle == 3)
+            assert (await projection_status(storage, SPACE))['blocked'] == 1  # failing for long, still retried
         now[0] = pending['next_attempt_at']
+    # #3737: the capture is not paused: the system tries it again when its delay is over,
+    # with no human action, and the status says when.
+    from live_mem.core.mid_archive import retry_delay
+    failing = await storage.get_json(key)
+    status = await projection_status(storage, SPACE)
+    assert status['blocked'] == 1 and status['retrying'] == 1 and status['next_attempt_at'] == failing['next_attempt_at']
+    assert failing['next_attempt_at'] > now[0] - 1 and status['failures'] == failing['failures']
     submissions_before = len(submissions)
-    for _ in range(3):
-        now[0] += 7200
-        await worker.run_space(SPACE)
-    assert len(submissions) == submissions_before
-    assert (await projection_status(storage, SPACE))['blocked'] == 1
+    now[0] = failing['next_attempt_at'] - 1
+    await worker.run_space(SPACE)
+    assert len(submissions) == submissions_before  # no provider call before next_attempt_at
+    now[0] = failing['next_attempt_at']
+    await worker.run_space(SPACE)
+    assert len(submissions) > submissions_before
+    await asyncio.wait_for(asyncio.gather(*list(product.queue._workers.values())), timeout=15)
+    assert retry_delay('invalid_output', failing['failures'] + 1) <= 12 * 3600
     assert await storage.get('_backups/' + PREIMAGE + '/bank/nested/progress.md') == TEXT
     assert product.graph_docs == original_docs
     assert (await product.graph.load_automatic_ontology('test'))['ontology_yaml']
@@ -740,25 +750,25 @@ async def test_real_invalid_ingestion_job_pauses_archive_after_three_cycles(prod
         from live_mem.core.mid_archive import pending_files
         visible = await pending_files(storage, long, SPACE)
         assert visible['captures'][0]['diagnostic']['reason'] == 'unresolved_relation_endpoints'
-        assert all(file['state'] == 'paused' for file in visible['captures'][0]['files'])
+        assert visible['captures'][0]['next_attempt_at'] is not None and visible['captures'][0]['blocked'] == 1
         assert 'PRIVATE_UNRESOLVED_ENDPOINT' not in json.dumps(visible)
         captured = capsys.readouterr()
         assert 'PRIVATE_UNRESOLVED_ENDPOINT' not in captured.out + captured.err
-        # A new worker observes the durable pause. Explicit retry only schedules.
-        worker = type(worker)(storage=storage, long_engine=long, registry=worker.registry,
-                              locks=worker.locks, clock=lambda: now[0])
-        await worker.run_space(SPACE)
-        assert len(submissions) == submissions_before
+        # An explicit retry only schedules: it clears the wait and never ingests.
+        retried_at = len(submissions)
         before_retry = await storage.get_json(key)
         assert (await worker.retry_capture(SPACE, PREIMAGE))['resumed'] is True
         resumed = await storage.get_json(key)
         assert all(resumed[k] == before_retry[k] for k in ('documents', 'jobs', 'completed', 'binding_sha256'))
-        assert len(submissions) == submissions_before
+        assert resumed['next_attempt_at'] == 0 and len(submissions) == retried_at
         unresolved[0] = False
-        await worker.run_space(SPACE)
-        await asyncio.wait_for(asyncio.gather(*list(product.queue._workers.values())), timeout=15)
-        assert len(submissions) == submissions_before + (1 if mode == 'auto' else len(original_capture['documents']))
-        assert submissions[submissions_before][0]['documents'] == submissions[0][0]['documents']
+        for _ in range(3):  # the failed job of the system retry is recorded first, then the capture is sent again
+            await worker.run_space(SPACE)
+            await asyncio.wait_for(asyncio.gather(*list(product.queue._workers.values())), timeout=15)
+            now[0] += 7200
+            if len(submissions) > retried_at:
+                break
+        assert len(submissions) > retried_at
 
 
 @pytest.mark.parametrize('mode', ['auto', 'frozen'])
@@ -860,7 +870,7 @@ async def test_real_inference_ingestion_failure_reaches_archive_policy(
     assert product.graph_docs == original_docs
     assert await storage.get('_backups/' + PREIMAGE + '/bank/nested/progress.md') == TEXT
     status = await projection_status(storage, SPACE)
-    assert status['blocked'] == int(category == 'timeout' and role == 'chat')
+    assert status['blocked'] == 1 and status['next_attempt_at'] == pending['next_attempt_at']  # failing, never paused
     if category != 'timeout' or role == 'embedding':
         # Transient categories preserve the existing backoff and stay retryable.
         before = len(submissions)
@@ -882,18 +892,26 @@ async def test_real_inference_ingestion_failure_reaches_archive_policy(
     submission_count = len(submissions)
     worker = type(worker)(storage=storage, long_engine=long, registry=worker.registry,
                           locks=worker.locks, clock=lambda: now[0])
-    for _ in range(3):
-        now[0] += 7200
-        await worker.run_space(SPACE)
-    assert len(submissions) == submission_count
-    assert await storage.get_json(key) == before
-    assert status['next_attempt_at'] is None
+    # #3737: a timeout is not a pause: it waits for its (long) delay and is then tried by the system.
+    from live_mem.core.mid_archive import retry_delay
+    assert status['next_attempt_at'] == before['next_attempt_at'] > 0
+    now[0] = before['next_attempt_at'] - 1
+    await worker.run_space(SPACE)
+    assert len(submissions) == submission_count and await storage.get_json(key) == before  # no call before the time
+    now[0] = before['next_attempt_at']
+    await worker.run_space(SPACE)
+    assert len(submissions) > submission_count  # tried again with no human action
+    await asyncio.wait_for(asyncio.gather(*list(product.queue._workers.values())), timeout=15)
+    assert retry_delay('inference_timeout', 4) == 240 and retry_delay('inference_timeout', 99) == 12 * 3600
+    # An explicit retry clears the wait and only schedules: it never ingests.
+    submission_count = len(submissions)
+    before = await storage.get_json(key)
     assert (await worker.retry_capture(SPACE, PREIMAGE))['resumed'] is True
-    assert len(submissions) == submission_count  # Resume schedules, never ingests.
+    assert len(submissions) == submission_count
     after = await storage.get_json(key)
     for field in ('documents', 'jobs', 'completed', 'binding_sha256', 'preimage_id'):
         assert after[field] == before[field]
-    assert after['failures'] == 0 and after['error'] is None
+    assert after['failures'] == 0 and after['error'] is None and after['next_attempt_at'] == 0
     failing = False
     monkeypatch.setattr(ingest_pipeline._storage(), 'delete_document', original_delete)
     # Let real ingestion succeed and acknowledge every exact persisted source.

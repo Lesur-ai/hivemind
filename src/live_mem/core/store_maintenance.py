@@ -309,7 +309,8 @@ def maintenance_status(store, secret, tenant_id, *, at, operation_id=None):
         return result
     return store.read(None, read)
 
-def append_memory_attempt(store, tenant_id, space_id, audit, *, mode_epoch=None, core_fence=None, worker_fence=None):
+def append_memory_attempt(store, tenant_id, space_id, audit, *, mode_epoch=None, core_fence=None, worker_fence=None,
+                          background=False):
     """Serialize the maintenance barrier check and attempted evidence."""
     from uuid import UUID, uuid5
     from hivemind_authority.audit import check_memory_target_reservation
@@ -339,7 +340,8 @@ def append_memory_attempt(store, tenant_id, space_id, audit, *, mode_epoch=None,
         space = q.scoped(tenant_id).get('spaces', (space_id,))
         if space is None or space['status'] != 'active':
             raise RuntimeRefusal('space_unavailable')
-        admit_memory_effect(q, tenant_id, space_id, background=False)
+        # #3759: a system background effect also stops at a background-only pause.
+        admit_memory_effect(q, tenant_id, space_id, background=background)
         if worker_fence is None:
             check_memory_target_reservation(q.store._db, audit, space_id)
     if worker_fence is not None:

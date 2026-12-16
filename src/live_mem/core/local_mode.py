@@ -95,12 +95,13 @@ def space_unavailable() -> dict:
             "message": "This space is unavailable in local mode"}
 
 
-def admit_store_mode(store, configured: str) -> ModeState:
+def admit_store_mode(store, configured: str, *, worker=False) -> ModeState:
     """Admit one audited store mode and capture its durable transition epoch."""
     global _state
     _state = None
     try:
-        store.verify_audit()
+        if not worker:
+            store.verify_audit()
         mode, epoch, instance = store.read(None, lambda q: (q.auth_mode, q.auth_mode_epoch, q.instance_id))
         if configured not in ('on', 'off') or mode != configured:
             raise LocalModeStartupError('auth_mode_mismatch')

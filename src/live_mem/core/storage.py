@@ -100,6 +100,10 @@ def require_s3_backend(settings):
         raise StorageBackendUnsupportedError('storage_backend_unsupported')
 
 
+# Consecutive empty truncated pages tolerated by an unbounded prefix listing.
+_PREFIX_EMPTY_PAGE_LIMIT = 8
+
+
 class StorageInventoryLimitError(RuntimeError):
     """A bounded LIST could not prove an exhaustive inventory."""
 
@@ -1327,6 +1331,14 @@ class StorageService:
         all_prefixes = []
         continuation_token = None
         raw_remaining = max_prefixes
+        # Unbounded (max_prefixes=0) listings are not capped by size: a healthy
+        # inventory of any size is walked in pages of at most 1000 keys. They
+        # are protected by progress instead: every truncated page must carry a
+        # fresh token, repeated prefixes and a run of empty truncated pages are
+        # refused, so a stalled or hostile backend cannot loop forever.
+        seen_tokens: set[str] = set()
+        seen_prefixes: set[str] = set()
+        empty_run = 0
 
         while True:
             page_size = 1000
@@ -1363,6 +1375,12 @@ class StorageService:
                 # closes an otherwise unbounded empty-page pagination loop.
                 raw_remaining -= max(1, consumed)
             for cp in common_prefixes:
+                if max_prefixes <= 0:
+                    if cp["Prefix"] in seen_prefixes:
+                        raise StorageInventoryLimitError(
+                            "prefix inventory pagination repeated a prefix"
+                        )
+                    seen_prefixes.add(cp["Prefix"])
                 all_prefixes.append(cp["Prefix"])
                 if max_prefixes > 0 and len(all_prefixes) >= max_prefixes:
                     return all_prefixes[:max_prefixes]
@@ -1373,15 +1391,31 @@ class StorageService:
                 raise StorageInventoryLimitError(
                     "bounded prefix inventory was truncated"
                 )
+            if max_prefixes <= 0:
+                key_count = response.get("KeyCount")
+                if (
+                    not common_prefixes
+                    and not response.get("Contents")
+                    and (type(key_count) is not int or key_count <= 0)
+                ):
+                    empty_run += 1
+                    if empty_run > _PREFIX_EMPTY_PAGE_LIMIT:
+                        raise StorageInventoryLimitError(
+                            "prefix inventory pagination returned only empty pages"
+                        )
+                else:
+                    empty_run = 0
             next_token = response.get("NextContinuationToken")
             if (
                 type(next_token) is not str
                 or not next_token
                 or next_token == continuation_token
+                or (max_prefixes <= 0 and next_token in seen_tokens)
             ):
                 raise StorageInventoryLimitError(
                     "prefix inventory pagination did not advance"
                 )
+            seen_tokens.add(next_token)
             continuation_token = next_token
 
         return all_prefixes

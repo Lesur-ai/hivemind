@@ -171,12 +171,17 @@ def register(mcp: MCPServer) -> int:
                 description="Return notes after this ISO 8601 timestamp, for example '2026-03-08T10:00:00'",
             ),
         ] = "",
+        cursor: Annotated[
+            str,
+            Field(default="", description="next_cursor of the previous page, to read older notes"),
+        ] = "",
     ) -> dict:
         """
         Read recent short-term notes from a space.
 
         Supports optional category, agent, and timestamp filters. Notes are
-        returned from newest to oldest.
+        returned from newest to oldest, one page at a time: when has_more is
+        true, pass next_cursor as cursor to read the next older page.
 
         Args:
             space_id: Target space.
@@ -184,12 +189,13 @@ def register(mcp: MCPServer) -> int:
             category: Optional category filter.
             agent: Optional agent filter.
             since: Optional ISO 8601 lower bound.
+            cursor: Optional next_cursor of the previous page.
 
         Returns:
-            Matching notes with metadata and content.
+            Matching notes with metadata and content, has_more and next_cursor.
         """
         from ..auth.context import check_access
-        from ..core.live import get_live_service
+        from ..core.live import LiveCursorError, get_live_service
 
         try:
             access_err = (await read_authority(check_access, space_id))
@@ -202,7 +208,10 @@ def register(mcp: MCPServer) -> int:
                 category=category,
                 agent=agent,
                 since=since,
+                **({"cursor": cursor} if cursor else {}),
             )
+        except LiveCursorError:
+            return {"status": "error", "code": "invalid_cursor", "message": "The cursor is not valid; use a next_cursor returned by this tool."}
         except Exception as e:
             from ..auth.context import safe_error
 
@@ -217,23 +226,29 @@ def register(mcp: MCPServer) -> int:
         limit: Annotated[
             int, Field(default=20, description="Maximum number of results (default: 20)")
         ] = 20,
+        cursor: Annotated[
+            str,
+            Field(default="", description="next_cursor of the previous page, to read older matches"),
+        ] = "",
     ) -> dict:
         """
         Search a space's short-term notes by text.
 
         Searches note content case-insensitively and returns matches from newest
-        to oldest.
+        to oldest, one page at a time: when has_more is true, pass next_cursor
+        as cursor to read the next older page.
 
         Args:
             space_id: Target space.
             query: Text to search for.
             limit: Maximum number of results.
+            cursor: Optional next_cursor of the previous page.
 
         Returns:
-            Notes whose content matches the query.
+            Notes whose content matches the query, has_more and next_cursor.
         """
         from ..auth.context import check_access
-        from ..core.live import get_live_service
+        from ..core.live import LiveCursorError, get_live_service
 
         try:
             access_err = (await read_authority(check_access, space_id))
@@ -244,7 +259,10 @@ def register(mcp: MCPServer) -> int:
                 space_id=space_id,
                 query=query,
                 limit=limit,
+                **({"cursor": cursor} if cursor else {}),
             )
+        except LiveCursorError:
+            return {"status": "error", "code": "invalid_cursor", "message": "The cursor is not valid; use a next_cursor returned by this tool."}
         except Exception as e:
             from ..auth.context import safe_error
 

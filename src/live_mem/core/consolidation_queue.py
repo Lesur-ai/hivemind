@@ -11,7 +11,6 @@ normal async scheduling, but not a process restart.
 """
 
 from __future__ import annotations
-from live_mem.auth.context import read_authority
 from hivemind_authority.loader import offload_read
 
 import asyncio
@@ -251,8 +250,10 @@ class ConsolidationQueueService:
                     # #2913 (§5, §7.5): the producer's own closed provenance,
                     # captured now from the admitted epoch; never a caller.
                     local_submission = automatic_submission()
-                else:
-                    native_identity = (await read_authority(service.native_identity, space_id))
+                elif runtime is not None and getattr(runtime, 'authority', None) is not None:
+                    # #3721: the instance policy's effects run only in the store-fenced
+                    # deployment worker (DurableConsolidationQueue), never in-process.
+                    return {'status': 'not_applicable', 'reason': 'native_maintenance_unqualified'}
             origin_context = None
             from .local_mode import capture_job_context
             mode_context = capture_job_context()
@@ -268,12 +269,11 @@ class ConsolidationQueueService:
                 runtime = get_auth_runtime()
                 await runtime.mid.authorize(native_identity, space_id, agent)
                 from .auth_session_ticket import SessionIdentity
-                from .auth_automation_values import AutomaticIdentity
+                from .auth_compaction_policy import PolicyMaintenanceIdentity
+                if type(native_identity) is PolicyMaintenanceIdentity:
+                    raise RuntimeError('consolidation_authority')
                 instance_id = (await offload_read(getattr(runtime, 'authority', None), runtime.authority_snapshot)).deployment['instance_id']
-                if type(native_identity) is AutomaticIdentity:
-                    origin_context = dict(user_id=native_identity.user_id, authorization_id=native_identity.authorization_id,
-                        origin_instance_id=instance_id)
-                elif isinstance(native_identity, SessionIdentity):
+                if isinstance(native_identity, SessionIdentity):
                     origin_context = dict(user_id=native_identity.user_id, session_id=native_identity.session_id,
                         origin_instance_id=instance_id)
                 else:

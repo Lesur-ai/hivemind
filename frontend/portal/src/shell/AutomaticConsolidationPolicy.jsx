@@ -8,16 +8,18 @@ const reasons = {
   space_identity_unverified: 'The space identity could not be verified. Inspect its current state before changing the policy.',
   automatic_state_unavailable: 'Current policy or execution status could not be read. Refresh; if it persists, ask an operator to inspect the deployment.',
   automatic_state_unverified: 'The saved setting or execution outcome is uncertain. Inspect the current policy and Activity before retrying.',
-  automation_authority_changed: 'Authorization changed before this job started. Refresh the current space policy.',
-  automation_capacity: 'Automatic work is paused: its finite budget or attempt quota cannot fit this run. Manual maintenance keeps priority. Saving the policy does not replenish capacity; ask an operator to inspect it.',
+  automation_authority_changed: 'The space changed before this job started. Refresh the current space policy.',
+  automation_capacity: 'The last automatic run did not fit its per-run bound. It is retried after an hour; manual maintenance keeps priority.',
   automatic_run_active: 'Wait for the active automatic run before changing its policy. Save 0 to stop new effects.',
   below_threshold: 'Waiting for more eligible notes.',
   cooldown: 'Waiting for the consolidation cooldown.',
   lane_busy: 'Waiting for the current maintenance job.',
   eligibility_not_checked: 'The producer has not checked the threshold yet.',
-  automation_not_authorized: 'Automatic execution has not been authorized for this space.',
-  automation_authority_unavailable: 'The current automation authority could not be verified. Refresh access and deployment readiness; a current manager can authorize it again.',
-  disabled_by_policy: 'Automatic execution is disabled.',
+  automation_authority_unavailable: 'The instance policy does not admit this space now (tenant, space or Mesh state). Ask an operator to inspect it.',
+  disabled_by_space: 'Automatic consolidation is off for this space (its override is 0).',
+  disabled_by_instance: 'Automatic consolidation is off on this instance (AUTO_CONSOLIDATION_THRESHOLD is 0) and this space has no override.',
+  retry_delay: 'The last automatic run failed without changing anything. It is retried automatically after an hour.',
+  waiting_for_lane: 'The threshold is reached. The run starts when a worker lane is free.',
   note_threshold: 'The note threshold triggered this job.',
   automatic_run_needs_attention: 'Inspect Activity and the existing recovery actions before resuming. Saving this policy does not retry the job.',
   direct_local_route_required: 'Automatic maintenance requires a local space; shared Mesh spaces are unsupported.',
@@ -30,11 +32,11 @@ export function AutomaticConsolidationPolicy({ view }) {
   const policy = view.space;
   const supported = !!policy && ['instance', 'space'].includes(policy.source);
   const canManage = view.canManage !== false;
-  const enabled = supported && policy.threshold > 0 && policy.authorized !== false;
+  const enabled = supported && policy.threshold > 0;
   const paused = policy?.state === 'blocked';
-  const active = ['running', 'queued'].includes(policy?.state);
+  const active = policy?.state === 'running' || policy?.state === 'ready' && policy?.reason === 'note_threshold';
   const stopping = !view.inherit && /^\d+$/.test(view.threshold) && Number(view.threshold) === 0;
-  const title = paused ? 'Automatic consolidation needs attention' : active ? `Automatic consolidation ${policy.state}`
+  const title = paused ? 'Automatic consolidation needs attention' : active ? `Automatic consolidation ${policy.state === 'running' ? 'running' : 'queued'}`
     : enabled ? 'Automatic consolidation enabled' : 'Automatic consolidation disabled';
   const detail = reasons[policy?.reason] || (supported ? 'Refresh to check current execution.' : 'Refresh to read a supported space policy.');
   const result = policy?.last_result;
@@ -59,7 +61,7 @@ export function AutomaticConsolidationPolicy({ view }) {
           onChange={event => view.onThreshold(event.target.value)} disabled={view.busy || !supported || view.inherit} />
       </Field>
       </div>
-      <p>{view.saveNote ?? 'Saving a positive threshold or an enabled default authorizes automatic maintenance to continue after you sign out, while your current space rights allow it. It uses the configured inference provider and may incur costs. Save 0 to disable it. Existing notes keep their original authors.'}</p>
+      <p>{view.saveNote ?? 'The deployment runs automatic consolidation under the instance setting; an override applies to this space only and does not depend on your account. It uses the configured inference provider and may incur costs. Save 0 to disable it. Existing notes keep their original authors.'}</p>
       <div className="hm-config-actions"><Button onClick={view.onSave} disabled={view.busy || !supported || active && !stopping}>{view.busy ? 'Saving…' : 'Save overrides'}</Button></div>
     </div> : !canManage && view.lockedNote !== null ? <p className="hm-config-muted">{view.lockedNote ?? 'Managing this policy requires manage access to this space.'}</p> : null}
     </div>
@@ -69,9 +71,7 @@ export function AutomaticConsolidationPolicy({ view }) {
 function PolicyDetails({ policy, view, result, finished }) {
   return <div className="hm-config-section">
     {policy?.capacity?.capacity_model === 'store_effect_budget' ?
-      <p>Store automatic budget: {policy.capacity.available_units}/{policy.capacity.budget_units} effect units available · {policy.capacity.required_units} required.
-        {policy.capacity.runs_limit === null ? null : <> Attempts for this consent: {policy.capacity.runs_used}/{policy.capacity.runs_limit}.</>}
-      </p> :
+      <p>Store automatic budget: {policy.capacity.available_units}/{policy.capacity.budget_units} effect units available · {policy.capacity.required_units} required.</p> :
       policy?.capacity ? <p>Automatic budget: {policy.capacity.available_tickets} tickets available · at least {policy.capacity.required_tickets} required. Attempts this authorization/epoch: {policy.capacity.runs_used}/{policy.capacity.runs_limit}.</p> : null}
     {result?.failure_reason === 'automation_capacity' && policy?.reason !== 'automation_capacity' ? <p>{reasons.automation_capacity}</p> : null}
     {policy?.pending_job ? <p>Pending job: <code>{policy.pending_job}</code>. Its outcome must be checked before automatic work resumes.</p> : null}

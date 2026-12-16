@@ -12,7 +12,7 @@ compared in [Space access levels](../concepts/index.md#space-access-levels).
 
 | Task | Role it requires |
 | --- | --- |
-| Create a shared space | Deployment operator |
+| Create a shared space | Deployment operator, or manager of the tenant |
 | Edit a space's rules | **Manage** on the space |
 | Grant or remove access on any space of the tenant | Deployment operator, in Memory Operations |
 | Grant access within your own rights | **Manage** on the space or project (delegated manager); a recipient holding operator authority needs a deployment operator |
@@ -34,12 +34,15 @@ Two kinds of space exist:
 
 ### Create a space
 
-Requires: deployment operator.
+Requires: deployment operator, or manager of the tenant you are signed in to.
+An operator gives the manager role in **Platform Ops → Tenants** (see
+[Identity and access](identity-access.md)).
 
 1. Open **Spaces** and select **Create space**.
-2. Under **Start from**, keep **An empty space**. The other choices import a
-   complete archive (see
-   [Memory operations](memory-operations.md#back-up-and-restore-one-space)).
+2. A deployment operator also sees **Start from**: keep **An empty space**.
+   The other choices import a complete archive (see
+   [Memory operations](memory-operations.md#back-up-and-restore-one-space))
+   and are for operators only.
 3. Enter the **Space ID** and a description. The ID is permanent: an ID that
    was ever used, including by a deleted space, is refused.
 4. Under **Rules**, choose **Use instance default**, **Write custom rules**, or
@@ -205,7 +208,7 @@ complete backup and remove the grants, or delete the space after backing it up.
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| **Create space** is missing | Your session is not a current operator session | Ask an operator for the role, then sign in again |
+| **Create space** is missing | You are neither a deployment operator nor a manager of the tenant you are signed in to | Ask an operator to make you a manager of the tenant in **Platform Ops → Tenants**, then reload the Portal |
 | Creating a space with a former ID is refused | Deleted IDs stay reserved | Choose a new ID |
 | A project name is refused with `auth_runtime_state` (HTTP 503) | A project with that name already exists in the tenant | Choose another name; nothing was written |
 | A grant or project change is refused with `control_authority` | The space changed, or was deleted and recreated, since you opened it | Close the dialog, refresh and act on the current state |

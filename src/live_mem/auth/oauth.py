@@ -102,7 +102,7 @@ class OAuthRouter:
         self._dcr_probe = None
 
     async def _registration_available(self, oauth):
-        if not oauth.dcr_enabled:
+        if not oauth.policy.static_clients:
             return False
         pending = self._dcr_probe
         if pending is None or pending[0] is not oauth or pending[1] is not oauth.policy or pending[2].done():
@@ -153,15 +153,22 @@ class OAuthRouter:
         from ..core.auth_oauth import OAuthError
         from ..core.auth_oauth_values import MAX_DCR_BYTES
 
-        if not oauth.dcr_enabled:
+        if not oauth.policy.static_clients:
             return await reply(send, 404, {'error': 'not_found'})
-        if scope.get('method') != 'POST':
-            return await reply(send, 405, {'error': 'invalid_request'}, [(b'allow', b'POST')])
-        if not secure(scope) or any(k == b'authorization' for k, _ in scope.get('headers', ())):
-            return await reply(send, 400, {'error': 'invalid_client_metadata'})
         if self._dcr_slots.locked():
             return await reply(send, 503, {'error': 'temporarily_unavailable'})
         async with self._dcr_slots:
+            # #2655: the profile lives in the store and changes without restart, so whether the
+            # endpoint exists is read per request, before the method and the body are considered.
+            try:
+                if not await oauth.dcr_served():
+                    return await reply(send, 404, {'error': 'not_found'})
+            except OAuthError as error:
+                return await reply(send, error.status, {'error': error.error})
+            if scope.get('method') != 'POST':
+                return await reply(send, 405, {'error': 'invalid_request'}, [(b'allow', b'POST')])
+            if not secure(scope) or any(k == b'authorization' for k, _ in scope.get('headers', ())):
+                return await reply(send, 400, {'error': 'invalid_client_metadata'})
             try:
                 async with asyncio.timeout(DCR_BODY_TIMEOUT):
                     body = await _request_body(scope, receive, b'application/json', MAX_DCR_BYTES)
@@ -169,8 +176,9 @@ class OAuthRouter:
                 return await reply(send, 408, {'error': 'invalid_request'})
             except ValueError:
                 return await reply(send, 400, {'error': 'invalid_client_metadata'})
+            agent = next((value for key, value in scope.get('headers', ()) if key == b'user-agent'), None)
             try:
-                data = await oauth.dcr_register(body)
+                data = await oauth.dcr_register(body, user_agent=agent)
             except OAuthError as error:
                 return await reply(send, error.status, {'error': error.error})
         return await reply(send, 201, data)

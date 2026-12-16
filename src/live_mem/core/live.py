@@ -17,6 +17,8 @@ Voir S3_DATA_MODEL.md pour le format des notes (front-matter YAML + contenu).
 Voir MCP_TOOLS_SPEC.md pour les catégories et le format de retour.
 """
 
+import asyncio
+import base64
 import re
 import json
 import uuid
@@ -59,7 +61,8 @@ def _admission_record(*, authored_content=None, **fields):
 
 # VULN-07 fix : limites de taille pour les contenus
 MAX_NOTE_CONTENT_SIZE = 100_000  # 100K caractères max par note
-MAX_LIVE_READ_LIMIT = 500  # VULN-10 fix : limite max pour live_read
+MAX_LIVE_READ_LIMIT = 500  # VULN-10 fix : taille max d'UNE page de live_read (#3749 : le curseur atteint le reste)
+READ_BATCH = 50  # notes lues par lot pendant une page : seule la page demandée est lue
 
 # Catégories de notes autorisées (cf. MCP_TOOLS_SPEC.md)
 VALID_CATEGORIES = [
@@ -290,11 +293,13 @@ class LiveService:
         category: str = "",
         agent: str = "",
         since: str = "",
+        cursor: str = "",
     ) -> dict:
         """
         Lit les notes live récentes avec filtres optionnels.
 
-        Les notes sont retournées du plus récent au plus ancien.
+        Les notes sont retournées du plus récent au plus ancien, par pages :
+        ``next_cursor`` (opaque) atteint la page suivante (#3749).
 
         Args:
             space_id: Espace cible
@@ -302,17 +307,18 @@ class LiveService:
             category: Filtrer par catégorie (optionnel)
             agent: Filtrer par agent (optionnel)
             since: ISO datetime — notes après cette date (optionnel)
+            cursor: ``next_cursor`` de la page précédente (optionnel)
 
         Returns:
-            {"status": "ok", "notes": [...], "total": N, "has_more": bool}
+            {"status": "ok", "notes": [...], "total": N, "has_more": bool, "next_cursor": str}
         """
-        return await self._read_notes(space_id, limit, category, agent, since)
+        return await self._read_notes(space_id, limit, category, agent, since, cursor=cursor)
 
     async def read_agent_notes(self, space_id: str, agent_id: str, limit: int, offset: int = 0) -> dict:
         """Read or count current notes with stable authorship for the Portal."""
         return await self._read_notes(space_id, limit, agent_id=agent_id, offset=offset)
 
-    async def _read_notes(self, space_id, limit, category='', agent='', since='', *, agent_id=None, offset=0):
+    async def _read_notes(self, space_id, limit, category='', agent='', since='', *, agent_id=None, offset=0, cursor=''):
         # VULN-10 fix : borner le limit
         limit = min(limit, MAX_LIVE_READ_LIMIT)
 
@@ -328,6 +334,27 @@ class LiveService:
         # (P5-7) — sinon un objet legacy sous ce préfixe serait perdu sur un space
         # non-Hivemind (régression byte-for-byte).
         is_hive = await _is_confirmed_hive(storage, space_id)
+
+        if agent_id is None:
+            # Outil MCP : une page, curseur opaque ; seules les notes de la page
+            # sont lues (#3749). Le Portail (agent_id) garde son compte exact.
+            after = decode_cursor(cursor) if cursor else None
+
+            def accept(note):
+                return not ((category and note["category"] != category)
+                            or (agent and note["agent"] != agent)
+                            or (since and note["timestamp"] < since))
+
+            notes, more, last = await _note_page(storage, space_id, is_hive, accept, limit, after)
+            await _enrich_provenance(storage, space_id, notes, is_hive=is_hive)
+            return {
+                "status": "ok",
+                "space_id": space_id,
+                "notes": notes,
+                "total": len(notes),
+                "has_more": more,
+                "next_cursor": encode_cursor(*last) if more and last[0] else "",
+            }
 
         # Lire toutes les notes live depuis S3
         all_notes = await storage.list_and_get(f"{space_id}/live/")
@@ -381,17 +408,19 @@ class LiveService:
         space_id: str,
         query: str,
         limit: int = 20,
+        cursor: str = "",
     ) -> dict:
         """
-        Recherche texte (case-insensitive) dans les notes live.
+        Recherche texte (case-insensitive) dans les notes live, par pages.
 
         Args:
             space_id: Espace cible
             query: Texte à chercher
-            limit: Nombre max de résultats (défaut 20)
+            limit: Nombre max de résultats par page (défaut 20)
+            cursor: ``next_cursor`` de la page précédente (optionnel)
 
         Returns:
-            {"status": "ok", "notes": [...], "total": N, "has_more": bool}
+            {"status": "ok", "notes": [...], "total": N, "has_more": bool, "next_cursor": str}
         """
         storage = get_storage()
         if not await storage.exists(f"{space_id}/_meta.json"):
@@ -404,27 +433,11 @@ class LiveService:
         # space Hivemind confirmé (cf. read_notes). Non-Hivemind = legacy
         # byte-for-byte, tous les objets live/* passent à _parse_note.
         is_hive = await _is_confirmed_hive(storage, space_id)
-
-        all_notes = await storage.list_and_get(f"{space_id}/live/")
+        after = decode_cursor(cursor) if cursor else None
         query_lower = query.lower()
-
-        matched = []
-        for item in all_notes:
-            if is_hive and _is_origin_sidecar(item["key"], space_id):
-                continue  # Sidecar de provenance (live/_origin/) → pas une note
-            note = _parse_note(item["key"], item["content"])
-            if note is None:
-                continue
-
-            # Recherche case-insensitive dans le contenu
-            if query_lower in note["content"].lower():
-                matched.append(note)
-
-        # Trier par pertinence (plus récent d'abord)
-        matched.sort(key=lambda n: n["timestamp"], reverse=True)
-
-        total = len(matched)
-        notes = matched[:limit]
+        # #3749: one page per call; the cursor reaches the rest.
+        notes, more, last = await _note_page(
+            storage, space_id, is_hive, lambda note: query_lower in note["content"].lower(), limit, after)
 
         # Enrichissement provenance (Hivemind-only, byte-préservant — P5-7).
         await _enrich_provenance(storage, space_id, notes, is_hive=is_hive)
@@ -435,8 +448,130 @@ class LiveService:
             "query": query,
             "notes": notes,
             "total": len(notes),
-            "has_more": total > limit,
+            "has_more": more,
+            "next_cursor": encode_cursor(*last) if more and last[0] else "",
         }
+
+
+# ─────────────────────────────────────────────────────────────
+# Lecture par pages (#3749)
+# ─────────────────────────────────────────────────────────────
+
+
+class LiveCursorError(ValueError):
+    """The cursor is not one this server issued."""
+
+
+_CURSOR_NAME = re.compile(r'[^\x00-\x1f\x7f\\]+')  # any stored key text; the size is bounded below
+_CURSOR_NAME_MAX_BYTES = 1024  # the storage key ceiling (UTF-8 bytes)
+_CURSOR_MAX = 2852  # base64 of the worst case: 1024 escaped quotes (2048 bytes) + fixed fields + a 64-char stamp
+_CURSOR_STAMP = re.compile(r"[0-9A-Za-z:+.\- ]{0,64}")
+_SECOND = 15  # len("YYYYMMDDTHHMMSS"): the creation second a note filename starts with
+
+
+def encode_cursor(position: str, timestamp: str) -> str:
+    """Opaque position: the last note returned (its key below ``<space>/live/`` and its timestamp)."""
+    raw = json.dumps({"v": 1, "after": position, "ts": timestamp}, separators=(",", ":"), ensure_ascii=False).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def decode_cursor(cursor: str) -> tuple[str, str]:
+    """The ``(key, timestamp)`` a cursor stands after; anything else is refused."""
+    try:
+        if type(cursor) is not str or not 1 <= len(cursor) <= _CURSOR_MAX or not re.fullmatch(r"[A-Za-z0-9_-]+", cursor):
+            raise ValueError
+        value = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+        if (type(value) is not dict or set(value) != {"v", "after", "ts"} or value["v"] != 1
+                or type(value["after"]) is not str or _CURSOR_NAME.fullmatch(value["after"]) is None
+                or len(value["after"].encode()) > _CURSOR_NAME_MAX_BYTES
+                or any(part in ("", ".", "..") for part in value["after"].split("/"))
+                or type(value["ts"]) is not str or _CURSOR_STAMP.fullmatch(value["ts"]) is None):
+            raise ValueError
+    except (ValueError, TypeError):
+        raise LiveCursorError("invalid_cursor") from None
+    return value["after"], value["ts"]
+
+
+async def list_keys(storage, prefix: str, page: int = 1000) -> list[str]:
+    """Every key under ``prefix``, a page of metadata at a time (keys only are kept).
+
+    The process storage lists with ``max_keys`` and ``start_after``; an adapter
+    that offers just ``list_objects(prefix)`` raises ``TypeError`` on its first
+    call and is listed whole.
+    """
+    keys, after = [], ""
+    while True:
+        try:
+            rows = await storage.list_objects(prefix, max_keys=page, start_after=after)
+        except TypeError:
+            if keys or after:
+                raise
+            return [row["Key"] for row in await storage.list_objects(prefix)]
+        keys.extend(row["Key"] for row in rows)
+        if len(rows) < page:
+            return keys
+        if rows[-1]["Key"] <= after:
+            raise ValueError("object listing did not advance")  # never loop on a listing that ignores start_after
+        after = rows[-1]["Key"]
+
+
+def _second(key: str) -> str:
+    return key.rsplit("/", 1)[-1][:_SECOND]
+
+
+async def _note_page(storage, space_id, is_hive, accept, limit, cursor) -> tuple[list[dict], bool, tuple[str, str]]:
+    """One page of matching notes, newest first, reading only what it needs.
+
+    The order is: creation second (the start of the filename) descending, then
+    timestamp descending, then key ascending. For every note the product wrote
+    (filename second = timestamp second) it is the order of a read of every
+    note: timestamp descending, equal timestamps in ascending key order. Keys
+    are read from the newest second down, one whole second at a time, until the
+    matches already outnumber ``limit`` (older seconds cannot come before them);
+    the page is then cut in that order. ``cursor`` is the ``(key, timestamp)`` of the last
+    note of the previous page. Returns ``(notes, has_more, last)`` with ``last``
+    the ``(key below live/, timestamp)`` of the last note returned.
+    """
+    prefix = f"{space_id}/live/"
+    keys = sorted(
+        (k for k in await list_keys(storage, prefix)
+         if not k.endswith("/.keep") and not (is_hive and _is_origin_sidecar(k, space_id))),
+        key=lambda k: (_second(k), k), reverse=True)  # the page order's primary key, so nested legacy keys follow it too
+    after_key, after_stamp = cursor if cursor else ("", "")
+    if cursor:
+        keys = [k for k in keys if _second(k) <= _second(after_key)]
+
+    def after_cursor(key, note):
+        # Inside the cursor's own second only what follows it in the legacy order.
+        if not cursor or _second(key) != _second(after_key):
+            return True
+        return note["timestamp"] < after_stamp or (note["timestamp"] == after_stamp and key[len(prefix):] > after_key)
+
+    matched, boundary = [], False   # (key, note) in descending key order
+    for start in range(0, len(keys), READ_BATCH):
+        batch = keys[start:start + READ_BATCH]
+        contents = await asyncio.gather(*(storage.get(k) for k in batch))
+        for key, content in zip(batch, contents):
+            # A whole second is read before the page is cut.
+            if len(matched) > limit and matched and _second(key) != _second(matched[-1][0]):
+                boundary = True
+                break
+            if content is None:
+                continue
+            note = _parse_note(key, content)
+            if note is None or not accept(note) or not after_cursor(key, note):
+                continue
+            matched.append((key, note))
+        if boundary:
+            break
+    matched.reverse()  # ascending key: the tie order of a whole-prefix read
+    matched.sort(key=lambda pair: pair[1]["timestamp"], reverse=True)
+    # The creation second leads, so the order is total and a cursor never skips a
+    # note (stable: inside a second, timestamp descending then key ascending).
+    matched.sort(key=lambda pair: _second(pair[0]), reverse=True)
+    page = matched[:limit]
+    last = (page[-1][0][len(prefix):], page[-1][1]["timestamp"]) if page else ("", "")
+    return [note for _, note in page], len(matched) > limit, last
 
 
 # ─────────────────────────────────────────────────────────────

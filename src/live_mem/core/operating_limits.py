@@ -29,6 +29,7 @@ CORE_LIMITS = {
     },
     'live_mem.core.auth_mid': {'LIMIT': ('Native MID object', 'bytes/object', 'hard_limit')},
     'live_mem.core.auth_short': {'MAX_SHORT_PATHS': ('Native SHORT paths', 'paths', 'capacity')},
+    'live_mem.core.short_capacity': {'MAX_NOTE_BYTES': ('Native SHORT note (one MID object; no backlog limit)', 'bytes/note', 'hard_limit')},
     'live_mem.core.auth_runtime': {'MAX_AUTHENTICATION_TASKS': ('Authentication tasks', 'tasks', 'capacity')},
     'live_mem.core.auth_oidc_flows': {
         'MAX_FLOWS': ('OIDC flows', 'flows', 'capacity'),
@@ -45,7 +46,10 @@ CORE_LIMITS = {
         'MAX_BACKUP_INVENTORY': ('Personal backup inventory', 'entries', 'capacity'),
     },
     'live_mem.core.mid_archive_projection': {'_RETRY_TIMEOUT_SECONDS': ('MID archive manual retry deadline', 'seconds', 'timeout')},
-    'live_mem.core.mid_archive': {'INFERENCE_RETRY_LIMIT': ('MID archive retries', 'attempts', 'retry')},
+    'live_mem.core.mid_archive': {
+        'RETRY_CEILING_SECONDS': ('MID archive retry delay ceiling', 'seconds', 'retry'),
+        'PAID_RETRY_CEILING_SECONDS': ('MID archive retry delay ceiling after a paid inference failure', 'seconds', 'retry'),
+    },
     'live_mem.core.graph_bridge': {
         '_GRAPH_VIEW_MAX_NODES': ('Graph view nodes', 'nodes/response', 'capacity'),
         '_GRAPH_VIEW_MAX_EDGES': ('Graph view edges', 'edges/response', 'capacity'),
@@ -58,6 +62,7 @@ CORE_LIMITS = {
         'MAX_ATTEMPTS': ('Inference request attempts', 'attempts', 'retry'),
         'MAX_RETRY_AFTER_SECONDS': ('Inference Retry-After ceiling', 'seconds', 'timeout'),
     },
+    'live_mem.mesh.config': {'MESH_INVITATION_TTL_SECONDS': ('Mesh invitation lifetime', 'seconds', 'expiry')},
     'live_mem.mesh.transport': {
         'BOOTSTRAP_CHUNK_MAX_BYTES': ('Mesh bootstrap frame', 'bytes/frame', 'hard_limit'),
         'RESPONSE_HEADER_MAX_FIELDS': ('Mesh response headers', 'fields', 'capacity'),

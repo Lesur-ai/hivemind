@@ -71,8 +71,8 @@ def test_offline_auth_mode_cli_requires_stopped_confirmation(tmp_path, capsys, m
     from live_mem.auth_install_cli import main as install
     from live_mem.core import storage as storage_module
     class EmptyStorage:
-        async def list_exact_objects(self, prefix, *, max_objects):
-            return []
+        async def list_exact_page(self, prefix, *, start_after, max_keys):
+            return (), False
         async def close_exact_io(self):
             pass
     monkeypatch.setattr(storage_module, 'get_storage', lambda: EmptyStorage())
@@ -148,6 +148,15 @@ def test_store_managed_discovery_uses_store_identity_and_fails_closed(monkeypatc
     monkeypatch.setattr(auth_runtime, 'get_auth_runtime', lambda: runtime)
     info = store_token_info(runtime.authority_reader(), secret, AT)
     assert 'system_about' in managed_discovery_names(info)
+    # #3620/#3621: the gate admits long_push once the native route is ready, so
+    # discovery advertises it under that same condition; its alias stays hidden.
+    from live_mem.tools.exposure import registered_exposure_names
+    names = managed_discovery_names(info)
+    assert 'long_push' in names and 'graph_push' not in names
+    assert list(names) == sorted(names, key=registered_exposure_names().index)
+    runtime.native_route_ready = False
+    assert managed_discovery_names(info) == ()
+    runtime.native_route_ready = True
     assert portal_read_only_tool_allowed(info, 'system_about')
     assert not portal_read_only_tool_allowed(info, 'bank_write')
     assert ('space_personal' in managed_discovery_names(info)) == (kind == 'owned')
@@ -352,8 +361,8 @@ def test_auth_mode_cli_reports_unsafe_transition_without_mutation(tmp_path, caps
     from live_mem.core.maintenance_cli import authority_main
     from live_mem.core import storage as storage_module
     class EmptyStorage:
-        async def list_exact_objects(self, prefix, *, max_objects):
-            return []
+        async def list_exact_page(self, prefix, *, start_after, max_keys):
+            return (), False
         async def close_exact_io(self):
             pass
     monkeypatch.setattr(storage_module, 'get_storage', lambda: EmptyStorage())
@@ -483,6 +492,28 @@ def test_ungranted_report_audit_rejects_malformed_details(detail):
         validate_audit(replace(audit(), action='other', detail=valid))
 
 
+# #2655: extends the case above to the two detail keys of the hosted DCR profile audit, admitted on its own action only.
+@pytest.mark.parametrize(('action', 'detail', 'admitted'), [
+    ('oauth_dcr_profile_set', '{"client_id":"00000000-0000-4000-8000-000000000050","dcr_op":"add"}', True),
+    ('oauth_dcr_profile_set', '{"dcr_op":"off"}', True),
+    ('oauth_dcr_profile_set', '{"dcr_op":"import"}', True),
+    ('oauth_dcr_profile_set', '{"dcr_op":"replace"}', False),
+    ('oauth_dcr_profile_set', '{"dcr_op":"remove"}', False),
+    ('oauth_dcr_profile_set', '{"client_id":"00000000-0000-4000-8000-000000000050","dcr_op":"off"}', False),
+    ('oauth_dcr_profile_set', '{"client_id":"not-a-uuid","dcr_op":"remove"}', False),
+    ('oauth_dcr_profile_set', '{"client_id":"00000000-0000-4000-8000-000000000050"}', False),
+    ('oauth_client_register', '{"dcr_op":"off"}', False),
+])
+def test_dcr_profile_audit_detail_is_closed_to_its_action(action, detail, admitted):
+    from hivemind_authority.audit import validate_audit
+    event = replace(audit(), action=action, detail=detail)
+    if admitted:
+        assert validate_audit(event)['detail'] == detail
+    else:
+        with pytest.raises(StoreError, match='^input$'):
+            validate_audit(event)
+
+
 @pytest.mark.parametrize('mesh_present,pending', [(False,False), (True,False), (False,True)])
 def test_auth_mode_cli_reinventories_mesh_before_transition(tmp_path, capsys, monkeypatch, mesh_present, pending):
     from types import SimpleNamespace
@@ -508,9 +539,13 @@ def test_auth_mode_cli_reinventories_mesh_before_transition(tmp_path, capsys, mo
         store.transact(TENANT, 2, event, lambda tx: tx.put('spaces', row | {'mesh_bound': 1, 'mesh_transition_id': pointer}))
     store.close()
     class Storage:
-        async def list_exact_objects(self, prefix, *, max_objects):
-            assert prefix == '' and max_objects == 100000
-            return [SimpleNamespace(key='team/_hivemind/membership.json')] if mesh_present else []
+        async def list_exact_page(self, prefix, *, start_after, max_keys):
+            # Two keys per page: the Mesh key is on the last page of the walk (#3748).
+            assert prefix == ''
+            keys = [f'aaa{n}/live/note.md' for n in range(5)]
+            keys += ['team/_hivemind/membership.json'] if mesh_present else []
+            rows = [SimpleNamespace(key=key) for key in sorted(keys) if key > start_after]
+            return rows[:2], len(rows) > 2
         async def close_exact_io(self):
             pass
     monkeypatch.setattr(storage_module, 'get_storage', lambda: Storage())

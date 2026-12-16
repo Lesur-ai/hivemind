@@ -722,3 +722,45 @@ async def test_synthesis_reports_its_tokens_and_a_failed_call_as_unmeasured(monk
     await worker.cycle()
     assert len(provider.requests) == 2
     assert seen == [("alpha", (0, 0, 1, 0, 0)), ("alpha", (100, 20, 0, 0, 0))]
+
+
+# ── #3742: effective state and the startup warning ───────────────────────
+
+
+@pytest.mark.parametrize("enabled, analytics, local, chat, expected", [
+    (False, True, False, True, ("off", None)),
+    (False, False, True, False, ("off", None)),
+    (True, True, False, True, ("running", None)),
+    (True, False, False, True, ("blocked", "analytics disabled")),
+    (True, True, True, True, ("blocked", "local mode off")),
+    (True, True, False, False, ("blocked", "no chat profile")),
+    (True, False, True, False, ("blocked", "analytics disabled")),
+    (True, True, False, None, ("running", None)),  # chat profile not observable here
+])
+def test_hourly_effective_state_names_why_it_does_not_run(enabled, analytics, local, chat, expected):
+    from types import SimpleNamespace
+    from live_mem.core.hourly.state import hourly_effective_state
+
+    settings = SimpleNamespace(hourly_summaries_enabled=enabled, analytics_enabled=analytics)
+    assert hourly_effective_state(settings, local_mode=local, chat_configured=chat) == expected
+
+
+@pytest.mark.parametrize("analytics, local, reason", [(False, False, "analytics disabled"), (True, True, "local mode off")])
+def test_blocked_hourly_summaries_log_one_startup_warning(monkeypatch, caplog, analytics, local, reason):
+    import logging
+    import live_mem.core.local_mode as local_mode
+    from live_mem.config import get_settings
+    from live_mem.core.hourly.state import warn_if_hourly_blocked
+
+    monkeypatch.setattr(get_settings(), "hourly_summaries_enabled", True)
+    monkeypatch.setattr(get_settings(), "analytics_enabled", analytics)
+    monkeypatch.setattr(local_mode, "local_mode_active", lambda: local)
+    with caplog.at_level(logging.WARNING, logger="live_mem.hourly"):
+        warn_if_hourly_blocked()
+    assert [r.getMessage() for r in caplog.records if r.name == "live_mem.hourly"] == [
+        f"hourly summaries are switched on but blocked: {reason}"]
+    caplog.clear()
+    monkeypatch.setattr(get_settings(), "hourly_summaries_enabled", False)
+    with caplog.at_level(logging.WARNING, logger="live_mem.hourly"):
+        warn_if_hourly_blocked()
+    assert not caplog.records

@@ -273,9 +273,6 @@ def _store_tenant_member_change(tx, tenant_id, user_id, operation, role, now):
                         q.put(table, dict(row, revoked_at=now))
         else:
             q.put('agents', dict(agent, status='suspended', revision=agent['revision'] + 1))
-    for consent in q.scan('consolidation_consents'):
-        if consent['user_id'] == user_id and consent['revoked_at'] is None:
-            q.put('consolidation_consents', dict(consent) | {'revoked_at': now})
 
 
 def _store_tenant_member_input(operation, user_id, role, reason):

@@ -2088,7 +2088,7 @@ test('#2195 grant, remove and the operator settings send the expected access act
   const settings = drawer.getByRole('tabpanel', { name: 'Settings', exact: true });
   await expect(settings).toContainText('MID compaction threshold24 KB · instance default');
   await expect(settings).toContainText('MID to LONG archiveOn · instance default');
-  await expect(settings).toContainText('Automatic consolidationOn · after 20 notes');
+  await expect(settings).toContainText('Automatic consolidationOn · after 20 notes · instance default Waiting');
   await drawer.getByRole('button', { name: 'Change…', exact: true }).click();
   const threshold = page.getByRole('dialog', { name: 'MID compaction threshold', exact: true });
   await threshold.getByRole('combobox', { name: 'Threshold', exact: true }).click();
@@ -2111,7 +2111,7 @@ test('#2195 grant, remove and the operator settings send the expected access act
   const stop = page.getByRole('alertdialog', { name: 'Stop automatic consolidation?', exact: true });
   await stop.getByRole('button', { name: 'Stop automatic consolidation', exact: true }).click();
   await expect(stop).toBeHidden();
-  await expect(settings).toContainText('Automatic consolidationOffOnly a space manager can turn it on.');
+  await expect(settings).toContainText('Automatic consolidationOff · this spaceOnly a space manager can turn it on.');
 
   // The project of a space (#2195, formerly "Assign space to project" under Projects and rights): chosen, then confirmed.
   const review = async (choice, action) => {
@@ -2190,7 +2190,7 @@ test('#2195 grant, remove and the operator settings send the expected access act
     { route: 'space-settings', request: { space_id: 'billing-api', space_created_at: created,
       expected: { mid_archive_enabled: null }, changes: { mid_archive_enabled: false } } },
     { route: 'space-settings', request: { space_id: 'billing-api', space_created_at: created,
-      expected: { automatic_consolidation: { authorization_id: 'consent-billing-api' } }, changes: { automatic_consolidation: 'stop' } } },
+      expected: { automatic_consolidation: { override: null } }, changes: { automatic_consolidation: 'stop' } } },
     { route: 'reductions', request: { tag: 'space_project_rebind', space_id: 'billing-api', expected_binding_id: 'billing-api-binding', new_project_id: DESIGN, space_incarnation: created } },
     { route: 'reductions', request: { tag: 'space_project_rebind', space_id: 'billing-api', expected_binding_id: 'billing-api-binding-7', new_project_id: null, space_incarnation: created } },
     { route: 'reductions', request: { tag: 'space_project_rebind', space_id: 'billing-api', expected_binding_id: null, new_project_id: id(403), space_incarnation: created } },
@@ -2217,9 +2217,9 @@ test('#2195 a refused dialog never sends refreshed preconditions; a refused conf
   state.answer = body => {
     const request = body.request;
     if (body.route === 'space-settings' && 'automatic_consolidation' in request.changes
-        && request.expected.automatic_consolidation.authorization_id === 'consent-billing-api') {
-      // A manager replaced the consent since the drawer was read: a new generation, still enabled.
-      billing().settings.automatic_consolidation = { ...billing().settings.automatic_consolidation, authorization_id: 'consent-replaced' };
+        && request.expected.automatic_consolidation.override === null) {
+      // A manager set an override since the drawer was read: still enabled, at another threshold (#3721).
+      billing().settings.automatic_consolidation = { ...billing().settings.automatic_consolidation, source: 'space', threshold: 30, override: 30 };
       return { status: 503, error: 'control_conflict' };
     }
     if (body.route === 'space-settings' && 'mid_file_threshold_bytes' in request.changes) {
@@ -2247,7 +2247,7 @@ test('#2195 a refused dialog never sends refreshed preconditions; a refused conf
   await expect(stopButton).toBeFocused();
   await expect.poll(() => state.reads.length).toBeGreaterThan(1);
   expect(sent(request => 'automatic_consolidation' in (request.changes || {}))).toHaveLength(1);
-  // Opened again, it takes the current (replacement) generation, and goes through.
+  // Opened again, it takes the current (replacement) override, and goes through.
   await stopButton.click();
   await stop.getByRole('button', { name: 'Stop automatic consolidation', exact: true }).click();
   await expect(stop).toBeHidden();
@@ -2285,7 +2285,7 @@ test('#2195 a refused dialog never sends refreshed preconditions; a refused conf
   await review();
   await expect(drawer).toContainText('Project Design system');
   expect(sent(request => 'automatic_consolidation' in (request.changes || {})).map(request => request.expected))
-    .toEqual([{ automatic_consolidation: { authorization_id: 'consent-billing-api' } }, { automatic_consolidation: { authorization_id: 'consent-replaced' } }]);
+    .toEqual([{ automatic_consolidation: { override: null } }, { automatic_consolidation: { override: 30 } }]);
   expect(sent(request => 'mid_file_threshold_bytes' in (request.changes || {})).map(request => request.expected))
     .toEqual([{ mid_file_threshold_bytes: null }, { mid_file_threshold_bytes: null }]);
   expect(sent(request => request.tag === 'space_project_rebind').map(request => request.expected_binding_id))
@@ -2630,3 +2630,42 @@ for (const reducedMotion of ['no-preference', 'reduce']) test(`#2195 the space d
   fs.mkdirSync(EVIDENCE, { recursive: true });
   fs.writeFileSync(path.join(EVIDENCE, `memory-operations-overlay-motion-${reducedMotion}.json`), `${JSON.stringify({ measured, focusLandings }, null, 2)}\n`);
 });
+
+// #3721: the opened space's automatic consolidation state is read with its setup, as the space page reads it, at each
+// opening; a failed read says so. Dashboard reference gate for the changed Settings rows, three widths, light and dark.
+for (const view of views.slice(0, 3)) for (const theme of ['light', 'dark']) {
+  test(`3721 Memory Operations automatic state at ${view.width}x${view.height} ${theme}`, async ({ page }, info) => {
+    const data = operations();
+    const row = name => data.spaces.find(space => space.space_id === name);
+    row('billing-api').settings.automatic_consolidation = { source: 'instance', threshold: 20, override: null,
+      state: 'blocked', reason: 'automatic_run_needs_attention' };
+    row('ds-storybook').settings.automatic_consolidation = { source: 'instance', threshold: 20, override: null,
+      state: 'unavailable', reason: 'automatic_state_unavailable' };
+    await harness(page, theme, { session: tenantOperator(), access: operatorAccess() });
+    const state = { data };
+    await serveMemoryOperations(page, state);
+    await page.setViewportSize(view);
+    await page.goto(`${ORIGIN}/#/operator/memory`);
+    await inShell(page);
+    await expect(page.locator('html')).toHaveAttribute('data-hm-theme', theme);
+    const proof = process.env.HIVEMIND_QA3721_DIR;
+    if (proof) fs.mkdirSync(proof, { recursive: true });
+    for (const [name, text, label] of [['billing-api', 'Needs attention', 'blocked'], ['ds-storybook', 'State unavailable', 'unavailable']]) {
+      await spaceRow(page, name).click();
+      const drawer = spaceDrawer(page, name);
+      await drawer.getByRole('tab', { name: 'Settings', exact: true }).click();
+      const settings = drawer.locator('[data-panel="settings"]');
+      await expect(settings).toContainText(`Automatic consolidationOn · after 20 notes · instance default ${text}`);
+      await noHorizontalScroll(page);
+      const shot = `3721-memops-${label}-${view.width}-${theme}`;
+      await settings.screenshot({ path: proof ? path.join(proof, `${shot}.png`) : info.outputPath(`${shot}.png`) });
+      await compareDashboardDesignSystem(page, shot, null, { scope: '[data-panel="settings"] .hm-coss', minimum: 2, outputDir: proof });
+      await page.keyboard.press('Escape');
+      await expect(drawer).toHaveCount(0);
+    }
+    // The list itself reads no state; each opening reads its space again, nothing kept.
+    await spaceRow(page, 'billing-api').click();
+    await expect(spaceDrawer(page, 'billing-api')).toBeVisible();
+    await expect.poll(() => state.setupReads).toEqual(['billing-api', 'ds-storybook', 'billing-api']);
+  });
+}

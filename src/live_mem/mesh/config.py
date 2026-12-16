@@ -40,7 +40,9 @@ MESH_CONTROL_MAX_BYTES_ENV: Final = "HIVEMIND_MESH_CONTROL_MAX_BYTES"
 MESH_BOOTSTRAP_MAX_BYTES_ENV: Final = "HIVEMIND_MESH_BOOTSTRAP_MAX_BYTES"
 MESH_BOOTSTRAP_MAX_OBJECTS_ENV: Final = "HIVEMIND_MESH_BOOTSTRAP_MAX_OBJECTS"
 
-DEFAULT_MESH_INVITATION_TTL_SECONDS: Final = 3600
+# Fixed Mesh V1 limit, shown with the operating limits. The environment key is
+# retired: only its former single working value is still tolerated.
+MESH_INVITATION_TTL_SECONDS: Final = 3600
 DEFAULT_MESH_CONTROL_MAX_BYTES: Final = 262_144
 DEFAULT_MESH_BOOTSTRAP_MAX_BYTES: Final = 268_435_456
 DEFAULT_MESH_BOOTSTRAP_MAX_OBJECTS: Final = 50_000
@@ -68,7 +70,7 @@ def _environment(environ: Mapping[str, str] | None) -> Mapping[str, str]:
 
 
 def load_mesh_environment(dotenv_path: str = ".env") -> dict[str, str]:
-    """Load only the eight Mesh variables with process-env precedence.
+    """Load only the Mesh variables with process-env precedence.
 
     This function is called only after the public feature gate is true.  It
     deliberately returns a short-lived plain mapping rather than adding the
@@ -192,7 +194,6 @@ class MeshEnabledConfig:
     private_key: MeshPrivateKey = field(repr=False, compare=False)
     public_key: str
     fingerprint: str
-    invitation_ttl_seconds: int
     control_max_bytes: int
     bootstrap_max_bytes: int
     bootstrap_max_objects: int
@@ -210,7 +211,6 @@ class MeshEnabledConfig:
             "private_key=<redacted>, "
             f"public_key={self.public_key!r}, "
             f"fingerprint={self.fingerprint!r}, "
-            f"invitation_ttl_seconds={self.invitation_ttl_seconds!r}, "
             f"control_max_bytes={self.control_max_bytes!r}, "
             f"bootstrap_max_bytes={self.bootstrap_max_bytes!r}, "
             f"bootstrap_max_objects={self.bootstrap_max_objects!r})"
@@ -231,7 +231,7 @@ def load_mesh_config(
 
     With no explicit mapping the eager process feature flag is authoritative.
     Passing a mapping is an injection seam for deterministic startup tests.
-    Disabled mode deliberately ignores all seven non-gate Mesh variables.
+    Disabled mode deliberately ignores all non-gate Mesh variables.
     """
 
     source = _environment(environ)
@@ -247,14 +247,12 @@ def load_mesh_config(
     except MeshIdentityError:
         raise MeshConfigError(f"{MESH_PRIVATE_KEY_ENV} is invalid") from None
 
-    invitation_ttl_seconds = _canonical_positive_int(
-        source,
-        MESH_INVITATION_TTL_ENV,
-        DEFAULT_MESH_INVITATION_TTL_SECONDS,
-        DEFAULT_MESH_INVITATION_TTL_SECONDS,
-    )
-    if invitation_ttl_seconds != DEFAULT_MESH_INVITATION_TTL_SECONDS:
-        raise MeshConfigError(f"{MESH_INVITATION_TTL_ENV} must be exactly 3600")
+    retired_ttl = source.get(MESH_INVITATION_TTL_ENV)
+    if retired_ttl is not None and retired_ttl != str(MESH_INVITATION_TTL_SECONDS):
+        raise MeshConfigError(
+            f"{MESH_INVITATION_TTL_ENV} is retired: the invitation lifetime is "
+            f"fixed at {MESH_INVITATION_TTL_SECONDS} seconds; remove the key"
+        )
 
     public_key = mesh_public_key_from_private(private_key)
     return MeshEnabledConfig(
@@ -264,7 +262,6 @@ def load_mesh_config(
         private_key=private_key,
         public_key=public_key,
         fingerprint=mesh_identity_fingerprint(public_key),
-        invitation_ttl_seconds=invitation_ttl_seconds,
         control_max_bytes=_canonical_positive_int(
             source,
             MESH_CONTROL_MAX_BYTES_ENV,

@@ -13,7 +13,8 @@ const kind = (failed, succeeded, last = null, category = null, extra = {}) => ({
 const grant = (n, recipient_kind, recipient_id, level) => ({ grant_id: id(n), recipient_kind, recipient_id,
   actions: { read: ['read'], write: ['read', 'write'], manage: ['manage', 'read', 'write'] }[level] });
 const settings = (extra = {}) => ({ mid_file_threshold_bytes: null, mid_archive_enabled: null,
-  automatic_consolidation: { enabled: true, threshold: null, consented_by: id(31), authorization_id: 'consent-billing-api' },
+  // #3721: the instance setting applies; the state is the producer's last check.
+  automatic_consolidation: { source: 'instance', threshold: 20, override: null, state: 'waiting', reason: 'below_threshold' },
   maintenance: { paused: false, scope: null, mode: null, paused_at: null }, ...extra });
 const space = (space_id, project_id, operations, accesses = [], extra = {}) => ({ space_id, kind: 'common', status: 'active',
   created_at: created, owner: null, project_id, binding_id: project_id ? `${space_id}-binding` : null, accesses, settings: settings(), operations, ...extra });
@@ -48,18 +49,18 @@ export function operations(window = '7d') {
         [grant(601, 'group', id(301), 'write'), grant(602, 'user', id(31), 'manage'), grant(603, 'agent', id(501), 'write')]),
       // Only measured kinds contribute to the recorded count.
       space('billing-webhooks', BILLING, { consolidation: kind(0, 21, null, null, { complete: false }), compaction: kind(0, 3), ingestion: null }, [grant(604, 'group', id(301), 'write')],
-        { settings: settings({ automatic_consolidation: null }) }),
+        { settings: settings({ automatic_consolidation: { source: 'space', threshold: 0, override: 0, state: 'disabled', reason: 'disabled_by_space' } }) }),
       space('tax-engine', BILLING, { consolidation: kind(4, 9, hoursAgo(26), 'invalid_output'), compaction: kind(1, 1, hoursAgo(50), 'storage_unavailable'), ingestion: kind(0, 4) },
         [grant(605, 'group', id(301), 'write'), grant(606, 'user', id(32), 'read')],
         { settings: settings({ mid_file_threshold_bytes: 49152, mid_archive_enabled: false,
-          automatic_consolidation: { enabled: true, threshold: 50, consented_by: id(31), authorization_id: 'consent-tax-engine' } }) }),
+          automatic_consolidation: { source: 'space', threshold: 20, override: 20, state: 'ready', reason: 'waiting_for_lane' } }) }),
       // One partial result: it counts in the total, not in the failures.
       space('ds-tokens', DESIGN, { consolidation: kind(0, 14, null, null, { partial: 1 }), compaction: kind(0, 2), ingestion: kind(0, 0) }, [grant(607, 'group', id(302), 'manage')]),
       space('ds-storybook', DESIGN, { consolidation: kind(0, 8), compaction: null, ingestion: null }, [grant(608, 'group', id(302), 'manage')]),
       // Nothing is counted for this space (its history cannot be verified): every measure reads "—".
       space('research-notes', null, null, [grant(609, 'user', id(33), 'manage')]),
       space('camille-personal', null, { consolidation: kind(1, 10, hoursAgo(144), 'inference_timeout'), compaction: kind(0, 1), ingestion: null }, [],
-        { kind: 'personal', owner: { user_id: id(31), display_name: 'Camille Roy' }, settings: settings({ automatic_consolidation: null }) }),
+        { kind: 'personal', owner: { user_id: id(31), display_name: 'Camille Roy' }, settings: settings() }),
     ],
     operations: { status: 'partial', as_of: new Date().toISOString(), window: { name: window, from: hoursAgo(168), to: new Date().toISOString(), timezone: 'UTC' } },
   };
@@ -101,12 +102,22 @@ export async function serveMemoryOperations(page, state) {
     const nextSpace = page.length > 64 ? page[63].space_id : '';
     const nextProject = projects.length > 64 ? projects[63].project_id : '';
     const answer = () => route.fulfill({ json: { ...state.data, projects: projects.slice(0, 64),
-      spaces: page.slice(0, 64).map(({health, ...s}) => s), next_page: nextSpace || nextProject ? nextSpace + '~' + nextProject : null,
+      spaces: page.slice(0, 64).map(({health, ...s}) => s.settings?.automatic_consolidation ? { ...s, settings: { ...s.settings,
+        automatic_consolidation: (({ state: _state, reason: _reason, ...setting }) => setting)(s.settings.automatic_consolidation) } } : s), next_page: nextSpace || nextProject ? nextSpace + '~' + nextProject : null,
       operations: { ...state.data.operations, window: { ...state.data.operations.window, name: window } } } });
     return hold ? hold.then(answer) : answer();
   });
-  await page.route(url => url.pathname === '/api/auth17/browser/space-setup', route => route.fulfill({ json: {
-    agents: [], short_threshold: 20, mid_file_threshold_bytes: 24576, mid_archive_eligibility: 'eligible' } }));
+  // #3721: the list carries each space's automatic setting only; the opened space's state comes with its setup read
+  // (the fixture keeps it on the row as `state`/`reason` and serves it here).
+  state.setupReads = state.setupReads || [];
+  await page.route(url => url.pathname === '/api/auth17/browser/space-setup', route => {
+    const space = new URL(route.request().url()).searchParams.get('space');
+    state.setupReads.push(space);
+    const automatic = state.data.spaces.find(row => row.space_id === space)?.settings?.automatic_consolidation;
+    return route.fulfill({ json: {
+      agents: [], short_threshold: 20, mid_file_threshold_bytes: 24576, mid_archive_eligibility: 'eligible',
+      ...(automatic?.state ? { automatic_consolidation: { state: automatic.state, reason: automatic.reason } } : {}) } });
+  });
   await page.route(`${ORIGIN}/api/auth17/browser/access/actions`, route => {
     const body = route.request().postDataJSON();
     state.posts.push(body);
@@ -160,7 +171,8 @@ export async function serveMemoryOperations(page, state) {
     } else if (body.route === 'space-settings') {
       const row = spaces.find(item => item.space_id === request.space_id);
       const changes = request.changes;
-      if ('automatic_consolidation' in changes) row.settings.automatic_consolidation = { ...row.settings.automatic_consolidation, enabled: false };
+      if ('automatic_consolidation' in changes) row.settings.automatic_consolidation = { ...row.settings.automatic_consolidation,
+        source: 'space', threshold: 0, override: 0, state: 'disabled', reason: 'disabled_by_space' };
       else row.settings = { ...row.settings, ...changes };
     }
     return route.fulfill({ json: { status: 'committed', parent_request_id: body.parent_request_id } });

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 
 import pytest
 
@@ -44,7 +45,8 @@ async def _invoke(app, method, path, *, body=b"", admin=True, origin=b"https://a
     headers = [(b"host", host)]
     if origin is not None:
         headers.append((b"origin", origin))
-    scope = {"type": "http", "method": method, "path": path, "headers": headers, "state": {}, "_body": body}
+    path, _, query = path.partition("?")
+    scope = {"type": "http", "method": method, "path": path, "query_string": query.encode(), "headers": headers, "state": {}, "_body": body}
     messages: list = []
 
     async def receive():
@@ -161,6 +163,7 @@ async def test_availability_is_exact_and_does_not_scan_mesh_state() -> None:
 
     svc.store.list_sessions = _unexpected_scan
     svc.list_source_eligibility = _unexpected_scan
+    svc.list_source_eligibility_page = _unexpected_scan
     status, payload = await _invoke(app, "GET", "/api/admin/mesh/availability")
     assert status == 200
     assert payload == {"status": "ok"}
@@ -238,10 +241,10 @@ async def test_status_inventory_failures_preserve_recovery_surfaces(code) -> Non
         ).encode(),
     )
 
-    async def unavailable():
+    async def unavailable(**_kwargs):
         raise MeshPairingServiceError(code, "source inventory is unavailable")
 
-    svc.list_source_eligibility = unavailable
+    svc.list_source_eligibility_page = unavailable
     status, payload = await _invoke(app, "GET", "/api/admin/mesh/status")
     assert status == 200
     assert payload["status"] == "ok"
@@ -257,7 +260,8 @@ async def test_status_inventory_failures_preserve_recovery_surfaces(code) -> Non
     assert payload["source_readiness_unavailable_reason"] == code
 
 
-async def test_status_over_128_spaces_preserves_pairings_and_marks_truncation() -> None:
+async def test_status_over_128_spaces_serves_source_readiness_over_pages() -> None:
+    # #3753: above 128 spaces the readiness list is served page by page, never withheld.
     app, svc = await _service()
     _, invitation = await _invoke(
         app,
@@ -268,23 +272,59 @@ async def test_status_over_128_spaces_preserves_pairings_and_marks_truncation() 
         ).encode(),
     )
     storage = svc._storage_factory()
-    for index in range(128):
+    for index in range(150):
         await storage.put(f"overflow-{index:03d}/_meta.json", "{}")
 
-    status, payload = await _invoke(app, "GET", "/api/admin/mesh/status")
-
+    status, first = await _invoke(app, "GET", "/api/admin/mesh/status")
     assert status == 200
-    assert [item["pair_id"] for item in payload["pairings"]] == [
-        invitation["pair_id"]
-    ]
-    assert payload["source_readiness"] == []
-    assert payload["eligible_spaces"] == []
-    assert payload["source_readiness_unavailable"] is True
-    assert payload["source_readiness_truncated"] is True
-    assert (
-        payload["source_readiness_unavailable_reason"]
-        == "mesh_status_inventory_too_large"
+    assert [item["pair_id"] for item in first["pairings"]] == [invitation["pair_id"]]
+    assert first["source_readiness_unavailable"] is False
+    assert first["source_readiness_truncated"] is False
+    assert len(first["source_readiness"]) == 128
+    cursor = first["source_readiness_next_cursor"]
+    assert re.fullmatch(r"128\.[0-9a-f]{16}", cursor)
+    status, second = await _invoke(app, "GET", f"/api/admin/mesh/status?source_cursor={cursor}")
+    assert status == 200 and second["source_readiness_next_cursor"] is None
+    spaces = [r["space_id"] for r in first["source_readiness"] + second["source_readiness"]]
+    assert len(spaces) == len(set(spaces)) >= 151
+    assert SPACE in spaces
+    assert (await _invoke(app, "GET", "/api/admin/mesh/status?source_cursor=-1"))[0] == 400
+    assert (await _invoke(app, "GET", "/api/admin/mesh/status?source_cursor=x"))[0] == 400
+    assert (await _invoke(app, "GET", "/api/admin/mesh/status?source_cursor=128"))[0] == 400
+    # #3847: a space deleted between pages invalidates the cursor explicitly (409), never skips.
+    await storage.delete("overflow-000/_meta.json")
+    status, stale = await _invoke(app, "GET", f"/api/admin/mesh/status?source_cursor={cursor}")
+    assert status == 409 and stale["code"] == "mesh_status_inventory_changed"
+
+
+async def test_status_pages_refuse_a_cursor_once_unfinished_prefixes_commit() -> None:
+    # #3847 R1: unfinished prefixes (no _meta.json) are filtered; creations that
+    # commit on either side of the page boundary must not be silently omitted.
+    app, svc = await _service()
+    storage = svc._storage_factory()
+    for index in range(150):
+        await storage.put(f"overflow-{index:03d}/_meta.json", "{}")
+    for unfinished in ("aaa-unfinished", "zzz-unfinished"):  # page 1 and page 2
+        await storage.put(f"{unfinished}/_rules.md", "r")
+
+    status, first = await _invoke(app, "GET", "/api/admin/mesh/status")
+    assert status == 200
+    ids = {r["space_id"] for r in first["source_readiness"]}
+    assert not {"aaa-unfinished", "zzz-unfinished"} & ids
+    cursor = first["source_readiness_next_cursor"]
+    await storage.put("aaa-unfinished/_meta.json", "{}")  # earlier creation completes first
+    await storage.put("zzz-unfinished/_meta.json", "{}")
+    status, stale = await _invoke(app, "GET", f"/api/admin/mesh/status?source_cursor={cursor}")
+    assert status == 409 and stale["code"] == "mesh_status_inventory_changed"
+    # The restarted walk lists both, once each.
+    status, again = await _invoke(app, "GET", "/api/admin/mesh/status")
+    status2, rest = await _invoke(
+        app, "GET", f"/api/admin/mesh/status?source_cursor={again['source_readiness_next_cursor']}"
     )
+    assert status == status2 == 200
+    spaces = [r["space_id"] for r in again["source_readiness"] + rest["source_readiness"]]
+    assert len(spaces) == len(set(spaces))
+    assert {"aaa-unfinished", "zzz-unfinished"} <= set(spaces)
 
 
 async def test_targeted_source_readiness_reuses_service_predicate() -> None:

@@ -3,6 +3,8 @@
 These cases keep the LONG session-caller binding; the store Portal routes are
 covered by test_auth_store_browser (#1731 removed the ledger-runtime cases).
 """
+import pytest
+
 from tests.test_graph_secret_references import wired
 
 
@@ -94,3 +96,51 @@ async def test_browser_long_counts_carry_the_session_caller_into_the_batch(monke
     # memory and therefore its header (test_session_caller_header_goes_only_to_the_embedded_graph).
     assert len(seen) == 1 and seen[0]['session_id'] == 's' and seen[0]['space_id'] == SPACE
     assert graph_session_caller() is None
+
+
+@pytest.mark.parametrize('binding, listed, state, documents', [
+    ('embedded', True, 'known', 0),
+    ('embedded', False, 'unknown', None),
+    ('unbound', False, 'not_connected', None),
+    ('external', False, 'unavailable', None),
+])
+async def test_personal_count_requires_a_scoped_embedded_catalogue(
+    wired, monkeypatch, binding, listed, state, documents,
+):
+    import json
+    from live_mem.auth.context import current_token_info, graph_session_caller
+    from live_mem.core import auth_runtime, graph_bridge
+    from live_mem.core.memory_id import derive_memory_id
+    from live_mem.core.models import EMBEDDED_TOKEN_SENTINEL
+
+    storage, engine, factory = wired
+    sid = 'p_' + 'a' * 32
+    memory_id = derive_memory_id(sid)
+    url = graph_bridge.get_settings().long_embedded_url
+    block = dict(binding='embedded', url=url, memory_id=memory_id, token=EMBEDDED_TOKEN_SENTINEL)
+    if binding == 'external':
+        block.update(url='https://external.invalid')
+    storage.objects[f'{sid}/_meta.json'] = json.dumps(dict(
+        space_id=sid, owner_user_id='u', graph_memory=block if binding != 'unbound' else None))
+    before = storage.snapshot()
+    monkeypatch.setattr(auth_runtime, 'get_auth_runtime', lambda: object())
+    monkeypatch.setattr(graph_bridge, 'resolve_embedded_token', lambda *args, **kwargs: 'transport')
+    from tests.fakes.fake_graph_transport import FakeGraphTransport
+
+    async def batch(self, calls, on_result=None):
+        assert calls == [('memory_stats', {'memory_id': memory_id}), ('memory_list', {})]
+        assert graph_session_caller() == dict(session_id='s', user_id='u', binding_id=None,
+                                              space_id=sid, memory_id=memory_id)
+        return [{'status': 'ok', 'document_count': 0},
+                {'status': 'ok', 'memories': [{'id': memory_id}] if listed else []}]
+
+    monkeypatch.setattr(FakeGraphTransport, 'call_tools_batch', batch)
+    info = dict(type='auth17', mode='browser', session_id='s', user_id='u', binding_id=None)
+    token = current_token_info.set(info)
+    try:
+        count = (await engine.bridge.document_counts([sid], personal_session=True))[sid]
+    finally:
+        current_token_info.reset(token)
+    assert (count['state'], count['documents']) == (state, documents)
+    assert len(factory.instances) == (1 if binding == 'embedded' else 0)
+    assert storage.snapshot() == before and graph_session_caller() is None

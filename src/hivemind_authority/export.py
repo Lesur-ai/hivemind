@@ -3,9 +3,12 @@
 Retention deletes only a verified exported prefix after a create-only checkpoint.
 Batch reservations preserve exact ranges across unknown/late object PUTs.
 """
+from contextlib import closing, contextmanager
+from io import BytesIO
+from itertools import batched
+import sqlite3
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from hashlib import sha256
 import asyncio
 import json
@@ -13,7 +16,7 @@ import re
 from typing import Protocol
 from uuid import UUID, uuid5
 
-from .audit import ANCHOR_COLUMNS, AUDIT_COLUMNS, EMPTY_ANCHOR, checkpoint, encode, validate_audit, valid_receipt_detail, verify_chain
+from .audit import ANCHOR_COLUMNS, AUDIT_COLUMNS, AUDIT_PAGE, EMPTY_ANCHOR, audit_rows_after, checkpoint, encode, validate_audit, valid_receipt_detail, verify_chain
 from . import checkpoint as verification
 from .protocol import StoreError
 
@@ -50,6 +53,8 @@ def _worker_prune_limit(store, rows, last, anchor_seq):
     return last
 
 
+MAX_PRUNE_ROWS = 2048
+PAGE_KEYS = 1000  # one exact listing page; the walk itself has no object ceiling (#3748)
 PREFIX = '_system/audit/'
 BATCHES = PREFIX+'_batches/'
 ANCHORS = PREFIX+'_anchors/'
@@ -62,24 +67,30 @@ class AuditSink(Protocol):
 
 
 class StorageAuditSink:
-    """Adapter for the existing object's exact listing and conditional create API."""
-    def __init__(self, storage, *, prefix=PREFIX, max_objects=100000, max_bytes=32*1024*1024):
+    """Adapter for the existing object's exact paged listing and conditional create API.
+
+    Listings walk the prefix page by page (#3748): no object count refuses them.
+    """
+    def __init__(self, storage, *, prefix=PREFIX, max_bytes=32*1024*1024):
         if (type(prefix) is not str or not re.fullmatch(r'_system/audit(?:-namespaces/[A-Za-z0-9_-]+)?/', prefix)
-                or type(max_objects) is not int or max_objects < 1 or type(max_bytes) is not int or max_bytes < 1):
+                or type(max_bytes) is not int or max_bytes < 1):
             raise StoreError('input')
-        self.storage, self.prefix, self.max_objects, self.max_bytes = storage, prefix, max_objects, max_bytes
+        self.storage, self.prefix, self.max_bytes = storage, prefix, max_bytes
+
+    async def _walk(self, prefix):
+        from live_mem.core.exact_io import walk_exact
+        return [row.key async for row in walk_exact(self.storage, prefix, page_keys=PAGE_KEYS)]
 
     async def keys(self):
-        return [row.key for row in await self.storage.list_exact_objects(self.prefix, max_objects=self.max_objects)]
+        return await self._walk(self.prefix)
 
     async def live_notes(self, space_id):
-        """Return a complete bounded listing; never trust an out-of-prefix result."""
+        """Return a complete paged listing; never trust an out-of-prefix result."""
         if type(space_id) is not str or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', space_id):
             raise StoreError('input')
         prefix = space_id + '/live/'
-        rows = await self.storage.list_exact_objects(prefix, max_objects=self.max_objects)
-        keys = [row.key for row in rows]
-        if len(keys) > self.max_objects or any(type(key) is not str or not key.startswith(prefix) for key in keys) or len(keys) != len(set(keys)):
+        keys = await self._walk(prefix)
+        if any(type(key) is not str or not key.startswith(prefix) for key in keys) or len(keys) != len(set(keys)):
             raise StoreError('audit')
         return frozenset(keys)
 
@@ -133,6 +144,70 @@ class _Rows:
         return self.rows[first - self.base - 1:last - self.base]
 
 
+class _StagedRows(_Rows):
+    """One private temporary database per operation. SQLite deletes it on close."""
+    def __init__(self, db):
+        self.db = db
+        self.base = self.tip = 0
+        db.execute('CREATE TABLE events(seq INTEGER PRIMARY KEY, line BLOB NOT NULL)')
+
+    def add(self, seq, line):
+        if seq == self.tip + 1:
+            try:
+                self.db.execute('INSERT INTO events VALUES (?,?)', (seq, line))
+            except sqlite3.Error:
+                raise StoreError('verification_failed') from None
+            self.tip = seq
+        elif seq <= self.tip and seq > self.base:
+            if next(self.lines(seq, seq)) != line:
+                raise StoreError('audit')
+        else:
+            raise StoreError('audit')
+
+    def read_local(self, db, after):
+        for row in audit_rows_after(db, after):
+            self.add(row['seq'], encode(row) + b'\n')
+
+    def lines(self, first, last):
+        if first <= self.base or last > self.tip:
+            raise StoreError('audit')
+        try:
+            for seq, line in self.db.execute('SELECT seq,line FROM events WHERE seq BETWEEN ? AND ? ORDER BY seq',
+                                             (first, last)):
+                if seq != first:
+                    raise StoreError('audit')
+                yield line
+                first += 1
+        except sqlite3.Error:
+            raise StoreError('verification_failed') from None
+        if first <= last:
+            raise StoreError('audit')
+
+    def span(self, first, last):
+        for line in self.lines(first, last):
+            row = json.loads(line)
+            yield {k: row[k] for k in AUDIT_COLUMNS}
+
+    def at(self, seq):
+        return next(self.span(seq, seq))
+
+
+@contextmanager
+def _scratch():
+    try:
+        # Empty filename selects SQLite's auto-deleted disk-backed temporary DB.
+        with closing(sqlite3.connect('', check_same_thread=False)) as db:
+            yield _StagedRows(db)
+    except sqlite3.Error:
+        raise StoreError('verification_failed') from None
+
+
+async def _work(fn, *args, **kwargs):
+    # A cancelled caller must not close scratch while its worker is using it.
+    from .snapshot_remote import _settle
+    return await _settle(asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs)))
+
+
 def _view(rows):
     return rows if isinstance(rows, _Rows) else _Rows(rows)
 
@@ -144,6 +219,10 @@ async def _listing(sink, keys=None):
     """Classify one complete listing: data objects by range, claims by first sequence."""
     prefix = getattr(sink, 'prefix', PREFIX)
     keys = await sink.keys() if keys is None else keys
+    return await asyncio.to_thread(_classify, prefix, keys)
+
+
+def _classify(prefix, keys):
     if type(keys) is not list or len(set(keys)) != len(keys):
         raise StoreError('audit')
     data, claims = {}, {}
@@ -160,7 +239,7 @@ async def _listing(sink, keys=None):
         if not match:
             raise StoreError('audit')
         data[key] = match
-    return keys, data, claims
+    return keys, dict(sorted(data.items(), key=lambda item: int(item[1][2]))), claims
 
 
 def _events(store):
@@ -172,19 +251,30 @@ def _ndjson(rows):
     return b''.join(encode(row)+b'\n' for row in rows)
 
 
-def _export_batch(data, match):
-    """Parse one exported batch and check it byte for byte; linear in its size."""
-    rows = [json.loads(line) for line in data.splitlines()]
+def _export_batch(data, match, stage=None):
+    """Validate canonical bytes and exact range without trusting the advertised size."""
     first, last = int(match[2]), int(match[3])
-    if (not rows or first > last or [r['seq'] for r in rows] != list(range(first,last+1))
-            or any(set(r) != set(AUDIT_COLUMNS) for r in rows) or _ndjson(rows) != data
-            or rows[0]['at_utc'][:10] != match[1]
-            or any(r['at_utc'][:13] != rows[0]['at_utc'][:13] for r in rows)):
+    rows, hour, seq = [], None, first - 1
+    for seq, line in enumerate(BytesIO(data), first):
+        row = json.loads(line)
+        if (type(row) is not dict or set(row) != set(AUDIT_COLUMNS)
+                or type(row['seq']) is not int or row['seq'] != seq or seq > last
+                or encode(row) + b'\n' != line or row['at_utc'][:10] != match[1]):
+            raise StoreError('audit')
+        if hour is None:
+            hour = row['at_utc'][:13]
+        if row['at_utc'][:13] != hour:
+            raise StoreError('audit')
+        if stage is None:
+            rows.append({k: row[k] for k in AUDIT_COLUMNS})
+        else:
+            stage.add(seq, line)
+    if first > last or seq != last:
         raise StoreError('audit')
-    return [{k: row[k] for k in AUDIT_COLUMNS} for row in rows]
+    return rows
 
 
-async def _exports(sink, keys=None, *, select=None):
+async def _exports(sink, keys=None, *, select=None, stage=None):
     """Read and check export objects; ``select`` limits the reads to some data keys (#3433)."""
     events = {}
     _, objects, _ = await _listing(sink, keys)
@@ -195,60 +285,48 @@ async def _exports(sink, keys=None, *, select=None):
             data = await sink.get(key)
             # #3104: a batch holds up to max_bytes of rows and Core reads every one
             # under its lease; parse it off the loop that renews the lease.
-            for event in await asyncio.to_thread(_export_batch, data, match):
+            for event in await _work(_export_batch, data, match, stage):
                 # #1827: rows are immutable and hash-chained, so a late claim or data PUT can
                 # only duplicate them; a duplicate is accepted only when it is identical.
                 if events.get(event['seq'], event) != event:
                     raise StoreError('audit')
                 events[event['seq']] = event
+        except StoreError:
+            raise
         except (ValueError, TypeError, KeyError, AttributeError):
             raise StoreError('audit') from None
     return events
 
 
-def _verify_assembled(deployment_id, exported, local, anchor):
-    """Merge exports with the live tail and verify the whole history.
-
-    The cost is linear in the chain, so callers run it off the event loop
-    (#3104): Core exports and prunes while it holds its lease, whose heartbeat
-    shares that loop.
-    """
-    tip = local[-1]['seq'] if local else anchor['audit_anchor_seq']
-    if any(seq > tip for seq in exported):
-        raise StoreError('audit')
-    combined = dict(exported)
-    for row in local:
-        old = combined.get(row['seq'])
-        if old is not None and old != row:
+def _verify_assembled(store, rows, exported, full):
+    with store._session():
+        state = store._verify_state(full=full)
+        anchor = store._checkpoint_metadata()
+        seq = anchor['audit_anchor_seq']
+        if not seq <= exported <= state[2]:
             raise StoreError('audit')
-        combined[row['seq']] = row
-    rows = [combined[k] for k in sorted(combined)]
-    if sorted(exported) != list(range(1,len(exported)+1)):
+        rows.read_local(store._db, 0)
+    deployment_id = store._deployment_id
+    prefix = verify_chain(deployment_id, rows.span(1, seq)) if seq else None
+    if verify_chain(deployment_id, rows.span(seq+1, rows.tip), state=prefix) != state:
         raise StoreError('audit')
-    # #3433: one pass over the whole history, split at the prune anchor so the
-    # anchor is checked against the state at its row (the same fold as before,
-    # without hashing the prefix twice).
-    seq = 0 if anchor == EMPTY_ANCHOR else anchor['audit_anchor_seq']
-    if seq > len(exported):
+    if anchor != EMPTY_ANCHOR and checkpoint(deployment_id, prefix,
+            [(n, rows.at(n)['hash']) for n,h in json.loads(anchor['audit_anchor_pins'])],
+            at_utc=rows.at(seq)['at_utc']) != anchor:
         raise StoreError('audit')
-    prefix = verify_chain(deployment_id,rows[:seq]) if seq else None
-    verify_chain(deployment_id,rows[seq:],state=prefix)
-    if anchor != EMPTY_ANCHOR and checkpoint(deployment_id,prefix,
-            [(n,rows[n-1]['hash']) for n,h in json.loads(anchor['audit_anchor_pins'])], at_utc=rows[seq-1]['at_utc']) != anchor:
-        raise StoreError('audit')
-    return rows
+    return anchor
 
 
-async def _assemble(store, sink, *, full=False, listing=None):
-    exported = await _exports(sink, listing)
-    local,anchor = await asyncio.to_thread(partial(_audit_view, store, full=full))
-    rows = await asyncio.to_thread(_verify_assembled,store._deployment_id,exported,local,anchor)
+async def _assemble(store, sink, rows, *, full=False, listing=None):
+    await _exports(sink, listing, stage=rows)
+    exported = rows.tip
+    anchor = await _work(_verify_assembled, store, rows, exported, full)
     if anchor != EMPTY_ANCHOR:
         seq = anchor['audit_anchor_seq']
         key = getattr(sink, 'prefix', PREFIX)+'_anchors/'+str(seq)+'-'+anchor['audit_anchor_digest']+'.json'
         if await sink.get(key) != encode(dict(deployment_id=store._deployment_id,schema_version=1,**anchor)):
             raise StoreError('audit')
-    return rows,exported,anchor
+    return exported,anchor
 
 
 async def verify_store_and_exports(store, sink):
@@ -257,40 +335,41 @@ async def verify_store_and_exports(store, sink):
     On a store that has a verification checkpoint (Core's daily process,
     #3433) it records the chain and export prefix it proved.
     """
-    with store._export_lock():
-        rows = (await _full_assembly(store, sink, full=True))[0]
+    with store._export_lock(), _scratch() as rows:
+        await _full_assembly(store, sink, rows, full=True)
         # The assembly verified exactly these rows from the genesis: return their head.
-        return rows[-1]['hash'] if rows else store._deployment_id
+        return rows.at(rows.tip)['hash'] if rows.tip else store._deployment_id
 
 
-async def _full_assembly(store, sink, *, full=False):
+async def _full_assembly(store, sink, rows, *, full=False):
     """Today's complete assembly; record the export prefix it proved on a checkpointed store."""
     started = verification.now(store) if verification.path(store) is not None else None
     listing = await sink.keys()
-    rows,exported,anchor = await _assemble(store, sink, full=full, listing=listing)
-    claims = await _claims(store,sink,rows,len(exported),keys=listing)
+    exported,anchor = await _assemble(store, sink, rows, full=full, listing=listing)
+    claims = await _claims(store,sink,rows,exported,keys=listing)
     if started is not None:
-        _, data, claims = await _listing(sink, listing)
-        tip = len(exported)
+        _, data, claim_keys = await _listing(sink, listing)
+        tip = exported
         def record():
             covered = [key for key, match in data.items() if int(match[3]) <= tip]
-            covered += [key for key, first in claims.items() if first <= tip]
+            covered += [key for key, first in claim_keys.items() if first <= tip]
             verification.record_exports(store, getattr(sink, 'prefix', PREFIX), tip, covered, started)
-        await asyncio.to_thread(record)
-    return rows,exported,anchor,claims
+        await _work(record)
+    return exported,anchor,claims
 
 
-def _window_view(store, base):
+def _window_view(store, base, rows):
     """Verify the store (from its checkpoint) and read the local rows after ``base``."""
     with store._session():
         state = store._verify_state()
         anchor = store._checkpoint_metadata()
         if base < anchor['audit_anchor_seq'] or base > state[2]:
             return None
-        rows = [dict(row) for row in store._db.execute('SELECT * FROM audit_events WHERE seq>? ORDER BY seq', (base,))]
-        if [row['seq'] for row in rows] != list(range(base + 1, state[2] + 1)):
+        rows.base = rows.tip = base
+        rows.read_local(store._db, base)
+        if rows.tip != state[2]:
             raise StoreError('audit')
-        return rows, anchor, state
+        return anchor, state
 
 
 def _window_tip(part, data, claims):
@@ -316,7 +395,7 @@ class _Window:
         self.data, self.listing = data, listing
 
 
-async def _assemble_window(store, sink):
+async def _assemble_window(store, sink, rows):
     """Assemble only what follows the verified export prefix, or None for a full assembly (#3433).
 
     Usable only with a fresh export checkpoint whose covered key set is
@@ -337,17 +416,13 @@ async def _assemble_window(store, sink):
     tip = await asyncio.to_thread(_window_tip, part, data, claims)
     if tip is None:
         return None
-    viewed = await asyncio.to_thread(_window_view, store, base)
+    viewed = await _work(_window_view, store, base, rows)
     if viewed is None:
         return None
-    local, anchor, state = viewed
-    rows = _Rows(local, base)
+    anchor, state = viewed
     if tip > rows.tip:
         raise StoreError('audit')
-    exported = await _exports(sink, listing, select=lambda match: int(match[2]) > base)
-    for seq, row in exported.items():
-        if rows.at(seq) != row:
-            raise StoreError('audit')
+    await _exports(sink, listing, select=lambda match: int(match[2]) > base, stage=rows)
     if anchor != EMPTY_ANCHOR:
         key = prefix+'_anchors/'+str(anchor['audit_anchor_seq'])+'-'+anchor['audit_anchor_digest']+'.json'
         if await sink.get(key) != encode(dict(deployment_id=store._deployment_id,schema_version=1,**anchor)):
@@ -364,11 +439,16 @@ def _claim(store, data, rows):
                 or type(claim['first']) is not int or type(claim['last']) is not int
                 or not 1 <= claim['first'] <= claim['last'] <= rows.tip):
             raise StoreError('audit')
-        group = rows.span(claim['first'], claim['last'])
-        if (any(r['at_utc'][:13] != claim['hour'] for r in group)
-                or sha256(_ndjson(group)).hexdigest() != claim['sha256']):
+        digest = sha256()
+        for row in rows.span(claim['first'], claim['last']):
+            if row['at_utc'][:13] != claim['hour']:
+                raise StoreError('audit')
+            digest.update(encode(row) + b'\n')
+        if digest.hexdigest() != claim['sha256']:
             raise StoreError('audit')
-        return claim, group
+        return claim, rows.span(claim['first'], claim['last'])
+    except StoreError:
+        raise
     except (ValueError, TypeError, KeyError, AttributeError):
         raise StoreError('audit') from None
 
@@ -386,7 +466,7 @@ async def _claims(store, sink, rows, exported, *, keys=None, after=0):
         if int(match[1]) <= after:
             continue
         # #3104: hashing the claimed rows is linear in the batch; keep it off the loop.
-        claim, group = await asyncio.to_thread(_claim,store,await sink.get(key),rows)
+        claim, _ = await _work(_claim,store,await sink.get(key),rows)
         if claim['first'] != int(match[1]) or claim['first'] > exported+1:
             raise StoreError('audit')
         # #1827: a claim starting inside the exported prefix is consumed. Without provider
@@ -402,8 +482,9 @@ async def _claims(store, sink, rows, exported, *, keys=None, after=0):
 
 class PruneResult(int):
     """Deleted row count with explicit checkpoint and retained-receipt diagnostics."""
-    def __new__(cls, deleted, checkpoint_seq, retained_receipts):
+    def __new__(cls, deleted, checkpoint_seq, retained_receipts, *, more=False):
         result = super().__new__(cls,deleted)
+        result.more = more
         result.checkpoint_seq, result.retained_receipts = checkpoint_seq, tuple(retained_receipts)
         return result
 
@@ -473,27 +554,106 @@ def _table_pins(db, last, candidates):
     return pinned
 
 
+def _evidence_rows(db, query):
+    """Keyset pages in the caller's snapshot. PostgreSQL buffers each result."""
+    after = 0
+    while True:
+        page = db.execute(query + ' AND seq>? ORDER BY seq LIMIT ?', (after, AUDIT_PAGE)).fetchall()
+        yield from page
+        if len(page) < AUDIT_PAGE:
+            return
+        after = page[-1]['seq']
+
+
+def _implicit_originals(db, pending):
+    """Legacy rows name the original through UUID5 only. Keep just matching ids."""
+    if pending:
+        for row in _evidence_rows(db, "SELECT seq,event_id FROM audit_events WHERE outcome='committed'"):
+            original = row['event_id']
+            for variant in _variants(original):
+                if variant in pending:
+                    yield variant, original
+
+
+def _mesh_key(row, field='settles_event_id'):
+    detail = _detail(row)
+    incarnation, link = detail.get('space_incarnation'), detail.get(field)
+    if type(incarnation) is str and type(link) is str and incarnation and link:
+        return row['target_id'], incarnation, link
+    return None
+
+
+def _mesh_closures(db, rows):
+    """Latest matching closure for each recovery key, in one ordered scan."""
+    closed = {_mesh_key(r): 0 for r in rows if r['action'] == 'mesh.recovery.attempt'
+              and r['outcome'] in ('attempted', 'uncertain')}
+    if closed:
+        for row in _evidence_rows(db, "SELECT seq,action,target_id,detail,outcome FROM audit_events WHERE "
+                                  "((action='mesh.recovery.reconcile' AND outcome='committed') OR outcome='admitted')"):
+            if row['outcome'] == 'admitted':
+                if not (row['action'].startswith('mesh.') and row['action'].endswith('.admit')):
+                    continue
+                key = _mesh_key(row, 'supersedes_event_id')
+            else:
+                key = _mesh_key(row)
+            if key is not None and key in closed:
+                closed[key] = row['seq']
+    return closed
+
+
+def _settlement_evidence(db, rows):
+    """Look beyond the adoption boundary without indexing the whole suffix."""
+    links, implicit = set(), set()
+    for row in rows:
+        if row['outcome'] not in ('attempted', 'uncertain') or row['action'] == 'mesh.recovery.attempt':
+            continue
+        link = _detail(row).get('settles_event_id')
+        if type(link) is str:
+            # Never bind arbitrary decoded detail to SQL, even on damaged history.
+            try:
+                if str(UUID(link)) == link:
+                    links.add(link)
+            except ValueError:
+                pass
+        elif link is None and row['outcome'] == 'attempted':
+            implicit.add(row['event_id'])
+    originals = {}
+    for variant, original in _implicit_originals(db, implicit):
+        if str(uuid5(UUID(original), 'attempted')) == variant:
+            originals[variant] = original if variant not in originals else None
+            links.add(original)
+    committed = {}
+    for group in batched(links, 400):
+        args = ','.join('?' for _ in group)
+        for row in db.execute(f"SELECT * FROM audit_events WHERE event_id IN ({args}) AND outcome='committed'", group):
+            committed[row['event_id']] = row
+    missing = links.difference(committed)
+    refused, uncertain, uncertain_ids = {}, set(), set()
+    # A refusal counts only if unique. An uncertainty vetoes it by link or by id.
+    variants = {variant for link in missing for variant in _variants(link)}
+    if missing:
+        for row in _evidence_rows(db, "SELECT * FROM audit_events WHERE outcome IN ('refused','uncertain')"):
+            link = _detail(row).get('settles_event_id')
+            if row['outcome'] == 'uncertain' and row['event_id'] in variants:
+                uncertain_ids.add(row['event_id'])
+            if type(link) is not str or link not in missing:
+                continue
+            if row['outcome'] == 'uncertain':
+                uncertain.add(link)
+            else:
+                refused[link] = row if link not in refused else None
+    return originals, committed, refused, uncertain, uncertain_ids
+
+
 def _pin_state(store, last, live_notes=None, cutoff=None, guard=None):
     """Keep publications and unresolved attempts until their exact settlement.
 
     ``guard``, a list, receives the table-dependent candidates and pins so a
     later writer transaction can prove they did not change (#3433).
     """
-    from uuid import UUID, uuid5
-    rows = [dict(r) for r in store._db.execute('SELECT * FROM audit_events ORDER BY seq')]
-    committed = {r['event_id']: r for r in rows if r['outcome'] == 'committed'}
-    refused, uncertain = {}, set()
-    uncertain_ids = {r['event_id'] for r in rows if r['outcome'] == 'uncertain'}
-    for candidate in rows:
-        if candidate['outcome'] not in ('refused', 'uncertain'):
-            continue
-        try:
-            target_id = json.loads(candidate['detail']).get('settles_event_id')
-            if type(target_id) is str:
-                (refused.setdefault(target_id, []).append(candidate) if candidate['outcome'] == 'refused'
-                 else uncertain.add(target_id))
-        except (ValueError, TypeError, AttributeError):
-            pass
+    # The prefix consists only of previous pins and the bounded new batch.
+    rows = [dict(r) for r in store._db.execute('SELECT * FROM audit_events WHERE seq<=? ORDER BY seq', (last,))]
+    originals, committed, refused, uncertain, uncertain_ids = _settlement_evidence(store._db, rows)
     candidates = _pin_candidates(rows, last)
     tabled = _table_pins(store._db, last, candidates)
     if guard is not None:
@@ -510,25 +670,13 @@ def _pin_state(store, last, live_notes=None, cutoff=None, guard=None):
         if receipt is False or receipt is not None and (live_notes is None or receipt[0] not in live_notes
                                                           or receipt[1] in live_notes[receipt[0]]):
             pinned[row['seq']] = row['hash']
+    mesh = _mesh_closures(store._db, rows)
     settled, unsettled = [], []
     for row in rows:
         if row['seq'] > last or row['outcome'] not in ('uncertain', 'attempted'):
             continue
         if row['action'] == 'mesh.recovery.attempt':
-            detail = json.loads(row['detail'])
-            link = detail.get('settles_event_id')
-            closed = False
-            for candidate in rows:
-                if candidate['seq'] <= row['seq'] or candidate['target_id'] != row['target_id']:
-                    continue
-                other = json.loads(candidate['detail'])
-                if other.get('space_incarnation') != detail.get('space_incarnation'):
-                    continue
-                closed |= (candidate['action'] == 'mesh.recovery.reconcile' and candidate['outcome'] == 'committed'
-                           and other.get('settles_event_id') == link)
-                closed |= (candidate['action'].startswith('mesh.') and candidate['action'].endswith('.admit')
-                           and candidate['outcome'] == 'admitted' and other.get('supersedes_event_id') == link)
-            if closed:
+            if mesh[_mesh_key(row)] > row['seq']:
                 if row['seq'] not in pinned:
                     settled.append(row['seq'])
             else:
@@ -546,10 +694,11 @@ def _pin_state(store, last, live_notes=None, cutoff=None, guard=None):
             if short_registered:
                 detail.pop('effect')
             if event_id is None and row['outcome'] == 'attempted':
-                matches = [event for event in committed if str(uuid5(UUID(event), 'attempted')) == row['event_id']]
-                if len(matches) != 1:
+                event_id = originals.get(row['event_id'])
+                if event_id is None:
                     raise ValueError
-                event_id = matches[0]
+            if str(UUID(event_id)) != event_id:
+                raise ValueError
             from .audit import operator_settlement
             operator = operator_settlement(store._db, row, event_id)
             if operator is not None:
@@ -569,11 +718,9 @@ def _pin_state(store, last, live_notes=None, cutoff=None, guard=None):
                     settled.append(row['seq'])
                 continue
             if target is None and row['outcome'] == 'attempted' and (row['action'] in ('mid.write', 'long.commit', 'backup.restore') or short_registered):
-                candidates = refused.get(event_id, [])
-                uncertain_id = str(uuid5(UUID(event_id), 'uncertain'))
-                if len(candidates) != 1 or event_id in uncertain or uncertain_id in uncertain_ids:
+                if event_id in uncertain or str(uuid5(UUID(event_id), 'uncertain')) in uncertain_ids:
                     raise ValueError
-                target = candidates[0]
+                target = refused.get(event_id)
             if target is None:
                 raise ValueError
             target_detail = json.loads(target['detail'])
@@ -582,7 +729,7 @@ def _pin_state(store, last, live_notes=None, cutoff=None, guard=None):
                     raise ValueError
                 if target['action'] == 'short.write' and target_detail.get('reason') in ('not_admitted', 'deadline'):
                     target_detail.pop('reason')
-            if (str(UUID(event_id)) != event_id or str(uuid5(UUID(event_id), row['outcome'])) != row['event_id']
+            if (str(uuid5(UUID(event_id), row['outcome'])) != row['event_id']
                     or target['seq'] <= row['seq'] or target_detail != detail
                     or any(row[k] != target[k] for k in ('actor_kind', 'actor_id', 'credential_kind',
                                                            'credential_id', 'action', 'target_kind', 'target_id'))):
@@ -692,7 +839,7 @@ def settled_mark(store, space_ids, *, pending_upto=None):
     seq, hash_ = (tail['seq'], tail['hash']) if tail is not None else (0, None)
     upto = seq if pending_upto is None else pending_upto
     scope = None if space_ids is None else frozenset(space_ids)
-    links, implicit = set(), []
+    links, implicit = set(), set()
     for row in store._db.execute("SELECT event_id,outcome,detail FROM audit_events "
                                  "WHERE seq<=? AND outcome IN ('attempted','uncertain')", (upto,)):
         detail = _detail(row)
@@ -700,18 +847,13 @@ def settled_mark(store, space_ids, *, pending_upto=None):
             continue
         links.update(_references(row, detail))
         if type(detail.get('settles_event_id')) is not str:
-            implicit.append(row['event_id'])
+            implicit.add(row['event_id'])
     if implicit:
         # An attempt without an explicit link names its original only through
         # uuid5(original, 'attempted'); recover the original from the commits.
-        originals = {}
-        for row in store._db.execute("SELECT event_id FROM audit_events WHERE outcome='committed'"):
-            for variant in _variants(row['event_id']):
-                originals[variant] = row['event_id']
-        for event_id in implicit:
-            if event_id in originals:
-                links.add(originals[event_id])
-                links.update(_variants(originals[event_id]))
+        for _, original in _implicit_originals(store._db, implicit):
+            links.add(original)
+            links.update(_variants(original))
     return SettledMark(seq, hash_, store._checkpoint_metadata(), upto, scope, frozenset(links))
 
 
@@ -865,41 +1007,60 @@ class AuditExporter:
             local, anchor = await asyncio.to_thread(_audit_view, self.store)
             if anchor == EMPTY_ANCHOR:
                 return local
-            rows, exported, _ = await _assemble(self.store, self.sink)
-            await _claims(self.store, self.sink, rows, len(exported))
-            return rows
+            with _scratch() as rows:
+                exported, _ = await _assemble(self.store, self.sink, rows)
+                await _claims(self.store, self.sink, rows, exported)
+                return await _work(list, rows.span(1, rows.tip))
+
+    def _candidate(self, rows, first, hour, shutdown):
+        bucket = rows.at(first)['at_utc'][:13]
+        if not shutdown and bucket >= hour:
+            return None
+        digest, size, last = sha256(), 0, first - 1
+        for seq, line in enumerate(rows.lines(first, rows.tip), first):
+            if size + len(line) > self.max_bytes or json.loads(line)['at_utc'][:13] != bucket:
+                break
+            digest.update(line)
+            size, last = size + len(line), seq
+        if last < first:
+            raise StoreError('audit')
+        return dict(deployment_id=self.store._deployment_id, first=first, last=last,
+                    hour=bucket, sha256=digest.hexdigest())
+
+    def _payload(self, rows, claim):
+        # A pending reservation can predate a reduction of the writer batch size.
+        limit = max(self.max_bytes, getattr(self.sink, 'max_bytes', 32*1024*1024))
+        lines, size = [], 0
+        for line in rows.lines(claim['first'], claim['last']):
+            size += len(line)
+            if size > limit:
+                raise StoreError('verification_failed')
+            lines.append(line)
+        data = b"".join(lines)
+        if sha256(data).hexdigest() != claim['sha256']:
+            raise StoreError('audit')
+        return data
 
     async def export(self, *, now=None, shutdown=False):
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None:
             raise StoreError('input')
         hour = now.astimezone(timezone.utc).strftime('%Y-%m-%dT%H')
-        with self.store._export_lock():
-            window = await _assemble_window(self.store, self.sink)
+        with self.store._export_lock(), _scratch() as rows:
+            window = await _assemble_window(self.store, self.sink, rows)
             if window is None:
-                rows,exported,anchor,claims = await _full_assembly(self.store, self.sink)
-                rows, exported_tip = _Rows(rows), len(exported)
+                exported_tip, _, claims = await _full_assembly(self.store, self.sink, rows)
             else:
-                rows, exported_tip = window.rows, window.exported_tip
+                exported_tip = window.exported_tip
                 claims = await _claims(self.store, self.sink, rows, exported_tip, keys=window.listing, after=rows.base)
             first, written = exported_tip+1, []
             while first <= rows.tip:
                 if first in claims:
                     claim = claims[first]
                 else:
-                    bucket, size, last = rows.at(first)['at_utc'][:13], 0, first-1
-                    if not shutdown and bucket >= hour:
+                    candidate = await _work(self._candidate, rows, first, hour, shutdown)
+                    if candidate is None:
                         break
-                    for row in rows.span(first, rows.tip):
-                        length = len(encode(row))+1
-                        if row['at_utc'][:13] != bucket or size+length > self.max_bytes:
-                            break
-                        size, last = size+length, row['seq']
-                    if last < first:
-                        raise StoreError('audit')
-                    group = rows.span(first, last)
-                    candidate = dict(deployment_id=self.store._deployment_id,first=first,last=last,hour=bucket,
-                                     sha256=sha256(_ndjson(group)).hexdigest())
                     key = getattr(self.sink, 'prefix', PREFIX)+'_batches/'+str(first)+'.json'
                     data = encode(candidate)
                     # Reserve boundaries before issuing the data PUT. A claim is owned only
@@ -909,14 +1070,14 @@ class AuditExporter:
                     if created and await self.sink.get(key) == data:
                         claim = candidate
                     else:
-                        claim, group = _claim(self.store,await self.sink.get(key),rows)
+                        claim, _ = await _work(_claim, self.store,await self.sink.get(key),rows)
                         if claim['first'] != first:
                             raise StoreError('audit')
-                group = rows.span(first, claim['last'])
-                key = f"{getattr(self.sink, 'prefix', PREFIX)}{group[0]['at_utc'][:10]}/{first}-{claim['last']}.ndjson"
-                data = _ndjson(group)
+                key = f"{getattr(self.sink, 'prefix', PREFIX)}{claim['hour'][:10]}/{first}-{claim['last']}.ndjson"
+                data = await _work(self._payload, rows, claim)
                 if not await self.sink.create(key, data) and await self.sink.get(key) != data:
                     raise StoreError('audit')
+                del data
                 written.append(key)
                 first = claim['last']+1
             return tuple(written)
@@ -928,16 +1089,12 @@ class AuditExporter:
         if now.tzinfo is None or type(retention_days) is not int or retention_days < 1:
             raise StoreError('input')
         cutoff = (now.astimezone(timezone.utc)-timedelta(days=retention_days)).isoformat(timespec='microseconds').replace('+00:00','Z')
-        with self.store._export_lock():
-            window = await _assemble_window(self.store, self.sink)
+        with self.store._export_lock(), _scratch() as rows:
+            window = await _assemble_window(self.store, self.sink, rows)
             if window is None:
-                rows,exported,old_anchor,_ = await _full_assembly(self.store, self.sink)
-                last = old_anchor['audit_anchor_seq']
-                for row in rows[last:]:
-                    if row['seq'] > len(exported) or row['at_utc'] >= cutoff:
-                        break
-                    last = row['seq']
-                attempts = rows
+                exported, old_anchor, _ = await _full_assembly(self.store, self.sink, rows)
+                last = await asyncio.to_thread(_eligible_last, self.store, old_anchor['audit_anchor_seq'], exported, cutoff)
+                attempts = rows.span(1, rows.tip)
             else:
                 # #3433: only what follows the verified export prefix was read and compared.
                 await _claims(self.store, self.sink, window.rows, window.exported_tip, keys=window.listing,
@@ -945,8 +1102,13 @@ class AuditExporter:
                 old_anchor = window.anchor
                 last = await asyncio.to_thread(_eligible_last, self.store, old_anchor['audit_anchor_seq'],
                                                window.exported_tip, cutoff)
+            # Bound the work of one atomic adoption. The next pass resumes
+            # at this verified anchor, including when a long backlog exists.
+            eligible = last
+            last = min(last, old_anchor['audit_anchor_seq'] + MAX_PRUNE_ROWS)
+            if window is not None:
                 attempts = await asyncio.to_thread(_local_attempts, self.store, last)
-            last = await asyncio.to_thread(_worker_prune_limit, self.store, attempts, last, old_anchor['audit_anchor_seq'])
+            last = await _work(_worker_prune_limit, self.store, attempts, last, old_anchor['audit_anchor_seq'])
             if last == old_anchor['audit_anchor_seq'] and old_anchor['audit_anchor_pins'] == '[]':
                 # Nothing is eligible and nothing is retained: the pin pass could only return [].
                 return PruneResult(0,last,())
@@ -969,15 +1131,35 @@ class AuditExporter:
                 with self.store._session():
                     guard = []
                     retained, settled = _retained_pins(self.store, last, live_notes, cutoff, guard)
-                    return retained, settled, settled_mark(self.store, None, pending_upto=last), guard[0]
-            retained_pins, settled, mark, (candidates, tabled) = await asyncio.to_thread(pins)
+                    pinned = dict(retained)
+                    deletable = [r[0] for r in self.store._db.execute(
+                        "SELECT seq FROM audit_events WHERE seq<=? AND outcome NOT IN ('uncertain','attempted')", (last,))
+                        if r[0] not in pinned] + settled
+                    mark = settled_mark(self.store, None, pending_upto=last)
+                    if len(deletable) > MAX_PRUNE_ROWS:
+                        # Old pins can become releasable en masse. Drain them at
+                        # the existing anchor, attempts first so every deferred
+                        # attempt keeps its proof. Leave the new prefix intact.
+                        old = dict(json.loads(old_anchor['audit_anchor_pins']))
+                        release = [seq for seq in settled if seq in old]
+                        if not release:
+                            release = [seq for seq in deletable if seq in old]
+                        deletable = release[:MAX_PRUNE_ROWS]
+                        for seq in deletable:
+                            del old[seq]
+                        retained = [[seq, value] for seq, value in old.items()]
+                        return retained, deletable, True, mark, guard[0]
+                    return retained, deletable, False, mark, guard[0]
+            retained_pins, deletable, deferred, mark, (candidates, tabled) = await asyncio.to_thread(pins)
+            if deferred:
+                last = old_anchor['audit_anchor_seq']
             if last == old_anchor['audit_anchor_seq'] and retained_pins == json.loads(old_anchor['audit_anchor_pins']):
                 return PruneResult(0,last,(n for n,h in retained_pins))
             # #3104: the verification below is linear in the pruned rows and runs under
             # the Core lease; keep it off the loop that renews it.
             if window is None:
-                verified = await asyncio.to_thread(verify_chain,self.store._deployment_id,rows[:last])
-                at_utc = rows[last-1]['at_utc']
+                verified = await _work(verify_chain,self.store._deployment_id,rows.span(1, last))
+                at_utc = rows.at(last)['at_utc']
             else:
                 # Round 1 (#3433): the commit also deletes old retained rows whose
                 # pins this prune releases; re-read their exports as well.
@@ -1007,14 +1189,10 @@ class AuditExporter:
                 if self.store._db.execute("SELECT 1 FROM audit_events WHERE seq>? AND action='authority.auth_mode' LIMIT 1",
                                           (mark.seq,)).fetchone() is not None:
                     refuse()
-                if _table_pins(self.store._db, last, candidates) != tabled:
+                if _table_pins(self.store._db, mark.pending_upto, candidates) != tabled:
                     refuse()
                 self.store._db.execute('UPDATE deployment SET '+','.join(f'{k}=?' for k in ANCHOR_COLUMNS)+' WHERE singleton=1',
                                        tuple(state[k] for k in ANCHOR_COLUMNS))
-                pinned = {seq for seq, _ in retained_pins}
-                deletable = [r[0] for r in self.store._db.execute(
-                    "SELECT seq FROM audit_events WHERE seq<=? AND outcome NOT IN ('uncertain','attempted')", (last,))
-                    if r[0] not in pinned] + settled
                 for offset in range(0, len(deletable), 500):
                     chunk = deletable[offset:offset + 500]
                     self.store._db.execute('DELETE FROM audit_events WHERE seq IN (' + ','.join('?' for _ in chunk) + ')', chunk)
@@ -1030,4 +1208,6 @@ class AuditExporter:
                         raise
             old_pins = len(json.loads(old_anchor['audit_anchor_pins']))
             retained = json.loads(state['audit_anchor_pins'])
-            return PruneResult(last-old_anchor['audit_anchor_seq']+old_pins-len(retained),last,(n for n,h in retained))
+            advanced = last - old_anchor['audit_anchor_seq']
+            return PruneResult(advanced + old_pins - len(retained), last, (n for n,h in retained),
+                               more=deferred or (last < eligible and advanced == MAX_PRUNE_ROWS))

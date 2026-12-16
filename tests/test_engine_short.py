@@ -428,3 +428,284 @@ def test_short_engine_enumerates_single_writesink_call_site() -> None:
     assert site["method"] == "LiveService.write_note"
     assert "{space_id}/live/" in site["key_pattern"]
     assert site["content_type"] == "text/plain; charset=utf-8"
+
+
+# =============================================================================
+# #3749 — every note is reachable page by page; a page reads only its notes
+# =============================================================================
+
+
+def _paged_space(count, *, categories=("observation",)):
+    """``count`` notes, oldest first, named like the product names them."""
+    storage = LiveFakeStorage()
+    storage.objects["space-a/_meta.json"] = "{}"
+    for index in range(count):
+        category = categories[index % len(categories)]
+        stamp = f"20260101T{index // 3600:02}{index // 60 % 60:02}{index % 60:02}"
+        storage.objects[f"space-a/live/{stamp}_cline_{category}_{index:08x}.md"] = (
+            f'---\ntimestamp: "2026-01-01T{index // 3600:02}:{index // 60 % 60:02}:{index % 60:02}+00:00"\n'
+            f'agent: "cline"\ncategory: "{category}"\ntags: []\n---\n\nnote {index} find-me\n'
+        )
+    return storage
+
+
+class _CountingReads:
+    def __init__(self, storage):
+        self.storage, self.gets = storage, []
+        original = storage.get
+
+        async def get(key):
+            self.gets.append(key)
+            return await original(key)
+        storage.get = get
+        whole = storage.list_and_get
+
+        async def list_and_get(prefix, *args, **kwargs):
+            rows = await whole(prefix, *args, **kwargs)
+            self.gets.extend(row["key"] for row in rows)  # every body returned counts as read
+            return rows
+        storage.list_and_get = list_and_get
+
+
+async def _pages(call, **kwargs):
+    pages, cursor = [], ""
+    while True:
+        page = await call(cursor=cursor, **kwargs)
+        pages.append(page)
+        if not page["has_more"]:
+            return pages
+        assert page["next_cursor"] and page["notes"]
+        cursor = page["next_cursor"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["read_notes", "search_notes"])
+async def test_every_note_is_reached_page_by_page_without_duplicate_or_gap(method) -> None:
+    storage = _paged_space(230)
+    _set_token("cline")
+    service = LiveService()
+
+    async def call(**kwargs):
+        if method == "read_notes":
+            return await service.read_notes("space-a", limit=50, **kwargs)
+        return await service.search_notes("space-a", "find-me", limit=50, **kwargs)
+
+    with patch("live_mem.core.live.get_storage", return_value=storage):
+        pages = await _pages(call)
+        first = await call()
+    names = [note["filename"] for page in pages for note in page["notes"]]
+    assert [len(page["notes"]) for page in pages] == [50, 50, 50, 50, 30]
+    assert len(names) == len(set(names)) == 230 and set(names) == {k.rsplit("/", 1)[1] for k in storage.objects if "/live/" in k}
+    assert names == sorted(names, reverse=True)
+    assert pages[-1]["next_cursor"] == "" and pages[-1]["has_more"] is False
+    # Without a cursor: today's first page and today's fields (plus next_cursor).
+    assert first == pages[0] and {"status", "space_id", "notes", "total", "has_more", "next_cursor"} <= set(first)
+    assert first["total"] == 50 and first["has_more"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["read_notes", "search_notes"])
+@pytest.mark.parametrize("tail", ["é" * 40 + "日本", "x" * 400 + "_" + "y" * 19, "é" * 300])
+async def test_a_unicode_or_long_stored_key_at_a_page_boundary_is_still_paged_through(method, tail) -> None:
+    """#3885: every page ends on such a key (limit 1), so every cursor must roundtrip."""
+    storage = _paged_space(0)
+    for index in range(5):
+        storage.objects[f"space-a/live/20260101T0000{index:02}_cline_observation_{tail}{index}.md"] = (
+            f'---\ntimestamp: "2026-01-01T00:00:0{index}+00:00"\nagent: "cline"\ncategory: "observation"\n'
+            f'tags: []\n---\n\nnote {index} find-me\n')
+    _set_token("cline")
+    service = LiveService()
+
+    async def call(**kwargs):
+        if method == "read_notes":
+            return await service.read_notes("space-a", limit=1, **kwargs)
+        return await service.search_notes("space-a", "find-me", limit=1, **kwargs)
+
+    with patch("live_mem.core.live.get_storage", return_value=storage):
+        pages = await _pages(call)
+    names = [note["filename"] for page in pages for note in page["notes"]]
+    assert len(names) == len(set(names)) == 5 and names == sorted(names, reverse=True)
+    assert pages[-1]["next_cursor"] == ""
+
+
+def _token(**fields):
+    import base64
+    import json
+    raw = json.dumps({"v": 1, "after": "a/b", "ts": "", **fields}, separators=(",", ":"), ensure_ascii=False)
+    return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+
+
+def test_a_legacy_ascii_escaped_token_still_decodes_and_the_key_ceiling_holds() -> None:
+    import base64
+    import json
+    from live_mem.core.live import LiveCursorError, decode_cursor, encode_cursor
+    legacy = base64.urlsafe_b64encode(json.dumps(  # what the first release issued: ASCII-escaped
+        {"v": 1, "after": "20260101T000000_é.md", "ts": "2026-01-01"}, separators=(",", ":")).encode()).decode().rstrip("=")
+    assert decode_cursor(legacy) == ("20260101T000000_é.md", "2026-01-01")
+    key = "é" * 512  # exactly the 1024-byte ceiling
+    assert decode_cursor(encode_cursor(key, "2026-01-01T00:00:00+00:00")) == (key, "2026-01-01T00:00:00+00:00")
+    quotes, stamp = '"' * 1024, "2026-01-01T00:00:00.000000+00:00"  # worst case: each quote escapes to two bytes
+    assert decode_cursor(encode_cursor(quotes, stamp)) == (quotes, stamp)
+    for refused in (_token(after="é" * 513), _token(after="a\nb"), _token(after="a\\b"), _token(after="a/../b"),
+                    _token(after="a//b"), _token(after="")):
+        with pytest.raises(LiveCursorError):
+            decode_cursor(refused)
+
+
+@pytest.mark.asyncio
+async def test_a_page_reads_only_its_own_notes() -> None:
+    storage = _paged_space(2000)
+    counter = _CountingReads(storage)
+    _set_token("cline")
+    with patch("live_mem.core.live.get_storage", return_value=storage):
+        page = await LiveService().read_notes("space-a", limit=20)
+    assert len(page["notes"]) == 20 and page["has_more"] is True
+    notes_read = [key for key in counter.gets if '/live/' in key]
+    assert len(notes_read) <= 50 < 2000  # one read batch, never the whole live/ prefix
+
+
+@pytest.mark.asyncio
+async def test_paging_is_stable_under_concurrent_writes() -> None:
+    storage = _paged_space(60)
+    _set_token("cline")
+    service = LiveService()
+    with patch("live_mem.core.live.get_storage", return_value=storage):
+        first = await service.read_notes("space-a", limit=20)
+        for index in range(100, 105):  # newer notes arrive between two pages
+            storage.objects[f"space-a/live/20260102T0000{index - 100:02}_cline_observation_{index:08x}.md"] = (
+                '---\ntimestamp: "2026-01-02T00:00:00+00:00"\nagent: "cline"\ncategory: "observation"\ntags: []\n---\n\nnew\n')
+        second = await service.read_notes("space-a", limit=20, cursor=first["next_cursor"])
+        third = await service.read_notes("space-a", limit=20, cursor=second["next_cursor"])
+    seen = [n["filename"] for page in (first, second, third) for n in page["notes"]]
+    assert len(seen) == len(set(seen)) == 60 and third["has_more"] is False  # none skipped, none repeated
+
+
+@pytest.mark.asyncio
+async def test_filtered_pages_stop_exactly_when_nothing_matches_any_more() -> None:
+    storage = _paged_space(30, categories=("observation", "decision"))
+    _set_token("cline")
+    service = LiveService()
+    with patch("live_mem.core.live.get_storage", return_value=storage):
+        pages = await _pages(lambda **k: service.read_notes("space-a", limit=10, category="observation", **k))
+    assert [len(p["notes"]) for p in pages] == [10, 5] and pages[-1]["has_more"] is False
+    assert all(n["category"] == "observation" for p in pages for n in p["notes"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cursor", ["!!", "e30", "x" * 700, "eyJ2IjoxLCJhZnRlciI6Ii4uLy4uL3gifQ"])
+async def test_a_cursor_this_server_did_not_issue_is_refused(cursor) -> None:
+    from live_mem.core.live import LiveCursorError
+    storage = _paged_space(3)
+    _set_token("cline")
+    with patch("live_mem.core.live.get_storage", return_value=storage):
+        for call in (LiveService().read_notes("space-a", cursor=cursor),
+                     LiveService().search_notes("space-a", "find-me", cursor=cursor)):
+            with pytest.raises(LiveCursorError):
+                await call
+
+
+@pytest.mark.asyncio
+async def test_a_listing_that_ignores_start_after_is_refused_not_looped() -> None:
+    from live_mem.core.live import list_keys
+
+    class Stuck:
+        async def list_objects(self, prefix, max_keys=0, start_after=""):
+            return [{"Key": f"{prefix}{index:04}"} for index in range(max_keys)]  # always the same page
+
+    with pytest.raises(ValueError, match="did not advance"):
+        await list_keys(Stuck(), "space-a/live/", page=5)
+
+
+def _same_second_space():
+    """Notes sharing creation seconds, whose microsecond timestamps run against their key order,
+    plus a second holding 51 notes with one equal timestamp (the legacy stable-sort tie)."""
+    storage = LiveFakeStorage()
+    storage.objects["space-a/_meta.json"] = "{}"
+
+    def put(second, micro, name, category="observation"):
+        storage.objects[f"space-a/live/2026010{second // 100}T0000{second % 100:02}_cline_{category}_{name}.md"] = (
+            f'---\ntimestamp: "2026-01-0{second // 100}T00:00:{second % 100:02}.{micro:06}+00:00"\n'
+            f'agent: "cline"\ncategory: "{category}"\ntags: []\n---\n\nbody {name} find-me\n')
+    for second in (1, 2, 3):
+        for rank, micro in enumerate((900000, 100000, 500000, 300000)):
+            put(second, micro, f"{second:02}{rank:02}{'abcd'[rank]}")  # key order: 900000 first, 100000 second ...
+    for index in range(51):
+        put(7, 250000, f"07{index:02}x")
+    return storage
+
+
+def _legacy_order(storage):
+    from live_mem.core.live import _parse_note
+    notes = [_parse_note(key, value) for key, value in sorted(storage.objects.items()) if "/live/" in key]
+    notes.sort(key=lambda n: n["timestamp"], reverse=True)  # the stable sort of the whole-prefix read
+    return [n["filename"] for n in notes]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["read_notes", "search_notes"])
+@pytest.mark.parametrize("limit", [1, 2, 5, 7, 50])
+async def test_pages_follow_the_order_of_a_whole_prefix_read_across_same_second_boundaries(method, limit) -> None:
+    storage = _same_second_space()
+    _set_token("cline")
+    service = LiveService()
+
+    async def call(**kwargs):
+        if method == "read_notes":
+            return await service.read_notes("space-a", limit=limit, **kwargs)
+        return await service.search_notes("space-a", "find-me", limit=limit, **kwargs)
+
+    with patch("live_mem.core.live.get_storage", return_value=storage):
+        pages = await _pages(call)
+        first = await call()
+    expected = _legacy_order(storage)
+    assert [n["filename"] for p in pages for n in p["notes"]] == expected
+    assert [n["filename"] for n in first["notes"]] == expected[:limit]  # today's first page, ties included
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["read_notes", "search_notes"])
+@pytest.mark.parametrize("limit", [1, 2, 3])
+async def test_a_note_whose_filename_and_timestamp_seconds_differ_is_never_skipped(method, limit) -> None:
+    """Round 2 finding: filename seconds 03/02/01 with timestamp seconds 03/01/02 lost a note."""
+    storage = LiveFakeStorage()
+    storage.objects["space-a/_meta.json"] = "{}"
+    for name_second, stamp_second in ((3, 3), (2, 1), (1, 2)):
+        storage.objects[f"space-a/live/20260101T0000{name_second:02}_cline_observation_{name_second:08x}.md"] = (
+            f'---\ntimestamp: "2026-01-01T00:00:{stamp_second:02}+00:00"\nagent: "cline"\n'
+            f'category: "observation"\ntags: []\n---\n\nbody find-me\n')
+    _set_token("cline")
+    service = LiveService()
+
+    async def call(**kwargs):
+        if method == "read_notes":
+            return await service.read_notes("space-a", limit=limit, **kwargs)
+        return await service.search_notes("space-a", "find-me", limit=limit, **kwargs)
+
+    with patch("live_mem.core.live.get_storage", return_value=storage):
+        pages = await _pages(call)
+    names = [n["filename"] for p in pages for n in p["notes"]]
+    assert sorted(names) == sorted(k.rsplit("/", 1)[1] for k in storage.objects if "/live/" in k)  # none skipped, none repeated
+    assert names == sorted(names, reverse=True)  # the creation second leads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["read_notes", "search_notes"])
+async def test_nested_legacy_notes_are_paged_with_flat_ones_without_omission(method) -> None:
+    """Round 3 finding: live/_origin/ legacy notes at seconds 03 and 02 and a flat note at 04 lost the flat one."""
+    storage = LiveFakeStorage()
+    storage.objects["space-a/_meta.json"] = "{}"
+    for subdir, second in (("_origin/", 3), ("_origin/", 2), ("", 4), ("", 1)):
+        storage.objects[f"space-a/live/{subdir}20260101T0000{second:02}_cline_observation_{second:08x}.md"] = (
+            f'---\ntimestamp: "2026-01-01T00:00:{second:02}+00:00"\nagent: "cline"\n'
+            f'category: "observation"\ntags: []\n---\n\nbody find-me\n')
+    _set_token("cline")
+    service = LiveService()
+
+    async def call(**kwargs):
+        if method == "read_notes":
+            return await service.read_notes("space-a", limit=1, **kwargs)
+        return await service.search_notes("space-a", "find-me", limit=1, **kwargs)
+
+    with patch("live_mem.core.live.get_storage", return_value=storage):
+        pages = await _pages(call)
+    assert [n["filename"][13:15] for p in pages for n in p["notes"]] == ["04", "03", "02", "01"]

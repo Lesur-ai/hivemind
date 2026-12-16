@@ -73,6 +73,41 @@ def test_dcr_request_preserves_only_registration_metadata():
         assert result.scope == 'hivemind:read'
 
 
+
+def test_refused_registration_record_is_bounded_and_keeps_no_other_field():
+    # #2655: what a connector sent to a refused hosted registration, for the operator. Unauthenticated input, so the
+    # record merges repeats, evicts the least recently seen past 16 entries and keeps printable ASCII only.
+    from live_mem.core.auth_oauth import RefusedRegistrations
+
+    record = RefusedRegistrations()
+    body = lambda **value: json.dumps(value).encode()
+    record.record('invalid_redirect_uri', body(redirect_uris=['https://a.example/cb'], client_name='A\u0000\u00e9 vendor',
+                                               client_secret='never'), b'Agent/1.0\r\nX-Injected: 1', 't0')
+    record.record('invalid_redirect_uri', body(redirect_uris=['https://a.example/cb'], client_name='A\u0000\u00e9 vendor'),
+                  b'Agent/1.0\r\nX-Injected: 1', 't1')
+    first, = record.entries()
+    assert first == dict(error='invalid_redirect_uri', redirect_uris=['https://a.example/cb'], hidden_redirect_uris=0,
+                         client_name='A vendor', user_agent='Agent/1.0X-Injected: 1', first_seen='t0', last_seen='t1',
+                         count=2)
+    assert 'never' not in json.dumps(record.entries())
+    long_uri = 'https://b.example/' + 'x' * 600
+    record.record('invalid_client_metadata', body(redirect_uris=['https://b.example/\u00e9', long_uri, 7, 'https://ok/'] + ['https://more/'] * 3,
+                                                   client_name='n' * 300), b'u' * 300, 't2')
+    latest = record.entries()[0]
+    assert latest['redirect_uris'] == ['https://ok/'] and latest['hidden_redirect_uris'] == 6
+    assert len(latest['client_name']) == 64 and len(latest['user_agent']) == 128
+    for garbage in (b'not json', b'[1]', b''):
+        record.record('invalid_client_metadata', garbage, None, 't3')
+    assert len(record.entries()) == 2
+    for index in range(20):
+        record.record('invalid_redirect_uri', body(redirect_uris=[f'https://c{index}.example/cb']), None, f'u{index}')
+    entries = record.entries()
+    assert len(entries) == RefusedRegistrations.CAPACITY == 16
+    assert entries[0]['redirect_uris'] == ['https://c19.example/cb'] and entries[-1]['redirect_uris'] == ['https://c4.example/cb']
+    record.record('invalid_redirect_uri', body(redirect_uris=['https://c4.example/cb']), None, 'v')
+    assert record.entries()[0]['redirect_uris'] == ['https://c4.example/cb'] and len(record.entries()) == 16
+
+
 def test_dcr_request_validates_json_and_redirects_before_policy_matching():
     from live_mem.core.auth_oauth_values import MAX_DCR_BYTES, dcr_registration_metadata
 

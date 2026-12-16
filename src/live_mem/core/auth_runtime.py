@@ -176,7 +176,7 @@ class AuthRuntime:
         except Exception:
             return 'space_unavailable'
 
-    async def start(self, *, authority_context=None):
+    async def start(self, *, authority_context=None, worker=False):
         """Open the store, the private stores and the owned jobs, then serve."""
         if self.state == 'starting':
             raise RuntimeRefusal('auth_runtime_state')
@@ -202,7 +202,7 @@ class AuthRuntime:
                 deployment_id=self.authority.deployment_id, image_digest=authority_context.image_digest,
                 now=startup_time, event_id=startup_event, storage_mode=authority_context.storage_mode,
                 probe=authority_context.probe, audit_prefix=authority_context.audit_prefix,
-                auth_mode=getattr(self, '_configured_auth_mode', 'on'), defer_audit=True)
+                auth_mode=getattr(self, '_configured_auth_mode', 'on'), defer_audit=True, worker=worker)
             if self.state != 'starting':
                 raise RuntimeRefusal('auth_runtime_state')
             from .auth_oidc_secrets import OidcConfigurationRefusal, build_oidc_runtime
@@ -229,6 +229,9 @@ class AuthRuntime:
                 raise
             self.oidc_connections, self.oidc_secrets = oidc.connections, oidc.secrets
             self.oidc_pending_user_connections = oidc.pending_user_connections
+            self.oidc_pending_domain_connections = oidc.pending_domain_connections
+            from .auth_oauth import warn_ignored_file_dcr
+            warn_ignored_file_dcr(self)
             record_startup(self.authority, deployment_id=self.authority.deployment_id,
                 image_digest=authority_context.image_digest, now=startup_time, event_id=startup_event,
                 audit_prefix=authority_context.audit_prefix)

@@ -187,6 +187,7 @@ ROUTES = tuple(
         "/access/space",
         "/space-setup",
         "/operations",
+        "/oauth-clients",
         "/step-up",
         "/tenants",
         "/tenant",
@@ -742,6 +743,18 @@ async def store_portal_action(runtime, scope, receive, send):
         except RuntimeRefusal:
             raise ControlError('control_authority') from None
         return await response(send, 200, dict(result, parent_request_id=parent))
+    if value['route'] == 'oauth-dcr':
+        # #2655: the session tenant's hosted DCR profile; the tenant is never taken from the request.
+        oauth = getattr(runtime.native, 'oauth', None)
+        if oauth is None:
+            return await response(send, 503, {'error': 'auth_runtime_adapter'})
+        from ..core.auth_oauth import store_set_dcr_profile
+        try:
+            result = store_set_dcr_profile(runtime.authority, secret, csrf, runtime.clock(), parent, oauth.policy,
+                                           identity.tenant_id, request, retry=(request_digest, '{"status":"committed"}'))
+        except RuntimeRefusal:
+            raise ControlError('control_authority') from None
+        return await response(send, 200, dict(result, parent_request_id=parent))
     if value['route'] == 'deployment-grants':
         if (type(request) is not dict or set(request) != {'target_kind', 'target_id', 'purpose'}
                 or request['target_kind'] != 'user' or type(request['target_id']) is not str
@@ -995,7 +1008,7 @@ class BrowserRouter:
         if not public_browser(scope):
             return await response(send, 404, {"error": "auth_runtime_route"})
         get = path in (PREFIX + "/providers", PREFIX + "/first-operator", PREFIX + "/session", PREFIX + '/access', PREFIX + '/space-setup',
-                       PREFIX + '/access/agent-space', PREFIX + '/operations') or (
+                       PREFIX + '/access/agent-space', PREFIX + '/operations', PREFIX + '/oauth-clients') or (
             path in (PREFIX + '/tenants', PREFIX + '/tenant', PREFIX + '/claude-auto-connect') and scope.get('method') == 'GET')
         if scope.get("method") != ("GET" if get else "POST"):
             return await response(send, 405, {"error": "auth_runtime_route"})
@@ -1063,6 +1076,9 @@ class BrowserRouter:
                 else:
                     raise ControlError('control_input')
                 result = await offload_read(runtime.authority, space_setup_options, runtime, cookie(scope, COOKIE), query, space_id)
+                if result.pop('_automatic_space', None) is not None:
+                    from ..core.auth_portal import space_automatic_state
+                    result['automatic_consolidation'] = await space_automatic_state(space_id)
                 return await response(send, 200, result)
             if path == PREFIX + '/operations':
                 from ..core.auth_portal import (OPERATION_WINDOWS, OPERATOR_HEALTH_BATCH,
@@ -1100,6 +1116,35 @@ class BrowserRouter:
                 except RuntimeRefusal:
                     raise ControlError('control_authority') from None
                 return await response(send, 200, bounded_response('operations', result))
+            if path == PREFIX + '/oauth-clients':
+                # #2655: the deployment operator's OAuth clients and hosted DCR screen.
+                from ..core.auth_oauth import store_oauth_clients_view
+                oauth = getattr(runtime.native, 'oauth', None)
+                if oauth is None:
+                    return await response(send, 503, {'error': 'auth_runtime_adapter'})
+                secret = cookie(scope, COOKIE)
+                raw, after = scope.get('query_string', b''), None
+                if raw:
+                    # The single optional parameter: the client after which the next page of clients starts.
+                    try:
+                        if len(raw) > 256:
+                            raise ValueError
+                        fields = parse_qsl(raw.decode('ascii'), keep_blank_values=True, strict_parsing=True,
+                                           encoding='ascii', errors='strict', max_num_fields=1)
+                    except (ValueError, UnicodeError):
+                        raise ControlError('control_input') from None
+                    if len(fields) != 1 or fields[0][0] != 'clients_after' or not re.fullmatch(r'[!-~]{1,128}', fields[0][1]):
+                        raise ControlError('control_input')
+                    after = fields[0][1]
+                # The whole answer is cut to the read budget (#2655 R1-F2), refusals and client page included.
+                budget = response_budget()
+                try:
+                    result = await offload_read(runtime.authority, runtime.authority.read, None, lambda q: store_oauth_clients_view(
+                        q, secret, runtime.clock(), oauth.policy, oauth.refused, clients_after=after, budget=budget,
+                        measure=_json_bytes))
+                except RuntimeRefusal:
+                    raise ControlError('control_authority') from None
+                return await response(send, 200, bounded_response('oauth-clients', result))
             if path == PREFIX + '/access':
                 from ..core.auth_portal import fit_inventory, grants_page, store_inventory
                 from ..core.auth_oidc_flows import _store_call
@@ -1271,7 +1316,7 @@ class BrowserRouter:
                     return await response(send, 403, refusal())
             if path in (PREFIX + '/access', PREFIX + '/access/actions', PREFIX + '/access/agent-space',
                         PREFIX + '/personal-space/content', PREFIX + '/space-setup', PREFIX + '/operations',
-                        PREFIX + '/access/space'):
+                        PREFIX + '/access/space', PREFIX + '/oauth-clients'):
                 # A failed read or result projection is not evidence that an
                 # admitted operation was refused. Only closed parsing failures
                 # may turn a non-ControlError into a definitive input error.

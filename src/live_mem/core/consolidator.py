@@ -208,20 +208,6 @@ _TOLERATED_DEDUP_REFUSALS = frozenset(
 )
 
 
-def _trash_cleanup_listing(storage):
-    """Read-only lister of SHORT trash keys for a run's storage.
-
-    A native facade lists through the plain storage service (its own listing
-    is capped at 512 objects). An epoch wrapper only adds the epoch proof to
-    effects, so it is looked through; ``get``/``delete`` keep using the
-    wrapped storage and its guards.
-    """
-    from .auth_mid import MidStorage
-    from .local_mode import EpochJobStorage
-    base = storage.inner if isinstance(storage, EpochJobStorage) else storage
-    return base.adapter.runtime.storage if isinstance(base, MidStorage) else storage
-
-
 def _compaction_failed_phase(failure_reason: object) -> str:
     """Map a stable compaction token to the last safely known phase.
 
@@ -5960,21 +5946,8 @@ class ConsolidatorService:
                 # retire an observed-consumed marker without replaying effects.
                 logger.warning("Journal pending-marker cleanup deferred")
 
-        # #1211: bounded, best-effort removal of trash entries proven expired.
-        # Ordinary runs only: an exact GC selection keeps its planned effects.
-        # Notes consumed by isolated sub-units (#1769) count like a batch.
-        if note_keys is None and units_completed > 0:
-            from . import short_trash
-            listing = _trash_cleanup_listing(storage)
-            try:
-                await short_trash.cleanup(
-                    storage, space_id, listing=listing,
-                    write_guard=direct_local_sink._assert_mutation_allowed,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.warning("SHORT trash cleanup deferred — space=%s", space_id)
+        # #3759: expired SHORT trash entries are removed by the daily system
+        # retention pass (core/short_trash_retention.py), not by this run.
 
         duration = round(time.monotonic() - t0, 1)
         logger.info(

@@ -188,10 +188,27 @@ space access and any private restore attribution, and honours the same
 deployment-mode/epoch precondition in its URL. That precondition contains no
 credential and grants no access.
 
-The limits that remain protect individual processing units and format grammar:
-10,000 tar members, an 8 MiB manifest, a 64 MiB JSON record and USTAR's
-8 GiB-minus-one-byte member size. They are independent of whole-archive size.
-LONG v2 is NDJSON, validated using a disposable private SQLite index for
+A complete archive has no member-count and no total-size limit (#3762): capture
+pages the source listing and stages each object in a private file, the archive
+is written and verified member by member, and restore writes and reads back one
+object at a time. The limits that remain protect individual processing units,
+format grammar and archives supplied by a user: a 64 MiB manifest (the manifest
+lists every object, about 200 bytes each, and states how many members follow, so
+an uploaded archive cannot carry more members than it declares however well it
+compresses), a 64 MiB JSON record, USTAR's 8 GiB-minus-one-byte member size, the
+closed member-name grammar, every digest, and the free disk space of the
+transfer's temporary directory (`backup_temporary_capacity`), which also bounds
+what a compressed archive may expand to. Memory holds the object listing (key,
+content type, metadata, path), never object content. A restore is not
+resumable: it needs an empty target, writes every object, reads it back, and
+activates the space only with its final `_meta.json`; a failure after the first
+write leaves the space inactive and the attempt in `recovery_required`, as before.
+The manifest names every member and is validated, once, before any other member
+is read: a member it does not declare is refused at its first header. On the
+SQLite profile Graph's own LONG object transport keeps 10,000 objects per
+namespace: an archive above it is refused at admission, before any target write.
+The in-memory compatibility codec keeps its 10,000 members, 512 MiB and 8 MiB
+manifest. LONG v2 is NDJSON, validated using a disposable private SQLite index for
 cross-record references. Graph records stream through the driver's pages;
 Qdrant exports and restores bounded batches, with no 100,000-point collection
 ceiling or complete JSON snapshot in RAM. Original text, ontology, provenance,

@@ -34,7 +34,8 @@ class ConsolidationContinuation:
         from .job_identity import restore_job_identity
         runtime = self.storage.adapter.runtime
         work = json.loads(self.row['payload'])['work']
-        identity = await restore_job_identity(runtime, work['identity'], self.row['space_id'], work['selected'])
+        identity = await restore_job_identity(runtime, work['identity'], self.row['space_id'], work['selected'],
+                                              job=dict(work, kind=self.row.get('kind')))
         if identity != self.storage.identity:
             self._refuse('control_authority', 'job_identity')
 

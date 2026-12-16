@@ -16,13 +16,18 @@ import tarfile
 import tempfile
 
 from .space_archive import (ArchiveError, require, canonical, load_json, _header,
-                            _key, _metadata, _manifest_header, MAX_MANIFEST, MAX_JSON, MAX_MEMBERS)
+                            _key, _metadata, _manifest_header, MAX_MANIFEST, MAX_JSON)
 
 FORMAT = 'hivemind-space/2'
 CHUNK = 1024 * 1024
 # USTAR's octal size field, not a RAM or whole-backup limit.
 MAX_FILE = 8 * 1024**3 - 1
 RESERVE = 1024**3
+# #3762: a file-backed manifest is JSON like every other record (MAX_JSON). It lists
+# every object, so it, not a member count, is what bounds how many members a
+# supplied archive may declare (about 200 bytes per object). The in-memory
+# compatibility codec keeps MAX_MANIFEST.
+MAX_MANIFEST_FILE = MAX_JSON
 MEMBER = re.compile(r'(?:manifest\.json|data/[0-9]{8}|long/(?:documents|mid_archive)\.(?:json|jsonl))')
 
 
@@ -133,7 +138,6 @@ class _CapacityWriter:
 def encode_files(header, objects, long, workspace):
     _header(header)
     require(set(long) == set(header['namespaces']) and header['space_id']+'/_meta.json' in objects)
-    require(len(objects)+len(long)+1 <= MAX_MEMBERS, 'backup_archive_capacity')
     entries, rows, long_rows = {}, [], {}
     for index, (key, obj) in enumerate(sorted(objects.items())):
         _key(key, header); _metadata(obj['content_type'], obj['metadata'])
@@ -146,7 +150,7 @@ def encode_files(header, objects, long, workspace):
         long_rows[role] = record(member, path); entries[member] = path
     manifest = dict(header, format=FORMAT, objects=rows, long=long_rows)
     metadata = canonical(manifest)
-    require(len(metadata) <= MAX_MANIFEST, 'backup_archive_capacity')
+    require(len(metadata) <= MAX_MANIFEST_FILE, 'backup_archive_capacity')
     path = workspace.new()
     # Worst-case gzip size is slightly above the uncompressed input.
     total = sum(size(value)+1024 for value in entries.values()) + len(metadata)+10240
@@ -175,6 +179,7 @@ def decode_files(path, workspace, *, expected_version, metadata_only=False):
     """Validate gzip, closed USTAR grammar and every hash before any writer."""
     try:
         entries = {}
+        expected, preview = {'manifest.json'}, None  # the members the manifest declares, once read
         metadata_member = None
         # Discarding verified bodies must still bound decompression work by
         # physical capacity, not permit a tiny gzip bomb to consume unbounded CPU.
@@ -194,10 +199,10 @@ def decode_files(path, workspace, *, expected_version, metadata_only=False):
                 info = tarfile.TarInfo.frombuf(block, 'utf-8', 'strict')
                 require(info.type == tarfile.REGTYPE and not info.linkname and not info.pax_headers)
                 require(MEMBER.fullmatch(info.name) and info.name not in entries)
-                require(len(entries) < MAX_MEMBERS, 'backup_archive_capacity')
+                require(preview is None or info.name in expected, 'backup_archive_invalid')
                 require(0 <= info.size <= MAX_FILE, 'backup_archive_capacity')
                 if not entries:
-                    require(info.name == 'manifest.json' and info.size <= MAX_MANIFEST)
+                    require(info.name == 'manifest.json' and info.size <= MAX_MANIFEST_FILE)
                 require(info.size <= remaining_budget, 'backup_temporary_capacity')
                 remaining_budget -= info.size
                 retain = not metadata_only or info.name in ('manifest.json',metadata_member) or info.name.endswith('.json')
@@ -217,15 +222,34 @@ def decode_files(path, workspace, *, expected_version, metadata_only=False):
                 padding = (-info.size) % 512
                 require(not any(_read_exact(source, padding)))
                 entries[info.name] = (value,info.size,hashed.hexdigest())
+                if info.name == 'manifest.json':
+                    # The manifest comes first and names every member that follows:
+                    # a supplied archive cannot carry another one however it
+                    # compresses. Its rows are validated here, once, before any
+                    # further member is read, so each declared member costs the
+                    # manifest bytes it takes.
+                    preview = load_json(small(value,MAX_MANIFEST_FILE),MAX_MANIFEST_FILE)
+                    declared_header = _manifest_header(preview)
+                    require(preview['format'] in ('hivemind-space/1', FORMAT)
+                            and type(preview['objects']) is list and type(preview['long']) is dict
+                            and set(preview['long']) == set(declared_header['namespaces']))
+                    keys = set()
+                    for index, row in enumerate(preview['objects']):
+                        require(type(row) is dict and set(row) == {'key','member','size','sha256','content_type','metadata'}
+                                and type(row['key']) is str and row['key'] not in keys
+                                and row['member'] == f'data/{index:08d}')
+                        keys.add(row['key']); expected.add(row['member'])
+                    extension = '.json' if preview['format'] == 'hivemind-space/1' else '.jsonl'
+                    for role, row in preview['long'].items():
+                        require(type(row) is dict and set(row) == {'member','size','sha256'}
+                                and row['member'] == 'long/'+role+extension)
+                        expected.add(row['member'])
                 if info.name == 'manifest.json' and metadata_only:
-                    preview = load_json(small(value,MAX_MANIFEST),MAX_MANIFEST)
-                    _manifest_header(preview)
-                    require(type(preview['objects']) is list)
                     candidates=[row.get('member') for row in preview['objects'] if type(row) is dict and row.get('key') == preview['space_id']+'/_meta.json']
                     require(len(candidates) == 1 and type(candidates[0]) is str)
                     metadata_member = candidates[0]
         require('manifest.json' in entries)
-        manifest = load_json(small(entries['manifest.json'][0], MAX_MANIFEST), MAX_MANIFEST)
+        manifest = preview  # parsed and validated once, as the manifest was read
         header = _manifest_header(manifest)
         require(manifest['format'] in ('hivemind-space/1', FORMAT))
         require(header['product_version'] == expected_version, 'backup_version_mismatch')

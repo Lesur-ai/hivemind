@@ -57,16 +57,16 @@ reservations, unsafe state and unavailable storage qualification fail closed.
 The interface distinguishes missing rights from a temporarily unavailable
 capability; no token, extra login or legacy administrator workaround is used.
 In **Settings → Automatic consolidation** (also the Configuration space panel),
-a current manager explicitly saves a threshold or inherits the global default.
-This authorizes only automatic consolidation and its existing compaction
-follow-up, while the configuring user remains active with current space
-manage/read/write rights. It continues after logout; neither the browser
-cookie nor an agent credential is a worker credential. Newly unconfigured
-native spaces stay disabled even with a positive instance default. Save `0`
-to stop new admission/effects, or remove the user's current manage grant. A
-deployment operator can also stop it without a grant on the space, which revokes
-the consent; a manager saves a threshold again to restart it (#2196).
-Every idle policy save changes the authorization generation, invalidating old queued work.
+a current manager saves the space's own threshold, or **default** to follow the
+instance setting again (#3721). Automatic consolidation follows the instance
+policy: every space without its own setting uses `AUTO_CONSOLIDATION_THRESHOLD`,
+and the deployment runs it under its own maintenance identity (audited
+`system`/`system`, with the worker fence), with no user consent and no user
+right. The space's setting is stored in the authority store
+(`space_auto_consolidation`, schema step 7), names no user, and survives the
+removal of the person who saved it. Save `0` to stop new admission and effects. A deployment
+operator can also stop it without a grant on the space, which writes `0`; only a
+manager can enable or retune it (#2196).
 During an active automatic run, non-zero/default policy edits are refused. Explicit
 0 remains available: it stops new effects and can leave partial/pending work that
 requires the existing manual recovery procedure.
@@ -79,13 +79,16 @@ The status keeps `capacity_model: store_effect_budget`, `budget_units`,
 eligibility and input preflight recompute the actual selected packet before
 inference. An oversized model plan still refuses before journal/bank writes.
 
-The current consent, user grants, lifecycle, conditional writes and verified
-journal remain the admission authority. Resource sizing grants no additional
-rights. Active personal spaces inherit the instance threshold by default.
-Personal spaces have no lifetime start quota. A common-space consent allows
-at most three automatic starts. The control marker retains the count under
-its `authorization_id` across restarts. Batches allow at most eight bank effects
-including cleanup.
+The instance policy, the space's lifecycle (tenant active, space active, same
+incarnation, outside Mesh), conditional writes and the verified journal remain
+the admission authority, re-checked at every effect. Resource sizing grants no
+additional rights. There is no run quota: a fourth or a tenth run starts like
+the first, and an automatic batch writes as many bank files as a manual one: each
+bank effect is still admitted, journaled and audited one by one. A run
+that fails before consuming any note is retried after one hour; a run that
+consumed notes or whose outcome is uncertain keeps its pending marker until the
+manual recovery. At most four automatic jobs are queued
+at a time; ready spaces take turns in a rotating order.
 Sources and unresolved work are never dropped to fit an allowance.
 
 Automatic compaction sizes apply, possible rollback and retained capture from
@@ -159,14 +162,12 @@ space authority must inspect the reported preimage/result and use the existing
 recovery procedure. The Portal does not automatically retry or regain rights.
 No live restore or migration is implied by these compatibility notes.
 
-Native automatic consent is an additive `automatic_consolidation` B1 collection
-(one stable policy ID per space; a new authorization generation per save).
-Automatic MID effects add an exact user-owned ticket variant without a session
-or credential, and reuse the maintenance payloads above. Historical roots that
-lack the collection keep their signed shape during replay/audit; they do not
-implicitly gain consent. Native control objects retain v1 reads and write v2
-when adding the bounded display result. Source/journal/ACK evidence remains the
-authority for consumption, settlement and uncertain recovery.
+Automatic MID effects use the instance policy's maintenance identity and reuse
+the maintenance payloads above; a durable automatic job stores only the space,
+its incarnation and the purpose. Jobs queued before #3721 under a consent are
+resumed under the policy identity. Native control objects stay readable in
+versions 1 to 3 and are written as version 1 or 2. Source/journal/ACK evidence
+remains the authority for consumption, settlement and uncertain recovery.
 
 Fresh authority genesis includes the additive collection even while it is empty,
 so a newly installed deployment already requires a compatible binary. Existing

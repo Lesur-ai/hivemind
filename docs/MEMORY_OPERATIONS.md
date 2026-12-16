@@ -84,7 +84,9 @@ this wiring does not qualify large-volume ingestion.
 space's pinned embedded archive, use `long_archive_reindex(space_id)`, CLI
 `graph archive-reindex SPACE`, or **Spaces → [space] → Memory → Long →
 Memory Vault → Rebuild Memory Vault index…**. Rebuilding requires `manage`.
-The Portal shows the action when the Vault reports that it needs a rebuild.
+While the Vault reports that it needs a rebuild, the Portal shows the reason and
+the action above the archives in **Memory → Long**, and **Documents** links to it:
+reindexing documents does not rebuild the Vault index.
 Check status before repeating a request whose outcome is unconfirmed.
 
 While the Vault index reports `reindex_required`, the worker holds affected
@@ -150,7 +152,14 @@ them `short_note_once`, `short_note_receipt`, space deletion and restore, and
 LONG connection, ontology and Memory Vault reindex requests. Keep the value as
 low as the captures allow.
 
-Inspect `long_status.mid_archive_projection`: `blocked` counts paused captures;
+Inspect `long_status.mid_archive_projection`: `blocked` counts the captures that
+have failed three times or more and `retrying` every failing capture: none is paused,
+the system tries each again at `next_attempt_at` (the delay doubles from 30 seconds
+up to one hour, or up to twelve hours after an invalid model output or a timeout,
+which cost paid model calls: such a capture is retried 11 times in its first 24 hours (and once at the start), then twice a day at most. A retry
+repeats one ingestion of the document that fails, and each model call of it can be
+attempted up to four times by LONG, so the cost of a retry depends on the document
+(in frozen mode one call per chunk): the retries are bounded, not the calls inside one).
 `error`, `failures`, `next_attempt_at` and `rejection_reason` explain pending
 work. `readable: false` means the backlog could not be read; an indexing error
 can coexist with `readable: true` and a healthy LONG connection. The optional
@@ -223,9 +232,9 @@ conflicts automatically. See the [archive tool contract](MCP_TOOLS_SPEC.md).
 After a successful non-empty consolidation, the same per-space lock covers the
 existing optional MID compaction, whoever started the job, as in 1.6
 (#2287).
-Automatic work uses its current persisted consent and a Portal session its own
-maintenance identity. After any other caller's job, such as an agent's, the
-instance policy compacts: its effects are audited as the deployment
+A Portal session compacts under its own maintenance identity. After any other
+job, an agent's or an automatic one (#3721), the instance policy compacts: its
+effects are audited as the deployment
 (`system`/`system`), only on compaction keys (compacted bank files, the
 retained preimage, one archive capture), and are rechecked at each effect
 against the current space incarnation, an active tenant, `MID_AUTO_COMPACT` and
@@ -436,18 +445,23 @@ restores inheritance and `0` disables it for that space. The CLI equivalent is
 every 30 seconds, admits only an idle space lane and respects the existing
 cooldown. It uses the configured inference provider and may incur inference
 costs. `space_info` and the Portal show the effective threshold, source and
-automatic state; jobs identify the note-threshold trigger. Native AUTH17 spaces
-require an explicit save through a current Google/OIDC or local user session
-with space manage/read/write rights. That durable consent authorizes only
-automatic consolidation and its existing compaction follow-up after logout;
-current user rights and lifecycle are rechecked before effects. Unconfigured
-native spaces never inherit consent. In authority-store mode, the automatic
+automatic state; jobs identify the note-threshold trigger. On native AUTH17
+spaces the deployment runs automatic consolidation itself, under the instance
+policy's maintenance identity (#3721): no user consent and no user right, and
+every space without its own setting inherits `AUTO_CONSOLIDATION_THRESHOLD`.
+The space's setting is saved by a current Google/OIDC or local user session
+with space manage/read/write rights (an operator can only stop it) and does not
+depend on that user afterwards. Each effect re-checks the effective threshold,
+an active tenant, the active space incarnation outside Mesh, and maintenance
+pauses, and is audited `system`/`system` with the deployment ID and the worker
+fence. In authority-store mode, the automatic
 effect budget scales with the actual note packet and compaction inventory; the
 50-note default is not refused because of the former fixed 64-unit allowance.
 Manual authority-store compaction uses the same inventory-based sizing.
-The independent three-start quota per consent and eight bank effects per batch
-remain. Saving an idle policy creates a new consent and fresh quota; restarting
-does not replenish the existing consent's consumed starts. Real storage/inference capacity refusals remain
+There is no run quota and no automatic-only limit on bank effects per batch:
+each effect is admitted, journaled and audited one by one. A run that
+fails before consuming any note is retried after one hour; an uncertain run
+stays blocked until the manual recovery. Real storage/inference capacity refusals remain
 explicit and preserve all sources. Save `0` to stop new work. Legacy-v3,
 auth-off local mode and shared/Mesh routes remain ineligible. See
 [Portal maintenance](PORTAL_MAINTENANCE.md) for capacity and rollback limits.
@@ -458,9 +472,16 @@ keeps automatic admission paused. Inspect that job and complete successful manua
 consolidation with maintenance, or manual compaction, to resume. Changing the
 threshold alone does not clear this pause. Manual `mid_consolidate` remains
 available under its existing permission rules.
-An ordinary run selects every eligible note in the caller's scope and processes
-that fixed snapshot in small batches. `CONSOLIDATION_BATCH_SIZE` bounds each LLM
-request. A batch that exceeds the source capacity of the journal is split
+An ordinary run selects eligible notes in the caller's scope and processes
+that fixed snapshot in small batches. In authority-store mode one run takes a
+window of at most 480 selected notes or 16 MiB, in key order, with unfinished
+journal sources first; notes of other agents are read only to be filtered.
+The size of the backlog is never a reason to refuse: when notes remain after a
+successful manual job, the same transaction queues a follow-up job with the
+same identity and selection, which starts after the last examined note
+(`follow_up_job_id` in the result). The chain ends when the backlog is drained.
+An automatic job takes one window; the threshold policy admits the next one.
+`CONSOLIDATION_BATCH_SIZE` bounds each LLM request. A batch that exceeds the source capacity of the journal is split
 before inference. A source that cannot fit on its own is kept unchanged in
 SHORT and excluded from ordinary and automatic consolidation while that
 condition holds. Consolidation results report these sources in
@@ -470,8 +491,9 @@ quarantined source is refused in full. Unfinished journal work keeps its
 original recovery path. Native continuations retain these two bounded counts
 with the selected cohort. Drain in-flight native jobs before rolling back to
 a build that predates this optional checkpoint field. The legacy setting
-`CONSOLIDATION_MAX_NOTES` (default `200`) now bounds only exact GC selections,
-whose remaining notes stay in SHORT. The automatic threshold is not a cap or
+`CONSOLIDATION_MAX_NOTES` (default `200`) now bounds only one exact GC
+selection; a larger set of old notes is reviewed and cleaned in successive GC
+runs (`more_old_notes`), as is a delete-only GC above 512 old notes. The automatic threshold is not a cap or
 a second cycle setting. Compaction examines every bank filename strictly over
 the UTF-8-byte limit, including custom and nested paths.
 

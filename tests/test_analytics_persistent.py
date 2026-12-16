@@ -1161,8 +1161,8 @@ async def _cold_partition(env, space="alpha"):
     return p
 
 
-def _readers(index, p, count):
-    return [asyncio.ensure_future(index.prepare([p], admin=False)) for _ in range(count)]
+def _readers(env, p, count):
+    return [asyncio.ensure_future(env.index.prepare([p], admin=False, now=env.clock())) for _ in range(count)]
 
 
 async def _settle():
@@ -1185,7 +1185,7 @@ async def test_1918_concurrent_readers_share_one_decode_and_the_same_rows(persis
     index = env.index
     decode = _HeldDecode(index)
     index.resident_bytes = 1  # any published partition is over the bound
-    readers = _readers(index, p, 3)
+    readers = _readers(env, p, 3)
     await decode.finished.wait()
     await _settle()
     assert decode.calls == 1 and p in index._loading and p not in index._resident
@@ -1208,7 +1208,7 @@ async def test_1918_cancelling_one_reader_keeps_the_shared_load(persistent_env, 
     p = await _cold_partition(env)
     index = env.index
     decode = _HeldDecode(index)
-    readers = _readers(index, p, 2)
+    readers = _readers(env, p, 2)
     await decode.finished.wait()
     await _settle()
     readers[cancelled].cancel()
@@ -1228,7 +1228,7 @@ async def test_1918_load_abandoned_by_every_reader_publishes_nothing_then_retrie
     p = await _cold_partition(env)
     index = env.index
     decode = _HeldDecode(index)
-    readers = _readers(index, p, 2)
+    readers = _readers(env, p, 2)
     await decode.finished.wait()
     await _settle()
     if not cancel_first:
@@ -1241,7 +1241,7 @@ async def test_1918_load_abandoned_by_every_reader_publishes_nothing_then_retrie
     await _settle()
     _assert_idle(index)
     assert p not in index._resident and p not in index._ram._ops and index.stats["resident_loads"] == 0
-    handle = await asyncio.wait_for(index.prepare([p], admin=False), WATCHDOG_SECONDS)
+    handle = await asyncio.wait_for(index.prepare([p], admin=False, now=env.clock()), WATCHDOG_SECONDS)
     assert decode.calls == 2 and index.stats["resident_loads"] == 1
     assert len(_rows(env, handle, p)) == 1
     handle.release()
@@ -1369,11 +1369,11 @@ async def test_1918_reader_joining_an_abandoned_load_gets_its_rows(persistent_en
     p = await _cold_partition(env)
     index = env.index
     decode = _HeldDecode(index)
-    (first,) = _readers(index, p, 1)
+    (first,) = _readers(env, p, 1)
     await decode.finished.wait()
     first.cancel()
     await _settle()
-    (late,) = _readers(index, p, 1)
+    (late,) = _readers(env, p, 1)
     await _settle()
     decode.release.set()
     handle = await asyncio.wait_for(late, WATCHDOG_SECONDS)
@@ -1390,7 +1390,7 @@ async def test_1918_failure_of_an_abandoned_load_is_reported_and_retried(persist
     decode = _HeldDecode(index, StoreError("store_io"))
     unhandled = []
     asyncio.get_running_loop().set_exception_handler(lambda _, context: unhandled.append(context))
-    (reader,) = _readers(index, p, 1)
+    (reader,) = _readers(env, p, 1)
     await decode.finished.wait()
     reader.cancel()
     await _settle()
@@ -1402,7 +1402,7 @@ async def test_1918_failure_of_an_abandoned_load_is_reported_and_retried(persist
     assert any("StoreError" in record.getMessage() for record in caplog.records)
     _assert_idle(index)
     assert p not in index._resident
-    handle = await asyncio.wait_for(index.prepare([p], admin=False), WATCHDOG_SECONDS)
+    handle = await asyncio.wait_for(index.prepare([p], admin=False, now=env.clock()), WATCHDOG_SECONDS)
     assert decode.calls == 2 and len(_rows(env, handle, p)) == 1
     handle.release()
     _assert_idle(index)
@@ -1436,7 +1436,7 @@ async def test_1918_commit_during_a_shared_load_is_read_again_for_every_reader(p
     p = await _cold_partition(env)
     index = env.index
     decode = _HeldDecode(index)
-    readers = _readers(index, p, 2)
+    readers = _readers(env, p, 2)
     await decode.finished.wait()
     await _settle()
     env.op("alpha", "committed-meanwhile", "succeeded")
@@ -1458,7 +1458,7 @@ async def test_1918_purge_during_a_shared_load_publishes_nothing(persistent_env,
     await index.drain()
     index._task.cancel()
     decode = _HeldDecode(index)
-    readers = _readers(index, p, 2)
+    readers = _readers(env, p, 2)
     await decode.finished.wait()
     await _settle()
     apply, applied = index._apply, []
@@ -1488,13 +1488,13 @@ async def test_1918_load_cancelled_before_it_ran_leaves_no_permanent_entry(persi
     env = persistent_env.Env()
     p = await _cold_partition(env)
     index = env.index
-    (reader,) = _readers(index, p, 1)
+    (reader,) = _readers(env, p, 1)
     await asyncio.sleep(0)  # the reader registered the load; its first step is still queued
     index._loading[p].task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await reader
     assert index._pins == {}
-    handle = await asyncio.wait_for(index.prepare([p], admin=False), WATCHDOG_SECONDS)
+    handle = await asyncio.wait_for(index.prepare([p], admin=False, now=env.clock()), WATCHDOG_SECONDS)
     assert index.stats["resident_loads"] == 1 and len(_rows(env, handle, p)) == 1
     handle.release()
     _assert_idle(index)

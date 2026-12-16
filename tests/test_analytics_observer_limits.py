@@ -195,17 +195,300 @@ async def test_archive_batch_verifies_remote_incarnation_before_counts(writer,mo
     assert [r for r in writer._buffer if r['kind']=='snapshot'][-1]['long_archive_source_available'] is False
 
 
-async def test_valid_spaces_omitted_by_envelope_have_explicit_limited_source(writer,monkeypatch):
+async def test_rotation_visits_every_space_over_successive_cycles_without_limited_sources(writer,monkeypatch):
+    # #3752: a pass handles at most MAX_SPACES spaces; the next cycle (not the next hour) continues.
     worker=writer.long_activity;worker.restored=True
-    monkeypatch.setattr(module,'MAX_SPACES',1)
-    make_space(writer._storage,'beta')
-    monkeypatch.setattr(writer._storage,'list_prefixes',AsyncMock(return_value=['hm-x/','alpha/','beta/']),raising=False)
+    monkeypatch.setattr(module,'MAX_SPACES',2)
+    names=['alpha','beta','gamma','delta','epsilon']
+    for name in names[1:]:
+        make_space(writer._storage,name)
+    monkeypatch.setattr(writer._storage,'list_prefixes',AsyncMock(return_value=[n+'/' for n in sorted(names)]),raising=False)
     monkeypatch.setattr(worker,'_resolve',AsyncMock(return_value=None))
+    visited=[]
+    for _ in range(3):  # ceil(5 / 2) cycles of one minute
+        before=len(writer._buffer)
+        await worker.cycle()
+        visited.append({r['space'] for r in list(writer._buffer)[before:] if r['kind']=='snapshot' and 'archive_pending' in r})
+        writer._clock.advance(seconds=61)
+    assert all(len(v)<=2 for v in visited)
+    assert set().union(*visited)==set(names)
+    assert not any(r.get('long_archive_source_limited') is True for r in writer._buffer if r['kind']=='snapshot')
+    before=len(writer._buffer)
+    await worker.cycle()  # the rotation is complete: nothing new until the hourly pass is due
+    assert len(writer._buffer)==before
+
+
+async def test_interrupted_rotation_resumes_at_the_first_unvisited_space_next_cycle(writer,monkeypatch):
+    # #3752 round 1: the cursor moves only past a finished space; an interrupted pass retries at once.
+    worker=writer.long_activity;worker.restored=True
+    monkeypatch.setattr(module,'MAX_SPACES',2)
+    for name in ('beta','gamma'):
+        make_space(writer._storage,name)
+    monkeypatch.setattr(writer._storage,'list_prefixes',AsyncMock(return_value=['alpha/','beta/','gamma/']),raising=False)
+    monkeypatch.setattr(worker,'_resolve',AsyncMock(return_value=None))
+    original=writer._storage.list_objects
+    stall={'on':True}
+    async def stalled(prefix,**kw):
+        if stall['on'] and prefix.startswith('alpha/_mid_archive_pending/'):
+            await asyncio.sleep(60)
+        return await original(prefix,**kw)
+    monkeypatch.setattr(writer._storage,'list_objects',stalled)
+    monkeypatch.setattr(module,'CYCLE_SECONDS',.05)
+    await worker.cycle()  # alpha is interrupted: nothing finished, the pass stays open for a retry
+    assert worker._rotation_after is None
+    stall['on']=False
+    monkeypatch.setattr(module,'CYCLE_SECONDS',60)
+    seen=set()
+    for _ in range(3):
+        writer._clock.advance(seconds=61)
+        before=len(writer._buffer)
+        await worker.cycle()
+        seen|={r['space'] for r in list(writer._buffer)[before:] if r['kind']=='snapshot' and 'archive_pending' in r}
+    assert seen=={'alpha','beta','gamma'}
+
+
+@pytest.mark.parametrize('failures', [1, 2])
+async def test_catalog_failure_between_batches_retries_next_cycle_and_keeps_earlier_observations(writer,monkeypatch,failures):
+    # #3845 (#3752 ledger): a transient catalog read failure after a successful batch must not push the
+    # rest of the rotation to the next hour, nor invalidate the spaces already observed.
+    # Search for equivalents (grep rotation|interrupt|inventory in tests/test_analytics_*.py): the
+    # interruption tests above stall a batch, none fails the catalog read between batches; extended here.
+    worker=writer.long_activity;worker.restored=True
+    monkeypatch.setattr(module,'MAX_SPACES',2)
+    names=['alpha','beta','gamma','delta']
+    for name in names[1:]:
+        make_space(writer._storage,name)
+    monkeypatch.setattr(writer._storage,'list_prefixes',AsyncMock(return_value=[n+'/' for n in names]),raising=False)
+    monkeypatch.setattr(worker,'_resolve',AsyncMock(return_value=None))
+    await worker.cycle()  # alpha, beta observed; the rotation continues after beta
+    assert worker._rotation_after=='beta' and not worker._pass_open
+    original=writer.inventory.spaces
+    outage={'left':failures}
+    async def flaky():
+        if outage['left']:
+            outage['left']-=1
+            raise ConnectionError('catalog outage')
+        return await original()
+    monkeypatch.setattr(writer.inventory,'spaces',flaky)
+    for _ in range(failures):  # every failure is retried one minute later, not one hour later
+        writer._clock.advance(seconds=61)
+        await worker.cycle()
+        assert worker._rotation_after=='beta'
+        assert all(worker.samples[('space',name)][0].get('archive_inventory_available') is True
+                   for name in ('alpha','beta'))  # earlier valid observations are preserved
+    before=len(writer._buffer)
+    writer._clock.advance(seconds=61)
     await worker.cycle()
-    beta=[r for r in writer._buffer if r.get('space')=='beta' and r['kind']=='snapshot']
-    assert any(r.get('long_archive_source_limited') is True for r in beta)
-    assert not any('archive_pending' in r for r in beta)
-    assert any(r.get('archive_inventory_available') is False for r in beta)
+    seen={r['space'] for r in list(writer._buffer)[before:] if r['kind']=='snapshot' and 'archive_pending' in r}
+    assert seen=={'gamma','delta'} and worker._rotation_after is None
+    assert all(worker.samples[('space',name)][0].get('archive_inventory_available') is True for name in names)
+
+
+def _fail_catalog(writer,monkeypatch,failures):
+    original=writer.inventory.spaces
+    outage={'left':failures}
+    async def flaky():
+        if outage['left']:
+            outage['left']-=1
+            raise ConnectionError('catalog outage')
+        return await original()
+    monkeypatch.setattr(writer.inventory,'spaces',flaky)
+
+
+def _rewound(worker,writer):
+    return worker.last_snapshot<=writer._now()-module.timedelta(seconds=module.SNAPSHOT_SECONDS)
+
+
+@pytest.mark.parametrize('stalled_space,size',[('alpha',2),('alpha',1)])
+async def test_catalog_failure_after_an_interrupted_first_batch_retries_next_cycle(writer,monkeypatch,stalled_space,size):
+    # #3845 round 1: the cursor is still None after an interrupted first batch (halved) and after a
+    # skipped single space, yet the rotation is unfinished: a failed catalog read must be retried at once.
+    # Search for equivalents (grep rotation|_pass_open|catalog in tests/test_analytics_*.py): only the
+    # between-batches case above fails the catalog read; the interruption tests never do. Extended here.
+    worker=writer.long_activity;worker.restored=True
+    monkeypatch.setattr(module,'MAX_SPACES',size)
+    names=['alpha','beta','gamma']
+    for name in names[1:]:
+        make_space(writer._storage,name)
+    monkeypatch.setattr(writer._storage,'list_prefixes',AsyncMock(return_value=[n+'/' for n in names]),raising=False)
+    monkeypatch.setattr(worker,'_resolve',AsyncMock(return_value=None))
+    original=writer._storage.list_objects
+    stall={'on':True}
+    async def stalled(prefix,**kw):
+        if stall['on'] and prefix.startswith(stalled_space+'/_mid_archive_pending/'):
+            await asyncio.sleep(60)
+        return await original(prefix,**kw)
+    monkeypatch.setattr(writer._storage,'list_objects',stalled)
+    monkeypatch.setattr(module,'CYCLE_SECONDS',.05)
+    await worker.cycle()  # the first batch expires: the cursor stays None, the rotation is unfinished
+    assert worker._rotation_after is None and worker._rotation_open and not worker._pass_open
+    stall['on']=False
+    monkeypatch.setattr(module,'CYCLE_SECONDS',60)
+    _fail_catalog(writer,monkeypatch,1)
+    writer._clock.advance(seconds=61)
+    await worker.cycle()  # the catalog read fails before any batch opens
+    assert _rewound(worker,writer) and worker._rotation_open
+    seen=set()
+    for _ in range(4):  # healthy again: inventory resumes within cycles, not after an hour
+        writer._clock.advance(seconds=61)
+        before=len(writer._buffer)
+        await worker.cycle()
+        seen|={r['space'] for r in list(writer._buffer)[before:] if r['kind']=='snapshot' and 'archive_pending' in r}
+    assert seen>={'beta','gamma'} and not worker._rotation_open
+
+
+async def test_skipped_single_space_rotation_closes_and_keeps_the_hourly_schedule_after_a_catalog_failure(writer,monkeypatch):
+    # #3845 round 1: a space that alone cannot finish is skipped; the rotation still ends, and a catalog
+    # failure then (or on the very first cycle) keeps the hourly schedule.
+    worker=writer.long_activity;worker.restored=True
+    monkeypatch.setattr(writer._storage,'list_prefixes',AsyncMock(return_value=['alpha/']),raising=False)
+    monkeypatch.setattr(worker,'_resolve',AsyncMock(return_value=None))
+    _fail_catalog(writer,monkeypatch,1)
+    await worker.cycle()  # first-ever catalog failure: no rotation started
+    assert not worker._rotation_open and not _rewound(worker,writer)
+    original=writer._storage.list_objects
+    async def stalled(prefix,**kw):
+        if prefix.startswith('alpha/_mid_archive_pending/'):
+            await asyncio.sleep(60)
+        return await original(prefix,**kw)
+    monkeypatch.setattr(writer._storage,'list_objects',stalled)
+    monkeypatch.setattr(module,'CYCLE_SECONDS',.05)
+    writer._clock.advance(seconds=module.SNAPSHOT_SECONDS)
+    await worker.cycle()  # alpha alone expires: skipped, the rotation is unfinished
+    assert worker._rotation_open and worker._skipped_spaces=={'alpha'}
+    writer._clock.advance(seconds=61)
+    await worker.cycle()  # empty batch: the rotation completes without alpha
+    assert not worker._rotation_open and worker._rotation_after is None
+    _fail_catalog(writer,monkeypatch,1)
+    writer._clock.advance(seconds=module.SNAPSHOT_SECONDS)
+    await worker.cycle()  # a failure after a finished rotation waits for the next hourly pass
+    assert not worker._rotation_open and not _rewound(worker,writer)
+
+
+async def test_interruption_while_observing_graph_targets_redoes_the_batch_next_cycle(writer,monkeypatch):
+    # #3752 round 2: progress is kept only once the batch's Graph observations are done.
+    worker=writer.long_activity;worker.restored=True
+    monkeypatch.setattr(module,'MAX_SPACES',2)
+    for name in ('beta','gamma'):
+        make_space(writer._storage,name)
+    monkeypatch.setattr(writer._storage,'list_prefixes',AsyncMock(return_value=['alpha/','beta/','gamma/']),raising=False)
+    target=SimpleNamespace(call_tools_batch=AsyncMock(),_base_url='http://graph')
+    monkeypatch.setattr(worker,'_target',AsyncMock(return_value=('t',target,'m',None)))
+    async def stuck(calls):
+        await asyncio.sleep(60)
+    target.call_tools_batch.side_effect=stuck
+    monkeypatch.setattr(module,'CYCLE_SECONDS',.05)
+    await worker.cycle()  # the first batch (alpha, beta) discovers, then expires in the Graph call
+    assert worker._rotation_after is None and worker._pass_open is False
+    assert worker.last_snapshot<=writer._now()-module.timedelta(seconds=module.SNAPSHOT_SECONDS)
+    target.call_tools_batch.side_effect=None
+    target.call_tools_batch.return_value=[dict(status='ok') for _ in range(20)]
+    monkeypatch.setattr(module,'CYCLE_SECONDS',60)
+    seen=set()
+    for _ in range(5):  # the interrupted batch is redone, smaller, until the rotation completes
+        writer._clock.advance(seconds=61)
+        before=len(writer._buffer)
+        await worker.cycle()
+        seen|={r['space'] for r in list(writer._buffer)[before:] if r['kind']=='snapshot' and 'archive_pending' in r}
+    assert seen=={'alpha','beta','gamma'} and not worker._pass_open
+    assert target.call_tools_batch.await_count>=3
+
+
+async def test_interrupted_discovery_on_a_later_space_redoes_the_earlier_graph_observations(writer,monkeypatch):
+    # #3752 round 3: alpha's queued Graph observation is lost with the cycle, so the batch is redone.
+    worker=writer.long_activity;worker.restored=True
+    monkeypatch.setattr(module,'MAX_SPACES',3)
+    for name in ('beta','gamma'):
+        make_space(writer._storage,name)
+    monkeypatch.setattr(writer._storage,'list_prefixes',AsyncMock(return_value=['alpha/','beta/','gamma/']),raising=False)
+    clients={name:SimpleNamespace(call_tools_batch=AsyncMock(return_value=[dict(status='ok') for _ in range(20)]),_base_url='http://graph')
+             for name in ('alpha','beta','gamma')}
+    async def target(space,archive):
+        return (f't-{space}',clients[space],f'm-{space}',None)
+    monkeypatch.setattr(worker,'_target',target)
+    original=writer._storage.list_objects
+    stall={'on':True}
+    async def stalled(prefix,**kw):
+        if stall['on'] and prefix.startswith('beta/_mid_archive_pending/'):
+            await asyncio.sleep(60)
+        return await original(prefix,**kw)
+    monkeypatch.setattr(writer._storage,'list_objects',stalled)
+    monkeypatch.setattr(module,'CYCLE_SECONDS',.05)
+    await worker.cycle()  # alpha is discovered, beta expires: alpha's queued observation is lost
+    clients['alpha'].call_tools_batch.assert_not_awaited()
+    stall['on']=False
+    monkeypatch.setattr(module,'CYCLE_SECONDS',60)
+    for _ in range(4):  # the batch is redone smaller until every space is observed
+        writer._clock.advance(seconds=61)
+        await worker.cycle()
+    for client in clients.values():
+        client.call_tools_batch.assert_awaited()
+
+
+async def test_a_pass_longer_than_the_deadline_shrinks_until_the_rotation_advances(writer,monkeypatch):
+    # #3752 round 4: repeated deadlines must not rewind the same batch forever.
+    worker=writer.long_activity;worker.restored=True
+    monkeypatch.setattr(module,'MAX_SPACES',4)
+    names=['alpha','beta','gamma','delta','epsilon','zeta']
+    for name in names[1:]:
+        make_space(writer._storage,name)
+    monkeypatch.setattr(writer._storage,'list_prefixes',AsyncMock(return_value=[n+'/' for n in sorted(names)]),raising=False)
+    monkeypatch.setattr(worker,'_resolve',AsyncMock(return_value=None))
+    original=writer._storage.list_objects
+    async def slow(prefix,**kw):
+        if '/_mid_archive_pending/' in prefix:
+            await asyncio.sleep(.05)
+        return await original(prefix,**kw)
+    monkeypatch.setattr(writer._storage,'list_objects',slow)
+    worker.rows[('alpha','long_document','op-1')]=dict(space='alpha',family='long_document',op='op-1',state='succeeded',measures={},destination=None)
+    monkeypatch.setattr(worker,'_current',lambda row: True)  # a retained terminal row in an early healthy batch
+    monkeypatch.setattr(module,'CYCLE_SECONDS',.15)  # four spaces need .2 s, two need .1 s
+    seen=set()
+    for cycles in range(1,13):
+        writer._clock.advance(seconds=61)
+        before=len(writer._buffer)
+        await worker.cycle()
+        seen|={r['space'] for r in list(writer._buffer)[before:] if r['kind']=='snapshot' and 'archive_pending' in r}
+        if seen==set(names):
+            break
+    assert seen==set(names) and cycles<=8
+    for _ in range(4):  # let the rotation finish; healthy spaces observed earlier must stay available
+        if worker._rotation_after is None and not worker._pass_open:
+            break
+        writer._clock.advance(seconds=61)
+        await worker.cycle()
+    assert all(worker.samples[('space',name)][0].get('archive_inventory_available') is True for name in names)
+
+
+async def test_a_later_batch_timeout_keeps_earlier_healthy_spaces_available_despite_retained_rows(writer,monkeypatch):
+    # #3752 round 6: a retained terminal operation row of an early healthy space is not a reason to
+    # invalidate its inventory when a later batch times out.
+    worker=writer.long_activity;worker.restored=True
+    monkeypatch.setattr(module,'MAX_SPACES',2)
+    names=['alpha','beta','gamma','delta','epsilon','zeta']
+    for name in names[1:]:
+        make_space(writer._storage,name)
+    monkeypatch.setattr(writer._storage,'list_prefixes',AsyncMock(return_value=[n+'/' for n in sorted(names)]),raising=False)
+    monkeypatch.setattr(worker,'_resolve',AsyncMock(return_value=None))
+    worker.rows[('alpha','long_document','op-1')]=dict(space='alpha',family='long_document',op='op-1',state='succeeded',measures={},destination=None)
+    monkeypatch.setattr(worker,'_current',lambda row: True)
+    original=writer._storage.list_objects
+    stall={'on':True}
+    async def stalled(prefix,**kw):
+        if stall['on'] and prefix.startswith('epsilon/_mid_archive_pending/'):
+            await asyncio.sleep(60)
+        return await original(prefix,**kw)
+    monkeypatch.setattr(writer._storage,'list_objects',stalled)
+    monkeypatch.setattr(module,'CYCLE_SECONDS',.1)
+    for _ in range(3):  # alpha, beta | gamma, delta | epsilon expires
+        writer._clock.advance(seconds=61)
+        await worker.cycle()
+    assert worker.samples[('space','alpha')][0].get('archive_inventory_available') is True
+    stall['on']=False
+    for _ in range(6):
+        writer._clock.advance(seconds=61)
+        await worker.cycle()
+    assert all(worker.samples[('space',name)][0].get('archive_inventory_available') is True for name in names)
 
 
 async def test_late_positive_archive_receipt_corrects_observation_expiry(writer):
@@ -264,7 +547,7 @@ def test_sample_namespace_keeps_legacy_ids_and_rejects_free_text():
         rec.parse_stored_record(namespaced)
 
 
-@pytest.mark.parametrize('failure', ['root', 'metadata', 'invalid_metadata', 'space_cap'])
+@pytest.mark.parametrize('failure', ['metadata', 'invalid_metadata'])
 async def test_idle_inventory_failure_replaces_previous_positive(writer, monkeypatch, failure):
     worker=writer.long_activity;worker.restored=True
     prefixes=AsyncMock(return_value=['alpha/'])
@@ -277,20 +560,10 @@ async def test_idle_inventory_failure_replaces_previous_positive(writer, monkeyp
         if key[0] in ('space','source') and key[1]=='alpha':
             worker.samples.pop(key)  # the dedup cache is not invalidation authority
     writer._clock.advance(hours=1)
-    if failure=='root':
-        # OP5: the bound applies to catalog spaces; Graph roots are not spaces.
-        monkeypatch.setattr(module,'MAX_ROOT_PREFIXES',1)
-        make_space(writer._storage,'hm-x')
-        prefixes.return_value=['hm-x/','alpha/']
-    elif failure=='metadata':
+    if failure=='metadata':
         writer._storage.fail_get.add('alpha/_meta.json')
     elif failure=='invalid_metadata':
         writer._storage.objects['alpha/_meta.json']='{}'
-    else:
-        monkeypatch.setattr(module,'MAX_SPACES',1)
-        # The catalog pages in space-id order (as an S3 listing would).
-        make_space(writer._storage,'0before')
-        prefixes.return_value=['0before/','alpha/']
     await worker.cycle()
     assert worker.samples[('space','alpha')][0].get('archive_inventory_available') is False
     assert any(r.get('archive_inventory_available') is False for r in writer._buffer if r.get('space')=='alpha')

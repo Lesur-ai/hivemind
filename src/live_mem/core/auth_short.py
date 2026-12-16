@@ -1,5 +1,6 @@
 """SHORT's real LiveService boundary: one store-audited, process-owned note commit."""
 from hivemind_authority.loader import offload_read
+from hivemind_authority import effect_window
 from hivemind_inference.selective_maintenance import spawn_owned
 from hivemind_authority.audit import append_memory_audit
 import asyncio
@@ -275,7 +276,7 @@ class ShortCommitAdapter:
                         from .auth_mid import PostimageUnverified
                         # #1826: route, then reserve the key, then require it absent, then verify the exact note.
                         await sink._assert_mutation_allowed([key])
-                        admit_then_submit()
+                        await effect_window.admit(self.runtime.authority, admit_then_submit)
                         if await self.runtime.storage.read_exact_bytes(key, max_bytes=1024 * 1024) is not None:
                             raise ExactStorageIOError('exact_io_condition_failed')
                         with effect_attempt(event.event_id):

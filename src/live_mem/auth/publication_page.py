@@ -315,14 +315,31 @@ def fits(view):
     return len(repr(view).encode()) * 2 < MAX_PAGE
 
 
-def list_page(rows, csrf):
+def more_link(href, next_cursor):
+    """A link to the next page of a listing; nothing when the listing is complete (#3746)."""
+    if not next_cursor:
+        return ''
+    return '<p><a class="pub-more" rel="next" href="' + esc(href + 'cursor=' + next_cursor) + '">Show older</a></p>'
+
+
+def list_page(rows, csrf, next_cursor=None):
     review = ('<form method="get" action="/publications/review" class="pub-form pub-review-form">'
               '<label class="pub-field"><span>Space you manage</span><input class="pub-input" name="space" required '
               'maxlength="64" pattern="[A-Za-z0-9_-]{1,64}" autocomplete="off"></label>'
               '<button type="submit" class="btn btn-secondary pub-button">Review submissions</button></form>')
     return 'Your publications', ('<p class="pub-muted">Nothing is shared with a destination until you confirm the exact snapshot here.</p>'
                                   + rows_table(rows, 'Publications prepared from your personal space')
+                                  + more_link('/publications?', next_cursor)
                                   + '<h2>Review a space you manage</h2>' + review)
+
+
+def _cursor_only(scope):
+    """The ``cursor`` of a query that holds only it ('' when there is no query); ``False`` otherwise."""
+    query = scope.get('query_string', b'').decode('ascii', 'replace')
+    if not query:
+        return ''
+    pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=False)
+    return pairs[0][1] if len(pairs) == 1 and pairs[0][0] == 'cursor' else False
 
 
 # ── request handling ──────────────────────────────────────────────────────────
@@ -373,7 +390,8 @@ class PublicationRouter:
             values = {}
             if action:
                 values = await form(scope, receive)
-            elif scope.get('query_string') and not match.group('review'):
+            elif scope.get('query_string') and not match.group('review') and (
+                    match.group('id') or not _cursor_only(scope)):
                 raise ValueError
         except (ValueError, UnicodeError):
             return await respond(send, 400, layout('Not allowed', notice('publication_input')))
@@ -393,12 +411,12 @@ class PublicationRouter:
             if match.group('id'):
                 return await self.detail(send, service, caller, match.group('id'), csrf)
             try:
-                rows = await service.list_source(caller)
+                rows, more = await service.list_source_page(caller, _cursor_only(scope))
             except PublicationRefusal as refusal:
                 if refusal.code != 'publication_authority':
                     raise
-                rows = []  # no personal space (or scope): still a possible destination manager
-            title, body = list_page(rows, csrf)
+                rows, more = [], None  # no personal space (or scope): still a possible destination manager
+            title, body = list_page(rows, csrf, more)
             return await respond(send, 200, layout(title, body))
         except PublicationRefusal as refusal:
             return await respond(send, STATUS.get(refusal.code, 503), layout('This cannot be completed', notice(refusal.code)))
@@ -421,11 +439,14 @@ class PublicationRouter:
     async def review(self, scope, send, service, caller, csrf):
         query = scope.get('query_string', b'').decode('ascii', 'replace')
         pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=False)
-        space = dict(pairs).get('space', '')
-        if len(pairs) != 1 or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', space):
+        values = dict(pairs)
+        space = values.get('space', '')
+        if (len(pairs) not in (1, 2) or set(values) - {'space', 'cursor'} or len(values) != len(pairs)
+                or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', space)):
             raise PublicationRefusal('publication_input')
-        rows = await service.list_target(caller, space)
-        body = rows_table(rows, 'Snapshots submitted to ' + space)
+        rows, more = await service.list_target_page(caller, space, values.get('cursor'))
+        body = rows_table(rows, 'Snapshots submitted to ' + space) + more_link(
+            '/publications/review?space=' + space + '&', more)
         return await respond(send, 200, layout('Submissions to ' + space, body))
 
     async def act(self, send, service, caller, pid, action, values):

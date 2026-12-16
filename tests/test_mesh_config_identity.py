@@ -35,7 +35,7 @@ from live_mem.mesh.config import (
     DEFAULT_MESH_BOOTSTRAP_MAX_BYTES,
     DEFAULT_MESH_BOOTSTRAP_MAX_OBJECTS,
     DEFAULT_MESH_CONTROL_MAX_BYTES,
-    DEFAULT_MESH_INVITATION_TTL_SECONDS,
+    MESH_INVITATION_TTL_SECONDS,
     MESH_BOOTSTRAP_MAX_BYTES_ENV,
     MESH_BOOTSTRAP_MAX_OBJECTS_ENV,
     MESH_CONTROL_MAX_BYTES_ENV,
@@ -752,7 +752,8 @@ def test_enabled_config_is_lazy_immutable_non_pydantic_and_uses_frozen_defaults(
     assert config.enabled is True
     assert config.public_url == "https://mesh.example.test"
     assert config.display_name == "Amsterdam peer"
-    assert config.invitation_ttl_seconds == DEFAULT_MESH_INVITATION_TTL_SECONDS
+    assert MESH_INVITATION_TTL_SECONDS == 3600
+    assert not hasattr(config, "invitation_ttl_seconds")
     assert config.control_max_bytes == DEFAULT_MESH_CONTROL_MAX_BYTES
     assert config.bootstrap_max_bytes == DEFAULT_MESH_BOOTSTRAP_MAX_BYTES
     assert config.bootstrap_max_objects == DEFAULT_MESH_BOOTSTRAP_MAX_OBJECTS
@@ -853,11 +854,19 @@ def test_enabled_config_accepts_bounded_nfc_display_name(name: str) -> None:
     assert config.display_name == name
 
 
-@pytest.mark.parametrize("ttl", ["1", "3599", "3601", "03600", "+3600", "3600 "])
-def test_invitation_ttl_is_exactly_3600(ttl) -> None:
+def test_retired_invitation_ttl_key_accepts_only_the_fixed_value() -> None:
+    environment = _valid_environment()
+    environment[MESH_INVITATION_TTL_ENV] = "3600"
+    assert load_mesh_config(environment) is not None
+    del environment[MESH_INVITATION_TTL_ENV]
+    assert load_mesh_config(environment) is not None
+
+
+@pytest.mark.parametrize("ttl", ["", "1", "3599", "3601", "03600", "+3600", "3600 "])
+def test_retired_invitation_ttl_key_refuses_any_other_value(ttl) -> None:
     environment = _valid_environment()
     environment[MESH_INVITATION_TTL_ENV] = ttl
-    with pytest.raises(MeshConfigError):
+    with pytest.raises(MeshConfigError, match="retired.*3600.*remove"):
         load_mesh_config(environment)
 
 

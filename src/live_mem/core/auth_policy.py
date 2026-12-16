@@ -525,6 +525,19 @@ def store_human_operator(q, user_id, tenant_id=None):
                     for t in q.scan('tenants')))
 
 
+def store_tenant_manager(q, tenant_id, user_id):
+    """Whether ``user_id`` is an active account with an unrevoked ``manager`` membership of ``tenant_id`` (#3814).
+
+    The role is read in that tenant only; ``q`` is an unscoped view or transaction. A tenant-scoped read returns
+    unrevoked memberships only, so a revoked membership is no membership here.
+    """
+    if tenant_id is None:
+        return False
+    scoped = q.scoped(tenant_id)
+    user, member = scoped.get('users', (user_id,)), scoped.get('tenant_members', (tenant_id, user_id))
+    return user is not None and user['status'] == 'active' and member is not None and member['role'] == 'manager'
+
+
 def store_first_operator_open(q):
     """Whether no person holds a usable deployment operator capability (#3323).
 

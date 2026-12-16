@@ -3423,6 +3423,28 @@ class GraphService:
     # Statistiques
     # =========================================================================
     
+    async def count_archived_captures(self, memory_id: str) -> Optional[int]:
+        """Count compaction groups represented by successfully indexed archive entries.
+
+        Return unknown if any successful entry cannot be assigned to a canonical
+        capture. Do not mix legacy ungroupable entries with a verified count.
+        """
+        async with self.session() as session:
+            result = await session.run(
+                """
+                MATCH (m:Memory {id: $memory_id})
+                OPTIONAL MATCH (d:Document {memory_id: $memory_id, ingestion_status: 'succeeded'})
+                WITH m, d, CASE WHEN d.source_path =~ $archive_path
+                    THEN split(d.source_path, '/')[2..4] END AS capture
+                RETURN CASE WHEN count(d) = count(capture)
+                    THEN count(DISTINCT capture) END AS capture_count
+                """,
+                memory_id=memory_id,
+                archive_path=r"^\.hivemind/mid-archive/[^/]+/[^/]+/bank/.+$",
+            )
+            row = await result.single()
+            return row['capture_count'] if row is not None else None
+
     async def get_memory_stats(self, memory_id: str) -> MemoryStats:
         """Récupère les statistiques d'une mémoire."""
         async with self.session() as session:

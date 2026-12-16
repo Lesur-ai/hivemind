@@ -21,6 +21,9 @@ async def test_startup_rejects_auth_mode_mismatch_before_audit():
               user_id='00000000-0000-0000-0000-000000000003', owner_email='owner@example.org', now=AT,
               audit=Audit('00000000-0000-0000-0000-000000000100', AT, 'system', DEPLOYMENT,
                           'system', DEPLOYMENT, 'install', 'deployment', DEPLOYMENT, 'success'), auth_mode='off')
+    with pytest.raises(StartupError, match='^startup_identity$'):
+        await start_authority(store, None, None, deployment_id=EVENT, image_digest='sha256:' + 'a' * 64,
+                              now=AT, event_id=EVENT, storage_mode='sqlite', worker=True)
     with pytest.raises(StartupError, match='^auth_mode_mismatch$'):
         await start_authority(store, None, None, deployment_id=DEPLOYMENT, image_digest='sha256:' + 'a' * 64,
                               now=AT, event_id=EVENT, storage_mode='sqlite', auth_mode='on')
@@ -1177,7 +1180,8 @@ async def run_store_admission(neutral_factory, tmp_path, monkeypatch, imported, 
                     'publication_cancel', 'publication_apply', 'publication_get', 'publication_list',
                     'publication_review', 'publication_policy_get', 'publication_policy_set'}
                 # #2500: receipted SHORT tools are not offered on the 1.7 line.
-                assert listed == set(DISCOVERY_NAMES_BY_PERMISSION['read']) | {'short_note'} | owned_tools
+                # #3621: long_push, admitted at write behind the ready native route, is advertised too.
+                assert listed == set(DISCOVERY_NAMES_BY_PERMISSION['read']) | {'short_note', 'long_push'} | owned_tools
                 assert not {'short_note_once', 'short_note_receipt'} & listed
                 response = await client.post('/mcp', headers=headers, json={'jsonrpc':'2.0','id':3,'method':'tools/call',
                     'params':{'name':'short_note','arguments':{'space_id':'team0','category':'observation','content':'vrai bearer → vraie note','tags':'vertical'}}})
@@ -1314,6 +1318,9 @@ async def test_fresh_install_first_local_login_uses_real_runtime(tmp_path, monke
         async def exists(self, key): return key in self.objects
         async def list_exact_objects(self, prefix, *, max_objects):
             return [SimpleNamespace(key=key) for key in self.objects if key.startswith(prefix)]
+        async def list_exact_page(self, prefix, *, start_after, max_keys):
+            rows = [SimpleNamespace(key=k) for k in sorted(self.objects) if k.startswith(prefix) and k > start_after]
+            return rows[:max_keys], len(rows) > max_keys
         async def read_exact_bytes(self, key, *, max_bytes):
             value = self.objects.get(key)
             return value.encode() if isinstance(value, str) else value

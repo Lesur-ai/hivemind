@@ -80,17 +80,16 @@ override** accepts a non-negative eligible-note count; explicit `0` disables
 automatic admission. This trigger does not limit the size of a normal run.
 
 Only **Save overrides** writes. It calls the existing `space_auto_consolidation`
-writer with the displayed source, threshold, space incarnation and native
-authorization generation. The writer
+writer with the displayed source, threshold and space incarnation. The writer
 compares them under its existing admission lock, rechecks current permission
 and preserves unrelated pending state. A stale value/incarnation is a conflict:
 refresh before retrying. A lost or unverifiable result is unknown, never a
 success or an automatic retry. The page verifies space info after a successful
-write, including the incarnation and authorization generation. Native spaces
-use the same current session and per-space manage/read/write rights; this
-explicit save grants durable automatic maintenance after logout. Inheriting
-a default never authorizes an unconfigured native space. Save `0` to disable
-new work. The same panel is available in Space Settings, including for a space
+write, including the incarnation. Native spaces use the same current session
+and per-space manage/read/write rights to save the space's own setting; the
+deployment runs automatic consolidation under the instance policy, and every
+space without its own setting follows the instance default (#3721). Save `0` to
+disable new work. The same panel is available in Space Settings, including for a space
 manager without deployment-operator rights. DirectLocal support, inference
 costs and [pending recovery/capacity limits](PORTAL_MAINTENANCE.md) still apply;
 Mesh, auth-off local mode and legacy-v3 remain unsupported.

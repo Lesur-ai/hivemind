@@ -10,6 +10,7 @@ import { spaceAccessLevel } from './space-primitives.jsx';
 import { publicSpaceHash } from './space-base/public-route.js';
 import { CreateLocalUser, SignInMethods, localActions, useLocalAccounts } from './LocalAccounts.jsx';
 import { TenantsPanel, tenantSwitchPending, useTenantChoicesRefresh, useTenantSwitch, useTenantSwitchGuard } from './Tenants.jsx';
+import { OAuthClients } from './OAuthClients.jsx';
 import { MemoryOperationsPanel } from './MemoryOperations.jsx';
 import { ClaudeAutoConnect } from './ClaudeAutoConnect.jsx';
 import { announceStepUp, takeAgentContinuation } from './stepUp.js';
@@ -792,6 +793,8 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
   const operator = view.operator && !account;
   const claudeAdmin = scope === 'identity' && operator && identity.operator_scope === 'deployment_operator'
     && identity.tenant_admin && identity.tenant_id;
+  // #2655: OAuth clients and hosted registration of the selected tenant, for its deployment operator.
+  const oauthAdmin = scope === 'identity' && operator && identity.operator_scope === 'deployment_operator' && identity.tenant_id;
   const accountAgents = account ? view.agents.filter(row => row.association_kind === 'user'
     && row.associated_principal_id === view.user_id && row.status !== 'deleted') : [];
   const activeAgents = new Map(accountAgents.filter(row => row.status === 'active').map(row => [row.agent_id, row.display_name]));
@@ -957,7 +960,8 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
     : tenantsScreen ? []
     // #2195: the operator manages projects (creation, access, the spaces in them) in Memory Operations only; Users & Groups
     // no longer has "Projects and rights". A delegated manager keeps that tab under Account.
-    : operator ? [['users', 'Users'], ['agents', 'Agents and credentials'], ['groups', 'Groups'], ['providers', 'Identity providers'], ...(claudeAdmin ? [['claude-auto-connect', 'Claude Auto-connect']] : [])] : [];
+    : operator ? [['users', 'Users'], ['agents', 'Agents and credentials'], ['groups', 'Groups'], ['providers', 'Identity providers'],
+      ...(claudeAdmin ? [['claude-auto-connect', 'Claude Auto-connect']] : []), ...(oauthAdmin ? [['oauth-clients', 'OAuth clients']] : [])] : [];
   const current = tabs.find(([value]) => value === tab)?.[0];
 
   if (!account && !operator) return <section className="hm-identity-access" aria-label={title}>
@@ -1118,6 +1122,10 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
             columns={[['Agent', row => <SpacePerson name={activeAgents.get(row.principal_id)} />], ['Credential', row => describedCredential(row, accountTokenLabel(row, 'OAuth credential'))],
               ['Expires', credentialExpiry]]} />
         </ConfigSection>
+      </TabsPanel>}
+      {oauthAdmin && <TabsPanel value="oauth-clients">
+        <OAuthClients key={identity.tenant_id} tenantId={identity.tenant_id} disabled={disabled}
+          refreshKey={revision} onBusyChange={setTenantsBusy} />
       </TabsPanel>}
       {claudeAdmin && <TabsPanel value="claude-auto-connect">
         <ClaudeAutoConnect key={identity.tenant_id} tenantId={identity.tenant_id} disabled={disabled}

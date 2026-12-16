@@ -45,14 +45,14 @@ try {
   await page.getByRole('combobox', { name: 'Policy', exact: true }).click();
   await page.getByRole('option', { name: 'Set override', exact: true }).click();
   await page.getByRole('textbox', { name: 'Eligible notes', exact: true }).fill('0'); await save.click();
-  await expect(page.getByText('Automatic execution is disabled.', { exact: true })).toBeVisible();
+  await expect(page.getByText('Automatic consolidation is off for this space (its override is 0).', { exact: true })).toBeVisible();
   await page.getByRole('combobox', { name: 'Policy', exact: true }).click();
   await page.getByRole('option', { name: 'Inherit global', exact: true }).click(); await save.click();
   await expect(page.getByRole('textbox', { name: 'Eligible notes', exact: true })).toHaveValue('50');
-  await expect(page.getByRole('tabpanel', { name: 'Settings' }).getByText(/Automatic work is paused: its finite budget/)).toBeVisible();
-  await expect(page.getByText(/64 tickets available · at least 342 required/)).toBeVisible();
+  // #3721: no run quota: the default policy is never paused for an allowance of runs.
+  await expect(page.getByText(/Effective threshold: 50 notes · Instance default/)).toBeVisible();
   await page.reload();
-  await expect(page.getByRole('tabpanel', { name: 'Settings' }).getByText(/Automatic work is paused: its finite budget/)).toBeVisible();
+  await expect(page.getByText(/Effective threshold: 50 notes · Instance default/)).toBeVisible();
   await page.getByRole('combobox', { name: 'Policy', exact: true }).click();
   await page.getByRole('option', { name: 'Set override', exact: true }).click();
   await page.getByRole('textbox', { name: 'Eligible notes', exact: true }).fill('2'); await save.click();

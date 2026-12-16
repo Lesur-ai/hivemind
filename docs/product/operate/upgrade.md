@@ -3,7 +3,7 @@
 Move an existing Hivemind deployment to 1.7.0 without losing its spaces,
 credentials or grants, and know exactly where you can still turn back.
 
-Rehearse the 1.6 to 1.7 import, the schema 5 store upgrade and a rollback on a
+Rehearse the 1.6 to 1.7 import, the schema 7 store upgrade and a rollback on a
 copy of your deployment before touching production.
 
 ## Before you start
@@ -14,7 +14,8 @@ copy of your deployment before touching production.
 | --- | --- |
 | No Hivemind data to keep | [Fresh installation](../install/production.md). Use a new, empty bucket; never initialize over an existing 1.6 bucket. |
 | A running 1.6 deployment | [Upgrade from 1.6 to 1.7](#upgrade-from-16-to-17), below. It is a one-time, offline import of the 1.6 token registry into the 1.7 authority store. |
-| A 1.7 candidate installed earlier, whose authority store uses schema 1, 2, 3 or 4 | [Upgrade the authority store to schema 5](#upgrade-the-authority-store-to-schema-5), below. |
+| A 1.7 release or candidate, whose authority store uses schema 1 to 6 | [Upgrade the authority store to schema 7](#upgrade-the-authority-store-to-schema-7), below. |
+| A 1.7.2 deployment moving to 1.7.3 | [Upgrade to schema 7](#upgrade-the-authority-store-to-schema-7), then read [Automatic consolidation after 1.7.3](#automatic-consolidation-after-173). |
 | A 1.7 candidate installed before the single Core volume (its Graph credential still in the `hivemind_secrets` volume) | [Move to the single Core volume](#move-an-earlier-17-deployment-to-the-single-core-volume), below. |
 | A 1.7 candidate that had an OIDC connection | After the steps above, [review its OIDC links](#review-oidc-links-from-an-earlier-17-candidate), below. |
 | A development instance with a native v3 registry | Not migrated. Reinstall it. |
@@ -316,41 +317,92 @@ after later writes is not a rollback and can lose or orphan state.
 11. After [verification](#verify), retire the `hivemind_secrets` volume under
     your backup policy, not before.
 
-### Upgrade the authority store to schema 5
+### Upgrade the authority store to schema 7
 
-Use this only for an authority store created by an earlier 1.7 candidate. A
-store created by the 1.6 importer or a fresh 1.7.0 installation is already at
-the current schema.
+Use this for an authority store created by a 1.7 release or an earlier 1.7
+candidate. A store created by the 1.6 importer or a fresh installation of this
+version is already at the current schema.
 
 1. Stop Core and its workers. Keep a complete pre-upgrade recovery point (see
    [Back up and restore](backup-restore.md#back-up-the-instance)).
-2. Switch to the new image or checkout.
-3. Run the migration for each missing version in order, starting at the next
-   one (a schema 4 store runs only the last command). Each run verifies the
-   authority, saves a snapshot at the previous version in the output
-   directory, and commits the migration with its audit event:
+2. Switch to the 1.7.3 image or checkout. The optional preflight covers
+   the whole upgrade without changing the store. From schema 5, it already
+   reports the `converted` and `dropped` consent counts for step 7 under
+   `automatic_consolidation`.
 
     ```bash
-    python -m live_mem.core.maintenance_cli migrate --to-version 2 \
-      --confirm-core-stopped --output-directory /path/to/private-snapshots \
+    python -m live_mem.core.maintenance_cli migrate-preflight --to-version 7 \
       --store-path /path/to/authority.sqlite
-    python -m live_mem.core.maintenance_cli migrate --to-version 3 \
-      --confirm-core-stopped --output-directory /path/to/private-snapshots \
-      --store-path /path/to/authority.sqlite
-    python -m live_mem.core.maintenance_cli migrate --to-version 4 \
-      --confirm-core-stopped --output-directory /path/to/private-snapshots \
-      --store-path /path/to/authority.sqlite
-    python -m live_mem.core.maintenance_cli migrate --to-version 5 \
+    ```
+
+3. Run the upgrade once. From 1.7.2 (schema 5), this applies steps 6 and 7.
+
+    ```bash
+    python -m live_mem.core.maintenance_cli migrate --to-version 7 \
       --confirm-core-stopped --output-directory /path/to/private-snapshots \
       --store-path /path/to/authority.sqlite
     ```
+
+    For PostgreSQL, use `--postgres-dsn-file` and `--postgres-schema` instead
+    of `--store-path` in both commands. Use a compatible `pg_dump`.
+
+    The command verifies the audit chain, writes and reads back one snapshot
+    of the starting store, then commits each step with its own audit event.
+    It checks the full chain and store integrity at the end.
+
+    If a multi-step upgrade fails, keep Core stopped. The error names the snapshot and
+    gives the current schema version if readable. If step 7 rolls back, the
+    store stays at schema 6. Correct the cause and repeat the same command
+    to finish the upgrade. Each retry takes a snapshot of its starting version.
+
+    Schema 7 makes automatic consolidation follow the instance setting. The
+    deployment runs it in every space, with no person's consent and no run
+    quota. A space keeps its own setting only where 1.7.2 had an active
+    consent with a saved threshold (a number, or `0`). Every other space,
+    shared or personal, follows `AUTO_CONSOLIDATION_THRESHOLD`, **including a
+    space an operator stopped or whose consenting member was removed under
+    1.7.2**: it resumes automatic consolidation when that value is above 0.
+    See [Automatic consolidation after 1.7.3](#automatic-consolidation-after-173).
 
 4. If this deployment has never had an operational volume (a candidate older
    than the operational store), provision it once before starting Core, as
    in step 4 of [the 1.6 upgrade](#upgrade-from-16-to-17), with the same
    rule: never to replace a lost or damaged volume.
-5. Keep the snapshot taken before migration. Going back to the old image means
-   restoring that snapshot and discards everything written after the upgrade.
+5. Keep the first snapshot and its manifest. To go back, restore that snapshot
+   into an empty store with the matching binary. Going back discards everything
+   written after the upgrade.
+
+### Automatic consolidation after 1.7.3
+
+The [schema 7 upgrade](#upgrade-the-authority-store-to-schema-7) from 1.7.2
+runs in one offline command. The 1.7.2 binary refuses a schema 7 store.
+Keep the original schema 5 snapshot for rollback.
+
+Automatic consolidation now follows the instance setting
+`AUTO_CONSOLIDATION_THRESHOLD`: the deployment runs it under its own identity,
+with no person's consent and no run quota. A failed run that changed nothing is
+retried after one hour. At most four automatic runs are queued at a time and
+the spaces take turns.
+
+A space keeps its own setting only where 1.7.2 had an active consent with an
+explicit value (`0` or a number). **Every other space starts consolidating
+automatically after the upgrade**, as soon as it holds
+`AUTO_CONSOLIDATION_THRESHOLD` waiting notes, which uses the language model:
+
+- personal spaces;
+- shared spaces whose consent was unset or `default`;
+- spaces whose consent had been revoked, including a space an operator stopped
+  and a space whose consenting member was removed.
+
+To avoid the automatic start, set `AUTO_CONSOLIDATION_THRESHOLD=0` in `.env`
+before starting Core, then turn it on per space or raise the instance value
+later. Alternatively, stop the spaces concerned again after the upgrade
+(Memory Operations, **Stop...**). Run `migrate-preflight --to-version 7` first
+to see how many consents are converted and dropped.
+
+Removing a member, retiring a space or an operator action no longer touches a
+space's setting: the operator stop writes the setting `0`, and **Inherit
+global** removes the setting.
 
 ### Move an earlier 1.7 deployment to the single Core volume
 
@@ -358,8 +410,8 @@ A 1.7 deployment installed before the single Core volume keeps its Graph
 credential in `hivemind_secrets` and Graph's binding in a host `graph.env`.
 
 1. Stop Core, the worker and Graph, and update the Compose files.
-2. If the authority store is on schema 1, 2, 3 or 4, run the
-   [schema 5 upgrade](#upgrade-the-authority-store-to-schema-5) first.
+2. If the authority store is on schema 1 to 6, run the
+   [schema 7 upgrade](#upgrade-the-authority-store-to-schema-7) first.
 3. Run the adoption job. With an existing store, it also republishes
    `graph/graph.env` on the Core volume after checking that the store admits
    the credential as its internal Graph credential. An interrupted job can be
@@ -486,7 +538,7 @@ Review and revoke explicitly; see
 | Every Portal sign-in is refused. | HTTPS is not attested: `SITE_ADDRESS` is not the public host name, or `AUTH_BROWSER_TRUSTED_PROXIES` does not hold the stack's network subnet. | Complete step 10, then run `scripts/authority-compose.sh` again. |
 | Long memory writes or searches fail after the upgrade. | The embedding model or dimensions in `.env` differ from the ones the long memory was built with. | Restore the 1.6 inference settings (step 2). |
 | Graph does not start on an S3 deployment. | `S3_ENDPOINT_URL` or `S3_BUCKET_NAME` is missing from the shared environment. | Set both explicitly, with `S3_REGION_NAME`. |
-| Core refuses the store at startup. | An older image against a newer schema, or a store older than schema 5. | Use the matching image, or run the schema 5 upgrade. |
+| Core refuses the store at startup. | An older image against a newer schema, or a store older than schema 7. | Use the matching image, or run the schema 7 upgrade. |
 | A pending user cannot sign in with OIDC. | The user is not assigned to a connection, or the connection does not allow their email domain. | Add the assignment under `pending_user_connections` with Core stopped, then restart Core. |
 
 More symptoms: [Troubleshooting](troubleshooting.md).

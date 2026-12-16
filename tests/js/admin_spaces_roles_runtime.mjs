@@ -118,6 +118,26 @@ async function proveSpaceCreateGate() {
     assert.equal(writer.toasts.at(-1)?.kind, 'error');
     assert.equal(writer.calls.some(call => call.tool === 'space_create'), false);
 
+    // #3814: in a signed-in session the tenant role offers Create space, as operator access does. On this line
+    // the session read reports a manager membership (or a current operator who is a member) as `tenant_admin`.
+    for (const [identity, expected, label] of [
+        [{ auth_mode: 'browser', permissions: ['read'], operator_scope: 'none', tenant_admin: true }, true,
+            'a tenant manager is offered Create space'],
+        [{ auth_mode: 'browser', permissions: ['read'], operator_scope: 'none', tenant_admin: false }, false,
+            'a plain member is offered no Create space control'],
+        [{ auth_mode: 'browser', permissions: ['read'], operator_scope: 'none', tenant_admin: 'true' }, false,
+            'only the boolean the session read reports counts'],
+        [{ auth_type: 'token', permissions: ['read'], tenant_admin: true }, false,
+            'the role means nothing outside a signed-in session'],
+    ]) {
+        const session = spacesHarness(identity);
+        session.render();
+        await flush();
+        assert.equal(session.snapshot.canCreate, expected, label);
+        await session.open();
+        assert.equal(session.create?.phase ?? null, expected ? 'form' : null, label);
+    }
+
     const manager = spacesHarness(MANAGER);
     manager.render();
     await flush();

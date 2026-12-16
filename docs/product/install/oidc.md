@@ -83,8 +83,14 @@ Create a **web application** client with these properties:
   (step 3).
 - Client authentication: a client secret (`client_secret_basic` or
   `client_secret_post`), a private-key JWT, or none for a public client.
-- The provider must return a verified email claim. Keep the client secret in
-  your secret manager.
+- The provider must return a verified email claim. For a provider that
+  sends none and whose directory your organization controls, the connection
+  can declare that the provider guarantees its addresses instead; read what
+  that accepts in the
+  [connections file reference](https://github.com/Lesur-ai/hivemind/blob/main/docs/AUTH17_OIDC_CONNECTIONS_FILE.md#how-the-providers-address-counts-as-verified)
+  first. Keep the client secret in your secret manager.
+- For Microsoft Entra ID, which sends its own verified-domain claim, follow
+  [Sign in with Microsoft Entra ID](entra.md) for this step and step 3.
 
 Note the issuer URL, the client ID and the provider's discovery URL (usually
 `<issuer>/.well-known/openid-configuration`).
@@ -205,7 +211,23 @@ installer or a 1.6 import, and is assigned to this connection in the same file:
 ```
 
 Use this for the installer's first owner when they should sign in through
-OIDC. Omit the table when no pending account needs it. An already active
+OIDC. Omit the table when no pending account needs it.
+
+To assign every pending account of an email domain to this connection without
+listing user IDs, add a domain rule instead:
+
+```toml
+[pending_domain_connections]
+"example.org" = "<connection-id>"
+```
+
+Write the domain in lowercase, exactly as in `--allowed-domain`. A domain names
+one connection; a user's own entry above takes precedence over it. The rule
+covers every pending installed or imported account of that domain, including
+deployment operators and the installation owner: whoever holds one of these
+addresses at the provider can claim the account. Use it only when the
+provider's organization controls who receives the domain's addresses.
+Changes to either table apply when Core restarts. An already active
 account, including one created by an operator with a local password, cannot be
 linked to an OIDC subject this way: that person keeps signing in locally.
 

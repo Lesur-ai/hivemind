@@ -406,6 +406,152 @@ async function staleMesh401CannotWipeNewerSession() {
     assert.equal(h.elements.loginError.textContent, 'new session');
 }
 
+// #3753: the console follows the status source cursor so its readiness list stays one authoritative list.
+async function meshStatusFollowsTheSourceCursor() {
+    const h = createHarness();
+    h.session.begin();
+    const page = (rows, next) => response(200, { status: 'ok', pairings: [], source_readiness: rows.map((id) => ({ space_id: id })),
+        eligible_spaces: rows, source_readiness_unavailable: false, source_readiness_unavailable_reason: '', source_readiness_next_cursor: next });
+    const first = h.enqueueFetch();
+    const pending = h.api.meshAdminStatus();
+    first.resolve(page(['a', 'b'], '2.aaaaaaaaaaaaaaaa'));
+    const second = h.enqueueFetch();
+    await new Promise((resolve) => setImmediate(resolve));
+    second.resolve(page(['c'], null));
+    const body = await pending;
+    assert.equal(JSON.stringify(body.source_readiness.map((r) => r.space_id)), '["a","b","c"]');
+    assert.equal(JSON.stringify(body.eligible_spaces), '["a","b","c"]');
+    assert.equal('source_readiness_next_cursor' in body, false);
+    assert.match(h.fetches[1].url, /status\?source_cursor=2\.aaaaaaaaaaaaaaaa$/);
+    // A failing later page leaves the list unavailable, never partial.
+    const g = createHarness();
+    g.session.begin();
+    const firstG = g.enqueueFetch();
+    const pendingG = g.api.meshAdminStatus();
+    firstG.resolve(page(['a'], '1.0000000000000000'));
+    const failing = g.enqueueFetch();
+    await new Promise((resolve) => setImmediate(resolve));
+    failing.resolve(response(500, { status: 'error' }));
+    const partial = await pendingG;
+    assert.equal(partial.source_readiness_unavailable, true);
+    assert.equal(partial.source_readiness.length, 0);
+}
+
+// #3847: serve each console request from a handler (url -> response) until the status call settles.
+async function serveMeshStatus(h, handler, budget = 80) {
+    const slots = Array.from({ length: budget }, () => h.enqueueFetch());
+    let settled = false;
+    const pending = h.api.meshAdminStatus().finally(() => { settled = true; });
+    for (let i = 0; i < budget && !settled; i += 1) {
+        while (h.fetches.length <= i && !settled) await new Promise((resolve) => setImmediate(resolve));
+        if (h.fetches.length > i) slots[i].resolve(handler(h.fetches[i].url, i));
+    }
+    return pending;
+}
+
+// #3847: more than 16 pages (2,176 spaces = 17 pages) finish with the whole list, no inventory-wide refusal.
+async function meshStatusFollowsMoreThanSixteenPages() {
+    const h = createHarness();
+    h.session.begin();
+    const total = 2176, size = 128;
+    const body = (from) => {
+        const ids = Array.from({ length: Math.min(size, total - from) }, (_, i) => `s${from + i}`);
+        const next = from + size < total ? `${from + size}.abcdabcdabcdabcd` : null;
+        return response(200, { status: 'ok', pairings: [], source_readiness: ids.map((id) => ({ space_id: id })),
+            eligible_spaces: ids, source_readiness_unavailable: false, source_readiness_unavailable_reason: '',
+            source_readiness_next_cursor: next });
+    };
+    const result = await serveMeshStatus(h, (url) => {
+        const m = /source_cursor=(\d+)\./.exec(url);
+        return body(m ? Number(m[1]) : 0);
+    });
+    assert.equal(h.fetches.length, 17);
+    assert.equal(result.source_readiness.length, total);
+    assert.equal(result.eligible_spaces.length, total);
+    assert.equal(result.source_readiness_unavailable, false);
+    assert.equal(result.source_readiness_truncated, undefined);
+    assert.equal('source_readiness_next_cursor' in result, false);
+}
+
+// #3847: an inventory that changes between pages restarts the walk; no row of the old snapshot survives.
+async function meshStatusRestartsWhenTheInventoryChanges() {
+    const h = createHarness();
+    h.session.begin();
+    let calls = 0;
+    const page = (ids, next) => response(200, { status: 'ok', pairings: [], source_readiness: ids.map((id) => ({ space_id: id })),
+        eligible_spaces: ids, source_readiness_unavailable: false, source_readiness_unavailable_reason: '',
+        source_readiness_next_cursor: next });
+    const changed = () => response(409, { status: 'error', code: 'mesh_status_inventory_changed' });
+    const result = await serveMeshStatus(h, (url) => {
+        calls += 1;
+        if (calls === 1) return page(['s0', 's1'], '2.1111111111111111');
+        if (calls === 2) return changed();           // s0 deleted between pages
+        if (calls === 3) return page(['s1', 's2'], '2.2222222222222222');
+        return page(['s3'], null);
+    });
+    assert.equal(JSON.stringify(result.source_readiness.map((r) => r.space_id)), '["s1","s2","s3"]');
+    assert.match(h.fetches[3].url, /source_cursor=2\.2222222222222222$/);
+    // A churn that never settles is reported explicitly, never as a partial or stale list.
+    const g = createHarness();
+    g.session.begin();
+    const unstable = await serveMeshStatus(g, (url) => (/source_cursor/.test(url) ? changed() : page(['a'], '1.3333333333333333')));
+    assert.equal(unstable.source_readiness_unavailable, true);
+    assert.equal(unstable.source_readiness_unavailable_reason, 'mesh_status_inventory_changed');
+    assert.equal(unstable.source_readiness.length, 0);
+    assert.equal(unstable.eligible_spaces.length, 0);
+    // #3898: a change on the very first request restarts too; if no page ever succeeds, no status is invented.
+    const f = createHarness();
+    f.session.begin();
+    let firstCalls = 0;
+    const early = await serveMeshStatus(f, () => (++firstCalls === 1 ? changed() : page(['e0'], null)));
+    assert.equal(firstCalls, 2);
+    assert.equal(JSON.stringify(early.source_readiness.map((r) => r.space_id)), '["e0"]');
+    assert.equal(early.source_readiness_unavailable, false);
+    const never = createHarness();
+    never.session.begin();
+    assert.equal(await serveMeshStatus(never, () => changed()), null);
+    assert.equal(never.fetches.length, 4);
+    // A cursor that does not advance cannot loop forever.
+    const k = createHarness();
+    k.session.begin();
+    const stuck = await serveMeshStatus(k, () => page(['a'], '1.4444444444444444'));
+    assert.equal(stuck.source_readiness_unavailable, true);
+    assert.equal(stuck.source_readiness.length, 0);
+}
+
+// #3847 R1: a simulated server whose cursor is bound to the committed markers. Unfinished prefixes
+// that commit on both sides of the page boundary between two pages restart the walk: the final list
+// holds every committed space exactly once, never only the later one.
+async function meshStatusRestartsWhenUnfinishedPrefixesCommit() {
+    const h = createHarness();
+    h.session.begin();
+    const names = Array.from({ length: 150 }, (_, i) => `s${String(i).padStart(3, '0')}`);
+    const unfinished = new Set(['s010', 's140']);
+    let requests = 0;
+    const digest = (bound) => names.slice(0, bound).map((n) => (unfinished.has(n) ? 0 : 1)).join('');
+    const handler = (url) => {
+        requests += 1;
+        const m = /source_cursor=(\d+)\.([01]*)$/.exec(url);
+        const offset = m ? Number(m[1]) : 0;
+        if (requests === 2) { unfinished.delete('s140'); unfinished.delete('s010'); } // both commit between pages
+        if (m && m[2] !== digest(offset)) {
+            return response(409, { status: 'error', code: 'mesh_status_inventory_changed' });
+        }
+        const end = Math.min(offset + 128, names.length);
+        const ids = names.slice(offset, end).filter((n) => !unfinished.has(n));
+        return response(200, { status: 'ok', pairings: [], source_readiness: ids.map((id) => ({ space_id: id })),
+            eligible_spaces: ids, source_readiness_unavailable: false, source_readiness_unavailable_reason: '',
+            source_readiness_next_cursor: end < names.length ? `${end}.${digest(end)}` : null });
+    };
+    const result = await serveMeshStatus(h, handler);
+    const ids = result.source_readiness.map((r) => r.space_id);
+    assert.equal(ids.length, 150);
+    assert.equal(new Set(ids).size, 150);
+    assert.ok(ids.includes('s010') && ids.includes('s140'));
+    assert.equal(result.source_readiness_unavailable, false);
+    assert.ok(requests >= 4);
+}
+
 async function staleMeshSuccessCannotCrossSession() {
     const h = createHarness();
     h.session.begin();
@@ -776,4 +922,8 @@ await staleInitialProbeCannotUndoManualLogin();
 contextExposesGeneration();
 await staleMesh401CannotWipeNewerSession();
 await staleMeshSuccessCannotCrossSession();
+await meshStatusFollowsTheSourceCursor();
+await meshStatusFollowsMoreThanSixteenPages();
+await meshStatusRestartsWhenTheInventoryChanges();
+await meshStatusRestartsWhenUnfinishedPrefixesCommit();
 console.log('admin session generation runtime: ok');

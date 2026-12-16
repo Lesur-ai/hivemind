@@ -376,7 +376,14 @@ async def space_create(
 - For new browser and local slugs on the authority-store lifecycle, use up to 64 lowercase ASCII
   letters, digits and single hyphens. Slugs remain reserved after retirement.
   Existing identifiers, links and integrations keep working.
-- An agent using its own credential can create a space only while it has
+- Which callers can create a space depends first on the kind of
+  credential, then on grants. A signed-in Portal session creates a space
+  when its user is a deployment operator or a manager of the session's
+  tenant (the tenant `manager` role, #3814); the creator receives `manage`
+  on the new space. A tenant member who is not a manager is refused with
+  `access_denied`. An agent using a static agent credential
+  (issued for the agent, not obtained through OAuth) can create a space
+  only while it has
   current effective `manage` on at least one space or one project of its
   tenant. If the agent has an owner, that user must be active. The system
   agent imported from 1.6 is also admitted while its operator grant is not
@@ -389,8 +396,16 @@ async def space_create(
   Tool discovery lists `space_create` only for a credential that passes
   this check at that moment. Hivemind 1.8.0 is planned to replace this
   derived rule with an explicit right to create spaces.
-- A Claude Auto-connect credential with write scope can also create a
-  space; the member receives read and write access to it.
+- A connector that signs in through OAuth (authorization code, hosted
+  Dynamic Client Registration included) cannot create a space in 1.7,
+  whatever grants its agent holds: its credential is refused before any
+  grant is read, and tool discovery never lists `space_create` for it.
+  Granting `manage` to that agent does not change this. Create the space
+  from the Portal or with a static agent credential, then grant the
+  connector's agent access to it.
+- Claude Auto-connect is the exception among OAuth credentials: with write
+  scope it can create a space; the member receives read and write access
+  to it.
 - These callers pass a stable name using the existing letters, numbers,
   underscore and hyphen grammar.
   Use the returned `space_id` for later calls; the server derives that
@@ -504,15 +519,15 @@ integer overrides the instance's `AUTO_CONSOLIDATION_THRESHOLD` (default `50`),
 one count threshold, not a processing ceiling. Call-time space access and
 manage permission are required before any storage access. On native spaces,
 configuration requires a current Google/OIDC or local user session with
-manage/read/write rights. A save creates/replaces durable per-space consent
-with a new authorization generation. Personal spaces with no prior policy
-receive an audited authorization tied to their owner and inherit the instance
-threshold. `0` disables it. The worker carries no session, token or agent credential,
-and rechecks the configuring user's current authority and lifecycle at admission
-and local submission. Native agent credentials cannot configure this user
-authorization. Legacy-v3, auth-off local mode and shared/Mesh remain unsupported.
-Optional `expected` binds the displayed source, effective threshold, space
-incarnation and (on native spaces) `authorization_id`; a stale edit is refused. The optional versioned
+manage/read/write rights; it writes or removes the space's own setting
+(`space_auto_consolidation`, schema step 7), which names no user. Native agent credentials
+cannot change it. The deployment runs automatic consolidation under the
+instance policy's maintenance identity (#3721): every space without its own
+setting, shared or personal, inherits the instance threshold, with no consent
+and no user right; each effect re-checks the policy, the tenant and the space.
+Legacy-v3, auth-off local mode and shared/Mesh remain unsupported.
+Optional `expected` binds the displayed source, effective threshold and space
+incarnation; a stale edit is refused. The optional versioned
 `<space>/_auto_consolidation.json` is outside bank/prompt and retained by normal
 space backup/export; its incarnation-bound pending marker only inhibits
 automatic admission. It is not protocol, deletion, rollback or recovery truth.
@@ -524,26 +539,28 @@ deferrals remain retained). Admission requires an idle lane and observes
 last consolidation as a fallback after restart/history eviction. Before any
 note-body read, check cooldown and a key-only inventory. Below threshold that
 inventory is an upper bound (`pending_notes`), not a verified eligible count.
-Only threshold candidates incur authorship/receipt body checks. Common spaces
-retain at most three starts per authorization. Personal spaces have no lifetime
-start quota. All spaces retain the eight-bank-effects limit per batch.
+Only threshold candidates incur authorship/receipt body checks. There is no
+run quota and no automatic-only limit on bank effects per batch (#3721); each
+effect is admitted, journaled and audited one by one.
 The effect allocation is sized from the actual
 selected packet (`2*N + 14*B + 4`), rather than the former fixed 64-unit
 allowance; the shipped 50-note default is eligible. Compaction sizes its own
 allocation from the complete MID inventory, with separate full-snapshot byte
-and object bounds. `automation_capacity` remains an explicit quota pause,
-never a claim of execution. Saving an idle policy creates a new authorization.
-A common space then receives a fresh three-start quota, which persists across
-restarts under that authorization.
+and object bounds. `automation_capacity` reports a run that did not fit those
+bounds, never a claim of execution. At most four
+automatic jobs are queued at a time; ready spaces take turns in rotation and
+report `ready`/`waiting_for_lane` meanwhile.
 See [maintenance](PORTAL_MAINTENANCE.md)
-for finite-quota, plan-size and concurrent-activity boundaries. The worker
+for plan-size and concurrent-activity boundaries. The worker
 revalidates policy, route, note count and space incarnation before a verified
 pending marker and any inference. The configured provider can incur costs.
 Consolidation, post-success compaction and LONG indexing keep separate outcomes.
 Jobs carry `trigger={kind:"note_threshold",threshold,source,eligible_notes}`.
 An automatic job refused by the final recheck is failed/not_run with an explicit
-not-started message and does not restart cooldown. Failure, interruption or unknown completion leaves automatic admission paused
-across restart. Successful manual global consolidation with maintenance or
+not-started message and does not restart cooldown. A failure that consumed no
+note releases the marker and is retried after one hour (`waiting`/`retry_delay`).
+A partial run, an interruption or an unknown completion leaves automatic
+admission paused across restart. Successful manual global consolidation with maintenance or
 manual compaction may clear a valid marker; an empty manual consolidation and
 policy edits do not. Manual queue requests retain their existing authorization. A proven capacity
 refusal before provider/journal effects records `not_run` and can clear only its
@@ -685,15 +702,15 @@ space metadata without this counter.
 Includes `automatic_consolidation`: effective `threshold`, `source` (`instance`
 or `space`), `state`, closed `reason`, optional `pending_job` and `last_check`
 (`checked_at`, admission outcome, `pending_notes` for a cheap inventory, or an
-exact eligible count when measured). Native status also exposes `authorized`,
-`authorization_id` for stale-edit checks and a bounded durable `last_result`
+exact eligible count when measured), and `override` (the space's own value, or
+`null` when it inherits). `state` is `disabled` (`disabled_by_space` or
+`disabled_by_instance`, with `threshold` 0), `waiting`, `ready` (`note_threshold`
+when queued, `waiting_for_lane`), `running` or `blocked`. Native status also
+exposes a bounded durable `last_result`
 (job ID, status, note count, finish time, maintenance status, optional closed
-`failure_reason: automation_capacity`) after an automatic
+`failure_reason`: `automation_capacity` or `retry_scheduled`) after an automatic
 result can be committed. This display projection never replaces journal/ACK
-recovery truth. Missing consent and current authority failures are distinguished.
-Optional numeric `capacity` reports current available/required tickets and
-attempts used/limit; the policy floor is recomputed from retained authority after
-restart. A cached closed refusal stays visible. A status
+recovery truth. Optional numeric `capacity` reports the planned effect units. A cached closed refusal stays visible. A status
 read never submits work. Missing eligibility evidence is not a zero count.
 
 ```python
@@ -713,7 +730,7 @@ The successful response also includes an additive `agents` block (#2159), the
 agents that wrote in the space:
 
 ```text
-agents: { status: ok|partial|unavailable, as_of, history_from, total, truncated,
+agents: { status: ok|partial|unavailable, as_of, history_from, total, truncated, next_cursor,
           notes_pending, users_count,
           agents: [{ name, agent_id? | local_actor_id?, last_note_at, notes_total,
                      notes_pending, owned_by_viewer? | owner_display_name? }],
@@ -746,8 +763,18 @@ agents: { status: ok|partial|unavailable, as_of, history_from, total, truncated,
   counted, as in the activity summary. `last_note_at` is exact to the
   millisecond for waiting notes and the last two hours, and to the hour for
   older history. `notes_pending` is `null` when the SHORT scan is incomplete.
-  At most 100 agents are listed, most recent first; `total` and `truncated`
-  give the full count.
+  At most 100 agents are listed per page, most recent first; `total` gives the
+  full count. When `truncated` is true, pass `next_cursor` as the `agents_cursor`
+  argument of `space_info` to read the next page, until `truncated` is false
+  (`next_cursor` is then empty). The first page fixes the order of the whole read
+  for a few minutes: an agent that writes between two pages is neither skipped nor
+  repeated, and one that appeared since waits for the next read. The cursor is
+  opaque and short; one this server did not issue, issued for another space, or
+  whose order has expired is refused with `status: "error"`,
+  `code: "invalid_cursor"` (read the first page again). The order belongs to one
+  space lifecycle and incarnation: after a delete, restore or import of the space
+  the cursor is refused the same way, and a first page read across one answers
+  `status: "partial"` with no `next_cursor` (read it again).
 - `queue` gives, for each queued consolidation of the lane, the SHORT notes
   in its scope (agent id, local actor id, or label; every note for all
   agents), counted on the server whatever the caller loaded. `notes_waiting`
@@ -1278,6 +1305,8 @@ async def live_note(
 - Accepts up to 64 non-empty tags of 256 characters each and an encoded note
   of at most 1 MiB including the front-matter. Invalid input is refused before
   the note is written.
+  The number of notes waiting for consolidation never refuses a write
+  (#3744); only a note above 1 MiB is refused with `short_capacity`.
 - No conflict possible (append-only, unique name)
 - No lock needed
 - The agent is always the token's `client_name` (Token = Agent, v0.8.1)
@@ -1298,16 +1327,27 @@ async def live_note(
 
 ### `live_read` 🔑 — → alias (live): `short_read`
 
-Reads recent live notes.
+Reads recent live notes, newest first, one page at a time. A page holds at most
+500 notes (`limit`, default 50). When more notes match, `has_more` is true and
+`next_cursor` is an opaque token: pass it back as `cursor` to read the next older
+page, until `has_more` is false (`next_cursor` is then empty). Every note is
+reachable this way; only the notes of the page are read (a whole creation second is
+read before a page is cut: the order is the creation second of the filename, then
+the note's timestamp, then the key, newest first, which for every note the
+product wrote is the order of a read of every note). A call without `cursor`
+answers its first page as before. A cursor this server did not issue is refused
+with `status: "error"`, `code: "invalid_cursor"`. New notes written between two
+pages are newer than the cursor, so none is skipped or repeated.
 
 ```python
 @mcp.tool()
 async def live_read(
     space_id: str,
-    limit: int = 50,         # Max notes (default 50)
+    limit: int = 50,         # Max notes per page (default 50, at most 500)
     category: str = "",      # Filter by category (optional)
     agent: str = "",         # Filter by agent (optional)
-    since: str = ""          # ISO datetime: notes after this date (optional)
+    since: str = "",         # ISO datetime: notes after this date (optional)
+    cursor: str = ""         # next_cursor of the previous page (optional)
 ) -> dict:
 ```
 
@@ -1315,14 +1355,19 @@ async def live_read(
 
 ### `live_search` 🔑 — → alias (live): `short_search`
 
-Text search in live notes (case-insensitive).
+Text search in live notes (case-insensitive), newest first, paged like
+`live_read`: `has_more` and `next_cursor`, then `cursor` for the next older page
+of matches (a positive `limit` is honored as requested, default 20; unlike
+`live_read`, search does not cap a page at 500). A search reads notes from the newest down only
+as far as the page needs.
 
 ```python
 @mcp.tool()
 async def live_search(
     space_id: str,
     query: str,              # Text to search for
-    limit: int = 20
+    limit: int = 20,         # Max matches per page (positive, honored as given)
+    cursor: str = ""         # next_cursor of the previous page (optional)
 ) -> dict:
 ```
 
@@ -1451,8 +1496,8 @@ multi-note batches, and `R` the configured transient retry count. The allowance
 is `U * (2 + R)` possible calls and `U * sum([60, 120, 300][:R])` wait seconds.
 It scales with admitted work, rather than capping a healthy run at five calls.
 Adapter retries remain disabled for those requests; auxiliary deduplication
-keeps its existing inference policy. Provider token usage and automatic consent
-quota remain separate accounting.
+keeps its existing inference policy. Provider token usage remains separate
+accounting; automatic consolidation has no run quota (#3721).
 
 Durable consolidation jobs reserve before dispatch or sleep and retain the
 versioned `inference_budget` in their existing job payload across queued
@@ -1533,10 +1578,9 @@ Additional result fields:
   `bank_compact` still requires manage permission. Changing automatic policy
   also requires manage. No caller gains a manual-compaction permission.
   Under native authentication the follow-up runs for every caller (#2287).
-  A Portal session or automatic consent compacts under its own maintenance
-  identity; after any other caller's job, such as an agent credential's, the
-  instance policy compacts, audited as the deployment, and the caller lends
-  no right. `native_maintenance_unqualified` is no longer returned here.
+  A Portal session compacts under its own maintenance identity; after any
+  other job, an agent credential's or an automatic one (#3721), the instance
+  policy compacts, audited as the deployment, and the caller lends no right. `native_maintenance_unqualified` is no longer returned here.
   The compaction follow-up itself has no automatic replay. In authority-store
   mode, a fenced native consolidation can continue its remaining admissible
   work under the same durable job, original selection and shared allowance;
@@ -2200,10 +2244,10 @@ so the operator can correct sizing/deadlines before resumption. Rate-limit and
 availability failures keep their existing backoff. Embedding timeouts also keep automatic
 backoff: the capture retains its historical `projection_unavailable` retry code,
 while the safe diagnostic identifies `phase=embedding`, `category=timeout` and
-the correlation ID for display and support. Three `invalid_output`
-construction or frozen-ingestion cycles also pause the capture; their raw
-sources are retained. Inspect `long_status.mid_archive_projection`, correct the
-repairable source or route problem, then let the worker retry. For a failed capture, paused or in backoff, use the hidden manage-only
+the correlation ID for display and support. A failed construction or
+frozen-ingestion cycle is retried by the system after a growing delay (no pause);
+their raw sources are retained. Inspect `long_status.mid_archive_projection`, correct the
+repairable source or route problem, then let the worker retry. To retry now, for a failed capture in backoff, use the hidden manage-only
 operator tool `mid_archive_retry {space_id, preimage_id}` (CLI:
 `bank archive-retry SPACE PREIMAGE_ID`). The exact preimage ID is listed by
 `backup_list`. Resume checks the live space/destination, DirectLocal route and
@@ -2212,6 +2256,10 @@ preserves admitted construction calls, and schedules the existing worker.
 An admissible failed capture becomes due on the next normal worker pass. The
 reply includes `outcome: accepted|pending|already_running|refused|unknown` and
 the compatible `resumed` flag (true only for a confirmed scheduling write).
+For a Portal retry, the signed-in manager must have read, write and manage
+access. Core uses the session to check the pinned index and recorded jobs
+on embedded Graph. The MID scheduling write still requires maintenance
+authorization. Missing job history never proves successful indexing.
 Recorded active jobs must match their ID, source and SHA. Fresh/already-due
 captures are not scheduled twice; a fully acknowledged capture is refused.
 No success is inferred from admission. An unconfirmed scheduling write returns
@@ -2710,7 +2758,16 @@ either declares it as an entity or explicitly withdraws the relations that use i
 The server never invents an entity, guesses an alias or drops a relation itself,
 and a name neither declared nor withdrawn still makes the Graph refuse the whole
 document (`unresolved_relation_endpoints`), as before. A chunk whose output needed
-the format correction gets no endpoint correction.
+the format correction can still request one endpoint correction. A malformed
+wire response to an endpoint request may be retried within the same two-correction
+budget. A parsed complement with an invalid type or withdrawal is rejected.
+For a frozen catalogue, the initial request and all corrections enumerate allowed
+entity and relation types in the provider schema, including the built-in fallbacks.
+Temporal facts use the same relation types. Graph still normalizes and validates
+the response locally. At most three logical extraction calls are made per chunk,
+including the first call. For a rejected chunk the diagnostic records its ordinal,
+a bounded error category and the finish reason when available. It omits the
+rejected response.
 Job results include `ontology_diagnostics` counts, denominators and rates (0–1,
 or null for an empty population), and `endpoint_correction` with the number of
 targeted correction calls and of relations the model withdrew (counts only, also
@@ -3660,12 +3717,12 @@ as the applier durably reports it.
 
 | Tool | Caller | Purpose |
 | --- | --- | --- |
-| `publication_draft(destination, selection)` | agent linked to the owner, `publish` scope, personal read | Private draft of 1–50 notes / MID passages / text documents; immutable snapshot, payload hash and revision |
+| `publication_draft(destination, selection)` | agent linked to the owner, **Write** on the personal space (credential scope and grants; #2782) | Private draft of 1–50 notes / MID passages / text documents; immutable snapshot, payload hash and revision |
 | `publication_revise(publication_id, expected_revision, destination?, selection?)` | same | New revision; invalidates every confirmation, submission and approval |
 | `publication_submit(publication_id, revision, payload_sha256, destination_space_id)` | same | Submit a **source-confirmed** snapshot to the destination's policy |
 | `publication_cancel(publication_id)` | same | Withdraw before the destination commit point |
 | `publication_get(publication_id, role)` | owner side / destination manager | Source view, or the redacted submitted snapshot (no source paths) |
-| `publication_list(role, space_id?)` | same | Own publications, or submitted snapshots of a managed space |
+| `publication_list(role, space_id?, cursor?)` | same | Own publications, or submitted snapshots of a managed space, 200 a page (pages by identifier, newest first for time-ordered identifiers; inside a page, last update, newest first): `has_more` and an opaque `next_cursor` reach every record |
 | `publication_review(publication_id, decision, revision, payload_sha256, destination_space_id, reason?)` | manager of the destination (`manage` on it) | Approve or reject exactly the reviewed snapshot |
 | `publication_apply(publication_id, revision, payload_sha256, destination_space_id, recover?)` | the owner's publishing agent, or a manager of the destination (`recover` needs `manage`) | Continue applying the approved snapshot (idempotent); `application: {status, reason}` reports completed, applying, retryable, refused, withdrawn or recovery-required |
 | `publication_policy_get(space_id)` / `publication_policy_set(space_id, mode, proposers, expected_revision)` | manager of the destination | Approval vs direct publication and the admitted proposers (a distinct, bounded permission that grants no target read/write) |
@@ -3706,7 +3763,14 @@ spaces](AUTH17_PERSONAL_SPACES.md).
 ## Local consolidation history — `journal_query`
 
 One read-only direct tool, with `space_id`, optional `text`, `file`, `section`,
-`from`, `to` and `limit` (1–100). Current space read authorization precedes
+`from`, `to`, `limit` (1–100) and `cursor`. A page is bounded by `limit`, the scan
+limit and the response bytes; when `has_more` is true, `next_cursor` (opaque) is
+passed back as `cursor` to read the next older page, until every record has been
+reached (`next_cursor` is then empty); a cursor this server did not issue is
+refused (`journal_cursor`). A record that cannot be read yet (a marker written
+before its record) makes the answer `partial` without `has_more`, and every later page
+of the same read stays `partial` (the cursor remembers the gap): read again later. Pending
+work markers never cap the read: any number of them, whatever their size, is read a page at a time. A request reads a bounded number of them; while the order of a long backlog is still being found it answers `partial` with `has_more` and no entries, and the `next_cursor` resumes the search (a cursor whose search was lost is refused, `journal_cursor`: read again). Current space read authorization precedes
 disclosure. `from`/`to` filter journal operation time; file/section filters
 return only declared attributions. Results omit section bodies and disclose
 count/byte limits and incomplete local coverage. No write or purge MCP tool.
@@ -3716,7 +3780,9 @@ See [the full reader, CLI and offline purge contract](CONSOLIDATION_JOURNAL.md).
 
 Consumed SHORT notes are retained, byte-exact, before consolidation deletes
 them, for `SHORT_TRASH_RETENTION_DAYS` (default 30) from trash entry.
-`short_trash_list` (read; `query`, `agent`, `category`, `cursor`, `limit` 1–50)
+`short_trash_list` (read; `query`, `agent`, `category`, `cursor`, `limit` 1–50;
+every entry is reachable page by page, the newest are never dropped for the size
+of the trash)
 and `short_trash_read` (read; at most 10 `entry_ids`) re-check space read
 access after their storage reads. `short_trash_restore` (write; manage for
 another agent's note, rechecked at each effect; at most 10 `entry_ids`)
@@ -3797,11 +3863,11 @@ name registered (additive, live, never a rename of the historical name);
 | 57 | `long_ingest_cancel` | | | ✅ | | | | cooperative cancellation request | — (net-new) |
 | 58 | `long_document_list` | | ✅ | | | | | list indexed documents in long memory | — (net-new) |
 | 59 | `long_document_get` | | ✅ | | | | | get indexed document metadata and content | — (net-new) |
-| 60 | `mid_archive_retry` | | | | ✅ | (✅) | | explicit retry of an exact failed retained capture (paused or in backoff) | — (hidden operator maintenance) |
+| 60 | `mid_archive_retry` | | | | ✅ | (✅) | | explicit retry now of an exact failed retained capture (in backoff) | — (hidden operator maintenance) |
 | 61 | `space_activity_summary` | | ✅ | | | | | — | — (hidden operator read, #697) |
 | 62 | `space_activity_operations` | | ✅ | | | | | — | — (hidden operator read, #697) |
 | 63 | `space_personal` | | | | | | | current AUTH17 user-linked caller only; no resource grant implied | — (native P provisioner) |
-| 64 | `publication_draft` | | | ✅ | | | | managed linked agent with `publish` scope; owner confirmation is separate | — (managed workflow, #714) |
+| 64 | `publication_draft` | | | ✅ | | | | managed linked agent with Write on the personal space; owner confirmation is separate | — (managed workflow, #714) |
 | 65 | `publication_revise` | | | ✅ | | | | invalidates confirmations/approvals | — (managed workflow, #714) |
 | 66 | `publication_submit` | | | ✅ | | | | needs the human source confirmation | — (managed workflow, #714) |
 | 67 | `publication_cancel` | | | ✅ | | | | before the destination commit point only | — (managed workflow, #714) |

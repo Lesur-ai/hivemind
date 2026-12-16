@@ -128,7 +128,7 @@ A result may carry a fixed `reason`, never free text:
 | --- | --- |
 | `pending` | `effect_unresolved` (an owned attempt or an unresolved native ticket can still land), `unsettled` (nothing is in flight and no terminal record exists yet), `effect_unconfirmed` (the commit call returned but the note is not yet readable) |
 | `recovery_required` | `corrupt`, `receipt_conflict`, `target_conflict`, `proof_unavailable`, `orphan_terminal` |
-| `capacity_exceeded` | `agent`, `space`, `bytes`, `inventory`, `tickets`, `active_objects`, `active_bytes` |
+| `capacity_exceeded` | `agent`, `space`, `bytes`, `inventory`, `tickets`, `active_bytes` (one note above 1 MiB; since #3744 no reason refers to the number of pending notes) |
 | `receipt_unavailable` | `clock_regressed`, `unreadable`, `inventory`, `unrecognized_object`, `fence`, `space`, `write`, `delete`, `clock`, `native`, `internal` |
 
 `committed_at` is the time the commit was durably receipted, not the object's

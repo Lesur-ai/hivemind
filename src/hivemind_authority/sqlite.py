@@ -52,6 +52,16 @@ class SQLiteAuthority(Repository):
         if verification_checkpoint is not None:
             self._checkpoint_path = Path(verification_checkpoint).absolute()
         self._schema = expected
+        if _migration_version is not None:
+            # Refuse a damaged source before even switching its journal mode.
+            from .snapshot import _view
+            with closing(sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute('BEGIN')
+                if schema(db) != expected:
+                    raise StoreError('schema_mismatch')
+                with _view(self, db):
+                    self._migration_tip = self.store_version, self._verify_current(full=True)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._file_lock(True, initializing=True), self._maintenance():
             fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -72,7 +82,8 @@ class SQLiteAuthority(Repository):
                 db.execute('PRAGMA journal_mode=WAL')
         try:
             self._resume_keeper()
-            self.verify_audit()
+            if _migration_version is None:
+                self.verify_audit()
         except BaseException:
             self.close()
             raise

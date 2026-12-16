@@ -31,7 +31,28 @@ from .pairing_state import MeshPairingState
 _PREFIX = "/api/admin/mesh/"
 _MAX_BODY_BYTES = 262_144
 _SPACE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+_SOURCE_CURSOR_RE = re.compile(r"([0-9]{1,9})\.([0-9a-f]{16})")
 _PAIR_ID_RE = re.compile(r"^pair_[0-9a-f]{32}$")
+
+
+def _source_cursor(scope) -> Optional[tuple[int, Optional[str]]]:
+    """The ``source_cursor`` query value as ``(offset, snapshot)``.
+
+    Absent means the first page ``(0, None)``; a continuation is
+    ``<offset>.<snapshot digest>``. ``None`` when malformed.
+    """
+
+    from urllib.parse import parse_qs
+
+    raw = parse_qs(scope.get("query_string", b"").decode("ascii", "replace")).get("source_cursor")
+    if not raw:
+        return 0, None
+    if len(raw) != 1:
+        return None
+    match = _SOURCE_CURSOR_RE.fullmatch(raw[0])
+    if match is None:
+        return None
+    return int(match.group(1)), match.group(2)
 
 
 class MeshAdminMiddleware:
@@ -75,7 +96,18 @@ class MeshAdminMiddleware:
                 await self._json(send, {"status": "ok"})
                 return
             if method == "GET" and action == "status":
-                result = await self._status()
+                cursor = _source_cursor(scope)
+                if cursor is None:
+                    await self._json(
+                        send,
+                        {"status": "error", "code": "mesh_status_cursor_invalid",
+                         "message": "invalid status cursor"},
+                        status=400,
+                    )
+                    return
+                result = await self._status(
+                    source_offset=cursor[0], source_snapshot=cursor[1]
+                )
                 error, _ = authority()
                 if error is not None:
                     await self._json(send, error, status=403)
@@ -232,7 +264,11 @@ class MeshAdminMiddleware:
         except MeshPairingServiceError as exc:
             if exc.code in {'access_denied', 'step_up_required'}:
                 status = 403
-            elif exc.code in {'source_state_changed', 'mesh_effect_pending'}:
+            elif exc.code in {
+                'source_state_changed',
+                'mesh_effect_pending',
+                'mesh_status_inventory_changed',
+            }:
                 status = 409
             elif exc.code in {
                 "mesh_status_inventory_unavailable",
@@ -386,7 +422,9 @@ class MeshAdminMiddleware:
             )
         raise MeshPairingServiceError("unknown_action", "unknown admin mesh action")
 
-    async def _status(self) -> dict:
+    async def _status(
+        self, source_offset: int = 0, source_snapshot: Optional[str] = None
+    ) -> dict:
         sessions, pairings_truncated = (
             await self._service.store.list_sessions_diagnostic(
                 max_sessions=self._service.STATUS_MAX_SESSIONS
@@ -395,8 +433,14 @@ class MeshAdminMiddleware:
         source_readiness_unavailable = False
         source_readiness_truncated = False
         source_readiness_unavailable_reason = ""
+        source_next_offset = None
+        source_snapshot_out = None
         try:
-            source_readiness = await self._service.list_source_eligibility()
+            source_readiness, source_next_offset, source_snapshot_out = (
+                await self._service.list_source_eligibility_page(
+                    offset=source_offset, snapshot=source_snapshot
+                )
+            )
         except MeshPairingServiceError as exc:
             if exc.code not in {
                 "mesh_status_inventory_unavailable",
@@ -469,6 +513,13 @@ class MeshAdminMiddleware:
             "source_readiness_truncated": source_readiness_truncated,
             "source_readiness_unavailable_reason": (
                 source_readiness_unavailable_reason
+            ),
+            # One page of at most STATUS_MAX_SPACES spaces; follow the cursor for
+            # the rest. Only a targeted durable reinspection authorises an action.
+            "source_readiness_next_cursor": (
+                None
+                if source_next_offset is None or source_snapshot_out is None
+                else f"{source_next_offset}.{source_snapshot_out}"
             ),
         }
 

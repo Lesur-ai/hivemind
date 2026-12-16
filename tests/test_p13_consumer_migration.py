@@ -1262,6 +1262,7 @@ class TestStartupAndShutdownWiring:
             "window.guard(_start_mid_archive_projection)",
             "window.guard(_start_analytics)",
             "window.guard(_start_auto_consolidation)",
+            "window.guard(_start_trash_retention)",
         ], "the process startup hooks are not owner-guarded"
         # SIBLINGS, not nested: the guard runs every on_shutdown entry through
         # `run_finalizers`, so a consolidator close that raises cannot skip the
@@ -1271,6 +1272,7 @@ class TestStartupAndShutdownWiring:
         # #626: the automatic trigger stops first, then the queue drains
         # before auth closes, with or without a maintenance owner.
         assert registered["on_shutdown"] == [
+            "window.guard(_stop_trash_retention)",
             "window.guard(_stop_auto_consolidation)",
             "window.guard(_stop_service_health)",
             "window.guard(close_jobs)",

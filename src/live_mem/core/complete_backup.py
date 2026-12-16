@@ -134,6 +134,10 @@ def require_destination_limits(header, objects):
         return
     from hivemind_inference.space_archive_frames import admissible
     sid = header['space_id']
+    # Graph's own object transport on this profile keeps its count bound (#3762):
+    # refuse here, before any target effect, rather than after Core's objects landed.
+    for memory in header['namespaces'].values():
+        require(sum(1 for key in objects if key.startswith(memory+'/')) <= MAX_MEMBERS, 'backup_archive_capacity')
     for key, value in objects.items():
         if key.startswith(sid+'/'):
             writable(key, value)
@@ -177,18 +181,41 @@ async def verify_object(storage, key, value):
     await settled(storage._run(verify))
 
 
+async def _page_rows(storage, prefix, page=1000):
+    """``(key, size)`` of every object under ``prefix``, a page of metadata at a time (#3762)."""
+    after = ''
+    while True:
+        try:
+            rows = await storage.list_objects(prefix, max_keys=page, start_after=after)
+        except TypeError:  # an adapter that lists whole, as before
+            if after:
+                raise
+            for row in await storage.list_objects(prefix):
+                yield row['Key'], inventory_object_size(row)
+            return
+        for row in rows:
+            yield row['Key'], inventory_object_size(row)
+        if len(rows) < page:
+            return
+        after = rows[-1]['Key']
+
+
 async def inventory(storage, namespaces, workspace=None):
+    """Stage every object of the namespaces.
+
+    With a ``workspace`` (every capture) each object is copied into a private
+    file: no member-count or total-size ceiling, the disk headroom guard rechecks
+    before every block and the size of one object is bounded only by USTAR.
+    Without one the in-memory bounds of the compatibility codec apply.
+    """
     result = {}; total = 0
     for namespace in namespaces:
-        rows = await storage.list_objects(namespace+'/', max_keys=MAX_MEMBERS+1)
-        require(len(result)+len(rows) <= MAX_MEMBERS, 'backup_archive_capacity')
-        for row in rows:
-            key = row['Key']
+        async for key, size in _page_rows(storage, namespace+'/'):
             require(key.startswith(namespace+'/') and key not in result)
-            size = inventory_object_size(row)
             from hivemind_inference.space_archive_files import MAX_FILE
             require(size <= (MAX_FILE if workspace else MAX_MEMBER), 'backup_archive_capacity')
-            if workspace is None: require(total+size <= MAX_EXPANDED, 'backup_archive_capacity')
+            if workspace is None:
+                require(len(result) < MAX_MEMBERS and total+size <= MAX_EXPANDED, 'backup_archive_capacity')
             value = await read_object(storage, key, MAX_FILE if workspace else MAX_MEMBER, workspace=workspace)
             require((value['content'].stat().st_size if isinstance(value['content'], Path) else len(value['content'])) == size, 'backup_object_changed')
             total += size; result[key] = value

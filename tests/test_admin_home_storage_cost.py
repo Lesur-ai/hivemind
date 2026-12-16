@@ -1,9 +1,10 @@
 """Home SHORT cost characterization, not an HTTP/S3 performance benchmark.
 
-The displayed limit does not bound storage work today. Exercise the real
-list_and_get loop over the established offline storage seam so direct-dict
-read fakes cannot hide its GETs. A future backend optimization may deliberately
-change these measurements; the UI must not imply it already exists.
+The listing still covers the whole prefix, but notes are read newest first in
+batches of 50 and reading stops once the page is complete, so the displayed
+limit bounds the note GETs to one batch. Exercise the real loop over the
+established offline storage seam so direct-dict read fakes cannot hide its
+GETs. A future backend change may deliberately change these measurements.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from tests.test_write_sink import WriteSinkFakeStorage
 
 
 PREFIX = f"{SPACE}/live/"
+EXPECTED_READ_BATCH = 50  # Pinned on purpose, not imported: a batch size change must fail here.
 BODY = "Synthetic note é — " + "x" * 80
 
 
@@ -113,12 +115,18 @@ async def test_home_latest_notes_limit_does_not_bound_prefix_reads(count: int) -
     keys = _seed_notes(storage, count)
     result, metrics = await _measure(storage)
 
+    # release/1.7 (#3749): the listing still covers the prefix (keys only, .keep
+    # never GET), but notes are read per batch of 50, newest first, and stop
+    # once the page is complete: the 20-note limit now bounds the GETs to one
+    # batch of 50 instead of the whole prefix.
+    read_keys = keys[-EXPECTED_READ_BATCH:]  # The newest batch; every seeded note has its own second.
     assert storage.lists == [(PREFIX, count + 1)]  # Includes .keep, never GETs it.
-    assert metrics["note_gets"] == count
-    assert metrics["note_bytes_read"] == sum(len(storage.objects[key].encode("utf-8")) for key in keys)
+    assert metrics["note_gets"] == len(read_keys) == min(count, EXPECTED_READ_BATCH)
+    assert sorted(key for key, _ in storage.reads if key.startswith(PREFIX)) == sorted(read_keys)
+    assert metrics["note_bytes_read"] == sum(len(storage.objects[key].encode("utf-8")) for key in read_keys)
     assert metrics["origin_gets"] == 0
     assert metrics["control_gets"] == 3  # Missing node, membership and node health.
-    assert metrics["all_gets"] == count + 3
+    assert metrics["all_gets"] == len(read_keys) + 3
     assert metrics["all_bytes_read"] == metrics["note_bytes_read"]
     assert result["total"] == metrics["returned_notes"] == min(count, 20)
     assert result["has_more"] is (count > 20)
@@ -140,11 +148,16 @@ async def test_home_hivemind_sidecar_reads_are_counted_but_never_displayed() -> 
 
     assert storage.lists == [(PREFIX, 4)]  # Two notes, their one sidecar, .keep.
     assert metrics["note_gets"] == metrics["returned_notes"] == 2
-    # Full-prefix loading GETs the sidecar once, then provenance looks up both
-    # returned notes (one existing sidecar again and one absent local sidecar).
-    assert metrics["origin_gets"] == 3
+    # release/1.7 (#3749): the page loader skips the sidecar by key, so it is
+    # never GET during note loading. Only provenance looks up the two returned
+    # notes: their sidecars, one existing and one absent (local note), once each.
+    assert metrics["origin_gets"] == 2
+    assert sorted(key for key, _ in storage.reads if key.startswith(PREFIX + "_origin/")) == sorted(
+        f"{PREFIX}_origin/{note['note_id']}.json" for note in result["notes"])
+    assert sorted(key for key, _ in storage.reads if key.startswith(PREFIX) and key.endswith(".md")) == sorted(
+        f"{PREFIX}{note['filename']}" for note in result["notes"])
     assert metrics["control_gets"] == 6
-    assert metrics["all_gets"] == 11
+    assert metrics["all_gets"] == 10
     assert result["has_more"] is False
     assert all(note["filename"].endswith(".md") for note in result["notes"])
     assert {note["provenance"]["is_local"] for note in result["notes"]} == {True, False}

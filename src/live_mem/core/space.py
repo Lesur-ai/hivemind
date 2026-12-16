@@ -310,6 +310,7 @@ class _SpaceListingSnapshots:
     def __init__(self):
         self.entries = OrderedDict()
         self.readers = asyncio.Semaphore(2)
+        self.graph_readers = asyncio.Semaphore(2)
 
     def prune(self):
         now = time.monotonic()
@@ -1144,7 +1145,7 @@ class SpaceService:
             sort=sort, order=order, audience=audience,
             include_long=include_long, statuses=statuses, match_none=match_none)
 
-    async def get_info(self, space_id: str) -> dict:
+    async def get_info(self, space_id: str, agents_cursor: str = '') -> dict:
         """
         Informations détaillées sur un espace.
 
@@ -1159,8 +1160,9 @@ class SpaceService:
         storage = get_storage()
         # #2243: taken before the metadata, so a delete or restore during this
         # read never lets it take the agents of the next incarnation.
-        from .space_agents import lifecycle, space_agents
+        from .space_agents import decode_cursor, lifecycle, space_agents
         read_from = lifecycle(space_id)
+        after = decode_cursor(agents_cursor) if agents_cursor else None  # #3780: a refused cursor raises
 
         # Lire les métadonnées
         meta = await storage.get_json(f"{space_id}/_meta.json")
@@ -1194,7 +1196,8 @@ class SpaceService:
         # by the space_info tool.
         agents = await space_agents(storage, space_id, live_objects, consolidation_queue,
                                     incarnation=meta.get("created_at"),
-                                    catalog=meta.get("catalog_incarnation"), read_from=read_from)
+                                    catalog=meta.get("catalog_incarnation"), read_from=read_from,
+                                    after=after)
 
         # P2-4 : label de statut unifié, fail-closed (corruption -> "unsafe").
         # Ajouté EN DERNIER et UNIQUEMENT sur le chemin succès (status==ok) :

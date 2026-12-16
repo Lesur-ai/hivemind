@@ -4,13 +4,18 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime as _datetime, timedelta as _timedelta
 import json
+import logging
+import time
 from dataclasses import replace
+from threading import Lock
 from types import MappingProxyType
 from uuid import UUID, uuid5
 
+from . import effect_window
 from .audit import AuditOperations, EMPTY_ANCHOR, digest, encode, receipt_audit_tail, receipt_audit_count, fence_audit_clock, AUDIT_FENCE
-from .audit import check_memory_target_reservation, live_note_reservations as _live_note_reservations
+from .audit import check_memory_target_reservation
 from .claude import claude_domains, is_claude_agent
+from .oauth_dcr import dcr_clients
 from .protocol import AUTHORITY_SCHEMA_VERSION, Audit, StoreError, canonical_utc
 
 
@@ -408,6 +413,61 @@ def oauth_live_family_counts(view, agent_id, at):
     return int(total), int(own)
 
 
+# #3868: a publication's place in a listing is the time of its latest successful transition, newest first.
+# Every transition commits the row and its audit event in one transaction (``publication_store._commit``), so
+# the newest successful event of the target is the current record's. It is read through the indexed target
+# lookup (``audit_events_target_at_utc_idx``), one seek per row, and is only a sort key, never a state. A row
+# whose event was pruned sorts last (``load`` refuses it anyway); the identifier only breaks a tie. No index
+# serves the owner or destination filter, so the database sorts that one filtered set and returns ``limit`` rows.
+_PUBLICATION_FIELDS = {'source': 'owner_user_id', 'target': 'destination_space_id'}
+_PUBLICATION_ORDER = 'FROM publications p'
+_PUBLICATION_KEY = ("COALESCE((SELECT MAX(a.at_utc) FROM audit_events a WHERE a.target_kind='publication' "
+                    "AND a.target_id=p.publication_id AND a.outcome='success'), '')")
+
+
+def publication_sort_key(view, publication_id):
+    """The listing position (time part) of one publication in the selected tenant, or ``None``."""
+    if view.scope is None or not view.active[0] or type(publication_id) is not str:
+        raise StoreError('scope')
+    row = view.store._db.execute(
+        f'SELECT {_PUBLICATION_KEY} {_PUBLICATION_ORDER} WHERE p.tenant_id=? AND p.publication_id=?',
+        (view.scope, publication_id)).fetchone()
+    return None if row is None else row[0]
+
+
+def publication_page(view, kind, owner, states, after, limit):
+    """At most ``limit`` ``(publication_id, sort_key)``, newest first, strictly after ``after`` (a pair)."""
+    if (view.scope is None or not view.active[0] or kind not in _PUBLICATION_FIELDS or type(owner) is not str
+            or type(states) is not tuple or any(type(state) is not str for state in states)
+            or not 1 <= limit <= 256
+            or (after is not None and (type(after) is not tuple or len(after) != 2
+                                       or any(type(value) is not str for value in after)))):
+        raise StoreError('scope')
+    where, args = f'p.tenant_id=? AND p.{_PUBLICATION_FIELDS[kind]}=?', [view.scope, owner]
+    if states:  # the destination's view: submitted records only
+        where += f" AND p.submitted_at IS NOT NULL AND p.state IN ({','.join('?' for _ in states)})"
+        args.extend(states)
+    seek = ''
+    if after is not None:
+        seek = 'WHERE sort_key<? OR (sort_key=? AND publication_id<?)'
+        args.extend((after[0], after[0], after[1]))
+    rows = view.store._db.execute(
+        f'SELECT publication_id, sort_key FROM (SELECT p.publication_id AS publication_id, {_PUBLICATION_KEY} '
+        f'AS sort_key {_PUBLICATION_ORDER} WHERE {where}) page {seek} '
+        'ORDER BY sort_key DESC, publication_id DESC LIMIT ?', (*args, limit))
+    return [(row[0], row[1]) for row in rows]
+
+
+def publication_open_count(view, owner, terminal):
+    """The owner's publications in the selected tenant whose state is not in ``terminal`` (one row back)."""
+    if (view.scope is None or not view.active[0] or type(owner) is not str or type(terminal) is not tuple
+            or not terminal or any(type(state) is not str for state in terminal)):
+        raise StoreError('scope')
+    return int(view.store._db.execute(
+        'SELECT COUNT(*) FROM publications WHERE tenant_id=? AND owner_user_id=? '
+        f"AND state NOT IN ({','.join('?' for _ in terminal)})", (view.scope, owner, *terminal)).fetchone()[0])
+
+
 def set_default_tenant(view, tenant_id):
     old = default_tenant_id(view)
     if type(tenant_id) is not str or not tenant_id:
@@ -487,12 +547,20 @@ def consume_totp_step(view, user_id, step):
         raise StoreError('conflict')
 
 
-def maintenance_activity_jobs(self, scopes, start, cutoff, limit):
-    """Read maintenance milestones for explicitly authorized space incarnations."""
+def maintenance_activity_jobs(self, scopes, start, cutoff, limit, after=None):
+    """Read maintenance milestones for explicitly authorized space incarnations.
+
+    Rows come in ``(space_id, enqueue_seq)`` order; ``after`` is the key of the
+    last row of the previous page (#3778). Callers page inside one read, which
+    sees one snapshot, so no row is skipped or repeated across pages.
+    """
     if self.scope is not None or not self.active[0]:
         raise StoreError('scope')
     if (not 1 <= len(scopes) <= 1000 or not 1 <= limit <= 10001
             or not start or not cutoff or not canonical_utc(start) or not canonical_utc(cutoff) or start >= cutoff):
+        raise StoreError('input')
+    if after is not None and (type(after) is not tuple or len(after) != 2 or type(after[0]) is not str
+                              or not after[0] or type(after[1]) is not int or after[1] < 0):
         raise StoreError('input')
     values = ','.join(['(?,?,?,?)'] * len(scopes))
     params = tuple(value for scope in scopes for value in scope)
@@ -519,8 +587,20 @@ def maintenance_activity_jobs(self, scopes, start, cutoff, limit):
              "AND s.created_at=w.incarnation AND s.status='active'")
     if self.store._db.execute(cte + 'SELECT COUNT(*) ' + bound, params).fetchone()[0] != len(scopes):
         raise StoreError('scope')
+    cursor, cursor_params = '', ()
+    if len(scopes) == 1:
+        # One space (how the activity projection pages, #3778): its tenant and id
+        # as constants let jobs_space_fifo(tenant_id, space_id, enqueue_seq)
+        # return the rows in order and stop at the page, with no sort.
+        tenant = self.store._db.execute(cte + 'SELECT s.tenant_id ' + bound, params).fetchone()[0]
+        cursor, cursor_params = 'AND j.tenant_id = ? AND j.space_id = ?', (tenant, scopes[0][0])
+    if after is not None:
+        # A row-value comparison, so the index (tenant_id, space_id, enqueue_seq)
+        # can start the scan at the cursor instead of rescanning the space.
+        cursor += ' AND (j.space_id, j.enqueue_seq) > (?, ?)'
+        cursor_params += (after[0], after[1])
     sql = cte + f"""
-        SELECT j.job_id,j.space_id,j.kind,j.state,j.attempts,{safe} AS payload,
+        SELECT j.job_id,j.space_id,j.enqueue_seq,j.kind,j.state,j.attempts,{safe} AS payload,
                {deleted} AS deleted_count, {generation} AS analytics_generation
         {bound}
         JOIN jobs j ON j.tenant_id=s.tenant_id AND j.space_id=s.space_id
@@ -529,27 +609,18 @@ def maintenance_activity_jobs(self, scopes, start, cutoff, limit):
           AND ({created} IS NULL OR (j.state NOT IN ('queued','running') AND {finished} IS NULL)
                OR ({created} < ?
                    AND (j.state IN ('queued','running') OR {created} >= ? OR {finished} >= ?)))
+          {cursor}
+        ORDER BY j.space_id, j.enqueue_seq
         LIMIT ?
         """
     return tuple(MappingProxyType(dict(row)) for row in
-                 self.store._db.execute(sql, (*params, cutoff, start, start, limit)))
-
-
-def live_note_reservations(view, space_id, cursor):
-    if view.scope is not None or not view.active[0]:
-        raise StoreError('scope')
-    tail = view.audit_tail()
-    sequence = tail['seq'] if tail is not None else 0
-    if cursor is not None and cursor[0] > sequence:
-        cursor = None
-    return sequence, _live_note_reservations(view.store._db, space_id, cursor)
+                 self.store._db.execute(sql, (*params, cutoff, start, start, *cursor_params, limit)))
 
 
 class _Queries:
     operator_project_page = operator_project_page
     operator_space_page = operator_space_page
     operator_page_grants = operator_page_grants
-    live_note_reservations = live_note_reservations
     def __init__(self, store, scope, active):
         self.store, self.scope, self.active = store, scope, active
 
@@ -685,6 +756,9 @@ class _Queries:
     personal_space_for_owner = personal_space_for_owner
     active_claude_access = active_claude_access
     oauth_live_family_counts = oauth_live_family_counts
+    publication_sort_key = publication_sort_key
+    publication_page = publication_page
+    publication_open_count = publication_open_count
     claude_credentials_to_revoke = claude_credentials_to_revoke
     claude_provisioned_subject = claude_provisioned_subject
     agent_manage_spaces = agent_manage_spaces
@@ -846,6 +920,8 @@ class Repository(AuditOperations):
         self._deployment_id, self._columns, self._keys = deployment_id, columns, keys
         self.schema_version = schema_version
         self._context = ContextVar(f'authority-{id(self)}', default=None)
+        self._effect_window = None
+        self._refresh_lock = Lock()
         self._checkpoint_path = None  # #3433: only Core's configured stores shorten verification
 
     @property
@@ -895,12 +971,63 @@ class Repository(AuditOperations):
         row = self._db.execute(f'SELECT * FROM {table} WHERE ' + ' AND '.join(f'{k}=?' for k in self._keys[table]), key).fetchone()
         return dict(row) if row else None
 
+    def _prepare_effects(self):
+        # Wait before opening the snapshot so simultaneous cold reads share
+        # the completed rebuild, including after a retention batch.
+        with self._refresh_lock, self._session():
+            return effect_window.refresh(self)
+
+    @contextmanager
+    def _command_session(self, audit):
+        if audit is None:
+            with self._session():
+                yield
+            return
+        action = audit.action
+        settlement = action in ('mid.write', 'short.write') and audit.outcome != 'attempted'
+        guarded = isinstance(action, str) and (
+            action.startswith('job.') and action not in ('job.heartbeat', 'job.enqueue')
+            or action in ('mid.write', 'short.write', 'mid.settle_operator', 'short.settle_operator')
+            or action.startswith('mesh.') and action.endswith('.admit'))
+        prepared = effect_window.prepared(self) if action in ('mid.write', 'short.write') else None
+        for _ in range(4):
+            # Settlement checks the attempt directly. Refreshing here would
+            # validate that same attempt twice, before and during the append.
+            window = self._effect_window if settlement else None
+            if guarded and not settlement:
+                window = prepared or self._prepare_effects()
+            started = None
+            try:
+                with self._session(True) as db:
+                    started = time.monotonic()
+                    if window is not None:
+                        # The cursor and compaction check include the tail. Refresh
+                        # outside the lock only for a large delta, an operator
+                        # decision or a changed prefix. Never replay a callback.
+                        window = effect_window.reconcile(db, window)
+                        # Never discard evidence of an already performed effect
+                        # due to contention. Use the original checks in that case.
+                        if window is None and not settlement:
+                            if prepared is not None:
+                                raise StoreError('write_pending')
+                            continue
+                    token = effect_window.CURRENT.set((db, window))
+                    try:
+                        yield
+                    finally:
+                        effect_window.CURRENT.reset(token)
+                    return
+            finally:
+                if started is not None and (elapsed := time.monotonic() - started) > 1:
+                    logging.getLogger(__name__).warning('Slow authority writer action=%.64r seconds=%.3f', action, elapsed)
+        raise StoreError('conflict')
+
     def _run(self, scope, callback, write=False, expected=None, audit=None, operational=False):
         if scope is not None and type(scope) is not str or write and type(audit) is not Audit:
             raise StoreError('input')
         active = [True]
         try:
-            with self._session(write or audit is not None):
+            with self._command_session(audit):
                 before = self.store_version
                 if write and not operational and (type(expected) is not int or expected != before):
                     raise StoreError('conflict')
@@ -1159,6 +1286,34 @@ def _agent_space_grantee(store, audit, row):
             and row['subject_kind'] == 'user' and row['subject_id'] == access['user_id'])
 
 
+AUTO_CONSOLIDATION_MAX_THRESHOLD = 2**53 - 1  # the creation-time bound of the space's MID threshold
+AUTO_CONSOLIDATION_WRITERS = ('automatic_policy_configure', 'automatic_policy_stop')
+
+
+def check_auto_consolidation_put(store, row):
+    """#3721: a space's automatic consolidation override, written by its manager or an operator's stop.
+
+    The row names the active incarnation of a space of its own tenant, at the transaction's instant.
+    A manager (`automatic_policy_configure`, a user session) sets any threshold; an operator's stop
+    (`automatic_policy_stop`) only writes 0. No other command, agent or system writes it.
+    """
+    audit = store._transaction_audit
+    threshold = row['threshold']
+    if (type(threshold) is not int or not 0 <= threshold <= AUTO_CONSOLIDATION_MAX_THRESHOLD
+            or not canonical_utc(row['space_incarnation']) or row['space_incarnation'] is None):
+        raise StoreError('input')
+    if (audit is None or audit.actor_kind != 'user' or audit.action not in AUTO_CONSOLIDATION_WRITERS
+            or audit.target_kind != 'space' or audit.target_id != row['space_id']
+            or audit.action == 'automatic_policy_stop' and threshold != 0
+            or row['updated_at'] != store._transaction_at):
+        raise StoreError('constraint')
+    space = store._db.execute('SELECT created_at,retired_at,status FROM spaces WHERE tenant_id=? AND space_id=?',
+                              (row['tenant_id'], row['space_id'])).fetchone()
+    if (not space or space['status'] != 'active' or space['retired_at'] is not None
+            or space['created_at'] != row['space_incarnation']):
+        raise StoreError('constraint')
+
+
 def validate_put(store, table, row, existing, expected_authorization_id=None):
     """Wave-1 durable-record guards, shared by fake and SQL backends."""
     if table == 'claude_provisioned_users':
@@ -1184,6 +1339,18 @@ def validate_put(store, table, row, existing, expected_authorization_id=None):
         if (audit is None or (audit.action, audit.actor_kind, audit.credential_kind, audit.target_kind, audit.target_id,
                               audit.outcome)
                 != ('claude_domains_set', 'system', 'system', 'tenant', row['tenant_id'], 'success')
+                or row['revision'] != (1 if existing is None else existing['revision'] + 1)):
+            raise StoreError('constraint')
+    if table == 'oauth_dcr_profiles':
+        # #2655: only a deployment operator's audited Portal action writes a tenant's hosted DCR profile.
+        audit = store._transaction_audit
+        try:
+            dcr_clients(row['clients'])
+        except ValueError:
+            raise StoreError('constraint') from None
+        if (audit is None or (audit.action, audit.actor_kind, audit.credential_kind, audit.target_kind, audit.target_id,
+                              audit.outcome)
+                != ('oauth_dcr_profile_set', 'user', 'session', 'tenant', row['tenant_id'], 'success')
                 or row['revision'] != (1 if existing is None else existing['revision'] + 1)):
             raise StoreError('constraint')
     if table in ('claude_verified_emails', 'claude_agent_bindings', 'claude_replays', 'claude_access'):
@@ -1527,9 +1694,15 @@ def validate_put(store, table, row, existing, expected_authorization_id=None):
                     or audit.action != ('import_archive' if archived else 'import_activate')
                     or audit.at_utc != (row['archived_at'] if archived else row['activated_at'])):
                 raise StoreError('constraint')
-    if expected_authorization_id is not None and (table != 'consolidation_consents' or type(expected_authorization_id) is not str):
-        raise StoreError('input')
-    if table in ('oidc_challenges','consolidation_consents') and not existing:
+    if expected_authorization_id is not None:
+        raise StoreError('input')  # #3721: the consent generation check left with the consents.
+    if table == 'consolidation_consents' and 'space_auto_consolidation' in store._columns:
+        # #3721: closed; schema step 7 (#3727) moved its rows to space_auto_consolidation. Only a store
+        # opened at schema 6 to migrate it (or a test writing its 1.7 shape) still has rows here.
+        raise StoreError('constraint')
+    if table == 'space_auto_consolidation':
+        check_auto_consolidation_put(store, row)
+    if table == 'oidc_challenges' and not existing:
         key = (table,tuple(row[k] for k in store._keys[table]))
         if key in store._deleted_records:
             raise StoreError('constraint')
@@ -1548,28 +1721,12 @@ def validate_put(store, table, row, existing, expected_authorization_id=None):
             if (not existing or store._pending.get(key) != digest(None)
                     or row['consumed_at'] != store._transaction_at or row['consumed_at'] >= row['expires_at']):
                 raise StoreError('constraint')
-    if table == 'consolidation_consents':
-        if not canonical_utc(row['space_incarnation']) or row['space_incarnation'] is None:
-            raise StoreError('input')
-        if row['granted_at'] is None or row['granted_at'] < row['space_incarnation']:
-            raise StoreError('constraint')
-        if expected_authorization_id is not None and (not existing or existing['authorization_id'] != expected_authorization_id
-                                                        or row['authorization_id'] == expected_authorization_id):
-            raise StoreError('conflict')
-        if existing and row['authorization_id'] != existing['authorization_id'] and expected_authorization_id is None:
-            raise StoreError('conflict')
-        if existing and row['authorization_id'] == existing['authorization_id'] and any(
-                row[k] != existing[k] for k in row if k != 'revoked_at'):
-            raise StoreError('constraint')
-        if (existing and row['authorization_id'] == existing['authorization_id']
-                and existing['revoked_at'] is not None and row['revoked_at'] != existing['revoked_at']):
-            raise StoreError('constraint')
 
 
 def validate_delete(store, table, row):
     if table == 'agents' and is_claude_agent(row):
         raise StoreError('constraint')
-    if table in ('claude_tenant_trust', 'claude_tenant_domains', 'claude_provisioned_users'):
+    if table in ('claude_tenant_trust', 'claude_tenant_domains', 'oauth_dcr_profiles', 'claude_provisioned_users'):
         raise StoreError('constraint')
     if table in ('claude_agent_bindings', 'claude_access', 'claude_replays'):
         audit = store._transaction_audit
@@ -1577,7 +1734,7 @@ def validate_delete(store, table, row):
                 or audit.at_utc < row['expires_at']):
             raise StoreError('constraint')
     if table in ('space_maintenance', 'tenant_maintenance'):
-        from .export import settled_proven, unsettled_scopes
+        from .export import settled_proven
         audit = store._transaction_audit
         try:
             detail = json.loads(audit.detail) if audit is not None else None
@@ -1595,8 +1752,8 @@ def validate_delete(store, table, row):
         spaces = ({row['space_id']} if table == 'space_maintenance' else
                   {r['space_id'] for r in store._db.execute('SELECT space_id FROM spaces WHERE tenant_id=?', (row['tenant_id'],))})
         # #3187: resume proves its spaces settled in this transaction in bounded
-        # time; any other deletion pays the complete, linear computation.
-        if not settled_proven(store, spaces) and unsettled_scopes(store, spaces):
+        # time. A deletion without that proof must not scan under the lock.
+        if not settled_proven(store, spaces):
             raise StoreError('constraint')
     if table in ('audit_bindings', 'worker_lease') or table == 'jobs' and row['state'] in ('queued', 'running'):
         raise StoreError('constraint')
@@ -1612,7 +1769,14 @@ def validate_delete(store, table, row):
                 or datetime.fromisoformat(row['created_at']) + timedelta(days=7) >= datetime.fromisoformat(at)):
             raise StoreError('constraint')
         store._deleted_records.add((table, (row['parent_request_id'],)))
-    if table in ('consolidation_consents','oidc_challenges','local_challenges'):
+    if table == 'consolidation_consents' and 'space_auto_consolidation' in store._columns:
+        raise StoreError('constraint')  # #3721: closed and empty since schema step 7 (#3727).
+    if table == 'space_auto_consolidation':
+        audit = store._transaction_audit
+        # #3721: only a manager's `default` returns a space to the instance setting.
+        if audit is None or audit.action != 'automatic_policy_configure' or audit.actor_kind != 'user':
+            raise StoreError('constraint')
+    if table in ('oidc_challenges','local_challenges'):
         store._deleted_records.add((table,tuple(row[k] for k in store._keys[table])))
     if table == 'local_challenges':
         at = store._transaction_at
@@ -1620,8 +1784,6 @@ def validate_delete(store, table, row):
         terminal = at is not None and terminal_at is not None and terminal_at <= at
         if at is None or row['expires_at'] > at and not terminal:
             raise StoreError('constraint')
-    if table == 'consolidation_consents' and row['revoked_at'] is None:
-        raise StoreError('constraint')
     if table == 'oidc_challenges':
         at = store._transaction_at
         if (at is None or not canonical_utc(at) or row['expires_at'] > at
@@ -1652,9 +1814,3 @@ def validate_extensions(store, full=False):
             raise StoreError('constraint')
     for row in affected('oidc_challenges'):
         validate_put(store,'oidc_challenges',row,row)
-    for row in affected('consolidation_consents','spaces','space_id'):
-        validate_put(store,'consolidation_consents',row,row)
-        space = store._db.execute('SELECT created_at,retired_at,status FROM spaces WHERE tenant_id=? AND space_id=?',
-                                  (row['tenant_id'],row['space_id'])).fetchone()
-        if row['revoked_at'] is None and (not space or space['status'] != 'active' or space['retired_at'] is not None or space['created_at'] != row['space_incarnation']):
-            raise StoreError('constraint')

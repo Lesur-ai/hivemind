@@ -111,6 +111,11 @@ class MemoryObjects:
             raise ExactStorageIOError('exact_io_inventory_capacity')
         return rows
 
+    async def list_exact_page(self, prefix, *, start_after, max_keys):
+        rows = [SimpleNamespace(key=key, size=len(value), etag=None, modified=None)
+                for key, value in sorted(self.objects.items()) if key.startswith(prefix) and key > start_after]
+        return rows[:max_keys], len(rows) > max_keys
+
     async def list_objects(self, prefix, max_keys=1000):
         return [{'Key': key, 'Size': len(value)} for key, value in self.objects.items()
                 if key.startswith(prefix)][:max_keys]

@@ -541,7 +541,7 @@ function createdByText(value) {
         const policy = view.info?.automatic_consolidation;
         if (!policy || typeof policy !== 'object') return null;
         const state = policy.state;
-        const title = { running: 'Automatic consolidation running', queued: 'Automatic consolidation queued',
+        const title = { running: 'Automatic consolidation running', queued: 'Automatic consolidation queued', ready: 'Automatic consolidation queued',
             blocked: 'Automatic consolidation needs attention', disabled: 'Automatic consolidation disabled',
             not_applicable: 'Automatic consolidation unavailable', waiting: 'Automatic consolidation' }[state]
             || 'Automatic consolidation status unavailable';
@@ -549,7 +549,11 @@ function createdByText(value) {
             ? `Threshold: ${policy.threshold} eligible notes · ${policy.source === 'space' ? 'Space override' : 'Instance default'}.` : '';
         const detail = { below_threshold: 'Waiting for more eligible notes.', cooldown: 'Waiting for the consolidation cooldown.',
             lane_busy: 'Waiting for the current job.', eligibility_not_checked: 'Waiting for the next eligibility check.',
-            note_threshold: 'The note threshold triggered this job.', disabled_by_policy: 'Set a positive threshold to enable it.',
+            note_threshold: 'The note threshold triggered this job.',
+            disabled_by_space: 'This space overrides the instance with 0. Set a positive threshold or the default to enable it.',
+            disabled_by_instance: 'Off on this instance (AUTO_CONSOLIDATION_THRESHOLD is 0). Set a positive threshold for this space to enable it.',
+            retry_delay: 'The last run failed without changing anything. It is retried automatically after an hour.',
+            waiting_for_lane: 'The threshold is reached. The run starts when a worker lane is free.',
             automatic_run_needs_attention: 'Inspect the last job. To resume, apply manual compaction, or complete a global consolidation that processes notes without a maintenance error.',
             native_maintenance_unqualified: 'Automatic maintenance is unavailable with native authentication.',
             direct_local_route_required: 'Automatic maintenance requires a local space.' }[policy.reason]

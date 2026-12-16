@@ -116,9 +116,10 @@ async def test_storage_adapter_uses_exact_complete_io_and_never_overwrites(prefi
     from hivemind_authority.export import StorageAuditSink
     class Storage:
         data = {}
-        async def list_exact_objects(self,prefix,*,max_objects):
-            assert prefix == expected_prefix and max_objects == 100000
-            return tuple(SimpleNamespace(key=k) for k in self.data if k.startswith(prefix))
+        async def list_exact_page(self,prefix,*,start_after,max_keys):
+            assert prefix == expected_prefix and max_keys >= 1
+            rows = [SimpleNamespace(key=k) for k in sorted(self.data) if k.startswith(prefix) and k > start_after]
+            return tuple(rows[:max_keys]), len(rows) > max_keys
         async def read_exact_bytes(self,key,*,max_bytes):
             assert max_bytes == 32*1024*1024
             return self.data.get(key)
@@ -322,30 +323,55 @@ async def test_prune_does_not_retain_ordinary_short_write(store):
     assert await verify_store_and_exports(store, sink) == store.verify_audit()
 
 
-async def test_live_note_inventory_is_bounded_and_prefix_scoped():
+class _Pages:
+    """Paged exact listing with counted calls; no ``list_exact_objects`` at all (#3748)."""
+    def __init__(self, keys):
+        from types import SimpleNamespace
+        self.rows, self.calls = [SimpleNamespace(key=k) for k in sorted(keys)], []
+
+    async def list_exact_page(self, prefix, *, start_after, max_keys):
+        self.calls.append((prefix, start_after, max_keys))
+        rows = [row for row in self.rows if row.key.startswith(prefix) and row.key > start_after]
+        return tuple(rows[:max_keys]), len(rows) > max_keys
+
+
+async def test_live_note_inventory_is_complete_paged_and_prefix_scoped(monkeypatch):
     from types import SimpleNamespace
+    from hivemind_authority import export
     from hivemind_authority.export import StorageAuditSink
-    class Storage:
-        calls = []
-        async def list_exact_objects(self, prefix, *, max_objects):
-            self.calls.append((prefix, max_objects))
-            return [SimpleNamespace(key='team/live/a.md'), SimpleNamespace(key='team/live/b.md')]
-    storage = Storage()
-    sink = StorageAuditSink(storage, max_objects=500)
-    assert await sink.live_notes('team') == {'team/live/a.md', 'team/live/b.md'}
-    assert storage.calls == [('team/live/', 500)]
+    monkeypatch.setattr(export, 'PAGE_KEYS', 4)
+    notes = [f'team/live/{i:03}.md' for i in range(23)]
+    storage = _Pages(notes + ['team/bank/x.md', 'teamx/live/a.md'])
+    sink = StorageAuditSink(storage)
+    assert await sink.live_notes('team') == frozenset(notes)
+    assert {call[0] for call in storage.calls} == {'team/live/'} and len(storage.calls) == 6
+    assert [call[1] for call in storage.calls[1:]] == notes[3:23:4]
     with pytest.raises(StoreError, match='^input$'):
         await sink.live_notes('../other')
-    async def foreign(prefix, *, max_objects):
-        return [SimpleNamespace(key='other/live/a.md')]
-    storage.list_exact_objects = foreign
-    with pytest.raises(StoreError, match='^audit$'):
+    async def foreign(prefix, *, start_after, max_keys):
+        return (SimpleNamespace(key='other/live/a.md'),), False
+    storage.list_exact_page = foreign
+    with pytest.raises(Exception, match='inventory'):
         await sink.live_notes('team')
-    async def over_limit(prefix, *, max_objects):
-        return [SimpleNamespace(key=f'team/live/{i}.md') for i in range(max_objects + 1)]
-    storage.list_exact_objects = over_limit
-    with pytest.raises(StoreError, match='^audit$'):
-        await sink.live_notes('team')
+
+
+async def test_audit_listing_has_no_object_ceiling(monkeypatch):
+    from hivemind_authority import export
+    from hivemind_authority.export import StorageAuditSink
+    monkeypatch.setattr(export, 'PAGE_KEYS', 5)
+    keys = [f'_system/audit/2026-12-15/{n}-{n}.ndjson' for n in range(1, 38)] + ['_system/other']
+    storage = _Pages(keys)
+    assert await StorageAuditSink(storage).keys() == sorted(keys[:-1])
+    assert len(storage.calls) == 8
+    async def backwards(prefix, *, start_after, max_keys):
+        import asyncio
+        from types import SimpleNamespace
+        await asyncio.sleep(0)  # yield, so the deadline below can end a walk that never stops
+        return (SimpleNamespace(key=prefix + 'a'),), True
+    storage.list_exact_page = backwards
+    import asyncio
+    with pytest.raises(Exception, match='inventory'):  # refused, never an endless walk
+        await asyncio.wait_for(StorageAuditSink(storage).keys(), 5)
 
 
 def test_ambiguous_short_receipt_is_never_treated_as_consumed():
@@ -354,7 +380,7 @@ def test_ambiguous_short_receipt_is_never_treated_as_consumed():
     assert _short_receipt({'detail': 'not json'}) is False
 
 
-async def test_prune_releases_only_consumed_short_receipts(store):
+async def test_prune_releases_only_consumed_short_receipts(store, monkeypatch):
     import json
     def receipt(number, key):
         return event(number, action='short.write', target_kind='object', target_id=key, outcome='committed',
@@ -366,6 +392,8 @@ async def test_prune_releases_only_consumed_short_receipts(store):
     fresh = replace(receipt(44, 'team/live/new.md'), at_utc='2027-03-02T00:00:00.000000Z')
     store.append_audit(live)
     store.append_audit(consumed)
+    other = receipt(45, 'team/live/other.md')
+    store.append_audit(other)
     sink = Sink()
     async def live_notes(space):
         assert space == 'team'
@@ -373,13 +401,13 @@ async def test_prune_releases_only_consumed_short_receipts(store):
         # a candidate for this retention run, even though audit-only appends
         # do not increment the store version.
         store.append_audit(fresh)
-        return {'team/live/current.md'}
+        return {live.target_id, other.target_id}
     sink.live_notes = live_notes
     exporter = AuditExporter(store, sink)
     await exporter.export(shutdown=True)
     result = await exporter.prune(event(90, at_utc='2027-03-02T00:00:00.000000Z', action='audit.prune'),
                                   now=datetime(2027, 3, 2, tzinfo=timezone.utc))
-    assert 2 in result.retained_receipts and 3 not in result.retained_receipts
+    assert set(result.retained_receipts) == {2, 4}
     events = _events(store)
     assert any(row['event_id'] == live.event_id for row in events)
     assert not any(row['event_id'] == consumed.event_id for row in events)
@@ -389,9 +417,14 @@ async def test_prune_releases_only_consumed_short_receipts(store):
         assert space == 'team'
         return set()
     sink.live_notes = empty
+    monkeypatch.setattr('hivemind_authority.export.MAX_PRUNE_ROWS', 1)
     result = await exporter.prune(event(91, at_utc='2027-03-03T00:00:00.000000Z', action='audit.prune'),
                                   now=datetime(2027, 3, 3, tzinfo=timezone.utc))
-    assert 2 not in result.retained_receipts
+    assert result.more and len(result.retained_receipts) == 1
+    assert await verify_store_and_exports(store, sink) == store.verify_audit()
+    result = await exporter.prune(event(92, at_utc='2027-03-03T00:00:00.000000Z', action='audit.prune'),
+                                  now=datetime(2027, 3, 3, tzinfo=timezone.utc))
+    assert not result.more and not result.retained_receipts
     assert not any(row['event_id'] == live.event_id for row in _events(store))
     assert await verify_store_and_exports(store, sink) == store.verify_audit()
 
@@ -460,7 +493,7 @@ async def test_clock_regression_keeps_recently_settled_attempt_until_retention(s
 
 @pytest.mark.parametrize('mismatch', [False, True])
 @pytest.mark.parametrize('outcome,explicit', [('uncertain', True), ('attempted', False), ('attempted', True)])
-async def test_prune_pins_unsettled_uncertainty_until_committed(store, mismatch, outcome, explicit):
+async def test_prune_pins_unsettled_uncertainty_until_committed(store, mismatch, outcome, explicit, monkeypatch):
     import json
     from uuid import UUID, uuid5
     committed = event(42, outcome='committed')
@@ -468,24 +501,39 @@ async def test_prune_pins_unsettled_uncertainty_until_committed(store, mismatch,
     uncertain = replace(committed, event_id=str(uuid5(UUID(committed.event_id), outcome)),
                         outcome=outcome, detail=json.dumps(detail, sort_keys=True, separators=(',', ':')))
     store.append_audit(uncertain)
+    other = event(43, outcome='committed')
+    store.append_audit(replace(other, event_id=str(uuid5(UUID(other.event_id), 'attempted')),
+                               outcome='attempted', detail='{"settles_event_id":"' + other.event_id + '"}'))
     sink = Sink()
     exporter = AuditExporter(store, sink)
     await exporter.export(shutdown=True)
     now = datetime(2027, 3, 2, tzinfo=timezone.utc)
     first = await exporter.prune(event(90, at_utc='2027-03-02T00:00:00.000000Z', action='audit.prune'), now=now)
-    assert 2 in first.retained_receipts
+    assert set(first.retained_receipts) == {2, 3}
     with store._session():
         assert store._db.execute('SELECT 1 FROM audit_events WHERE event_id=?', (uncertain.event_id,)).fetchone()
+    store.append_audit(other)
     store.append_audit(replace(committed, actor_id='another-actor') if mismatch else committed)
+    if not explicit:
+        from hivemind_authority import export
+        monkeypatch.setattr(export, 'AUDIT_PAGE', 1)
+        mark = store.read(None, lambda q: export.settled_mark(store, None, pending_upto=3))
+        assert committed.event_id in mark.links
     await exporter.export(shutdown=True)
-    await exporter.prune(event(91, at_utc='2027-03-02T00:00:00.000000Z', action='audit.prune'), now=now)
+    monkeypatch.setattr('hivemind_authority.export.MAX_PRUNE_ROWS', 1)
+    batch = await exporter.prune(event(91, at_utc='2027-03-02T00:00:00.000000Z', action='audit.prune'), now=now)
+    assert batch == 1 and batch.more is (not mismatch)
+    if batch.more:
+        assert await verify_store_and_exports(store, sink) == store.verify_audit()
+        batch = await exporter.prune(event(92, at_utc='2027-03-02T00:00:00.000000Z', action='audit.prune'), now=now)
+        assert batch == 1 and not batch.more
     with store._session():
         retained = store._db.execute('SELECT 1 FROM audit_events WHERE event_id=?', (uncertain.event_id,)).fetchone()
         assert bool(retained) is mismatch
     assert await verify_store_and_exports(store, sink) == store.verify_audit()
 
 
-@pytest.mark.parametrize('case', ['matching', 'wrong-actor', 'wrong-detail', 'wrong-event', 'earlier', 'uncertain', 'short'])
+@pytest.mark.parametrize('case', ['matching', 'wrong-actor', 'wrong-detail', 'wrong-event', 'earlier', 'uncertain', 'short', 'duplicate', 'id-veto'])
 @pytest.mark.parametrize('action', ['mid.write'])
 async def test_definitive_mid_refusal_settles_attempt_only_without_uncertainty(store, case, action, monkeypatch):
     import json
@@ -519,9 +567,24 @@ async def test_definitive_mid_refusal_settles_attempt_only_without_uncertainty(s
                 store.append_audit(refused)
         else:
             store.append_audit(refused)
+    if case in ('duplicate', 'id-veto'):
+        # Contradictory legacy evidence. Only the derived id links the veto.
+        with monkeypatch.context() as corrupt:
+            corrupt.setattr('hivemind_authority.audit.validate_memory_audit', lambda *args: None)
+            if case == 'duplicate':
+                store.append_audit(replace(refused, event_id=event(44).event_id))
+            else:
+                store.append_audit(replace(base, event_id=str(uuid5(UUID(base.event_id), 'uncertain')),
+                                           outcome='uncertain'))
     attempt_seq = next(row['seq'] for row in _events(store) if row['event_id'] == attempted.event_id)
+    # The refusal and any veto may be beyond the next adoption boundary.
+    from hivemind_authority.export import _pin_state
+    monkeypatch.setattr('hivemind_authority.export.AUDIT_PAGE', 1)
+    pins, settled, _ = store.read(None, lambda q: _pin_state(store, attempt_seq))
+    assert (attempt_seq in dict(pins)) == (case != 'matching')
+    assert (attempt_seq in settled) == (case == 'matching')
     pending = store.read(None, lambda q: unsettled_scopes(store, {'team'}))
-    assert pending == (0 if case == 'matching' else 2 if case == 'uncertain' else 1)
+    assert pending == (0 if case == 'matching' else 2 if case in ('uncertain', 'id-veto') else 1)
     sink = Sink()
     exporter = AuditExporter(store, sink)
     await exporter.export(shutdown=True)
@@ -529,6 +592,18 @@ async def test_definitive_mid_refusal_settles_attempt_only_without_uncertainty(s
     result = await exporter.prune(event(90, at_utc='2027-03-02T00:00:00.000000Z', action='audit.prune'), now=now)
     assert (attempt_seq in result.retained_receipts) == (case != 'matching')
     assert await verify_store_and_exports(store, sink) == store.verify_audit()
+
+
+def test_malformed_settlement_link_stays_pinned(store):
+    from hivemind_authority.export import _pin_state
+    store.append_audit(event(2))
+    with store._session(True) as db:
+        # Simulate damaged history. The normal writer rejects this detail.
+        db.execute("UPDATE audit_events SET outcome='attempted', detail=? WHERE seq=2",
+                   (r'{"settles_event_id":"\ud800"}',))
+    with store._session():
+        pins, settled, _ = _pin_state(store, 2)
+        assert 2 in dict(pins) and 2 not in settled
 
 
 @pytest.mark.parametrize('arrival', ['names_pending', 'unrelated', 'authority_write'])
@@ -615,7 +690,8 @@ async def test_settlement_mark_refuses_a_history_changed_under_it(store, history
             settled_since(store, mark)
 
 
-async def test_late_unknown_put_cannot_overlap_restarted_batch_after_new_events(store):
+@pytest.mark.parametrize('chain_only', [False, True])
+async def test_late_unknown_put_cannot_overlap_restarted_batch_after_new_events(store, tmp_path, chain_only):
     sink = Sink()
     store.append_audit(event(2))
     sink.crash = 'late_data'
@@ -624,6 +700,10 @@ async def test_late_unknown_put_cannot_overlap_restarted_batch_after_new_events(
     assert set(sink.late) == {'_system/audit/2026-11-02/1-2.ndjson'}
     # The previous request remains unresolved while the database grows in the same hour.
     store.append_audit(event(3))
+    if chain_only:
+        _checkpointed(store, tmp_path)
+        store.verify_audit()
+        sink.ignore = True  # A second reservation would overwrite the outstanding one.
     sink.crash = None
     await AuditExporter(store,sink).export(shutdown=True)
     for key,data in sink.late.items():
@@ -1296,3 +1376,131 @@ async def test_window_export_and_prune_keep_listing_and_candidate_work_off_the_l
                                 now=datetime(2027, 3, 2, tzinfo=timezone.utc)) == 5
     assert {name for name, _ in calls} == {'_covering', '_window_tip', '_compare_exported', 'load'}
     assert [name for name, on_loop in calls if on_loop] == []
+
+
+@pytest.mark.parametrize('warm', [False, True])
+async def test_prune_advances_in_bounded_verified_batches(store, monkeypatch, tmp_path, warm):
+    from hivemind_authority import export
+    monkeypatch.setattr(export, 'MAX_PRUNE_ROWS', 2)
+    for i in range(2, 6):
+        store.append_audit(event(i))
+    sink = Sink()
+    exporter = AuditExporter(store, sink)
+    await exporter.export(shutdown=True)
+    if warm:
+        _checkpointed(store, tmp_path)
+        await verify_store_and_exports(store, sink)
+    attempts, candidates = export._local_attempts, export._pin_candidates
+    limits = []
+
+    def bounded_attempts(store, last):
+        limits.append(last)
+        return attempts(store, last)
+
+    def bounded_candidates(rows, last):
+        assert all(row['seq'] <= last for row in rows)
+        return candidates(rows, last)
+
+    monkeypatch.setattr(export, '_local_attempts', bounded_attempts)
+    monkeypatch.setattr(export, '_pin_candidates', bounded_candidates)
+    now = datetime(2027, 3, 2, tzinfo=timezone.utc)
+    for i, (seq, count, more) in enumerate(((2, 2, True), (4, 2, True), (5, 1, False))):
+        before = store._prepare_effects()
+        audit = event(90+i, at_utc='2027-03-02T00:00:00.000000Z', action='audit.prune')
+        batch = await exporter.prune(audit, now=now)
+        from hivemind_authority.effect_window import reconcile
+        with store._session() as db:
+            assert reconcile(db, before) is None
+        assert store._prepare_effects().anchor != before.anchor
+        if warm:
+            assert limits == [2, 4, 5][:i+1]
+        assert (batch.checkpoint_seq, int(batch), batch.more) == (seq, count, more)
+        assert await verify_store_and_exports(store, sink) == store.verify_audit()
+
+
+async def test_paged_audit_replay_and_scratch_failure(store, tmp_path, monkeypatch):
+    from hivemind_authority import audit, checkpoint, export
+    _checkpointed(store, tmp_path)
+    sink = Sink()
+    exporter = AuditExporter(store, sink)
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    connection, starts = store._connection, []
+
+    @contextmanager
+    def observed(write=False):
+        with connection(write) as db:
+            def execute(sql, params=()):
+                if sql.startswith('SELECT * FROM audit_events WHERE seq>? ORDER BY seq'):
+                    assert 'LIMIT' in sql and params[1] == 2
+                    starts.append(params[0])
+                return db.execute(sql, params)
+            yield SimpleNamespace(execute=execute)
+
+    monkeypatch.setattr(store, '_connection', observed)
+    monkeypatch.setattr(audit, 'AUDIT_PAGE', 2)
+    for n in range(2, 6):
+        store.append_audit(event(n))
+    await exporter.export(shutdown=True)
+    for n in range(6, 11):
+        store.append_audit(event(n))
+    assert await exporter.export(shutdown=True) == ('_system/audit/2026-11-02/6-10.ndjson',)
+    assert await verify_store_and_exports(store, sink) == store.verify_audit()
+    assert {0, 2, 4, 5, 7, 9} <= set(starts)
+    covered = checkpoint.load(store)['exports']
+    assert covered['tip'] == 10
+    for n in (11, 12):
+        store.append_audit(event(n))
+    await exporter.export(shutdown=True)
+    # S3 lists by key. The third batch precedes the second lexicographically.
+    assert [key.rsplit('/', 1)[1] for key in await sink.keys() if key.endswith('.ndjson')] == [
+        '1-5.ndjson', '11-12.ndjson', '6-10.ndjson']
+    assert await verify_store_and_exports(store, sink) == store.verify_audit()
+    covered = checkpoint.load(store)['exports']
+    assert covered['tip'] == 12
+    for n in range(13, 23):
+        store.append_audit(event(n))
+    before = dict(sink.objects)
+    init = export._StagedRows.__init__
+
+    def tiny(self, db):
+        init(self, db)
+        db.execute('PRAGMA max_page_count=2')
+
+    monkeypatch.setattr(export._StagedRows, '__init__', tiny)
+    with pytest.raises(StoreError, match='^verification_failed$'):
+        await verify_store_and_exports(store, sink)
+    assert checkpoint.load(store)['exports'] == covered
+    with pytest.raises(StoreError, match='^verification_failed$'):
+        await exporter.export(shutdown=True)
+    assert sink.objects == before
+    assert checkpoint.load(store)['exports'] == covered
+
+
+async def test_cancel_export_settles_scratch_reader_before_close(store, monkeypatch):
+    import asyncio
+    import threading
+    sink = Sink()
+    exporter = AuditExporter(store, sink)
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    candidate = exporter._candidate
+
+    def blocked(*args):
+        entered.set()
+        assert release.wait(5)
+        result = candidate(*args)
+        finished.set()
+        return result
+
+    monkeypatch.setattr(exporter, '_candidate', blocked)
+    task = asyncio.create_task(exporter.export(shutdown=True))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert finished.is_set() and not sink.attempts

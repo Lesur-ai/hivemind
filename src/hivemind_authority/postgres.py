@@ -82,8 +82,16 @@ class PostgresAuthority(Repository):
         self._thread.start()
         try:
             self._wait(self._read_pool.open())
+            if _migration_version is not None:
+                # A stopped store must pass replay before even the temporary schema comparison.
+                with self._session() as db:
+                    row = db.execute('SELECT schema_version FROM deployment WHERE singleton=1').fetchone()
+                    if not row or row[0] != version:
+                        raise StoreError('schema_mismatch')
+                    self._migration_tip = self.store_version, self._verify_current(full=True)
             self._initialize()
-            self.verify_audit()
+            if _migration_version is None:
+                self.verify_audit()
         except BaseException:
             self.close()
             raise

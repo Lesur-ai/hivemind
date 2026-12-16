@@ -99,3 +99,6 @@
 /* Small buttons that wrap under each other keep 12px between them: the 44px pointer regions of two stacked 32px buttons must not overlap. */
 .hm-user-drawer .hm-identity-actions { row-gap: var(--hm-space-150); }
 .hm-user-drawer :is(h3, p) { margin: 0; }
+/* #2655: OAuth clients. A callback is the client's readable name; its ID follows in the muted line. */
+.hm-oauth-client { gap: var(--hm-space-050); }
+.hm-oauth-client .hm-oauth-callback { color: var(--hm-color-text-default); font-size: var(--hm-font-body-size); }

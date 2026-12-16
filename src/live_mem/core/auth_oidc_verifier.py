@@ -11,7 +11,7 @@ from authlib.oauth2.rfc7523 import ClientSecretJWT,PrivateKeyJWT
 from joserfc import jwt,jwk
 from joserfc.jws import JWSRegistry
 from joserfc.errors import InvalidKeyIdError
-from hivemind_identity.directory_values import VerifiedEmailAttestation,DiscoveryEndpoints
+from hivemind_identity.directory_values import DocumentedEmailAttestation,VerifiedEmailAttestation,DiscoveryEndpoints
 from hivemind_identity._directory_validation import text
 from hivemind_identity.strict_json import _scan_depth
 from hivemind_identity.values import IdentityValidationError
@@ -123,6 +123,21 @@ def _verified(connection,proof,symmetric=None,*,fresh_since=None):
         value = selected(attestation.selector,claims,userinfo)
         if not (value is True if attestation.encoding=='boolean_true' else type(value) is str and value=='true'):
             raise FetchRefusal()
+        email_verified = (attestation.selector.source == policy.email.source
+                          and attestation.selector.pointer.rsplit('/', 1)[0] == policy.email.pointer.rsplit('/', 1)[0])
+    elif type(attestation) is DocumentedEmailAttestation:
+        # #3728: the operator declared that this provider guarantees the
+        # addresses it issues, so its address counts as verified without a
+        # signed proof field. A statement the provider does make still wins:
+        # any email_verified it sends must say true in one of the two known
+        # encodings (explicit false is refused above).
+        if any('email_verified' in source and not (source['email_verified'] is True
+                                                   or type(source['email_verified']) is str and source['email_verified']=='true')
+               for source in (claims,userinfo or {})):
+            raise FetchRefusal()
+        email_verified = True
+    else:
+        raise FetchRefusal()
     # Workspace membership comes from the signed ID token, never a UserInfo
     # mapping or an email-domain hint. Other generic selectors retain their
     # configured source.
@@ -134,9 +149,7 @@ def _verified(connection,proof,symmetric=None,*,fresh_since=None):
     email = selected(policy.email,claims,userinfo);text(email,4096)
     display = display_name(policy.display_name,claims,userinfo) if policy.display_name else None
     result = dict(issuer=claims['iss'],subject=claims['sub'],email=email,display_name=display,
-                  email_verified=type(attestation) is VerifiedEmailAttestation
-                  and attestation.selector.source == policy.email.source
-                  and attestation.selector.pointer.rsplit('/', 1)[0] == policy.email.pointer.rsplit('/', 1)[0])
+                  email_verified=email_verified)
     if fresh_since is not None:
         auth = claims.get('auth_time')
         if auth is None:

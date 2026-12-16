@@ -60,7 +60,7 @@ extra_css:
   - stylesheets/brand.css
 
 extra:
-  product_version: 1.7.2
+  product_version: 1.7.3
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/Lesur-ai/hivemind
@@ -100,6 +100,7 @@ nav:
       - Choose inference providers: install/inference-providers.md
       - Production checklist: install/production-checklist.md
       - Sign-in with OIDC: install/oidc.md
+      - Sign in with Microsoft Entra ID: install/entra.md
       - OAuth MCP connector: install/oauth-connector.md
   - Connect:
       - Connect an assistant: connect/index.md

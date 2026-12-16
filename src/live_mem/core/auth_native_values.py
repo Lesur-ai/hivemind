@@ -119,10 +119,11 @@ def mid_scope(request, payload):
     effects are scoped by ``auth_mid`` and ``auth_maintenance.maintenance_scope``.
     """
     scope = request.resource_scope
-    from .auth_automation_values import AutomationTicketRequest
     from .auth_session_ticket import is_session_request
-    from .auth_compaction_policy import PolicyCompactionTicketRequest
-    if type(request) in (AutomationTicketRequest, PolicyCompactionTicketRequest) or is_session_request(request):
+    from .auth_compaction_policy import PolicyMaintenanceTicketRequest
+    from .auth_trash_retention import TrashRetentionTicketRequest
+    if (type(request) in (PolicyMaintenanceTicketRequest, TrashRetentionTicketRequest)
+            or is_session_request(request)):
         raise ControlError('control_input')
     if (len(scope) != 1 or scope[0].resource_kind != 'space' or request.worker_ref.kind != 'core'
             or scope[0].actions not in (('read', 'write'), ('manage', 'read', 'write'))

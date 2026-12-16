@@ -356,9 +356,25 @@ class OidcRuntime:
     connections: MappingProxyType
     secrets: MappingProxyType
     pending_user_connections: MappingProxyType
+    pending_domain_connections: MappingProxyType
 
     def __repr__(self):
         return 'OidcRuntime(<%d connections>)' % len(self.connections)
+
+
+def pending_connection_for(user_id, email_normalized, user_connections, domain_connections):
+    """The one connection allowed to first-link a pending installed or imported account.
+
+    Its own ``pending_user_connections`` entry when it has one, even if the
+    domain rule names another connection; otherwise the
+    ``pending_domain_connections`` entry for its address's domain (#3702);
+    otherwise ``None``. A domain key is unique, so never two connections.
+    """
+    if user_connections is not None and user_id in user_connections:
+        return user_connections[user_id]
+    if domain_connections is None or type(email_normalized) is not str:
+        return None
+    return domain_connections.get(email_normalized.rpartition('@')[2])
 
 
 def parse_secret_ref(text, purpose):
@@ -510,11 +526,13 @@ def load_oidc_connections_file(path):
         raise OidcConfigurationRefusal('oidc_config_file') from None
     connections = document.get('connections', {})
     pending = document.get('pending_user_connections', {})
+    domains = document.get('pending_domain_connections', {})
     sealed = document.get('sealed_store')
-    if (set(document) - {'version', 'sealed_store', 'connections', 'pending_user_connections'}
+    if (set(document) - {'version', 'sealed_store', 'connections', 'pending_user_connections',
+                         'pending_domain_connections'}
             or type(document.get('version')) is not int or document['version'] != 1
             or type(connections) is not dict or len(connections) > MAX_CONNECTIONS
-            or type(pending) is not dict
+            or type(pending) is not dict or type(domains) is not dict
             or sealed is not None and (type(sealed) is not dict or set(sealed) != {'directory', 'key_file'}
                                        or any(type(v) is not str for v in sealed.values()))):
         raise OidcConfigurationRefusal('oidc_config_invalid')
@@ -525,9 +543,18 @@ def load_oidc_connections_file(path):
             canonical_uuid(user_id)
             if canonical_uuid(connection_id) not in connections:
                 raise ValueError
+        # #3702: a key is validated like an allowed e-mail domain (lowercase
+        # A-label only, so no second spelling of one domain); a value like a
+        # per-account entry's.
+        from hivemind_identity._directory_validation import domain
+        for name, connection_id in domains.items():
+            domain(name)
+            if canonical_uuid(connection_id) not in connections:
+                raise ValueError
     except ValueError:
         raise OidcConfigurationRefusal('oidc_config_invalid') from None
-    return dict(document, connections=connections, pending_user_connections=pending)
+    return dict(document, connections=connections, pending_user_connections=pending,
+                pending_domain_connections=domains)
 
 
 def _configured(connection_id, raw, row):
@@ -571,7 +598,7 @@ def build_oidc_runtime(store, path, *, environ=None, sealed_store=None):
     """
     empty = MappingProxyType({})
     if path is None:
-        return OidcRuntime(empty, empty, empty)
+        return OidcRuntime(empty, empty, empty, empty)
     document = load_oidc_connections_file(path)
     deployment_id, rows = store.read(None, lambda q: (
         q.deployment()['deployment_id'], {row['connection_id']: dict(row) for row in q.scan('oidc_connections')}))
@@ -609,7 +636,8 @@ def build_oidc_runtime(store, path, *, environ=None, sealed_store=None):
         if opened is not None:
             opened.close()
     return OidcRuntime(MappingProxyType(connections), MappingProxyType(resolved),
-                      MappingProxyType(document['pending_user_connections']))
+                      MappingProxyType(document['pending_user_connections']),
+                      MappingProxyType(document['pending_domain_connections']))
 
 
 def seal_oidc_secret(sealed_store, secret_ref, value, *, purpose, deployment_id, operation_id=None):

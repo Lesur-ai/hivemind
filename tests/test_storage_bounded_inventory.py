@@ -49,6 +49,68 @@ async def test_bounded_prefix_inventory_rejects_empty_truncated_pages() -> None:
     assert [call["MaxKeys"] for call in calls] == [2, 1]
 
 
+def _prefix_pages(count, per_page=1000):
+    pages = []
+    for start in range(0, count, per_page):
+        end = min(count, start + per_page)
+        page = {
+            "CommonPrefixes": [{"Prefix": f"s{i:06d}/"} for i in range(start, end)],
+            "KeyCount": end - start,
+            "IsTruncated": end < count,
+        }
+        if end < count:
+            page["NextContinuationToken"] = f"t{end}"
+        pages.append(page)
+    return pages
+
+
+def _one(prefix, token=None):
+    page = {"CommonPrefixes": [{"Prefix": prefix}], "KeyCount": 1, "IsTruncated": token is not None}
+    if token is not None:
+        page["NextContinuationToken"] = token
+    return page
+
+
+async def test_unbounded_prefix_inventory_walks_a_healthy_inventory_past_100k() -> None:
+    # #3847: no inventory-wide cap; every request stays at most 1000 keys.
+    service, calls = _storage_with_pages(_prefix_pages(100_500))
+    prefixes = await service.list_prefixes("")
+    assert len(prefixes) == 100_500 and len(set(prefixes)) == 100_500
+    assert len(calls) == 101 and all(call["MaxKeys"] == 1000 for call in calls)
+
+
+@pytest.mark.parametrize(
+    "pages",
+    [
+        [_one("a/", "t1"), _one("b/", "t1"), _one("c/", "t1")],  # repeated token
+        [_one("a/", "t1"), _one("b/", "t2"), _one("c/", "t1")],  # token cycles back
+        [{"CommonPrefixes": [{"Prefix": "a/"}], "KeyCount": 1, "IsTruncated": True}],  # no token
+        [_one("a/", "t1"), _one("a/")],  # a prefix returned twice
+    ],
+)
+async def test_unbounded_prefix_inventory_refuses_stalled_or_repeated_pages(pages) -> None:
+    service, _ = _storage_with_pages(pages)
+    with pytest.raises(StorageInventoryLimitError):
+        await service.list_prefixes("")
+
+
+async def test_unbounded_prefix_inventory_bounds_runs_of_empty_pages() -> None:
+    def empty(tag, n):
+        return [
+            {"IsTruncated": True, "KeyCount": 0, "NextContinuationToken": f"{tag}{i}"}
+            for i in range(n)
+        ]
+
+    service, calls = _storage_with_pages(empty("e", 20))
+    with pytest.raises(StorageInventoryLimitError):
+        await service.list_prefixes("")
+    assert len(calls) == 9  # no uncapped raw retry
+    # A few empty pages between real ones are tolerated and the run resets.
+    pages = empty("a", 5) + [_one("a/", "r")] + empty("b", 5) + [_one("b/")]
+    service, _ = _storage_with_pages(pages)
+    assert await service.list_prefixes("") == ["a/", "b/"]
+
+
 async def test_bounded_object_inventory_rejects_nonconverging_empty_pages() -> None:
     service, calls = _storage_with_pages(
         [

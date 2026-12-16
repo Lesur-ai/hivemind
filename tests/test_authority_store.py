@@ -859,69 +859,51 @@ def exercise_wave1_records(s, factory):
         with pytest.raises(StoreError,match='^constraint$'):
             write(None,recreate,at=later)
     write(None,lambda tx:tx.delete('oidc_challenges',(expired['challenge_id'],)),at=later)
+    # #3721: the 1.7 consent table is closed at schema 9; the space override replaces it.
     consent = dict(tenant_id=c.TENANT,space_id='consent-space',space_incarnation=c.AT,user_id=c.USER,
         authorization_id=str(UUID(int=210)),threshold=None,granted_at=c.AT,revoked_at=None)
     space = dict(space_id=consent['space_id'],tenant_id=c.TENANT,owner_user_id=None,kind='common',created_at=c.AT,status_changed_at=c.AT,retired_at=None, status='active')
-    def enable(tx):
-        tx.put('spaces',space)
-        tx.put('consolidation_consents',consent)
-    def invalid_time(tx):
-        tx.put('spaces',space)
-        tx.put('consolidation_consents',consent | {'granted_at':None})
+    write(c.TENANT,lambda tx:tx.put('spaces',space))
     with pytest.raises(StoreError,match='^constraint$'):
-        write(c.TENANT,invalid_time)
-    assert s.read(c.TENANT,lambda q:q.get('spaces',(space['space_id'],))) is None
-    write(c.TENANT,enable)
-    replacement = consent | dict(authorization_id=str(UUID(int=211)),threshold=5)
-    for expected in (None,'stale'):
-        with pytest.raises(StoreError,match='^conflict$'):
-            write(c.TENANT,lambda tx:tx.put('consolidation_consents',replacement,expected_authorization_id=expected))
-    write(c.TENANT,lambda tx:tx.put('consolidation_consents',replacement,expected_authorization_id=consent['authorization_id']))
-    with pytest.raises(StoreError,match='^conflict$'):
-        write(c.TENANT,lambda tx:tx.put('consolidation_consents',consent,expected_authorization_id=consent['authorization_id']))
+        write(c.TENANT,lambda tx:tx.put('consolidation_consents',consent))
+    with pytest.raises(StoreError,match='^input$'):
+        write(c.TENANT,lambda tx:tx.put('spaces',space,expected_authorization_id=consent['authorization_id']))
+    def override_write(action, change, *, actor='user', at=c.AT, target=consent['space_id']):
+        audit = replace(c.event(1000+s.store_version),at_utc=at,action=action,target_kind='space',target_id=target,
+                        actor_kind=actor,actor_id=c.USER if actor == 'user' else c.DEPLOYMENT,
+                        credential_kind='session' if actor == 'user' else 'system',
+                        credential_id=str(UUID(int=219)) if actor == 'user' else c.DEPLOYMENT)
+        return s.transact(c.TENANT,s.store_version,audit,change)
+    override = dict(tenant_id=c.TENANT,space_id=consent['space_id'],space_incarnation=c.AT,threshold=5,updated_at=c.AT)
+    put = lambda row: lambda tx: tx.put('space_auto_consolidation',row)
+    # Only a manager's configuration or an operator's stop (0 only) writes it, as a user, at the command's time.
+    for action, row, actor in (('setup',override,'user'),('automatic_policy_configure',override,'system'),
+                               ('automatic_policy_stop',override,'user'),
+                               ('automatic_policy_configure',override | {'updated_at':later},'user'),
+                               ('automatic_policy_configure',override | {'space_incarnation':later},'user')):
+        with pytest.raises(StoreError,match='^constraint$'):
+            override_write(action,put(row),actor=actor)
+    for row in (override | {'threshold':-1},override | {'threshold':2**53},override | {'threshold':True}):
+        with pytest.raises(StoreError):
+            override_write('automatic_policy_configure',put(row))
     with pytest.raises(StoreError,match='^constraint$'):
-        write(c.OTHER,lambda tx:tx.put('consolidation_consents',replacement | {'tenant_id':c.OTHER,'authorization_id':str(UUID(int=212))}))
-    assert s.read(c.OTHER,lambda q:q.scan('consolidation_consents')) == ()
-    def bypass_replacement(tx):
-        tx.put('consolidation_consents',replacement | {'revoked_at':later})
-        tx.delete('consolidation_consents',(c.TENANT,consent['space_id'],c.AT))
-        tx.put('consolidation_consents',consent | {'authorization_id':str(UUID(int=216))})
+        override_write('automatic_policy_configure',put(override | {'space_id':'missing-space'}),target='missing-space')
+    override_write('automatic_policy_configure',put(override))
+    override_write('automatic_policy_stop',put(override | {'threshold':0}))
+    assert s.read(c.TENANT,lambda q:q.get('space_auto_consolidation',(c.TENANT,consent['space_id'])))['threshold'] == 0
+    # `default` deletes it, and only a manager's configuration does.
+    remove = lambda tx: tx.delete('space_auto_consolidation',(c.TENANT,consent['space_id']))
+    for action in ('automatic_policy_stop','space_retire'):
+        with pytest.raises(StoreError,match='^constraint$'):
+            override_write(action,remove)
+    override_write('automatic_policy_configure',remove)
+    assert s.read(c.TENANT,lambda q:q.scan('space_auto_consolidation')) == ()
+    # A retired space takes no override; a stale row stays inert for its later incarnation.
+    override_write('automatic_policy_configure',put(override))
+    write(c.TENANT,lambda tx:tx.put('spaces',space | {'status':'retired','retired_at':later,'status_changed_at':later}),at=later)
     with pytest.raises(StoreError,match='^constraint$'):
-        write(c.TENANT,bypass_replacement,at=later)
-    with pytest.raises(StoreError,match='^constraint$'):
-        write(c.TENANT,lambda tx:tx.put('spaces',space | {'status':'retired','retired_at':later,'status_changed_at':later}))
-    def retire(tx):
-        tx.put('consolidation_consents',replacement | {'revoked_at':later})
-        tx.put('spaces',space | {'status':'retired','retired_at':later,'status_changed_at':later})
-    write(c.TENANT,retire,at=later)
-    write(c.TENANT,lambda tx:tx.put('spaces',space | dict(created_at=later,status_changed_at=later,retired_at=None)),at=later)
-    with pytest.raises(StoreError,match='^constraint$'):
-        write(c.TENANT,lambda tx:tx.put('consolidation_consents',replacement))
-    assert s.read(c.TENANT,lambda q:q.scan('consolidation_consents'))[0]['revoked_at'] == later
-    write(c.TENANT,lambda tx:tx.put('consolidation_consents',consent | dict(space_incarnation=later,
-        authorization_id=str(UUID(int=213)),threshold=0,granted_at=later)),at=later)
-    assert len(s.read(c.TENANT,lambda q:q.scan('consolidation_consents'))) == 2
-    old_key = (c.TENANT,consent['space_id'],c.AT)
-    def consent_recreate(tx):
-        tx.delete('consolidation_consents',old_key)
-        tx.put('consolidation_consents',consent)
-    with pytest.raises(StoreError,match='^constraint$'):
-        write(c.TENANT,consent_recreate,at=later)
-    write(c.TENANT,lambda tx:tx.delete('consolidation_consents',old_key),at=later)
-    assert len(s.read(c.TENANT,lambda q:q.scan('consolidation_consents'))) == 1
-    # A revoked consent must not permanently pin an ordinary tenant member.
-    member = str(UUID(int=214))
-    def member_consent(tx):
-        tx.put('users',dict(origin='oidc', user_id=member,status='active',email='member@example.org',email_normalized='member@example.org',created_at=c.AT,updated_at=c.AT))
-        q = tx.scoped(c.TENANT)
-        q.put('tenant_members',dict(tenant_id=c.TENANT,user_id=member,role='member'))
-        q.put('consolidation_consents',consent | dict(space_incarnation=later,user_id=member,authorization_id=str(UUID(int=215)),granted_at=later,revoked_at=later),expected_authorization_id=str(UUID(int=213)))
-    write(None,member_consent,at=later)
-    def remove_member(tx):
-        tx.delete('consolidation_consents',(c.TENANT,consent['space_id'],later))
-        tx.delete('tenant_members',(c.TENANT,member))
-    write(c.TENANT,remove_member,at=later)
-    assert s.read(c.TENANT,lambda q:q.get('tenant_members',(c.TENANT,member))) is None
+        override_write('automatic_policy_configure',put(override | {'updated_at':later}),at=later)
+    assert s.read(c.TENANT,lambda q:q.scan('space_auto_consolidation'))[0]['space_incarnation'] == c.AT
     assert s.verify_audit()
     from hivemind_authority.loader import SnapshotLoader
     restored = factory(c.DEPLOYMENT)
@@ -1395,6 +1377,73 @@ async def test_worker_does_not_leapfrog_unsupported_job_in_same_space(store):
     assert jobs.get(c.TENANT, 'team-second')['state'] == 'queued'
 
 
+async def test_worker_bootstrap_verifies_once_and_refuses_a_broken_chain(authority_factory, tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from hivemind_authority import audit, schema
+    from hivemind_authority.install import bootstrap
+    from live_mem import config, worker
+    from live_mem.core import auth_runtime, local_mode, reservation_guard, storage
+
+    c = contract
+    store = authority_factory(c.DEPLOYMENT)
+    bootstrap(store, deployment_id=c.DEPLOYMENT, tenant_id=c.TENANT, user_id=c.USER,
+              owner_email='owner@example.org', now=c.AT, audit=c.event(action='install'))
+    settings = config.Settings.model_construct(
+        hivemind_auth='on', storage_backend='sqlite', authority_backend=store.dialect,
+        authority_store_path=str(getattr(store, 'path', tmp_path / 'authority.sqlite')),
+        authority_image_digest='sha256:' + 'a' * 64, authority_audit_prefix='_system/audit/')
+    if store.dialect == 'postgres':
+        dsn = tmp_path / 'dsn'
+        dsn.touch(mode=0o600)
+        dsn.write_text(store._dsn)
+        settings.authority_postgres_dsn_file = str(dsn)
+        settings.authority_postgres_schema = store.schema
+    monkeypatch.setattr(config, 'get_settings', lambda: settings)
+    monkeypatch.setattr(storage, 'get_storage', AsyncMock)
+    monkeypatch.setattr(local_mode, '_state', None)
+    passes, rows = [], audit.audit_rows_after
+
+    def counted(db, after):
+        passes.append(after)
+        return rows(db, after)
+    monkeypatch.setattr(audit, 'audit_rows_after', counted)
+
+    # Cold open verifies the install. A restart verifies just the suffix after that checkpoint.
+    for start in (0, 1):
+        passes.clear()
+        await worker.start_worker_runtime()
+        try:
+            assert passes == [start]
+        finally:
+            await auth_runtime.close_auth_runtime()
+            reservation_guard.clear_reservation_checker()
+            reservation_guard.clear_direct_local_checker()
+
+    with monkeypatch.context() as wrong:
+        wrong.setattr(schema, 'AUTHORITY_SCHEMA_VERSION', AUTHORITY_SCHEMA_VERSION - 1)
+        with pytest.raises(schema.SchemaError, match='^authority_schema_newer$'):
+            await worker.start_worker_runtime()
+    with monkeypatch.context() as wrong:
+        wrong.setattr(settings, 'hivemind_auth', 'off')
+        with pytest.raises(local_mode.LocalModeStartupError, match='^auth_mode_mismatch$'):
+            await worker.start_worker_runtime()
+    from hivemind_authority.startup import StartupError
+    with monkeypatch.context() as wrong:
+        wrong.setattr(settings, 'authority_audit_prefix', '_system/audit-namespaces/recovery-1/')
+        with pytest.raises(StartupError, match='^startup_audit_prefix$'):
+            await worker.start_worker_runtime()
+
+    # Damage a non-tail event after the checkpoint. Neither Core nor the worker may append.
+    with store._session(True) as db:
+        db.execute("UPDATE audit_events SET detail='{}' WHERE seq=2")
+    with pytest.raises(schema.SchemaError, match='^authority_schema_unavailable$'):
+        schema.open_configured(settings)
+    with pytest.raises(schema.SchemaError, match='^authority_schema_unavailable$'):
+        await worker.start_worker_runtime()
+    with store._session() as db:
+        assert db.execute('SELECT count(*) FROM audit_events').fetchone()[0] == 3
+
+
 async def test_worker_bootstrap_avoids_api_private_stores_and_housekeeping(monkeypatch):
     import sys
     from types import ModuleType, SimpleNamespace
@@ -1420,13 +1469,17 @@ async def test_worker_bootstrap_avoids_api_private_stores_and_housekeeping(monke
     monkeypatch.setattr(reservation_guard, '_checker', None)
     monkeypatch.setattr(reservation_guard, '_direct_local_checker', None)
     monkeypatch.setattr(locks, 'get_lock_manager', lambda: 'locks')
-    monkeypatch.setattr(local_mode, 'admit_store_mode', lambda store, mode: calls.append(('mode', store, mode)), raising=False)
+    def admit(store, mode, *, worker):
+        assert worker is True
+        calls.append(('mode', store, mode))
+    monkeypatch.setattr(local_mode, 'admit_store_mode', admit)
     class Runtime:
         def __init__(self, _settings, _storage, _locks, _clock, *, authority):
             self.authority = authority
             self._authority_private_root = '/private'
             self._oidc_connections_file = '/private/connections.toml'
-        async def start(self, *, authority_context):
+        async def start(self, *, authority_context, worker):
+            assert worker is True
             assert self._authority_private_root is None and self._oidc_connections_file is None
             authority_context.jobs.start()
             calls.append('started')
@@ -1460,7 +1513,7 @@ async def test_worker_bootstrap_avoids_api_private_stores_and_housekeeping(monke
     assert calls[-1] == 'closed'
     reservation_guard.clear_reservation_checker()
     reservation_guard.clear_direct_local_checker()
-    async def fail_start(self, *, authority_context):
+    async def fail_start(self, *, authority_context, worker):
         raise RuntimeError('startup failed')
     monkeypatch.setattr(Runtime, 'start', fail_start)
     with pytest.raises(RuntimeError, match='^startup failed$'):
@@ -1488,7 +1541,11 @@ async def test_worker_local_mode_idles_without_opening_authority(monkeypatch):
         await task
 
 
-def test_job_claim_does_not_materialize_the_tenant_job_table(store, monkeypatch):
+@pytest.mark.parametrize('history', [3, 30])
+def test_job_claim_does_not_materialize_the_tenant_job_table(store, monkeypatch, history):
+    from dataclasses import replace
+    from uuid import UUID, uuid5
+    from hivemind_authority import audit
     from hivemind_authority import repository
     from hivemind_authority.jobs import JobRepository
     c = contract
@@ -1503,7 +1560,56 @@ def test_job_claim_does_not_materialize_the_tenant_job_table(store, monkeypatch)
             pytest.fail('claim materialized every tenant job')
         return original(query, table)
     monkeypatch.setattr(repository._Queries, 'scan', bounded)
+    # #3441: even a cold claim must not replay settled writes under the lock.
+    for i in range(history):
+        done = c.event(2000 + i, action='mid.write', outcome='committed')
+        store.append_audit(replace(done, outcome='attempted',
+            event_id=str(uuid5(UUID(done.event_id), 'attempted')),
+            detail=c.event(action='mid.write', detail='{"settles_event_id":"' + done.event_id + '"}').detail))
+        store.append_audit(done)
+    entries = audit._memory_audit_entries
+    checks = set()
+    def bounded_effects(db, *args, **kwargs):
+        if kwargs.get('unsettled_only') and store._transaction_audit is not None:
+            checks.add(store._transaction_audit.action)
+            cursor = kwargs.get('cursor')
+            assert cursor and cursor[0] >= 2 * history + 3 and not cursor[1]
+        return entries(db, *args, **kwargs)
+    monkeypatch.setattr(audit, '_memory_audit_entries', bounded_effects)
     assert jobs.claim(c.TENANT, 'worker', c.AT, lease_seconds=30)['job_id'] == 'bounded-claim'
+    jobs.progress(c.TENANT, 'bounded-claim', 'worker', 1, c.AT, {'phase': 'planned'})
+    done = c.event(2100, action='mid.write', outcome='committed')
+    attempt = c.event(action='mid.write', outcome='attempted',
+        event_id=str(uuid5(UUID(done.event_id), 'attempted')),
+        detail='{"settles_event_id":"' + done.event_id + '"}')
+    store.append_audit(attempt, fence=('bounded-claim', 1))
+    store.append_audit(done, fence=('bounded-claim', 1))
+    jobs.fail(c.TENANT, 'bounded-claim', 'worker', 1, c.AT, 'provider_unavailable')
+    assert jobs.claim(c.TENANT, 'worker', c.AT, lease_seconds=30)['job_id'] == 'bounded-claim'
+    jobs.succeed(c.TENANT, 'bounded-claim', 'worker', 2, c.AT)
+    name = str(uuid4())
+    jobs.enqueue(c.TENANT, name, 'team', 'consolidation', dict(
+        identity={'space_id': 'team'}, selected='', requested_by='reader'), c.AT)
+    worker = jobs.acquire_worker('worker', c.AT, lease_seconds=60, quarantine_seconds=40)
+    assert jobs.claim(c.TENANT, 'worker', c.AT, lease_seconds=30, worker_term=worker['term'])
+    params = (c.TENANT, name, 'worker', 1, c.AT)
+    budget = dict(selection='a'*64, units=1, transient_retries=3)
+    jobs.inference_budget(*params, 'start', budget)
+    jobs.consolidation_checkpoint(*params, 'selection', dict(
+        sources=[['team/live/original.md', 'b'*64]], rules_sha256='c'*64, batch_size=1, budget_plan=budget))
+    jobs.heartbeat(*params, lease_seconds=30)
+    jobs.record_consolidation_result(*params, {'status': 'ok', 'notes_processed': 1})
+    jobs.hold(*params, {'cause': 'effect_unsettled', 'phase': 'settlement'})
+    # Exercise the actual Mesh admission count, without binding this fixture.
+    def admission(tx):
+        assert tx.audit_count(None, 'team', '1970-01-01T00:00:00.000000Z',
+            outcomes=('attempted', 'uncertain'), unsettled_only=True) == (0, 0)
+        raise StoreError('conflict')
+    with pytest.raises(StoreError, match='^conflict$'):
+        store.transact(None, store.store_version, c.event(2101, action='mesh.prepare-source.admit'), admission)
+    assert {'job.claim', 'job.progress', 'job.succeed', 'job.fail', 'job.hold', 'job.inference_budget',
+            'job.continuation', 'job.consolidated', 'mid.write', 'mesh.prepare-source.admit'} <= checks
+    assert 'job.heartbeat' not in checks
 
 
 async def test_durable_maintenance_projection_survives_reclaim_and_keeps_outcomes(store):
@@ -2230,3 +2336,222 @@ async def test_worker_supervisor_keeps_lease_alive_during_shutdown_drain(store):
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+def test_compaction_reclaim_remembers_completed_effect_without_history_scan(store, monkeypatch):
+    import json
+    from uuid import uuid5
+    from hivemind_authority.jobs import JobRepository
+    from hivemind_authority.repository import _Queries
+    c = contract
+    store.transact(c.TENANT, 1, c.event(880), lambda tx: tx.put('spaces', dict(
+        space_id='team', tenant_id=c.TENANT, owner_user_id=None, kind='common',
+        created_at=c.AT, status_changed_at=c.AT, retired_at=None, status='active')))
+    jobs = JobRepository(store)
+    jobs.enqueue(c.TENANT, 'compact', 'team', 'compaction', {}, c.AT)
+    jobs.acquire_worker('old', c.AT, lease_seconds=10, quarantine_seconds=40)
+    jobs.claim(c.TENANT, 'old', c.AT, lease_seconds=10)
+    event = uuid4()
+    detail = dict(job_id='compact', job_term=1, worker_id='old', worker_term=1, effect='put')
+    for outcome, eid, body in [('attempted', uuid5(event, 'attempted'), detail | {'settles_event_id': str(event)}),
+                               ('committed', event, detail)]:
+        store.append_audit(c.event(action='mid.write', outcome=outcome, event_id=str(eid), detail=json.dumps(body)),
+                           fence=('compact', 1, 'old', 1))
+    monkeypatch.setattr(_Queries, 'worker_attempts', lambda q: pytest.fail('scanned all attempts'))
+    assert jobs.claim(c.TENANT, 'new', '2026-11-02T20:00:51.000000Z', lease_seconds=10) is None
+    assert jobs.status(c.TENANT, 'compact')['error_code'] == 'compaction_partial'
+
+
+def test_slow_writer_reports_only_action_and_duration(store, monkeypatch, caplog):
+    from types import SimpleNamespace
+    from hivemind_authority import repository
+    monkeypatch.setattr(repository, 'time', SimpleNamespace(monotonic=iter([10., 11.25]).__next__))
+    store.append_audit(contract.event(990, action='test.slow'))
+    assert [r.message for r in caplog.records if 'Slow authority writer' in r.message] == [
+        "Slow authority writer action='test.slow' seconds=1.250"]
+
+
+def test_claim_rechecks_uncertainty_arriving_after_snapshot(store, monkeypatch):
+    from contextlib import contextmanager
+    from uuid import uuid5
+    from hivemind_authority.jobs import JobRepository
+    c = contract
+    store.transact(c.TENANT, 1, c.event(881), lambda tx: tx.put('spaces', dict(
+        space_id='team', tenant_id=c.TENANT, owner_user_id=None, kind='common',
+        created_at=c.AT, status_changed_at=c.AT, retired_at=None, status='active')))
+    jobs = JobRepository(store)
+    jobs.enqueue(c.TENANT, 'late', 'team', 'consolidation', {}, c.AT)
+    target = uuid4()
+    def append(outcome):
+        store.append_audit(c.event(action='mid.write', outcome=outcome, event_id=str(uuid5(target, outcome)),
+                                   detail='{"settles_event_id":"' + str(target) + '"}'))
+    for _ in range(33):
+        target = uuid4()
+        append('attempted')
+        append('refused')
+    original = store._connection
+    @contextmanager
+    def interleave(write=False):
+        if write:
+            # A large burst before settlement, then late uncertainty before claim.
+            with monkeypatch.context() as nested:
+                nested.setattr(store, '_connection', original)
+                if not arrived:
+                    for n in range(33):
+                        store.append_audit(c.event(3100 + n))
+                elif len(arrived) == 1:
+                    window = store._effect_window
+                    assert not window.pending
+                    assert window.affected[str(uuid5(target, 'uncertain'))] == {str(uuid5(target, 'attempted'))}
+                    append('uncertain')
+                else:
+                    store.append_audit(c.event(3000 + len(arrived)))
+                arrived.append(True)
+        with original(write) as db:
+            yield db
+    arrived = []
+    monkeypatch.setattr(store, '_connection', interleave)
+    store.append_audit(c.event(3000, action='mid.write', outcome='committed'))
+    assert len(arrived) == 1
+    assert jobs.claim(c.TENANT, 'worker', c.AT, lease_seconds=30) is None
+    assert len(arrived) == 2
+    assert jobs.get(c.TENANT, 'late')['state'] == 'queued'
+    assert store.verify_audit()
+
+
+def _maintenance_fixture(store, spaces, per_space):
+    """#3778: active spaces, one real terminal job each, then clones in one transaction."""
+    import json
+    from datetime import timedelta
+    from hivemind_authority.jobs import JobRepository
+    from live_mem.core.analytics import records
+
+    c = contract
+    store.transact(c.TENANT, store.store_version, c.event(3778),
+        lambda tx: [tx.put('spaces', dict(space_id=space, tenant_id=c.TENANT, owner_user_id=None, kind='common',
+                    created_at=c.AT, status_changed_at=c.AT, retired_at=None, status='active')) for space in spaces])
+    jobs, now = JobRepository(store), records.parse_time(c.AT)
+
+    def tick():
+        nonlocal now
+        now += timedelta(seconds=1)
+        return now.isoformat(timespec='microseconds').replace('+00:00', 'Z')
+
+    templates = {}
+    for space in (spaces[0], spaces[-1]) if len(spaces) > 2 else spaces:  # the last one is in the second batch
+        jobs.enqueue(c.TENANT, f'template-{space}', space, 'consolidation', {'requested_by': 'automatic'}, tick(),
+                     analytics_generation='1' * 32)
+        running = jobs.claim(c.TENANT, 'worker', tick(), lease_seconds=10)
+        jobs.succeed(c.TENANT, running['job_id'], 'worker', running['lease_term'], tick(), {'status': 'ok'})
+        templates[space] = dict(jobs.get(c.TENANT, f'template-{space}'))
+
+    def clone(tx):
+        seq = tx.last_job_sequence()
+        for space, template in templates.items():
+            for n in range(per_space):
+                seq += 1
+                tx.scoped(c.TENANT).put('jobs', dict(template, job_id=f'bulk-{space}-{n:05d}', enqueue_seq=seq,
+                                                     payload=json.dumps(json.loads(template['payload']), sort_keys=True,
+                                                                        separators=(',', ':'), ensure_ascii=False)))
+    store.transact(None, store.store_version, c.event(3779), clone)
+    return records.parse_time(c.AT), now + timedelta(seconds=1)
+
+
+def _scopes(spaces, start):
+    from live_mem.core.analytics.durable_activity import _utc
+    return tuple((space, _utc(contract.AT), '1' * 32, _utc(start)) for space in sorted(spaces))
+
+
+def test_maintenance_jobs_are_paged_by_keyset_without_skip_or_repeat(store):
+    """#3778: 15,000 jobs read page by page, in (space, enqueue order), each exactly once,
+    also when jobs are inserted between two pages read in separate transactions."""
+    from live_mem.core.analytics.durable_activity import _utc
+    start, cutoff = _maintenance_fixture(store, ['alpha', 'team'], 7500)
+    # Scopes given in reverse: the order of the rows comes from the query, never from the input.
+    scopes, iso = tuple(reversed(_scopes(['alpha', 'team'], start))), (lambda t: _utc(t))
+
+    def page(after, limit=997):
+        return store.read(None, lambda q: q.maintenance_activity_jobs(scopes, iso(start), iso(cutoff), limit, after))
+
+    seen, after, inserted = [], None, False
+    while True:
+        rows = page(after)
+        seen.extend((row['space_id'], row['enqueue_seq'], row['job_id']) for row in rows)
+        if not inserted:  # a job inserted between pages, in another transaction
+            from hivemind_authority.jobs import JobRepository
+            JobRepository(store).enqueue(contract.TENANT, 'late-alpha', 'alpha', 'consolidation', {}, iso(cutoff),
+                                         analytics_generation='1' * 32)
+            inserted = True
+        if len(rows) < 997 or len(seen) > 20_000:
+            break
+        after = (rows[-1]['space_id'], rows[-1]['enqueue_seq'])
+    keys = [(space, seq) for space, seq, _ in seen]
+    assert keys == sorted(keys) and len(set(keys)) == len(keys)  # ordered, never repeated
+    expected = {f'bulk-{space}-{n:05d}' for space in ('alpha', 'team') for n in range(7500)}
+    expected |= {'template-alpha', 'template-team'}
+    assert expected <= {job for *_, job in seen}  # no existing job skipped
+    with pytest.raises(StoreError, match='^input$'):
+        page(('alpha', -1))
+
+
+async def test_maintenance_projection_reads_every_page_in_one_snapshot(store, monkeypatch):
+    """#3778: past the former 10,000 refusal, the section is complete and read in one transaction."""
+    from live_mem.core.analytics import durable_activity
+    from live_mem.core.analytics.generations import Generation
+    start, cutoff = _maintenance_fixture(store, ['alpha', 'team'], 7500)
+    monkeypatch.setattr(durable_activity, 'PAGE_JOBS', 1000)
+    reads, original = [], store.read
+
+    def counted(*args, **kwargs):
+        reads.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store, 'read', counted)
+    generations = {space: Generation(space, '1' * 32, contract.AT, start, None) for space in ('alpha', 'team')}
+    projection = await durable_activity.read(store, generations, start=start, cutoff=cutoff)
+    assert len(reads) == 1  # every page inside one read: one snapshot
+    assert len({row.op for row in projection.rows}) == 15_002 and not projection.gaps
+
+
+async def test_maintenance_projection_batches_more_than_1000_spaces(store):
+    """#3778: the former 1,000-space refusal is gone; scopes are read in batches."""
+    from live_mem.core.analytics import durable_activity
+    from live_mem.core.analytics.generations import Generation
+    spaces = [f'space-{n:04d}' for n in range(1001)]
+    start, cutoff = _maintenance_fixture(store, spaces, 0)
+    generations = {space: Generation(space, '1' * 32, contract.AT, start, None) for space in spaces}
+    projection = await durable_activity.read(store, generations, start=start, cutoff=cutoff)
+    assert {row.op for row in projection.rows} == {'template-space-0000', 'template-space-1000'}
+    assert not projection.gaps
+
+
+def test_maintenance_projection_fails_closed_on_a_page_that_does_not_advance(monkeypatch):
+    """#3778: a page that repeats or goes back would loop or double count: refused."""
+    from types import SimpleNamespace
+    from live_mem.core.analytics import durable_activity
+
+    # Only the paging is under test: each row folds to nothing.
+    monkeypatch.setattr(durable_activity.JobRepository, 'project', staticmethod(lambda row: {}))
+    monkeypatch.setattr(durable_activity, '_usage', lambda row, job, start, cutoff: ([], []))
+    monkeypatch.setattr(durable_activity, '_rows', lambda row, partition, cutoff: [])
+
+    def row(space, seq):
+        return {'space_id': space, 'enqueue_seq': seq, 'analytics_generation': 'g'}
+
+    for pages in ([[row('a', 1), row('a', 2)], [row('a', 2), row('a', 3)]],  # repeats the cursor row
+                  [[row('a', 2), row('a', 1)]]):  # out of order inside a page
+        served = list(pages)
+
+        class Q:
+            def maintenance_activity_jobs(self, scopes, start, cutoff, limit, after=None):
+                return served.pop(0) if served else []
+
+        store = SimpleNamespace(read=lambda scope, fn: fn(Q()))
+        original = durable_activity.PAGE_JOBS
+        durable_activity.PAGE_JOBS = 2
+        try:
+            with pytest.raises(ValueError, match='maintenance_activity_order'):
+                durable_activity._snapshot(store, (('a', 'x', 'g', 'y'),), {'a': 'g'},
+                                           '2026-01-01T00:00:00.000000Z', '2026-01-02T00:00:00.000000Z')
+        finally:
+            durable_activity.PAGE_JOBS = original

@@ -27,6 +27,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import batched
 from typing import Any, Callable, Mapping, Optional
 
 from ..core.hivemind import (
@@ -168,7 +169,14 @@ _SOURCE_MUTATING_STATES = frozenset(
     }
 )
 _STATE_TOKEN_VERSION = 2
+# Spaces inspected per Mesh status page (a local diagnostic slice, not a V1 wire
+# bound: only a targeted durable reinspection authorises an action). The status
+# walks the whole inventory page by page, whatever its size; a cursor is bound
+# to the inventory snapshot it was issued for. The top-level prefix listing is
+# uncapped but paged by storage (<=1000 keys per request) and refused when it
+# stops advancing, repeats or returns only empty pages.
 _STATUS_MAX_SPACES = 128
+_STATUS_AGGREGATE_ATTEMPTS = 3
 # Diagnostic/admin history is deliberately a small bounded slice so the status
 # response remains below the global response cap even when every public session
 # field is near its maximum length.  Authority fallbacks must remain exhaustive
@@ -5748,50 +5756,147 @@ class MeshPairingService:
         )
 
     async def list_source_eligibility(self) -> list[dict[str, Any]]:
-        """Inspect each bounded top-level space without pairing-history scans."""
+        """Every space's readiness, page by page, whatever the inventory size.
 
-        storage = self._storage_factory()
-        list_prefixes = getattr(storage, "list_prefixes", None)
-        if list_prefixes is None:
-            # A bounded object listing cannot distinguish one object-rich space
-            # from too many spaces. Refuse instead of returning a partial view.
-            raise MeshPairingServiceError(
-                "mesh_status_inventory_unavailable",
-                "Mesh status requires bounded top-level prefix inventory",
-            )
-        raw_prefix_limit = (
-            _STATUS_MAX_SPACES + _STATUS_KNOWN_SYSTEM_PREFIXES + 1
+        A page sequence is bound to one inventory snapshot. If the inventory
+        changes between pages the walk restarts from the first page; after
+        ``_STATUS_AGGREGATE_ATTEMPTS`` consecutive changes it fails explicitly
+        instead of returning rows from mixed inventories.
+        """
+
+        for _ in range(_STATUS_AGGREGATE_ATTEMPTS):
+            rows: list[dict[str, Any]] = []
+            offset: int | None = 0
+            snapshot: str | None = None
+            try:
+                while offset is not None:
+                    page, offset, snapshot = await self.list_source_eligibility_page(
+                        offset=offset, snapshot=snapshot
+                    )
+                    rows.extend(page)
+            except MeshPairingServiceError as exc:
+                if exc.code != "mesh_status_inventory_changed":
+                    raise
+                continue
+            return rows
+        raise MeshPairingServiceError(
+            "mesh_status_inventory_changed",
+            "Mesh status space inventory kept changing while it was read",
         )
-        try:
-            prefixes = await list_prefixes("", max_prefixes=raw_prefix_limit)
-        except TypeError as exc:
+
+    async def _source_commit_markers(
+        self, storage: Any, space_ids: list[str]
+    ) -> list[bool | None]:
+        """Whether each prefix holds its constitutive ``_meta.json`` marker.
+
+        A cheap bounded existence read per prefix. A single failing read is
+        ``None`` (unknown): that source's own inspection reports the closed
+        per-space ``unavailable`` state, and the unknown marker still binds
+        the cursor, so a later successful read refuses it instead of hiding
+        the space. Without any existence read the inventory is unavailable.
+        """
+
+        exists = getattr(storage, "exists", None)
+        if exists is None:
             raise MeshPairingServiceError(
                 "mesh_status_inventory_unavailable",
-                "Mesh status storage does not support bounded prefix inventory",
-            ) from exc
+                "Mesh status requires commit-marker existence reads",
+            )
+
+        async def probe(space_id: str) -> bool | None:
+            try:
+                return bool(await exists(f"{space_id}/_meta.json"))
+            except Exception:
+                return None
+
+        # At most 16 reads (and tasks) exist at once, however long the prefix.
+        markers: list[bool | None] = []
+        for batch in batched(space_ids, 16):
+            markers.extend(await asyncio.gather(*(probe(i) for i in batch)))
+        return markers
+
+    async def _source_space_ids(self, list_prefixes: Any) -> list[str]:
+        """Sorted top-level space names; an unavailable listing is explicit."""
+
+        try:
+            prefixes = await list_prefixes("")
         except Exception as exc:
             raise MeshPairingServiceError(
                 "mesh_status_inventory_unavailable",
                 "Mesh status top-level prefix inventory is unavailable",
             ) from exc
-        space_ids = sorted(
+        return sorted(
             prefix.rstrip("/")
             for prefix in prefixes
             if isinstance(prefix, str)
             and not prefix.startswith("_")
             and _SOURCE_SPACE_ID_RE.fullmatch(prefix.rstrip("/"))
         )
-        if len(prefixes) >= raw_prefix_limit and len(space_ids) <= _STATUS_MAX_SPACES:
+
+    async def list_source_eligibility_page(
+        self, *, offset: int = 0, snapshot: str | None = None
+    ) -> tuple[list[dict[str, Any]], int | None, str]:
+        """Inspect at most ``_STATUS_MAX_SPACES`` top-level spaces from ``offset``.
+
+        Returns the readiness rows, the offset of the next page (``None`` after
+        the last one) and the digest of the inventory snapshot the page was cut
+        from. A continuation (``offset > 0``) must present that digest: when the
+        space inventory no longer matches it, the page is refused with
+        ``mesh_status_inventory_changed`` so the caller restarts from the first
+        page instead of skipping or repeating spaces. Pairing-history scans never
+        happen here, and an action is still authorised only by a targeted
+        durable reinspection.
+        """
+
+        if (
+            type(offset) is not int
+            or offset < 0
+            or (snapshot is not None and not isinstance(snapshot, str))
+            or (offset > 0 and not snapshot)
+        ):
+            raise MeshPairingServiceError(
+                "mesh_status_cursor_invalid", "Mesh status cursor is invalid"
+            )
+        storage = self._storage_factory()
+        list_prefixes = getattr(storage, "list_prefixes", None)
+        if list_prefixes is None:
+            # An object listing cannot distinguish one object-rich space from
+            # many spaces. Refuse instead of returning a partial view.
             raise MeshPairingServiceError(
                 "mesh_status_inventory_unavailable",
-                "Mesh status top-level prefix inventory could not be proven complete",
+                "Mesh status requires top-level prefix inventory",
             )
-        if len(space_ids) > _STATUS_MAX_SPACES:
-            raise MeshPairingServiceError(
-                "mesh_status_inventory_too_large",
-                "Mesh status space inventory exceeds its safety bound",
-            )
+        all_space_ids = await self._source_space_ids(list_prefixes)
+        space_ids = all_space_ids[offset : offset + _STATUS_MAX_SPACES]
+        next_offset = (
+            offset + len(space_ids)
+            if offset + len(space_ids) < len(all_space_ids)
+            else None
+        )
+        # #3847: readiness filters an unfinished prefix (no ``_meta.json``
+        # commit marker, nothing under the Hivemind prefix) as ``not_a_space``.
+        # The names alone cannot see that creation commit, so the snapshot also
+        # binds the commit marker of every prefix up to the end of this page.
+        # The current page is bracketed: its markers are read before and after
+        # its inspection, and the names are listed again after it. The earlier
+        # prefixes are read once, after the inspection, and must match the
+        # cursor. Any creation or removal that lands before that last read,
+        # earlier or current, final page included, refuses the page
+        # (``mesh_status_inventory_changed``) instead of omitting a space.
+        end = offset + len(space_ids)
+        page_before = await self._source_commit_markers(storage, space_ids)
         semaphore = asyncio.Semaphore(8)
+
+        def unavailable(space_id: str) -> dict[str, Any]:
+            return self._source_result(
+                space_id=space_id,
+                state="unavailable",
+                hive_status="unavailable",
+                projection=self._source_projection(
+                    space_id=space_id,
+                    observation="source_inspection_unavailable",
+                ),
+            )
 
         async def inspect(space_id: str) -> dict[str, Any]:
             async with semaphore:
@@ -5801,18 +5906,39 @@ class MeshPairingService:
                     # Source readiness is a diagnostic fan-out.  One transient
                     # per-space backend failure must never hide unrelated
                     # pairings, recovery controls, or healthy neighbours.
-                    return self._source_result(
-                        space_id=space_id,
-                        state="unavailable",
-                        hive_status="unavailable",
-                        projection=self._source_projection(
-                            space_id=space_id,
-                            observation="source_inspection_unavailable",
-                        ),
-                    )
+                    return unavailable(space_id)
 
         inspected = await asyncio.gather(*(inspect(space_id) for space_id in space_ids))
-        return [item for item in inspected if item["state"] != "not_a_space"]
+        names_after = await self._source_space_ids(list_prefixes)
+        earlier = await self._source_commit_markers(storage, all_space_ids[:offset])
+        page_after = await self._source_commit_markers(storage, space_ids)
+        markers = earlier + page_after
+
+        def snapshot_digest(bound: int) -> str:
+            payload = "\n".join(all_space_ids) + "\0" + "".join(
+                "?" if marker is None else "1" if marker else "0"
+                for marker in markers[:bound]
+            )
+            return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+        if (
+            names_after != all_space_ids
+            or page_after != page_before
+            or (snapshot is not None and snapshot != snapshot_digest(offset))
+        ):
+            raise MeshPairingServiceError(
+                "mesh_status_inventory_changed",
+                "Mesh status space inventory changed since the cursor was issued",
+            )
+        # A prefix is omitted only on a known-absent marker (page_before ==
+        # page_after here); an unknown one stays, explicitly unavailable.
+        rows = []
+        for space_id, item, marker in zip(space_ids, inspected, page_after):
+            if item["state"] != "not_a_space":
+                rows.append(item)
+            elif marker is not False:
+                rows.append(unavailable(space_id))
+        return rows, next_offset, snapshot_digest(end)
 
     async def _put_exact_genesis_model(
         self,

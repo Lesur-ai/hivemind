@@ -165,8 +165,9 @@ async def query(service, *, allowed_space_ids=None, include_counts=True, limit=5
     if type(cursor) is not str or len(cursor) > 2048:
         return c._space_listing_error('cursor_invalid')
     statuses = sorted(set(statuses or []))
+    read_personal_count = not compatibility and (include_long or sort == 'long')
     binding = c._space_listing_digest([VERSION, audience, None if allowed_space_ids is None else sorted(set(allowed_space_ids)), query.casefold(),
-                                      statuses, match_none, sort, order])
+                                      statuses, match_none, sort, order, read_personal_count])
     try:
         payload = c._decode_space_cursor(cursor, binding, time.time()) if cursor else None
     except ValueError:
@@ -182,9 +183,10 @@ async def query(service, *, allowed_space_ids=None, include_counts=True, limit=5
     if catalog is None:
         return c._space_listing_error('listing_unavailable')
 
-    async def collect():
+    async def prepare():
         nonlocal active
-        async with cache.readers:
+        personal_id = None
+        async with asyncio.timeout(c._SPACE_LIST_TIMEOUT), cache.readers:
             captured_revision = revision(catalog)
             captured_lifecycle = lifecycle(catalog)
             # Capture authority before the first database/queue await, then
@@ -194,7 +196,7 @@ async def query(service, *, allowed_space_ids=None, include_counts=True, limit=5
                 if (active['catalog'] is not catalog or active['revision'] != captured_revision
                         or active['authority'] != (await read_authority(authority, active['ids']))
                         or active['lifecycle'] != scoped_revision(captured_lifecycle, active['ids'])):
-                    return c._space_listing_error('cursor_invalid')
+                    raise ValueError('cursor_invalid')
             else:
                 started = time.monotonic()
                 from ..auth.context import _get_effective_token_info, current_credential, is_browser, listable_space_ids
@@ -208,36 +210,74 @@ async def query(service, *, allowed_space_ids=None, include_counts=True, limit=5
                 # its cursor, including display-name and email changes.
                 personal = await read_authority(browser_personal_space_presentation, info) if is_browser(info) else None
                 values, status_counts, ids = await rows(catalog, allowed, query, statuses, match_none, personal)
+                if read_personal_count and personal is not None:
+                    personal_id = personal['space_id']
                 if (before != (await read_authority(authority, ())) or captured_revision != revision(catalog)
                         or scoped_revision(captured_lifecycle, ids) != scoped_revision(lifecycle(catalog), ids)):
-                    return c._space_listing_error('cursor_invalid')
-                size = len(json.dumps([values, ids, status_counts], default=str).encode())
-                if size > c._SPACE_SNAPSHOT_MAX_BYTES:
-                    return c._space_listing_error('listing_capacity_exceeded')
+                    raise ValueError('cursor_invalid')
                 active = dict(id=secrets.token_hex(16), caller=c._space_listing_digest(audience),
                     catalog=catalog, revision=captured_revision, lifecycle=scoped_revision(captured_lifecycle, ids),
                     ids=ids, authority=(await read_authority(authority, ids)),
-                    rows=values, bytes=size, started=started, status_counts=status_counts)
-            status_counts = active['status_counts']
-            matches = list(active['rows'])
-            matches.sort(key=cmp_to_key(lambda a, b: c._compare_space_keys(
-                c._space_listing_key(a, sort), c._space_listing_key(b, sort), order)))
-            total = len(matches)
-            if payload:
-                anchor = next((i for i, row in enumerate(matches) if row['space_id'] == payload['s']), None)
-                if anchor is None or c._space_key_digest(c._space_listing_key(matches[anchor], sort)) != payload['k']:
-                    return c._space_listing_error('cursor_invalid')
-                matches = matches[anchor + 1:]
-            result_rows = deepcopy(matches if compatibility else matches[:limit])
-            for row in result_rows:
-                if not include_counts:
-                    row.pop('live_notes_count', None)
-                    row.pop('bank_files_count', None)
-                if not include_long:
-                    row.pop('long', None)
+                    rows=values, started=started, status_counts=status_counts)
+        return before, personal_id
+
+    async def optional_graph_read(read):
+        # The bridge bounds each batch and retains completed readings on a
+        # timeout. Saturation skips enrichment without queueing behind Graph.
+        if cache.graph_readers.locked():
+            return {}
+        async with cache.graph_readers:
+            return await read()
+
+    async def collect():
+        before, personal_id = await prepare()
+        if personal_id is not None:
+            personal_row = next((row for row in active['rows'] if row['space_id'] == personal_id
+                                 and row['catalog_freshness'] != 'unknown'), None)
+            if personal_row is not None:
+                from .graph_bridge import get_graph_bridge
+                counts = await optional_graph_read(
+                    lambda: get_graph_bridge().document_counts([personal_id], personal_session=True))
+                reading = counts.get(personal_id)
+                if reading is not None:
+                    personal_row['long'] = dict(reading, observed_at=reading['as_of'], freshness='fresh')
+        if not payload:
+            size = len(json.dumps([active['rows'], active['ids'], active['status_counts']], default=str).encode())
+            if size > c._SPACE_SNAPSHOT_MAX_BYTES:
+                return c._space_listing_error('listing_capacity_exceeded')
+            active['bytes'] = size
+        status_counts = active['status_counts']
+        matches = list(active['rows'])
+        matches.sort(key=cmp_to_key(lambda a, b: c._compare_space_keys(
+            c._space_listing_key(a, sort), c._space_listing_key(b, sort), order)))
+        total = len(matches)
+        if payload:
+            anchor = next((i for i, row in enumerate(matches) if row['space_id'] == payload['s']), None)
+            if anchor is None or c._space_key_digest(c._space_listing_key(matches[anchor], sort)) != payload['k']:
+                return c._space_listing_error('cursor_invalid')
+            matches = matches[anchor + 1:]
+        result_rows = deepcopy(matches if compatibility else matches[:limit])
+        if include_long and not compatibility:
+            from ..auth.context import get_effective_token_info, get_local_caller, is_browser
+            if is_browser(get_effective_token_info()) or get_local_caller() is not None:
+                from .graph_bridge import get_graph_bridge
+                visible_ids = [row['space_id'] for row in result_rows if row['catalog_freshness'] != 'unknown']
+                vaults = await optional_graph_read(
+                    lambda: get_graph_bridge().vault_counts(visible_ids)) if visible_ids else {}
+                for row in result_rows:
+                    state = 'unknown' if row['catalog_freshness'] == 'unknown' else 'unavailable'
+                    row['vault'] = vaults.get(row['space_id'], {'state': state, 'documents': None})
+        for row in result_rows:
+            if not include_counts:
+                row.pop('live_notes_count', None)
+                row.pop('bank_files_count', None)
+            if not include_long:
+                row.pop('long', None)
+        async with asyncio.timeout(c._SPACE_LIST_TIMEOUT):
             # Authority reads may suspend. Check the local lifecycle after them,
             # then publish without another suspension.
             if (before != (await read_authority(authority, ())) or active['authority'] != (await read_authority(authority, active['ids']))
+                    or core_catalog.get_core_catalog() is not catalog
                     or active['revision'] != revision(catalog)
                     or active['lifecycle'] != scoped_revision(lifecycle(catalog), active['ids'])
                     or not 0 <= time.monotonic() - active['started'] < c._SPACE_SNAPSHOT_TTL
@@ -256,8 +296,7 @@ async def query(service, *, allowed_space_ids=None, include_counts=True, limit=5
                 observed_at=datetime.now(timezone.utc).isoformat(),
                 status_options=[dict(status=status, count=status_counts[status]) for status in c._SPACE_LIST_STATUSES])
     try:
-        async with asyncio.timeout(c._SPACE_LIST_TIMEOUT):
-            return await collect()
+        return await collect()
     except TimeoutError:
         return c._space_listing_error('listing_timeout')
     except ValueError as error:
