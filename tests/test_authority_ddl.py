@@ -83,6 +83,7 @@ def test_ddl_portability_and_same_columns():
     adapted = adapted.replace('mid_file_threshold_bytes BIGINT', 'mid_file_threshold_bytes INTEGER')
     adapted = adapted.replace('singleton BIGINT', 'singleton INTEGER').replace('term BIGINT', 'term INTEGER')
     adapted = adapted.replace('revision BIGINT', 'revision INTEGER')
+    adapted = adapted.replace('threshold BIGINT', 'threshold INTEGER')  # #3721, #3727: space_auto_consolidation
     import re
     def table_columns(text):
         return {name: re.findall(r'(?:^|[,\n])\s*(\w+)\s+(TEXT|INTEGER)', body)

@@ -6,7 +6,7 @@ import { activityPermission, canAct, createActivityActions } from './activity-ac
 import { FAMILIES, journalWindow, readActivity, readActivityMonitor, selectRecentActivity, selectActivityMonitor, date, text, validJournal } from './activity-data.js';
 import { activityCriteria, INGEST_STATUSES } from './activity-route.js';
 import { JobInspector } from '../ConsolidationView.jsx';
-import { archiveIndexHold, archiveIndexReason, documentaryRead, indexingIssue } from './long/status-model.js';
+import { archiveIndexHold, archiveIndexReason, documentaryRead, indexingIssue, vaultHref } from './long/status-model.js';
 import { IndexingDiagnostic } from './long/LongStatus.jsx';
 import { Time } from './long/parts.jsx';
 import './activity.css';
@@ -84,7 +84,6 @@ function MonitorCriteria({ criteria, snapshot, ready }) {
     <Button type="submit" variant="secondary" size="sm" aria-disabled={!ready}>Apply criteria</Button><Button type="button" variant="ghost" size="sm" aria-disabled={!ready} onClick={() => apply(activityCriteria())}>Clear criteria</Button>
   </form>;
 }
-const vaultHref = spaceId => `#/spaces/${encodeURIComponent(spaceId)}/memory/long`;
 
 function CaptureDetails({ row, spaceId, snapshot }) {
   const hold = row.raw.hold;

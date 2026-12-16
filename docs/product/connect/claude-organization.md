@@ -55,8 +55,8 @@ headers in your own environment before you enable trust in production.
 
 ### 1. Prepare the Hivemind server
 
-1. Upgrade the authority store to schema 5 while Core is stopped. Follow
-   [Authority store upgrade to schema 5](https://github.com/Lesur-ai/hivemind/blob/main/docs/DEPLOYMENT.md#authority-store-upgrade-to-schema-5);
+1. Upgrade the authority store to the current schema while Core is stopped. Follow
+   [Authority store upgrade to schema 7](https://github.com/Lesur-ai/hivemind/blob/main/docs/DEPLOYMENT.md#authority-store-upgrade-to-schema-7);
    the migration is offline and keeps a snapshot of the previous version.
 2. Allow the Claude web client in the OAuth server policy. Set
    `AUTH_RUNTIME_OAUTH_POLICY_FILE` to a JSON document whose `cimd_documents`

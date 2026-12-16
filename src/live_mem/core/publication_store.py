@@ -163,11 +163,39 @@ class StoreRecords:
     async def put_once(self, key, data):
         """No approved/withdrawn documents: the store row is the claim (``StoreApplier``)."""
 
-    async def ids(self, kind, owner):
-        field = 'owner_user_id' if kind == 'source' else 'destination_space_id'
-        return sorted((await offload_read(self.runtime.authority, self.runtime.authority.read, None, lambda q: [
-            row['publication_id'] for tenant in q.scan('tenants')
-            for row in q.scoped(tenant['tenant_id']).scan('publications') if row[field] == owner])))
+    async def page(self, kind, owner, after, limit):
+        """At most ``limit`` identifiers, newest first, strictly after the identifier ``after`` (#3868).
+
+        Each tenant answers its own bounded SQL page (owner or destination filter, cursor and limit in the
+        query), so no unrelated record is read and no more than ``limit`` rows come back per tenant. The order
+        is the last stored change (see ``repository.publication_page``), not the identifier.
+        """
+        states = tuple(sorted(v.TARGET_VISIBLE)) if kind == 'target' else ()
+
+        def read(q):
+            tenants = [row['tenant_id'] for row in q.scan('tenants')]
+            seek = None
+            if after is not None:
+                for tenant in tenants:
+                    key = q.scoped(tenant).publication_sort_key(after)
+                    if key is not None:
+                        seek = (key, after)
+                        break
+                else:
+                    return None  # a cursor that names no record
+            found = [pair for tenant in tenants
+                     for pair in q.scoped(tenant).publication_page(kind, owner, states, seek, limit)]
+            return [pid for _, pid in sorted(((key, pid) for pid, key in found), reverse=True)[:limit]]
+        ids = await offload_read(self.runtime.authority, self.runtime.authority.read, None, read)
+        if ids is None:
+            refuse('publication_input')
+        return ids
+
+    async def open_count(self, owner):
+        """The owner's records that are not terminal (the abuse bound counts only these, #3746); one count per tenant."""
+        terminal = tuple(sorted(v.TERMINAL))
+        return await offload_read(self.runtime.authority, self.runtime.authority.read, None, lambda q: sum(
+            q.scoped(tenant['tenant_id']).publication_open_count(owner, terminal) for tenant in q.scan('tenants')))
 
     async def get(self, pid):
         found = await self.load(pid)
@@ -430,7 +458,9 @@ class StoreAuthority:
 
     # -- workflow contract -----------------------------------------------------
 
-    async def source(self, caller, *, human_only=False):
+    async def source(self, caller, *, human_only=False, write=False):
+        """The caller's personal-space source; ``write`` for the mutating source tools (#2782)."""
+        needed = 'write' if write else 'read'
         try:
             q = self._q()
             identity = self._caller(q, caller)
@@ -444,8 +474,10 @@ class StoreAuthority:
             personal = self._personal(scoped, user_id)
             if agent is not None:
                 self._delegate(q, identity.tenant_id, agent['agent_id'], user_id, personal)
-                if 'read' not in store_credential_actions(q, identity, personal):
+                if needed not in store_credential_actions(q, identity, personal):
                     _deny()
+            elif needed not in store_user_actions(scoped, user_id, personal):
+                _deny()
             return Source(user_id=user_id, space_id=personal, display=user['email'] or '',
                           actor={'kind': 'user', 'id': user_id} if agent is None else {'kind': 'agent', 'id': agent['agent_id']},
                           human=agent is None, agent_id=None if agent is None else agent['agent_id'],

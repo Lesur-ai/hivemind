@@ -18,7 +18,7 @@ internal adapter (`live_mem.core.hourly.get_reader()`). No REST route is added.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `HOURLY_SUMMARIES_ENABLED` | `false` | Starts generation. Requires `ANALYTICS_ENABLED=true` and a configured chat role; never runs with `HIVEMIND_AUTH=off`. |
+| `HOURLY_SUMMARIES_ENABLED` | `false` | Starts generation. Requires `ANALYTICS_ENABLED=true` and a configured chat role; never runs with `HIVEMIND_AUTH=off`. When on but blocked (analytics off, local mode off, no chat role), startup logs one warning and Configuration shows the effective state and reason (`live_mem.core.hourly.state.hourly_effective_state`). |
 | `HOURLY_SUMMARIES_RETENTION_DAYS` | `30` (1–62) | Days a summary may be served. |
 | `HOURLY_SUMMARIES_CONCURRENCY` | `1` (1–4) | Concurrent provider requests. |
 

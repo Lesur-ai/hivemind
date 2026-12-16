@@ -15,7 +15,7 @@ apart, and none of them implies another:
 | Role | Where it comes from | What it opens in the Portal |
 | --- | --- | --- |
 | Deployment operator | An explicit operator grant on the account | **Platform Ops**: Users & Groups, Tenants, Memory Operations, Configuration, Audit |
-| Tenant member or manager | Membership of a tenant | The spaces, groups and agents of that tenant |
+| Tenant member or manager | Membership of a tenant | The spaces, groups and agents of that tenant; a manager also gets **Create space** |
 | Space access: **Read**, **Read + write** or **Manage** | A grant on the space, on its project, or through a group | The space's tabs and actions |
 | Agent owner | An agent linked to your account | **Account → Agents** for that agent |
 
@@ -265,13 +265,14 @@ Removal from a tenant:
 | --- | --- |
 | The person's browser sessions in this tenant | Sessions in other tenants and their memberships there |
 | Their direct grants on this tenant's resources | Their account, email and sign-in methods |
-| The automatic consolidation consents they saved there | Their personal space and its data; the owner grant is kept but unusable while membership is revoked |
-| Their group memberships in this tenant | Every space, note, file and backup they wrote |
-| Their ordinary agents in this tenant: suspended, not deleted | Grants held by standalone agents or by other people |
-| The credentials and OAuth grants of their Claude Auto-connect agent | That Claude Auto-connect agent's identity, which stays active |
+| Their group memberships in this tenant | Their personal space and its data; the owner grant is kept but unusable while membership is revoked |
+| Their ordinary agents in this tenant: suspended, not deleted | Every space, note, file and backup they wrote |
+| The credentials and OAuth grants of their Claude Auto-connect agent | Grants held by standalone agents or by other people |
+| | That Claude Auto-connect agent's identity, which stays active |
+| | The automatic consolidation setting they saved on a space: it belongs to the space and stays |
 
 Adding the person back restores their personal-space access only. Their other
-grants and consents stay revoked: grant again what is still needed. The two
+grants stay revoked: grant again what is still needed. The two
 kinds of agent then differ:
 
 - **Ordinary agents** stay suspended. The 1.7.0 Portal has no control to

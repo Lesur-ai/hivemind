@@ -93,8 +93,9 @@ cannot tell where the text comes from. An agent that can read one space and
 write in another can copy content between them, including from a personal
 space. See [Permissions](permissions.md#personal-spaces).
 
-In native authenticated mode, a space at its pending-note capacity refuses new
-notes with `short_capacity`. Consolidate pending notes before retrying.
+In native authenticated mode, a note larger than 1 MiB is refused with
+`short_capacity`. The number of notes waiting for consolidation never refuses a
+write: consolidation works through any backlog in successive runs.
 
 ## Mid memory: the memory bank
 
@@ -157,8 +158,12 @@ agent from copying content with `short_note` (see the note under
 
 Access depends on the side of the publication, not on one space level:
 
-- **Source side**: an agent linked to the person who owns the personal space,
-  holding **Read** on that personal space. Standalone agents are refused.
+- **Source side**: an agent linked to the person who owns the personal space.
+  `publication_draft`, `publication_revise`, `publication_submit` and
+  `publication_cancel` need **Read + write** on that personal space;
+  `publication_get` and `publication_list` need **Read**. A connection limited
+  to reading neither sees nor runs the four that change a publication.
+  Standalone agents are refused.
 - **Destination side**: **Manage** on the destination space, in the same
   tenant.
 
@@ -251,11 +256,12 @@ An agent credential on a 1.7 deployment lists:
   `mid_read_all`, `journal_query`, `bank_consolidation_queues`,
   `bank_consolidation_status`, `bank_stale_spaces`, `long_query` and
   `long_status`;
-- `short_note`, and `mid_consolidate` once the memory bank is ready;
+- `short_note` and `long_push`, and `mid_consolidate` once the memory bank is
+  ready;
 - `space_create`, when the agent may create spaces;
 - `space_personal` and the publication tools, for an agent linked to a person;
 - `admin_gc_notes`, for the system operator agent imported from 1.6.
 
-Other tools, such as `long_push`, `long_ingest_async` or the long-memory
-reads, are called by exact name. In local mode without authentication, every local program sees the same
+Other tools, such as `long_ingest_async` or the long-memory reads, are
+called by exact name. In local mode without authentication, every local program sees the same
 list; see [Permissions](permissions.md#local-mode-without-authentication).

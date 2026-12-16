@@ -75,6 +75,23 @@ async def test_statistics_match_original_and_bound_profile_rows(monkeypatch):
                     {'name': str(i), 'type': 'A' if i % 2 == 0 else 'B', 'mentions': i}
                     for i in range(entities, max(entities - 10, 0), -1)
                 ]
+            archive = prefix + '-archive'
+            await (await session.run('CREATE (:Memory {id:$id})', id=archive)).consume()
+            assert await service.count_archived_captures(archive) == 0
+            await (await session.run("""
+                UNWIND $entries AS entry
+                CREATE (:Document {memory_id:$id, source_path:entry[0], ingestion_status:entry[1]})
+                """, id=archive, entries=[
+                    ('.hivemind/mid-archive/space/run-1/bank/a.md', 'succeeded'),
+                    ('.hivemind/mid-archive/space/run-1/bank/b.md', 'succeeded'),
+                    ('.hivemind/mid-archive/space/run-2/bank/a.md', 'succeeded'),
+                    ('.hivemind/mid-archive/space/run-3/bank/a.md', 'failed'),
+                ])).consume()
+            assert await service.count_archived_captures(archive) == 2
+            await (await session.run("""
+                CREATE (:Document {memory_id:$id, source_path:'legacy.md', ingestion_status:'succeeded'})
+                """, id=archive)).consume()
+            assert await service.count_archived_captures(archive) is None
             import inspect
             source = inspect.getsource(GraphService.get_memory_stats)
             query = source.split('"""')[3]
@@ -87,6 +104,27 @@ async def test_statistics_match_original_and_bound_profile_rows(monkeypatch):
             assert max(rows((await old_result.consume()).profile)) >= 600
     finally:
         await driver.close()
+
+
+async def test_capture_statistics_keep_memory_access_and_skip_unneeded_stats(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    apply_graph_memory_baseline_env(monkeypatch)
+    from mcp_memory import server
+
+    count = AsyncMock(return_value=2)
+    other_stats = AsyncMock(side_effect=AssertionError('unexpected full statistics'))
+    monkeypatch.setattr(server, 'get_graph',
+                        lambda: SimpleNamespace(count_archived_captures=count, get_memory_stats=other_stats))
+    monkeypatch.setattr(server, 'check_memory_access',
+                        lambda mid: None if mid == 'allowed' else {'status': 'unauthorized'})
+    assert await server.memory_stats('foreign', archive_captures=True) == {'status': 'unauthorized'}
+    count.assert_not_awaited()
+    assert await server.memory_stats('allowed', archive_captures=True) == {
+        'status': 'ok', 'memory_id': 'allowed', 'capture_count': 2,
+    }
+    count.assert_awaited_once_with('allowed')
+    other_stats.assert_not_awaited()
 
 
 async def test_preview_tool_dispatch_is_bounded_and_preserves_access(monkeypatch):

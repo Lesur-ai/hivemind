@@ -10,8 +10,9 @@ from uuid import UUID
 
 from .audit import AuditOperations, validate_audit, receipt_audit_tail, receipt_audit_count, fence_audit_clock, validate_memory_audit, validate_operator_settlement, validate_core_drain, AUDIT_FENCE
 from .repository import validate_put, validate_delete, validate_extensions, validate_memory_fence, validate_takeover_fence, operational_audit, next_job, dispatch_page, default_tenant_id, deployment, has_membership_history, set_default_tenant, consume_totp_step, auth_mode, auth_mode_epoch, set_auth_mode, instance_id, set_instance_id
-from .repository import live_note_reservations, maintenance_activity_jobs, personal_space_for_owner
+from .repository import maintenance_activity_jobs, personal_space_for_owner
 from .repository import active_claude_access, oauth_live_family_counts, claude_replay_clock, claude_trust_candidates, expired_claude_rows, expired_oauth_credentials, claude_members_by_email, claude_member_has_readable_space, claude_provisioned_subject, claude_user_by_email, agent_manage_spaces, agent_manage_projects
+from .repository import publication_sort_key, publication_page, publication_open_count
 from .repository import operator_space_page, operator_project_page, operator_page_grants
 from .repository import claude_credentials_to_revoke
 from .protocol import AUTHORITY_SCHEMA_VERSION, Audit, Snapshot, StoreError, canonical_utc
@@ -29,7 +30,6 @@ class _Queries:
     operator_project_page = operator_project_page
     operator_space_page = operator_space_page
     operator_page_grants = operator_page_grants
-    live_note_reservations = live_note_reservations
     claude_trust_candidates = claude_trust_candidates
     expired_claude_rows = expired_claude_rows
     expired_oauth_credentials = expired_oauth_credentials
@@ -39,6 +39,9 @@ class _Queries:
     personal_space_for_owner = personal_space_for_owner
     active_claude_access = active_claude_access
     oauth_live_family_counts = oauth_live_family_counts
+    publication_sort_key = publication_sort_key
+    publication_page = publication_page
+    publication_open_count = publication_open_count
     claude_credentials_to_revoke = claude_credentials_to_revoke
     claude_provisioned_subject = claude_provisioned_subject
     agent_manage_spaces = agent_manage_spaces

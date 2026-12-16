@@ -8,10 +8,10 @@ tenant, without any grant on that space:
 - ``mid_archive_enabled``: ``False`` (opt out), or ``None`` for the instance
   policy. ``True`` is refused: a space can only opt out, so ``True`` would look
   like "force on" while acting exactly like ``None``;
-- ``automatic_consolidation``: ``'stop'`` only, which revokes the current
-  incarnation's consent. Enabling or retuning it stays with a user holding
-  manage, read and write: the consent is the authority automatic MID writes run
-  under, so it is content, not an operational setting.
+- ``automatic_consolidation``: ``'stop'`` only, which writes the space's
+  override ``0`` (#3721). Enabling or retuning it stays with a user holding
+  manage, read and write; ``expected`` names the override the operator saw
+  (``None``: the instance setting applies).
 
 Personal spaces are excluded entirely (the MID settings have no effect there and
 the owner alone consented). Everything is read from and written to the authority
@@ -73,10 +73,10 @@ def parse_request(request):
         invalid()
     if _CONSENT in changes:
         seen = expected[_CONSENT]
-        # The consent generation the operator saw: every save creates a new one,
-        # even with the same user and threshold (auth_automation.store_configure).
-        if (changes[_CONSENT] != 'stop' or type(seen) is not dict or set(seen) != {'authorization_id'}
-                or type(seen['authorization_id']) is not str or not seen['authorization_id']):
+        # The override the operator saw (#3721): None inherits the instance setting.
+        # Stopping a space that already shows 0 changes nothing: nothing to audit.
+        if (changes[_CONSENT] != 'stop' or type(seen) is not dict or set(seen) != {'override'}
+                or seen['override'] is not None and (type(seen['override']) is not int or seen['override'] <= 0)):
             invalid()
     # A change equal to the value the operator saw changes nothing: nothing to audit.
     if any(_same(changes[key], expected[key]) for key in _MID if key in changes):
@@ -125,14 +125,13 @@ def store_operator_space_settings(store, cookie, csrf, now, event_id, request, *
                 values['mid_archive_enabled'] = int(values['mid_archive_enabled'])
             q.put('spaces', dict(space) | values)
         if _CONSENT in changes:
-            consent = q.get('consolidation_consents', (current['tenant_id'], space_id, created_at))
-            seen = expected[_CONSENT]
-            if (consent is None or consent['revoked_at'] is not None
-                    or consent['authorization_id'] != seen['authorization_id']):
+            tenant_id = current['tenant_id']
+            row = q.get('space_auto_consolidation', (tenant_id, space_id))
+            override = row['threshold'] if row is not None and row['space_incarnation'] == created_at else None
+            if override != expected[_CONSENT]['override']:
                 raise ControlError('control_conflict')
-            # The same revocation as space retirement and user removal: only
-            # revoked_at changes, so the consent's authorization stays immutable.
-            q.put('consolidation_consents', dict(consent) | {'revoked_at': now})
+            q.put('space_auto_consolidation', dict(tenant_id=tenant_id, space_id=space_id,
+                  space_incarnation=created_at, threshold=0, updated_at=now))
         return result
 
     action = STOP_ACTION if _CONSENT in changes else MID_ACTION

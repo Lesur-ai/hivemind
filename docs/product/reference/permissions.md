@@ -51,8 +51,10 @@ configuration or the creation of standalone agents.
 
 Some rules apply to every recipient:
 
-- **Creating a space** in the Portal gives the person who creates it Manage
-  on it. An agent may create a space only when it already holds Manage on a
+- **Creating a space** in the Portal is for a deployment operator or a
+  manager of the tenant, and gives the person who creates it Manage on it. A
+  tenant member who is not a manager cannot create a shared space in the
+  Portal. An agent may create a space only when it already holds Manage on a
   space or a project.
 - **A project grant** reaches every space bound to the project. Removing a
   direct grant on a space does not remove access that a project grant still

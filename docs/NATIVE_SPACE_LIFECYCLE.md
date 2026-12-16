@@ -5,11 +5,16 @@ actions use the same native browser session as the rest of the Portal. Google
 and local login consume that session contract; this capability introduces no
 credential, agent, token handoff or second login.
 
-Creation requires the session's current deployment-operator authority. It
+Creation requires the session's current deployment-operator authority, or,
+since 1.7.3, an active account with an unrevoked `manager` membership of the
+session's tenant (#3814). Each of the two transactions (preparation, activation)
+reads that authority again. A manager starts an empty space only and activates
+only a creation they started: starting from an archive or a backup and deleting
+a space stay operator actions. It
 reserves a new common-space ID on the existing native B1 journal, prepares the
 space through `SpaceService.create`, then commits an explicit user grant for
 read/write/manage and adds that resource to the creating session's ceiling.
-The operator can immediately list and open the result. The optional **Owner
+The creator can immediately list and open the result. The optional **Owner
 label** remains informational; the signed-in creator receives the grant.
 Operator status alone provides no access to unrelated space data.
 
@@ -78,7 +83,13 @@ unrelated identity work. Uncertain journal writes still quarantine as before.
 Retained deleted IDs still incur physical-observation work at future native
 commits, within existing budgets. Pending reservations have no cancellation API;
 resumption requires their creating user to retain operator authority. Losing that
-authority can leave the ID pending until the original authority is restored.
+authority can leave the ID pending until the original authority is restored. For a
+manager's creation (#3814), resumption requires that the creator still holds the
+`manager` role. Since 1.7.3 the scheduled recovery of interrupted creations
+(startup and daily housekeeping) applies this rule too: it finishes a creation
+only while its creator is still a current operator, or still a manager of the
+tenant for a creation a manager started. Before 1.7.3 it finished one whose
+creator was an active account still holding the creation right.
 
 ## Reusable empty target
 

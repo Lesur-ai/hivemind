@@ -16,7 +16,7 @@ from pydantic import ValidationError
 from jsonschema import Draft202012Validator
 from hivemind_inference.text_envelope import TEXT_RESPONSE_SCHEMA, read_text_envelope
 
-from .ingest_schemas import graph_schema, parse_json
+from .ingest_schemas import frozen_graph_wire_schema, graph_schema, parse_json
 
 from hivemind_inference import InferenceError
 from hivemind_inference.certification_budget import (
@@ -78,13 +78,14 @@ Return ONLY valid JSON:
 
 
 class FrozenOntologyOutputError(ValueError):
-    """Complete output failed the frozen catalogue contract, not transport."""
+    """A provider completion failed the frozen extraction contract."""
 
     def __init__(self, message: str, *, category: str = "unknown"):
         super().__init__(message)
         self.category = category
         self.finish_reason = None
         self.completion = None
+        self.retryable_repair = False
 
     def safe_payload(self) -> dict:
         # Closed vocabulary only: never serialize completion or exception text.
@@ -135,6 +136,7 @@ class ExtractorService:
     async def _complete(
         self, messages: list[dict], *, response_schema: dict, max_output_tokens: int | None = None,
         discard_temporal_output: bool = False, allow_format_correction: bool = False,
+        catalogue: tuple[set[str], set[str]] | None = None,
     ):
         """Requête chat normalisée vers l'adapter enregistré (P13-1C).
 
@@ -154,6 +156,10 @@ class ExtractorService:
             effective_max = max(
                 1, min(effective_max, self._chat_profile.max_output_tokens)
             )
+        # Restrict generation while retaining the parser's normalization and rejection diagnostics.
+        wire_schema = response_schema
+        if catalogue is not None:
+            wire_schema = frozen_graph_wire_schema(response_schema, *catalogue)
         request = ChatRequest(
             messages=tuple(
                 ChatMessage(role=message["role"], content=message["content"])
@@ -161,10 +167,11 @@ class ExtractorService:
             ),
             timeout_seconds=self._timeout,
             max_output_tokens=effective_max,
-            response_schema_json=json.dumps(response_schema),
+            response_schema_json=json.dumps(wire_schema),
         )
         result = await provider.complete(request)
         category = "malformed_json"
+        retryable_repair = "withdrawn" in response_schema.get("properties", {})
         try:
             if result.finish_reason != "stop":
                 raise ValueError
@@ -176,6 +183,17 @@ class ExtractorService:
                 # requested nor permitted. The domain parser counts and drops it
                 # from the original response; validate only the requested fields.
                 value = {key: item for key, item in value.items() if key not in temporal_fields}
+            if retryable_repair and isinstance(value, dict):
+                # Explicit field errors are terminal even alongside a broken
+                # envelope. An absent field remains a wire shape error.
+                invalid_type = (self._frozen_type_error(value, *catalogue, allow_incomplete=True)
+                                if catalogue is not None else None)
+                bad_withdrawal = ("withdrawn" in value
+                                  and not self._valid_withdrawal_list(value["withdrawn"]))
+                if bad_withdrawal or invalid_type:
+                    retryable_repair = False
+                    category = "extraction_schema" if bad_withdrawal else invalid_type
+                    raise ValueError
             violation = next(Draft202012Validator(response_schema).iter_errors(value), None)
             if violation is not None:
                 if ("occurrences" in response_schema["properties"] and isinstance(value, dict)
@@ -188,6 +206,7 @@ class ExtractorService:
         except (TypeError, ValueError, RecursionError):
             error = FrozenOntologyOutputError("Invalid extraction for frozen ontology", category=category)
             error.finish_reason = result.finish_reason
+            error.retryable_repair = retryable_repair
             # Preserve the bounded existing format correction, including its answer history.
             if allow_format_correction:
                 error.completion = result
@@ -302,24 +321,13 @@ class ExtractorService:
                     if discarded:
                         print(f"⚠️ [Extractor] temporal_output_discarded={discarded}", file=sys.stderr)
             if strict:
-                if (type(data) is not dict or type(data.get("entities")) is not list
-                        or type(data.get("relations")) is not list):
+                if type(data) is not dict:
                     raise ValueError("invalid extraction shape")
-                entities_allowed = {t.lower() for t in (known_entity_types or set())} | {"other"}
-                relations_allowed = {t.upper().replace(" ", "_").replace("-", "_") for t in (known_relation_types or set())} | {"OTHER", "RELATED_TO"}
-                for item in data["entities"]:
-                    if type(item) is not dict or type(item.get("type")) is not str:
-                        raise ValueError("invalid entity shape")
-                    if item["type"].strip().lower() not in entities_allowed:
-                        category = "catalogue_validation"
-                        raise ValueError("invalid entity label")
-                for item in data["relations"]:
-                    if type(item) is not dict or type(item.get("type")) is not str:
-                        raise ValueError("invalid relation shape")
-                    if item["type"].strip().upper().replace(" ", "_").replace("-", "_") not in relations_allowed:
-                        category = "catalogue_validation"
-                        raise ValueError("invalid relation label")
-            
+                type_error = self._frozen_type_error(data, known_entity_types, known_relation_types)
+                if type_error:
+                    category = type_error
+                    raise ValueError("invalid extraction type")
+
             # Parser les entités
             entities = []
             for e in data.get("entities", []):
@@ -388,6 +396,36 @@ class ExtractorService:
             # Retourner un résultat vide plutôt que crasher
             return ExtractionResult(summary=None)
     
+    @staticmethod
+    def _frozen_type_error(data, entity_types, relation_types, *, allow_incomplete=False):
+        def entity_label(label):
+            return label.lower()
+
+        def relation_label(label):
+            return label.upper().replace(" ", "_").replace("-", "_")
+
+        for key, labels, fallbacks, normalize in (
+            ("entities", entity_types, {"Other"}, entity_label),
+            ("relations", relation_types, {"OTHER", "RELATED_TO"}, relation_label),
+        ):
+            items = data.get(key)
+            if type(items) is not list:
+                if allow_incomplete:
+                    continue
+                return "extraction_schema"
+            allowed = {normalize(label) for label in (labels or set()) | fallbacks}
+            for item in items:
+                if type(item) is not dict or "type" not in item:
+                    if allow_incomplete:
+                        continue
+                    return "extraction_schema"
+                label = item["type"]
+                if type(label) is not str:
+                    return "extraction_schema"
+                if normalize(label.strip()) not in allowed:
+                    return "catalogue_validation"
+        return None
+
     @staticmethod
     def _normalize_entity_type(type_str: str, known_types: Optional[set] = None) -> str:
         """
@@ -468,9 +506,13 @@ class ExtractorService:
                 {name: next(iter(names)) for name, names in declarations.items() if len(names) == 1})
 
     # Endpoint closure may spend at most this many targeted corrections per
-    # call, that is per extraction chunk (#2743 owner decision). The output
-    # format correction stays single and leaves no endpoint correction after it.
+    # call, that is per extraction chunk (#2743 owner decision). A full
+    # format correction spends one of these two slots.
     ENDPOINT_CORRECTION_LIMIT = 2
+
+    @staticmethod
+    def _valid_withdrawal_list(withdrawn) -> bool:
+        return type(withdrawn) is list and all(type(name) is str for name in withdrawn)
 
     @staticmethod
     def _endpoint_withdrawals(text: str, requested: list[str], declared: set[str]) -> set[str]:
@@ -484,7 +526,7 @@ class ExtractorService:
         withdrawn = payload.get("withdrawn")
         if withdrawn is None:
             return set()  # Absent or null: no withdrawal.
-        if type(withdrawn) is not list or any(type(name) is not str for name in withdrawn):
+        if not ExtractorService._valid_withdrawal_list(withdrawn):
             raise FrozenOntologyOutputError(
                 "Invalid extraction for frozen ontology", category="extraction_schema",
             )
@@ -506,7 +548,7 @@ class ExtractorService:
         *, source_slice=None, discard_temporal_output: bool = False, known_entities=(),
     ) -> ExtractionResult:
         """Validate closed vocabularies; permit one explicit output correction,
-        or up to ``ENDPOINT_CORRECTION_LIMIT`` targeted endpoint corrections."""
+        sharing the two correction slots with targeted endpoint repairs."""
         if source_slice is not None:
             prompt += temporal_prompt(source_slice)
         entity_types = entity_types | {"Other"}
@@ -533,7 +575,7 @@ class ExtractorService:
                 if retained is not None:
                     schema = graph_schema(repair=True)
                 chat_result = await self._complete(
-                    messages, response_schema=schema,
+                    messages, response_schema=schema, catalogue=(entity_types, relation_types),
                     discard_temporal_output=discard_temporal_output or retained is not None,
                     allow_format_correction=not format_corrected and not endpoint_corrections,
                 )
@@ -564,6 +606,17 @@ class ExtractorService:
                         error.completion = None
                     if chat_result is not None:
                         error.finish_reason = getattr(chat_result, "finish_reason", None)
+                    # Retry a malformed wire response only. Parsed catalogue violations stay terminal.
+                    if (retained is not None and error.retryable_repair
+                            and endpoint_corrections + int(format_corrected) < self.ENDPOINT_CORRECTION_LIMIT):
+                        # Retry only the same targeted request. Never retain a rejected complement.
+                        endpoint_corrections += 1
+                        messages.append({"role": "user", "content": (
+                            "Invalid repair (" + error.safe_payload()["category"] + "). "
+                            "Repeat the requested complement only, with entities (name, type, description), "
+                            "relations: [] and withdrawn. Use null for missing descriptions."
+                        )})
+                        continue
                 if chat_result is None or format_corrected or endpoint_corrections:
                     raise
                 format_corrected = True
@@ -597,8 +650,8 @@ class ExtractorService:
                 print(f"🔗 [Extractor] Endpoint check after {endpoint_corrections}/"
                       f"{self.ENDPOINT_CORRECTION_LIMIT} corrections: "
                       f"{len(missing_endpoints)} undeclared names", file=sys.stderr)
-            if (missing_endpoints and not format_corrected
-                    and endpoint_corrections < self.ENDPOINT_CORRECTION_LIMIT):
+            if (missing_endpoints
+                    and endpoint_corrections + int(format_corrected) < self.ENDPOINT_CORRECTION_LIMIT):
                 endpoint_corrections += 1
                 retained, requested = result, missing_endpoints
                 self._append_correction(messages, chat_result, (
@@ -867,6 +920,11 @@ class ExtractorService:
                         "relations_withdrawn": result.relations_withdrawn,
                     })
                 
+            except FrozenOntologyOutputError as error:
+                safe = error.safe_payload()
+                print(f"[Extractor] Chunk {chunk_num}/{len(chunks)} rejected: "
+                      f"category={safe['category']} finish_reason={safe['finish_reason']}", file=sys.stderr)
+                raise
             except InferenceError as e:
                 # Every chunk is required. Let the caller retain/retry the
                 # document instead of publishing an incomplete extraction.

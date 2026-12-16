@@ -270,6 +270,16 @@ async def _stop_auto_consolidation() -> None:
     await stop_auto_consolidation()
 
 
+async def _start_trash_retention() -> None:
+    from .core.short_trash_retention import start_trash_retention
+    await start_trash_retention()
+
+
+async def _stop_trash_retention() -> None:
+    from .core.short_trash_retention import stop_trash_retention
+    await stop_trash_retention()
+
+
 async def _start_service_health() -> None:
     from .core.service_health import start_service_health
 
@@ -767,8 +777,10 @@ def create_app():
                 window.guard(_start_mid_archive_projection),
                 window.guard(_start_analytics),
                 window.guard(_start_auto_consolidation),
+                window.guard(_start_trash_retention),
             ),
-            on_shutdown=(window.guard(_stop_auto_consolidation),
+            on_shutdown=(window.guard(_stop_trash_retention),
+                window.guard(_stop_auto_consolidation),
                 window.guard(_stop_service_health),
                 window.guard(close_jobs),
                 window.guard(_stop_mid_archive_projection),

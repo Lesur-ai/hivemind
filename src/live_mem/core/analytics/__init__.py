@@ -183,6 +183,9 @@ async def start_analytics() -> None:
     from .store import MutableObjectCache
     from .writer import AnalyticsWriter
 
+    from ..hourly.state import warn_if_hourly_blocked
+
+    warn_if_hourly_blocked()  # #3742: once at startup, whichever way the process goes on
     storage = get_storage()
     registry = GenerationRegistry(storage, MutableObjectCache(storage))
     inventory = SpaceInventory()

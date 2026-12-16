@@ -16,6 +16,8 @@ from .auth_policy import (RequestIdentity, store_credential_actions, store_job_a
                           store_managed_identity, store_managed_operator)
 
 LIMIT = 1024 * 1024
+# Old notes in one reviewed GC set; the rest follows in the next run (#3722).
+GC_WINDOW = 512
 
 
 class GcError(RuntimeError):
@@ -321,17 +323,18 @@ class NativeGC:
         if len(spaces) > 512:
             raise GcError('control_capacity')
         cutoff = datetime.fromisoformat(self.runtime.clock()) - timedelta(days=max_age)
-        refs, seen, byte_count = [], 0, 0
+        # #3722: one reviewed set holds at most one window of old notes; a
+        # larger backlog is reported and cleaned by the next run, never refused.
+        window = GC_WINDOW
+        if mode == 'consolidate':
+            from .consolidator import get_consolidator
+            window = min(window, getattr(get_consolidator(), '_max_notes', 200) - 1)
+            if selected_keys is not None and len(selected_keys) > window:
+                raise GcError('control_capacity')
+        refs, more = [], False
         for sid in spaces:
             prefix = sid + '/live/'
-            from .exact_io import ExactStorageIOError
-            try:
-                rows = await self.runtime.storage.list_exact_objects(prefix, max_objects=512)
-            except ExactStorageIOError as exc:
-                if str(exc) == 'exact_io_inventory_capacity':
-                    raise GcError('control_capacity') from None
-                raise
-            for row in rows:
+            async for row in self._listed(prefix):
                 key = row.key
                 if (type(key) is not str or len(key.encode('utf8')) > 1024
                         or any(ord(char) < 32 or ord(char) == 127 for char in key)):
@@ -341,9 +344,6 @@ class NativeGC:
                     continue
                 if selected_keys is not None and key not in selected_keys:
                     continue
-                seen += 1
-                if seen > 512:
-                    raise GcError('control_capacity')
                 observation = await self._observe(key)
                 if observation is None:
                     raise GcError('gc_reviewed_set_changed')
@@ -351,9 +351,6 @@ class NativeGC:
                     content = observation.content.decode('utf8')
                 except UnicodeError:
                     continue
-                byte_count += len(observation.content)
-                if byte_count > 32 * LIMIT:
-                    raise GcError('control_capacity')
                 author = read_author(content)
                 if selected_keys is None and (author is None or author.owner_kind != 'agent'):
                     continue
@@ -379,12 +376,11 @@ class NativeGC:
                 from .short_receipts import deferred_receipted_notes
                 if await deferred_receipted_notes(facade, sid, [dict(key=key, content=content)]):
                     continue
+                if len(refs) >= window:
+                    more = True
+                    break
                 refs.append(source_reference(key, content))
         refs = union_sources(refs)
-        if mode == 'consolidate':
-            from .consolidator import get_consolidator
-            if len(refs) + 1 > getattr(get_consolidator(), '_max_notes', 200):
-                raise GcError('control_capacity')
         keys = sorted(row['key'] for row in refs)
         if selected_keys is not None and sorted(selected_keys) != keys:
             raise GcError('control_input')
@@ -396,7 +392,19 @@ class NativeGC:
             selected_keys=keys, started_at_utc=self.runtime.clock(), eligible_set_token='')
         context['eligible_set_token'] = _confirmation(context)
         context['reviewed_digest'] = self._selection_digest(context)
+        context['more_old_notes'] = more
         return context
+
+    async def _listed(self, prefix):
+        """Every object under ``prefix``, one exact page at a time (#3722)."""
+        after = ''
+        while True:
+            rows, more = await self.runtime.storage.list_exact_page(prefix, start_after=after, max_keys=1000)
+            for row in rows:
+                yield row
+            if not more:
+                return
+            after = rows[-1].key
 
     def _propose(self, identity, context):
         token = context['eligible_set_token']
@@ -435,7 +443,8 @@ class NativeGC:
                     proposal_id=proposal_id, reviewed_set_digest=context['reviewed_digest'],
                     selected_keys=context['selected_keys'], selected_sources=context['selected_sources'],
                     requester=context['requester'],
-                    maintenance=context['maintenance'], total_old_notes=len(context['selected_sources']))
+                    maintenance=context['maintenance'], total_old_notes=len(context['selected_sources']),
+                    more_old_notes=context['more_old_notes'])
             if expected != context['eligible_set_token']:
                 self._audit(identity, 'gc.apply', 'refused', expected or 'unknown',
                     dict(space_id=space, object_digest=context['reviewed_digest'], count=len(context['selected_keys']),
@@ -494,7 +503,8 @@ class NativeGC:
                             deleted.extend(key for key in remaining if key not in deleted)
                         await sink.cleanup_notice()
                     return dict(status='ok', mode=mode, deleted_note_keys=sorted(deleted),
-                                reviewed_set_digest=context['reviewed_digest'], proposal_id=proposal_id)
+                                reviewed_set_digest=context['reviewed_digest'], proposal_id=proposal_id,
+                                more_old_notes=current['more_old_notes'])
                 except Exception as exc:
                     deleted = sorted(set(deleted).union(*(sink.deleted for sink in sinks.values())))
                     return dict(status='partial', reason=str(exc) if isinstance(exc, GcError) else 'gc_effect_refused',
@@ -589,9 +599,12 @@ class GcStorage(MidStorage):
             return await super().list_objects(prefix, max_keys)
         if prefix != self.space + '/live/' and not prefix.startswith(self.space + '/bank/'):
             raise GcError('gc_never_drop_guard')
-        await self.guard()
-        rows = await self.gc.runtime.storage.list_exact_objects(prefix, max_objects=512)
-        return [dict(Key=row.key, Size=row.size) for row in rows][:max_keys or None]
+        result = []
+        async for row in self._pages(prefix):
+            result.append(dict(Key=row.key, Size=row.size))
+            if max_keys and len(result) >= max_keys:
+                break
+        return result
 
     async def list_and_get(self, prefix, exclude_keep=True, *, nested=None):
         if prefix == self.space + '/live/':

@@ -2530,20 +2530,23 @@ class GraphBridgeService:
     # STATUS — Vérifier la connexion et les stats
     # ─────────────────────────────────────────────────────────
 
-    async def document_counts(self, space_ids: list[str]) -> dict[str, dict]:
+    async def document_counts(self, space_ids: list[str], *, personal_session: bool = False) -> dict[str, dict]:
         """Read display-only counts for an already authorized page (at most 100).
 
         No provisioning, document listing or protocol decisions. The page budget
         covers local binding resolution, session setup and all stats calls.
+        The personal path accepts one space already authorized for its owner.
         """
-        from ..auth.context import _graph_caller, graph_caller, get_effective_token_info, is_managed
+        from ..auth.context import (
+            _graph_caller, graph_caller, graph_session_caller, get_effective_token_info, is_managed,
+        )
         from ..tools.exposure import _managed_personal_long_read
 
         def view(state, documents=None, reason=None):
             return dict(state=state, documents=documents,
                         as_of=datetime.now(timezone.utc).isoformat(), reason=reason)
 
-        if len(space_ids) > 100:
+        if len(space_ids) > 100 or (personal_session and len(space_ids) != 1):
             raise ValueError('LONG counts require a bounded space page')
         counts = {sid: view('unavailable', reason='timeout') for sid in space_ids}
         groups = {}
@@ -2554,23 +2557,42 @@ class GraphBridgeService:
         async def resolve(sid):
             async with semaphore:
                 async def read():
-                    meta = await get_storage().get_json(f'{sid}/_meta.json')
+                    storage = get_storage()
+                    key = f'{sid}/_meta.json'
+                    raw_meta = None
+                    if personal_session:
+                        if graph_session_caller() is None:
+                            counts[sid] = view('unavailable', reason='error')
+                            return
+                        raw_meta = await storage.get(key)
+                        meta = json.loads(raw_meta) if raw_meta is not None else None
+                    else:
+                        meta = await storage.get_json(key)
                     if not isinstance(meta, dict):
                         counts[sid] = view('unavailable', reason='error')
                         return
-                    if not meta.get('graph_memory'):
-                        error = await self._reference_metadata_error(sid, meta)
+                    block = meta.get('graph_memory')
+                    unbound = block is None if personal_session else not block
+                    if unbound:
+                        error = await self._reference_metadata_error(sid, meta, raw_metadata=raw_meta)
                         counts[sid] = (view('unavailable', reason='error') if error
                                        else view('not_connected'))
                         return
-                    config, _, error = await self._resolve_or_embedded(sid, provision=False, guard_in_thread=True)
+                    if personal_session:
+                        from .auth_native_values import validate_long_graph_block
+                        validate_long_graph_block(block, sid)
+                        if block['url'] != get_settings().long_embedded_url:
+                            counts[sid] = view('unavailable', reason='error')
+                            return
+                    resolution = {'raw_meta': raw_meta} if personal_session else {}
+                    config, _, error = await self._resolve_or_embedded(
+                        sid, provision=False, guard_in_thread=True, **resolution)
                     if error or config is None:
                         counts[sid] = view('unavailable', reason='error')
                         return
                     caller = graph_caller()
                     # #1592: a browser session caller is bound to one memory, so
                     # it travels with its own space's batch (R1-F2).
-                    from ..auth.context import graph_session_caller
                     session = graph_session_caller()
                     # Match the client's suffix normalization, preserving URL case.
                     url = config.url.rstrip('/')
@@ -2599,16 +2621,28 @@ class GraphBridgeService:
                 try:
                     remaining = max(0.001, deadline - asyncio.get_running_loop().time())
                     client = self._make_bound_client(rows[0][1], timeout=remaining)
-                    results = await client.call_tools_batch([
-                        ('memory_stats', {'memory_id': config.memory_id}) for _, config, _, _ in rows])
-                    for index, (sid, _, _, _) in enumerate(rows):
+                    calls = [('memory_stats', {'memory_id': config.memory_id}) for _, config, _, _ in rows]
+                    if personal_session:
+                        calls.append(('memory_list', {}))
+                    results = await client.call_tools_batch(calls)
+                    for index, (sid, config, _, _) in enumerate(rows):
                         stats = results[index] if isinstance(results, list) and index < len(results) else None
                         if not isinstance(stats, dict) or stats.get('status') != 'ok':
                             counts[sid] = view('unavailable', reason='error')
                             continue
                         count = stats.get('document_count')
-                        counts[sid] = (view('known', count) if type(count) is int and 0 <= count <= 2**53 - 1
-                                       else view('unknown', reason='invalid_response'))
+                        if type(count) is not int or not 0 <= count <= _MAX_DOCUMENT_COUNT:
+                            counts[sid] = view('unknown', reason='invalid_response')
+                        elif personal_session and count == 0:
+                            # Graph can also return zero for a missing memory.
+                            inventory = results[1] if len(results) > 1 else None
+                            memories = inventory.get('memories') if isinstance(inventory, dict) and inventory.get('status') == 'ok' else None
+                            confirmed = isinstance(memories, list) and any(
+                                isinstance(memory, dict) and memory.get('id') == config.memory_id for memory in memories)
+                            counts[sid] = (view('known', 0) if confirmed
+                                           else view('unknown', reason='memory_unconfirmed'))
+                        else:
+                            counts[sid] = view('known', count)
                 except TimeoutError:
                     for sid, *_ in rows:
                         counts[sid] = view('unavailable', reason='timeout')
@@ -2625,6 +2659,43 @@ class GraphBridgeService:
                 await asyncio.gather(*(fetch(rows) for rows in groups.values()))
         except TimeoutError:
             pass  # Unfinished entries retain their explicit timeout observation.
+        return counts
+
+    async def vault_counts(self, space_ids: list[str]) -> dict[str, dict]:
+        """Read a page's already authorized Vaults through the existing scoped reader."""
+        from ..tools.exposure import _managed_personal_long_read
+
+        if len(space_ids) > 100:
+            raise ValueError('Vault counts require a bounded space page')
+        counts = {sid: dict(state='unavailable', reason='timeout', documents=None, freshness='unknown')
+                  for sid in space_ids}
+        semaphore = asyncio.Semaphore(_SPACE_LONG_CONCURRENCY)
+
+        async def inspect(sid):
+            async with semaphore:
+                try:
+                    reading = await _managed_personal_long_read(self._archive_graph_status, sid, (sid,),
+                                                                {'include_graph': False, 'capture_count_only': True})
+                except Exception:
+                    counts[sid]['reason'] = 'error'
+                    return
+                count = (reading.get('graph_stats') or {}).get('capture_count')
+                if reading.get('reason') == 'archive_not_configured':
+                    state = 'not_connected'
+                elif reading.get('reachable') is not True:
+                    state = 'unavailable'
+                elif type(count) is int and 0 <= count <= _MAX_DOCUMENT_COUNT:
+                    state = 'known'
+                else:
+                    state = 'unknown'
+                counts[sid] = dict(state=state, documents=count if state == 'known' else None,
+                                   freshness='fresh', as_of=datetime.now(timezone.utc).isoformat())
+
+        try:
+            async with asyncio.timeout(_SPACE_LONG_TIMEOUT):
+                await asyncio.gather(*(inspect(sid) for sid in space_ids))
+        except TimeoutError:
+            pass
         return counts
 
     async def observe_long(self, space_ids: list[str], *, timeout: Optional[float] = None) -> dict[str, LongReading]:
@@ -2801,7 +2872,7 @@ class GraphBridgeService:
                 result["mid_archive_projection"]["hold"] = hold
         return result
 
-    async def _archive_graph_status(self, space_id: str, *, include_graph: bool) -> dict:
+    async def _archive_graph_status(self, space_id: str, *, include_graph: bool, capture_count_only: bool = False) -> dict:
         """Inspect an existing archive through its read-only incarnation guard."""
         client, memory_id, _, err = await self._resolve_archive_destination(space_id, vault_status=True)
         base = {"status": "ok", "space_id": space_id, "archive": True}
@@ -2813,12 +2884,19 @@ class GraphBridgeService:
                     "reason": "archive_not_configured" if absent else "archive_unavailable",
                     "message": "Memory Vault has not been created yet." if absent else "Memory Vault is unavailable."}
         try:
-            stats = await client.call_tool("memory_stats", {"memory_id": memory_id})
+            arguments = {"memory_id": memory_id}
+            if capture_count_only:
+                arguments["archive_captures"] = True
+            stats = await client.call_tool("memory_stats", arguments)
             if not isinstance(stats, dict) or stats.get("status") != "ok":
                 raise ValueError("archive statistics unavailable")
+            if capture_count_only:
+                return {**base, "connected": True, "reachable": True,
+                        "graph_stats": {"capture_count": stats.get("capture_count")}}
             result = {**base, "connected": True, "reachable": True,
-                      "graph_stats": {key: stats.get(key, 0) for key in
-                                      ("document_count", "entity_count", "relation_count")},
+                      "graph_stats": {"document_count": stats.get("document_count", 0),
+                                      "entity_count": stats.get("entity_count", 0),
+                                      "relation_count": stats.get("relation_count", 0)},
                       "embedding_collection": _embedding_collection_view(stats.get("embedding_collection")),
                       "embedding_identity": _embedding_identity_view(stats.get("embedding_identity"))}
             result["graph_stats"]["entity_types"] = stats.get("entity_types", {})

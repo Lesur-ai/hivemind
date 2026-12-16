@@ -320,7 +320,8 @@ def test_production_core_discovery_binds_current_identity(monkeypatch, store_run
     app = AuthMiddleware(app)
     # Same exact native set as the real startup transport owner, with MID ready.
     # #2500: receipted SHORT tools are not offered on the 1.7 line.
-    common = set(DISCOVERY_NAMES_BY_PERMISSION['read']) | {'short_note', 'mid_consolidate'}
+    # #3621: long_push is admitted once the native route is ready, so it is listed.
+    common = set(DISCOVERY_NAMES_BY_PERMISSION['read']) | {'short_note', 'long_push', 'mid_consolidate'}
     receipted = {'short_note_once', 'short_note_receipt'}
     owned_tools = {'space_personal', 'publication_draft', 'publication_revise',
         'publication_submit', 'publication_cancel', 'publication_apply', 'publication_get',
@@ -350,7 +351,7 @@ def test_production_core_discovery_binds_current_identity(monkeypatch, store_run
                 message = _response_message(_rpc(client, "tools/list", params, headers=headers))
                 expected = common | (owned_tools if owned else set())
                 assert [tool['name'] for tool in message['result']['tools']] == sorted(expected, key=order.index)
-                assert not receipted & {tool['name'] for tool in message['result']['tools']}
+                assert not (receipted | {'graph_push'}) & {tool['name'] for tool in message['result']['tools']}
                 whoami = _response_message(_rpc(client, 'tools/call',
                     {'name': 'system_whoami', 'arguments': {}, **params}, headers=headers))
                 caller = json.loads(whoami['result']['content'][0]['text'])

@@ -242,14 +242,19 @@ export function MemoryOperationsPanel({ access, disabled, refreshKey, change, st
     list.current?.focus();
   }, [spaceGone]);
 
-  // Instance defaults (MID threshold, consolidation threshold, archive policy) come from the operator's space setup read,
-  // once per common space opened; without them the settings still say "instance default", only without a number.
+  // Instance defaults (MID threshold, consolidation threshold, archive policy) come from the operator's space setup read;
+  // without them the settings still say "instance default", only without a number. #3721: the same read carries the
+  // space's automatic consolidation state, read as the space page reads it, so it is read again at each opening.
   useEffect(() => {
-    if (!openSpace || openSpace.kind === 'personal' || defaults[openSpace.space_id]) return undefined;
-    const controller = new AbortController();
-    void request(`space-setup?${new URLSearchParams({ space: openSpace.space_id })}`, undefined, controller.signal)
-      .then(result => { if (!controller.signal.aborted) setDefaults(old => ({ ...old, [openSpace.space_id]: result })); })
-      .catch(() => { /* The defaults are labels only. */ });
+    if (!openSpace || openSpace.kind === 'personal') return undefined;
+    const controller = new AbortController(), id = openSpace.space_id;
+    setDefaults(old => old[id] ? { ...old, [id]: { ...old[id], automatic_consolidation: undefined } } : old);
+    void request(`space-setup?${new URLSearchParams({ space: id })}`, undefined, controller.signal)
+      .then(result => { if (!controller.signal.aborted) setDefaults(old => ({ ...old, [id]: result })); })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setDefaults(old => ({ ...old, [id]: { ...old[id], automatic_consolidation: { state: 'unavailable' } } }));
+      });
     return () => controller.abort();
   }, [openSpace?.space_id, openSpace?.kind]);
 
@@ -291,12 +296,12 @@ export function MemoryOperationsPanel({ access, disabled, refreshKey, change, st
   function closeDrawer() { setOpenId(null); setDialog(null); focusAfter.current = null; }
   function closeProject() { setProjectId(null); setDialog(null); focusAfter.current = null; }
   // Every request is built from what the dialog showed when it opened (review R1-F1): the space's incarnation, binding,
-  // setting values and consent generation, or the project. A refresh that follows (after any change, or a conflict) never
+  // setting values and automatic consolidation override, or the project. A refresh that follows (after any change, or a conflict) never
   // changes what an open dialog sends. A refused confirmation closes, so it is never sent again as it was: acting on the
   // current state means opening the action again, which takes a new snapshot.
   const snapshot = row => !row ? {} : { space_id: row.space_id, created_at: row.created_at, binding_id: row.binding_id ?? null,
     project_id: row.project_id ?? null, threshold: row.settings?.mid_file_threshold_bytes ?? null,
-    archive: row.settings?.mid_archive_enabled ?? null, consent: row.settings?.automatic_consolidation?.authorization_id ?? null };
+    archive: row.settings?.mid_archive_enabled ?? null, override: row.settings?.automatic_consolidation?.override ?? null };
   function openDialog(next) {
     setDialog(next.snap || next.host !== 'space' ? { project: project?.project_id, ...next } : { ...next, snap: snapshot(space) });
   }
@@ -356,9 +361,17 @@ export function MemoryOperationsPanel({ access, disabled, refreshKey, change, st
   const archive = mid.mid_archive_enabled;
   const policy = { eligible: 'On', global_pause: 'Off, paused on this instance', not_allowlisted: 'Off, not on the instance allow list' }[setup?.mid_archive_eligibility];
   const archiveText = archive === false ? 'Off · this space' : `${policy || 'Instance policy'} · instance default`;
-  const consent = mid.automatic_consolidation;
-  const consentThreshold = consent?.threshold ?? setup?.short_threshold;
-  const automaticText = consent?.enabled ? `On · ${Number.isSafeInteger(consentThreshold) ? `after ${plural(consentThreshold, 'note')}` : 'instance threshold'}` : 'Off';
+  // #3721: the space's override decides, otherwise the instance setting; the state is the producer's last check.
+  const automatic = mid.automatic_consolidation;
+  const automaticOn = Number.isSafeInteger(automatic?.threshold) && automatic.threshold > 0;
+  const automaticSource = automatic?.source === 'space' ? 'this space' : 'instance default';
+  // #3721: the state is the opened space's, read with its setup as the space page reads it; a failed read says so.
+  // The status is a Lozenge whose label states it, as the screen's other statuses (DS status element).
+  const automaticState = automaticOn ? { waiting: ['neutral', 'Waiting'], ready: ['information', 'Ready'],
+    running: ['information', 'Running'], blocked: ['warning', 'Needs attention'],
+    unavailable: ['neutral', 'State unavailable'] }[setup?.automatic_consolidation?.state] : null;
+  const automaticText = !automatic ? 'Unknown' : automaticOn
+    ? `On · after ${plural(automatic.threshold, 'note')} · ${automaticSource}` : `Off · ${automaticSource}`;
   const settingButton = text => () => byText('space', '[data-panel="settings"] button', text);
   const selectedTab = () => popup('space')?.querySelector('[role="tab"][aria-selected="true"]') ?? null;
   const attachLabel = space?.project_id ? 'Change project…' : 'Attach to a project…';
@@ -449,7 +462,7 @@ export function MemoryOperationsPanel({ access, disabled, refreshKey, change, st
         { host, target: projectButton,
           ...(dialog.label !== (dialog.value ? 'Change project…' : 'Attach to a project…') ? { gone: () => byText(host, '[data-panel="access"] button', dialog.label) } : {}) },
         projectButton);
-      return settings(dialog.snap, { automatic_consolidation: 'stop' }, { automatic_consolidation: { authorization_id: dialog.snap.consent } },
+      return settings(dialog.snap, { automatic_consolidation: 'stop' }, { automatic_consolidation: { override: dialog.snap.override } },
         { host, target: selectedTab, gone: settingButton('Stop…') }, settingButton('Stop…'));
     }} />;
 
@@ -559,8 +572,9 @@ export function MemoryOperationsPanel({ access, disabled, refreshKey, change, st
                     description: `New MID files of ${space.space_id} are no longer projected to LONG. Captures already retained stay pending and nothing is deleted.` })}>Turn off for this space…</Button>}
               </div>
               <div className="hm-account-agent-toolbar hm-memops-setting">
-                <div><strong>Automatic consolidation</strong><p className="hm-identity-muted">{automaticText}</p></div>
-                {consent?.enabled
+                <div><strong>Automatic consolidation</strong><p className="hm-identity-muted">{automaticText}
+                  {automaticState ? <> <Lozenge status={automaticState[0]} weight="regular">{automaticState[1]}</Lozenge></> : null}</p></div>
+                {automaticOn
                   ? <Button size="sm" disabled={locked} onClick={() => openDialog({ host: 'space', kind: 'stop', danger: true, title: 'Stop automatic consolidation?',
                     action: 'Stop automatic consolidation',
                     description: `No new automatic consolidation starts for ${space.space_id}. A run already in progress may need the manual recovery. Only a person who manages the space can turn it on again.` })}>Stop…</Button>

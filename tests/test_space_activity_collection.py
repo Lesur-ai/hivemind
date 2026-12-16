@@ -140,7 +140,7 @@ async def test_snapshot_excludes_placeholders_and_sidecars(monkeypatch, collecte
     assert row['mid_files'] == 1 and row['mid_bytes'] == 3
     assert row['oldest_pending_at'].startswith('2026-10-12T09:00:00')
     assert row['archive_pending'] == 0
-    assert len(calls) == 3 and all(kw['max_pages'] == 1 for _, kw in calls)
+    assert len(calls) == 3 and all(kw['max_keys'] == 1000 for _, kw in calls)  # #3752: paged, no refusal
     await sampler.sample()
     assert not [r for r in writer._buffer if r['kind'] == 'snapshot']
     clock.advance(days=1)
@@ -270,15 +270,37 @@ async def test_snapshot_page_bound_uses_real_storage_paginator():
     assert len(calls) == 1
 
 
-async def test_archive_snapshot_reconciles_blocked_retrying_and_corruption(monkeypatch, collected):
+@pytest.mark.parametrize('fault', [None, 'page', 'record', 'cancel'])
+async def test_archive_snapshot_reconciles_blocked_retrying_and_corruption(monkeypatch, collected, fault):
+    # #3901: each read is healthy, but two pages and GETs outlive one deadline.
+    from live_mem.core.analytics import snapshots
+    monkeypatch.setattr(snapshots, 'PAGE_ROWS', 1)
+    monkeypatch.setattr(snapshots, 'SPACE_TIMEOUT_SECONDS', 0.1)
     from live_mem.core.analytics.snapshots import SpaceSampler
     from live_mem.core.mid_archive import capture_id, pending_prefix
     storage, _, writer, _ = collected
     monkeypatch.setattr(storage, 'list_prefixes', AsyncMock(return_value=['alpha/']), raising=False)
+    storage.objects.update({'alpha/live/20261012T090000_agent_decision_abcd.md': 'é',
+                            'alpha/bank/a.md': 'abc'})
     original = storage.list_objects
     async def listing(prefix, **kwargs):
-        return await original(prefix)
+        if fault == 'page' and '/_mid_archive_pending/' in prefix and kwargs.get('start_after'):
+            await asyncio.Future()
+        rows = [r for r in await original(prefix) if r['Key'] > kwargs.get('start_after', '')]
+        return rows[:kwargs.get('max_keys', len(rows))]
     monkeypatch.setattr(storage, 'list_objects', listing)
+    original_get = storage.get_json
+    reads = []
+    async def delayed_get(key):
+        if '/_mid_archive_pending/' in key:
+            if reads and fault in ('record', 'cancel'):
+                if fault == 'cancel':
+                    raise asyncio.CancelledError()
+                await asyncio.Future()
+            await asyncio.sleep(0.06)
+            reads.append(key)
+        return await original_get(key)
+    monkeypatch.setattr(storage, 'get_json', delayed_get)
     paths = []
     for n, failures in enumerate((0, 1)):
         preimage = f'alpha/2026-10-12T09-00-0{n}-' + 'a'*32
@@ -290,8 +312,22 @@ async def test_archive_snapshot_reconciles_blocked_retrying_and_corruption(monke
             error='projection_unavailable' if failures else None, jobs={}, completed=[],
             documents=[dict(bank_path='a.md', sha256='a'*64, size_bytes=3)]))
     sampler = SpaceSampler(writer)
-    await sampler.sample()
+    if fault == 'cancel':
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(sampler.sample(), 1)
+        assert not [r for r in writer._buffer if r['kind'] == 'snapshot']
+        return
+    await asyncio.wait_for(sampler.sample(), 1)
     row = next(r for r in await drain(collected) if r['kind'] == 'snapshot')
+    assert row['short_pending'] == 1 and row['short_bytes'] == 2
+    assert row['mid_files'] == 1 and row['mid_bytes'] == 3
+    if fault:
+        assert reads == [paths[0]]  # the completed first record must never become a partial count
+        assert row['archive_available'] is False
+        assert all(row[k] is None for k in ('archive_pending', 'archive_blocked',
+                                            'archive_retrying', 'archive_oldest_at'))
+        return
+    assert reads == paths
     assert row['archive_available'] is True and row['archive_pending'] == 2
     assert row['archive_blocked'] == row['archive_retrying'] == 1
     assert row['archive_oldest_at'].startswith('2026-10-12T09:00:00')
@@ -490,3 +526,74 @@ async def test_secondary_maintenance_llm_is_not_a_consolidation_attempt(monkeypa
     final = max(rows, key=rec.revision_key)
     assert service._complete_chat.await_count == 3
     assert final['attempts'] == 2 and final['llm_prompt_tokens'] == 18 and final['llm_completion_tokens'] == 2
+
+
+async def test_a_space_with_three_thousand_pending_notes_shows_its_gauges(monkeypatch, collected):
+    # #3752: the cold-catalog listing is paged (1,000 rows a page) instead of refused above 1,000.
+    from live_mem.core.analytics.snapshots import SpaceSampler
+    storage, clock, writer, registry = collected
+    monkeypatch.setattr(storage, 'list_prefixes', AsyncMock(return_value=['alpha/']), raising=False)
+    original = storage.list_objects
+    pages = []
+    async def listing(prefix, max_keys=0, start_after='', **kwargs):
+        rows = [r for r in await original(prefix) if r['Key'] > start_after]
+        pages.append(prefix)
+        return rows[:max_keys] if max_keys else rows
+    monkeypatch.setattr(storage, 'list_objects', listing)
+    for n in range(3000):
+        storage.objects[f'alpha/live/20261012T09{n // 60:02d}{n % 60:02d}_agent_decision_{n:04d}.md'] = 'x'
+    await SpaceSampler(writer).sample()
+    row = next(r for r in await drain(collected) if r['kind'] == 'snapshot')
+    assert row['short_pending'] == 3000 and row['short_bytes'] == 3000
+    assert [p for p in pages if p == 'alpha/live/'] == ['alpha/live/'] * 4  # 3 full pages, then the empty one
+
+
+@pytest.mark.parametrize('overlap', ['repeated_key', 'unordered', 'not_advancing'])
+async def test_malformed_paging_keeps_gauges_unavailable(monkeypatch, collected, overlap):
+    # #3752 round 1: overlapping, unordered or non-advancing pages are never counted.
+    from live_mem.core.analytics.snapshots import SpaceSampler
+    storage, clock, writer, registry = collected
+    monkeypatch.setattr(storage, 'list_prefixes', AsyncMock(return_value=['alpha/']), raising=False)
+    page = [{'Key': f'alpha/live/20261012T090000_agent_decision_{n:04d}.md', 'Size': 1, 'LastModified': ''} for n in range(1000)]
+    calls = []
+    async def listing(prefix, max_keys=0, start_after='', **kwargs):
+        if prefix != 'alpha/live/':
+            return []
+        calls.append(start_after)
+        if overlap == 'unordered':
+            return list(reversed(page))
+        if not start_after:
+            return page
+        return page[-2:] if overlap == 'repeated_key' else page[:5]
+    monkeypatch.setattr(storage, 'list_objects', listing)
+    await SpaceSampler(writer).sample()
+    row = next(r for r in await drain(collected) if r['kind'] == 'snapshot')
+    assert row['short_available'] is False and row['short_pending'] is None
+
+
+@pytest.mark.parametrize('stalled', ['catalog', 'observation', 'tombstones'])
+async def test_snapshot_core_reads_keep_their_deadlines(monkeypatch, collected, stalled):
+    # #3901 search: cold catalogue tests cover lifecycle validity, not stuck reads.
+    from types import SimpleNamespace
+    from live_mem.core.analytics import snapshots
+    from live_mem.core import core_catalog, memory_inventory
+    storage, _, writer, _ = collected
+    monkeypatch.setattr(snapshots, 'SPACE_TIMEOUT_SECONDS', 0.02)
+    unknown = dict(short_available=False, mid_available=False)
+    async def core_gauges(space):
+        if stalled == 'catalog':
+            await asyncio.Future()
+        return unknown
+    async def sample_current(space, collect):
+        if stalled == 'observation':
+            await asyncio.Future()
+        return await collect()
+    async def tombstones(storage, space):
+        await asyncio.Future()
+    monkeypatch.setattr(core_catalog, 'get_core_catalog', lambda: SimpleNamespace(
+        core_gauges=core_gauges, sample_current=sample_current))
+    monkeypatch.setattr(memory_inventory, 'sample_tombstones', tombstones)
+    result = await asyncio.wait_for(snapshots.SpaceSampler(writer).gauges('alpha'), 0.5)
+    assert result['short_available'] is False and result['mid_available'] is False
+    assert result['short_pending'] is None and result['mid_files'] is None
+    assert result['archive_available'] is True and result['archive_pending'] == 0

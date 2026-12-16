@@ -40,37 +40,42 @@ The words used on this page:
 Requires: **Read**, **Write** and **Manage** on the space, in a signed-in
 Portal session.
 
-Personal spaces inherit the instance threshold on activation and after upgrade
-when there is no prior policy. An explicit disable stays in effect. In a
-common space, automatic consolidation starts after someone holding these
-rights saves an enabled policy. The instance threshold is
-`AUTO_CONSOLIDATION_THRESHOLD`, 50 notes unless changed. See
-[Configuration](../reference/configuration.md).
+Every space, shared or personal, consolidates automatically under the instance
+setting `AUTO_CONSOLIDATION_THRESHOLD` (50 notes unless changed; `0` turns it
+off for every space without its own setting). Nobody has to turn it on. A
+space's own setting, when it has one, replaces the instance value: `0` turns
+automatic consolidation off for that space, another number sets its threshold.
+See [Configuration](../reference/configuration.md).
 
 1. Open the space, then **Settings**, and find **Automatic consolidation**.
 2. Select **Edit**.
 3. Under **Policy**, choose **Inherit global** to use the instance default, or
    **Set override** and enter the number of **Eligible notes** that starts a
    run.
-4. Read the notice: saving a positive threshold, or inheriting a default above
-   0, authorizes automatic maintenance to continue after you sign out, while
-   your current rights on the space allow it.
+4. Read the notice: the deployment runs automatic consolidation on its own,
+   whether you are signed in or not, and uses the language model. An override
+   applies to this space only and does not depend on your account.
 5. Select **Save overrides**.
 
-Saving records a consent tied to you. The server checks every 30 seconds and
-starts a run when the threshold is reached, the space is idle and its cooldown
-has passed. Each run also compacts MID files that exceed the size threshold.
-In a common space, each consent allows three automatic starts. Saving the
-policy again while no run is active creates a new consent with a fresh
-allowance. The count persists across restarts. Personal spaces keep running
-as long as the policy and current rights allow.
+Saving stores a setting of the space, not of your account: it stays when you
+lose your rights or leave the tenant. **Inherit global** removes the space's
+own setting, and the space follows the instance value again.
 
-The consent ends when your rights end: if you lose **Manage** on the space, or
-you are removed from the tenant, automatic consolidation stops until another
-rights holder saves the policy again.
+The deployment itself runs automatic consolidation, under the instance policy,
+with no person's rights. The server checks every 30 seconds and starts a run
+when the threshold is reached, the space is idle and its cooldown has passed;
+there is no limit on the number of runs. When many spaces are ready at once, at
+most four automatic runs are queued at a time and the
+spaces take turns. Each run also compacts MID files that exceed the size
+threshold.
 
-To turn it off, save **Set override** with `0`. A run already in progress may
-leave work for manual recovery: check **Activity** afterwards.
+A run that fails before changing anything is retried after an hour. A run that
+stopped after changing something, or whose outcome is not known, waits for the
+manual recovery: check **Activity**.
+
+To turn it off, choose **Set override**, enter `0` and select
+**Save overrides**. A run already in progress may leave work for manual recovery: check **Activity**
+afterwards.
 
 Automatic consolidation is not available for spaces in local mode without
 authentication, for shared Project Mesh spaces, or for legacy token setups.
@@ -83,10 +88,10 @@ Requires: deployment operator. No access to the space is needed.
 2. Under **Settings**, next to **Automatic consolidation**, select **Stop…**.
 3. Confirm in **Stop automatic consolidation?**.
 
-This revokes the current consent. An operator cannot turn automatic
+This gives the space its own setting `0`. An operator cannot turn automatic
 consolidation on or retune it: only a person with **Read**, **Write** and
-**Manage** can. The stop is refused if someone saved the policy again since you
-opened the drawer: refresh and decide on the current consent.
+**Manage** can. The stop is refused if someone changed the space's setting since
+you opened the drawer: refresh and decide on the current value.
 
 ### Set a space's compaction threshold and archive setting
 
@@ -241,7 +246,10 @@ only; it is cleared by a restart.
   for example **Waiting for more eligible notes.** or **The last automatic run
   completed.**
 - **Memory Operations → space → Settings** shows the saved compaction
-  threshold, archive setting and the consent's state.
+  threshold, archive setting, and the automatic consolidation threshold with its
+  source (this space or the instance default) and state. The state is read
+  again each time you open the space, the same way the space page reads it.
+  **State unavailable** means it could not be read at that moment.
 - **Activity** shows the job of a run you started, with its own result for the
   follow-up compaction.
 - **Settings → Backups** shows a new backup as complete before you rely on it.
@@ -250,9 +258,9 @@ only; it is cleared by a restart.
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| **Automatic execution has not been authorized for this space.** | There is no current authorization | A person with **Read**, **Write** and **Manage** saves a policy |
-| Automatic consolidation stopped after a person left | Their consent ended with their rights | Another rights holder saves the policy again |
-| **Automatic work is paused: its finite budget or attempt quota cannot fit this run.** | The consent's allowance is spent, or a run needs inspection | Inspect **Activity**; a manual consolidation or compaction that succeeds resumes automatic work. Changing the threshold alone does not |
+| A space never consolidates automatically | The space's own setting is `0`, or the instance's `AUTO_CONSOLIDATION_THRESHOLD` is `0` and the space has no setting | A person with **Read**, **Write** and **Manage** saves a threshold, or selects **Inherit global** when the instance value is above 0 |
+| **The last run failed without changing anything. It is retried automatically after an hour.** | The provider or the run's own bound refused it before any change | Wait for the retry, or inspect **Activity** |
+| **The last run did not finish cleanly.** | A run stopped after changing something, or its outcome is unknown | Inspect **Activity**; a manual consolidation or compaction that succeeds resumes automatic work. Changing the setting alone does not |
 | An operator's setting change is refused with `control_conflict` | The value changed since the drawer opened, or the space is a Project Mesh space | Refresh and decide on the current value |
 | A restore from the trash answers `pending_consolidation` or busy | A consolidation still holds the source note | Wait for it to finish, then retry |
 | **Create backup** is missing | Your session is not an operator session, or you lack **Write** on the space | Get the role and the grant, then sign in again |

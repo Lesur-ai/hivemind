@@ -1,4 +1,4 @@
-"""The existing maintenance storage protocol over user-owned MID tickets."""
+"""The existing maintenance storage protocol: purpose-bound MID effects of a person or the instance policy."""
 
 from .auth_mid import MidStorage, LIMIT
 from .control_errors import ControlError
@@ -15,39 +15,15 @@ COMPACTION_SNAPSHOT_OBJECTS = 32 * 1024
 
 
 class MaintenanceStorage(MidStorage):
-    async def _store_automatic_runs_used(self):
-        marker = await self.get_json(self.space + '/_auto_consolidation.json')
-        if marker is None:
-            return 0
-        from .mid_automation import _normalized_instant, validate_control_record
-        validate_control_record(marker, created_at=_normalized_instant(self.identity.space_created_at))
-        return marker.get('automatic_runs_used', 0)
-
-    async def preflight_consolidation(self, notes, batches):
-        from .auth_automation_values import AutomaticIdentity
-        if type(self.identity) is not AutomaticIdentity:
-            return
-        from .auth_automation import capacity_allows, consolidation_cost, store_capacity, AutomaticCapacityRefused
-        required = consolidation_cost(notes, batches) - 1  # Begin is already retained.
-        observation = store_capacity(self.identity, required=required,
-            runs_used=await self._store_automatic_runs_used())
-        if not capacity_allows(observation, starting=False):
-            raise AutomaticCapacityRefused()
+    def _automatic(self):
+        from .auth_compaction_policy import PolicyMaintenanceIdentity
+        return type(self.identity) is PolicyMaintenanceIdentity
 
     async def preflight_compaction(self):
-        from .auth_automation_values import AutomaticIdentity
-        if type(self.identity) is AutomaticIdentity:
-            # Reuse the snapshot owner's budget before inference. Its normal
-            # pre-copy check still closes inventory drift after preparation.
+        if self._automatic():
+            # The instance policy's compaction checks its inventory bound before
+            # inference. The normal pre-copy check still closes drift after it.
             await self.list_objects(self.space + '/')
-
-    async def prepare_authorship(self, batch, keys, bank_files, synthesis, *, consolidation_id):
-        from .auth_automation_values import AutomaticIdentity
-        from .auth_automation import AUTOMATIC_BANK_EFFECTS, AutomaticCapacityRefused
-        if type(self.identity) is AutomaticIdentity and (
-                sum(1 + len(write.cleanup_keys) for write in batch.bank_writes) > AUTOMATIC_BANK_EFFECTS):
-            raise AutomaticCapacityRefused()
-        return await super().prepare_authorship(batch, keys, bank_files, synthesis, consolidation_id=consolidation_id)
 
     async def list_objects(self, prefix, max_keys=0):
         if self.identity.purpose != 'compact' or prefix != self.space + '/':
@@ -56,13 +32,7 @@ class MaintenanceStorage(MidStorage):
         objects = await self.adapter.runtime.storage.list_exact_objects(prefix, max_objects=COMPACTION_SNAPSHOT_OBJECTS)
         bank = sum(o.key.startswith(self.space + '/bank/') and o.key.endswith('.md') for o in objects)
         required = 2 * bank + 1  # Apply, rollback and retained capture.
-        from .auth_automation_values import AutomaticIdentity
-        if type(self.identity) is AutomaticIdentity:
-            from .auth_automation import AUTOMATIC_RESULT_TICKETS, store_capacity
-            available = store_capacity(self.identity, required=required + AUTOMATIC_RESULT_TICKETS,
-                runs_used=await self._store_automatic_runs_used())['available_units'] - AUTOMATIC_RESULT_TICKETS
-        else:
-            available = required
+        available = required  # Sized from the observed inventory; the bounds below still apply.
         # No source filtering: copies still retain the complete observed prefix.
         if (len(objects) > COMPACTION_SNAPSHOT_OBJECTS or required > available or any(o.size > LIMIT for o in objects)
                 or sum(max(o.size, COMPACTION_OBJECT_OVERHEAD) for o in objects) > COMPACTION_SNAPSHOT_BYTES):

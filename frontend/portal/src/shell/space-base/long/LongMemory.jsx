@@ -38,6 +38,8 @@ export function LongMemory({ snapshot, lead, renderArchives }) {
         indexed={ontologyCorpusCount(snapshot, true)} section={snapshot.sections.longVaultOntology} /></div>
     </div> : null}
     <div className="hm-lmem-body">
+        {/* #3511: while the index needs rebuilding, captures stay on hold. The action leads the alerts, above the archives. */}
+        <ArchiveReindex snapshot={snapshot} section={snapshot.sections[GRAPH_READER]} />
         {state.kind === 'loading' ? <div className="hm-lmem-loading" role="status"><Spinner label="Loading" /> Reading the Memory Vault…</div> : null}
         {state.kind === 'unauthorized' ? <EmptyState headingLevel={2} title="Memory Vault unavailable"
           description="Your access does not include this space's LONG memory, or it was revoked. Nothing is shown from an earlier reading." /> : null}
@@ -57,7 +59,6 @@ export function LongMemory({ snapshot, lead, renderArchives }) {
         question belongs to the whole space, in the header (Product Designer, 2026-11-17). */}
     {state.kind === 'ready' && !snapshot.route.graph ? renderArchives?.(snapshot) : null}
     <div className="hm-lmem-sections">
-      <ArchiveReindex snapshot={snapshot} section={snapshot.sections[GRAPH_READER]} />
       <SendToLong snapshot={snapshot} />
     </div>
   </div>;

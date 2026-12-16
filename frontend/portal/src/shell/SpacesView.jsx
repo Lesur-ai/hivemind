@@ -54,9 +54,10 @@ const COLUMNS = [
   { key: 'space', label: 'Space', sort: 'name', locked: true },
   { key: 'description', label: 'Description' },
   { key: 'createdBy', label: 'Created by' },
-  { key: 'notes', label: 'SHORT notes', sort: 'short' },
-  { key: 'files', label: 'MID files', sort: 'mid' },
-  { key: 'long', label: 'LONG documents', sort: 'long' },
+  { key: 'notes', align: 'end', label: 'Short-term memory', sort: 'short' },
+  { key: 'files', align: 'end', label: 'Mid-term memory', sort: 'mid' },
+  { key: 'vault', align: 'end', label: 'Memory Vault' },
+  { key: 'long', align: 'end', label: 'Documents', sort: 'long' },
   { key: 'consolidation', label: 'Consolidation' },
   { key: 'last', label: 'Last consolidated', sort: 'last_consolidation' },
   { key: 'created', label: 'Created', sort: 'created_at', hidden: true },
@@ -67,12 +68,16 @@ const TOGGLEABLE = COLUMNS.filter(column => !column.locked).map(column => column
 const DEFAULT_SHOWN = COLUMNS.filter(column => !column.hidden).map(column => column.key);
 // Visible columns are a per-browser convenience: any unreadable, unknown or
 // unavailable value falls back to the default set.
-export const COLUMNS_KEY = 'hivemind.portal.spaces.columns';
+const LEGACY_COLUMNS_KEY = 'hivemind.portal.spaces.columns';
+export const COLUMNS_KEY = 'hivemind.portal.spaces.columns.v2';
 export function readColumns() {
   try {
     // A choice saved before #2810 may still name the removed Owner column.
-    const value = JSON.parse(localStorage.getItem(COLUMNS_KEY))?.filter?.(key => key !== 'owner');
-    if (Array.isArray(value) && value.every(key => TOGGLEABLE.includes(key))) return ['space', ...new Set(value)];
+    const saved = localStorage.getItem(COLUMNS_KEY);
+    const value = JSON.parse(saved ?? localStorage.getItem(LEGACY_COLUMNS_KEY))?.filter?.(key => key !== 'owner');
+    if (Array.isArray(value) && value.every(key => TOGGLEABLE.includes(key))) {
+      return ['space', ...new Set(saved === null ? [...value, 'vault'] : value)];
+    }
   } catch (_) { /* storage unavailable or invalid */ }
   return DEFAULT_SHOWN;
 }
@@ -103,11 +108,18 @@ function DateOnly({ value }) {
   return <time dateTime={String(value)} title={stamp.title}>{stamp.text.slice(0, 10)}</time>;
 }
 
-function LongCell({ long }) {
-  const title = long.asOf ? `As of ${window.fmtTimestamp(long.asOf).title}` : undefined;
-  if (long.state === 'known') return <span title={title} data-long-state="known">{count(long.documents)}</span>;
-  const label = { not_connected: 'Not connected', unknown: 'Unknown' }[long.state] || 'Unavailable';
-  return <span className="hm-space-muted" title={title} data-long-state={long.state}>{label}</span>;
+function CountCell({ reading, vault = false }) {
+  const title = reading.asOf ? `As of ${window.fmtTimestamp(reading.asOf).title}` : undefined;
+  const state = vault ? { 'data-vault-state': reading.state } : { 'data-long-state': reading.state };
+  if (reading.state === 'known' && reading.documents > 0) {
+    const value = count(reading.documents);
+    const label = vault ? `${value} ${reading.documents === 1 ? 'capture' : 'captures'}` : value;
+    return <span title={title} {...state}>{label}</span>;
+  }
+  const empty = reading.state === 'not_connected' || (reading.state === 'known' && reading.documents === 0);
+  const label = empty ? (vault ? 'No captures yet' : 'No documents yet')
+    : reading.state === 'unknown' ? 'Unknown' : 'Unavailable';
+  return <span className="hm-space-muted" title={title} {...state}>{label}</span>;
 }
 
 function Activity({ row }) {
@@ -154,9 +166,10 @@ function Cell({ column, row, snapshot: s }) {
   case 'createdBy':
     return <TableCell data-spaces-created-by="">{row.metadataUnavailable ? <span className="hm-space-muted">Unavailable</span>
       : <CreatedBy value={row.createdBy} />}</TableCell>;
-  case 'notes': return <TableCell>{count(row.notes)}</TableCell>;
-  case 'files': return <TableCell>{count(row.files)}</TableCell>;
-  case 'long': return <TableCell><LongCell long={row.long} /></TableCell>;
+  case 'notes': return <TableCell align={column.align}>{count(row.notes)}</TableCell>;
+  case 'files': return <TableCell align={column.align}>{count(row.files)}</TableCell>;
+  case 'vault': return <TableCell align={column.align}><CountCell reading={row.vault} vault /></TableCell>;
+  case 'long': return <TableCell align={column.align}><CountCell reading={row.long} /></TableCell>;
   case 'consolidation':
     return <TableCell data-space={row.id}>
       {s.readOnly
@@ -192,8 +205,8 @@ function SortHead({ column, view }) {
   const s = view.snapshot;
   const active = column.sort && s.sort === column.sort;
   const pin = column.key === 'space' ? spacePin(s) : {};
-  if (!column.sort) return <TableHead {...pin}>{column.label}</TableHead>;
-  return <TableHead {...pin} aria-sort={active ? (s.order === 'desc' ? 'descending' : 'ascending') : undefined}>
+  if (!column.sort) return <TableHead {...pin} align={column.align}>{column.label}</TableHead>;
+  return <TableHead {...pin} align={column.align} aria-sort={active ? (s.order === 'desc' ? 'descending' : 'ascending') : undefined}>
     <button type="button" className="hm-spaces-sort" data-sort={column.sort} onClick={() => view.setSort(column.sort)}>
       {column.label}
       {/* The active direction stays shown; other sortable columns hint on hover and focus. */}

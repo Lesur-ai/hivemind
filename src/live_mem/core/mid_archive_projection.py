@@ -6,7 +6,7 @@ import time
 from datetime import datetime, timezone
 
 from .mid_archive import (ERRORS, REJECTION_REASONS, archive_bytes, archive_index_hold,
-                          capture_id, pending_prefix, projection_diagnostic, projection_paused, require,
+                          capture_id, pending_prefix, projection_diagnostic, require, retry_delay,
                           source_path, space_identity, validate_record)
 from .mid_policy import projection_eligibility
 
@@ -107,7 +107,7 @@ class MidArchiveProjector:
             record = validate_record(raw, space_id, key)
             record.setdefault('completed', [])
             from .analytics.activity import archive as observe_archive
-            if projection_paused(record) or self.clock() < record['next_attempt_at']:
+            if self.clock() < record['next_attempt_at']:
                 return
             # LOCAL-2 (§7.5): a capture of another auth mode epoch is held:
             # retained unchanged, never submitted, never deleted.
@@ -296,7 +296,7 @@ class MidArchiveProjector:
                 record['invalid_output_failures'] = record.get('invalid_output_failures', 0) + 1
             else:
                 record['rejection_reason'] = None
-            record.update(error=code, next_attempt_at=self.clock() + min(3600, 30 * 2 ** min(record['failures'] - 1, 7)))
+            record.update(error=code, next_attempt_at=self.clock() + retry_delay(code, record['failures']))
             detail = error.diagnostic if isinstance(error, _JobFailure) else {'phase': phase, 'bank_path': bank_path}
             record['diagnostic'] = projection_diagnostic(detail, record['documents'])
             if record['diagnostic'] is not None:
@@ -437,7 +437,7 @@ class MidArchiveProjector:
             if active:
                 return {'status': 'ok', 'outcome': 'already_running', 'resumed': False,
                         'message': 'A matching archive job is already queued or running; no retry state was changed.'}
-            if not record.get('error') and not projection_paused(record):
+            if not record.get('error'):
                 return {'status': 'ok', 'outcome': 'pending', 'resumed': False,
                         'message': 'This capture is already pending; no failed retry state was changed.'}
             record.update(error=None, failures=0, invalid_output_failures=0,

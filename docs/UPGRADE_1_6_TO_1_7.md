@@ -344,7 +344,13 @@ run the offline provisioning command described in the
 Core. Assign each pending user who will use OIDC to their trusted connection
 in the same file. The connection must allow the domain of the verified
 address on the imported account. If you need to look up the user IDs,
-[open the Portal inventory with an imported operator](#find-imported-user-ids-in-the-portal). For other pending users, a
+[open the Portal inventory with an imported operator](#find-imported-user-ids-in-the-portal).
+To assign every imported account of an email domain at once, without user IDs,
+name one connection for the domain under
+[`pending_domain_connections`](AUTH17_OIDC_CONNECTIONS_FILE.md#assign-a-whole-domain)
+instead. A user's own entry takes precedence over the rule. The rule also
+covers imported deployment operators: enable it only if the provider's
+organization controls who receives the domain's addresses. For other pending users, a
 deployment operator opens **Users & Groups → Users** in the Portal, chooses
 **Add local sign-in** on that user's row, confirms their identity when asked
 and hands over the one-time setup access privately (#1939, see
@@ -377,6 +383,10 @@ secrets.
 3. Stop Core, add the assignments to `pending_user_connections` in the
    connections file and restart Core. The users can now use their assigned
    providers when those connections allow their verified email domains.
+
+A rule under `pending_domain_connections` needs none of these steps: it assigns
+every pending account of its domain to one connection and takes effect at the
+next start.
 
 The accounts pending right after the import are the report's `pending_users`.
 Later, **Users & Groups → Users** in the Portal shows each account's status.
@@ -584,7 +594,7 @@ A 1.7 deployment installed or imported before #1796 keeps its Graph
 credential in `hivemind_secrets` and Graph's binding in
 `AUTH17_INSTALL_DIRECTORY/graph.env` on the host. Stop Core, the worker and
 Graph and update the Compose files. If an earlier 1.7 candidate already created
-a schema 1, 2, 3 or 4 authority store, follow the [offline authority upgrade](DEPLOYMENT.md#authority-store-upgrade-to-schema-5)
+a schema 1, 2, 3, 4, 5 or 6 authority store, follow the [offline authority upgrade](DEPLOYMENT.md#authority-store-upgrade-to-schema-7)
 before running adoption. The 1.6 importer creates a new authority at the
 current schema, so this step applies only when reusing an existing authority.
 Then run the same adoption job:
@@ -609,7 +619,9 @@ Earlier 1.7 candidates accepted the first OIDC sign-in of a pending installed
 or imported account through any active connection. 1.7.0 accepts it only
 through the connection the account is assigned to under
 `pending_user_connections` in the
-[connections file](AUTH17_OIDC_CONNECTIONS_FILE.md#first-oidc-sign-in-for-pending-accounts).
+[connections file](AUTH17_OIDC_CONNECTIONS_FILE.md#first-oidc-sign-in-for-pending-accounts),
+or, from 1.7.3 and when it has no entry there, through the connection
+`pending_domain_connections` names for its address's domain.
 A link created before the upgrade stays active, and later sign-ins through it
 are not checked against the assignment. A deployment that ran an earlier 1.7
 candidate with at least one OIDC connection reviews those links once after
@@ -628,6 +640,8 @@ python -m live_mem.core.maintenance_cli oidc-bindings-review \
 account that is not on its assigned connection, oldest first: the user ID,
 email, origin and status, the connection ID and status, the provider subject,
 `linked_at` and the assigned connection, `null` when the file assigns none.
+The assigned connection is resolved as at sign-in: the account's own entry,
+otherwise the rule for the domain of its current address.
 It prints no secret and changes nothing; `assignments_read` is `false` when no
 connections file was read, and every link of such an account is then listed.
 Links created after the upgrade only went through the connection assigned at

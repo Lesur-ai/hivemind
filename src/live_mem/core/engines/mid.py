@@ -99,7 +99,7 @@ WRITE_SINK_MUTATION_CALL_SITES: tuple[dict, ...] = (
         "module": "live_mem.core.consolidator",
         "method": "ConsolidatorService._apply_prepared_normal_batch",
         "key_pattern": "{space_id}/bank/<unicode-dup>",
-        "line_hint": 7513,
+        "line_hint": 7486,
         "description": (
             "Unicode-duplicate bank cleanup DELETE after every canonical bank "
             "write readback succeeds."
@@ -112,7 +112,7 @@ WRITE_SINK_MUTATION_CALL_SITES: tuple[dict, ...] = (
         "module": "live_mem.core.consolidator",
         "method": "ConsolidatorService._apply_prepared_normal_batch",
         "key_pattern": "{space_id}/bank/{filename}",
-        "line_hint": 7481,
+        "line_hint": 7454,
         "description": (
             "Prepared normal bank-file PUT for every validated create, edit, or "
             "rewrite candidate."
@@ -125,7 +125,7 @@ WRITE_SINK_MUTATION_CALL_SITES: tuple[dict, ...] = (
         "module": "live_mem.core.consolidator",
         "method": "ConsolidatorService._apply_prepared_normal_batch",
         "key_pattern": "{space_id}/_synthesis.md",
-        "line_hint": 7541,
+        "line_hint": 7514,
         "description": "Prepared normal synthesis markdown PUT (_synthesis.md).",
     },
     {
@@ -135,7 +135,7 @@ WRITE_SINK_MUTATION_CALL_SITES: tuple[dict, ...] = (
         "module": "live_mem.core.consolidator",
         "method": "ConsolidatorService._apply_prepared_normal_batch",
         "key_pattern": "{space_id}/_meta.json",
-        "line_hint": 7555,
+        "line_hint": 7528,
         "description": (
             "Private direct-application metadata JSON PUT when ``skip_meta`` is "
             "false."
@@ -148,7 +148,7 @@ WRITE_SINK_MUTATION_CALL_SITES: tuple[dict, ...] = (
         "module": "live_mem.core.consolidator",
         "method": "ConsolidatorService._delete_notes_reporting",
         "key_pattern": "{space_id}/trash/* (consumed-note retention)",
-        "line_hint": 7352,
+        "line_hint": 7325,
         "description": (
             "#1211 create-once SHORT trash entry of the exact consumed-note "
             "bytes, read back before that note's own delete; a failed or "
@@ -162,7 +162,7 @@ WRITE_SINK_MUTATION_CALL_SITES: tuple[dict, ...] = (
         "module": "live_mem.core.consolidator",
         "method": "ConsolidatorService._delete_notes_reporting",
         "key_pattern": "{space_id}/live/* (consumed notes)",
-        "line_hint": 7371,
+        "line_hint": 7344,
         "description": (
             "Consumed-note DELETE, one key at a time. Reached from "
             "the private direct application when ``defer_note_finalization`` is "
@@ -179,7 +179,7 @@ WRITE_SINK_MUTATION_CALL_SITES: tuple[dict, ...] = (
         "module": "live_mem.core.consolidator",
         "method": "ConsolidatorService.consolidate",
         "key_pattern": "{space_id}/_meta.json",
-        "line_hint": 5921,
+        "line_hint": 5907,
         "description": (
             "Run-level metadata JSON PUT after all completed prepared batches "
             "are verified."
@@ -192,7 +192,7 @@ WRITE_SINK_MUTATION_CALL_SITES: tuple[dict, ...] = (
         "module": "live_mem.core.consolidator",
         "method": "ConsolidatorService.compact_bank",
         "key_pattern": "{space_id}/bank/{filename}",
-        "line_hint": 2023,
+        "line_hint": 2009,
         "description": "compact_bank effective bank-file PUT (manual or queued automatic compaction).",
     },
     # The old in-mutator automatic PUT was removed. The 1.6.0 queued

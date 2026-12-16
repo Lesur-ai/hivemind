@@ -126,6 +126,57 @@ the same types; nothing is defaulted:
 - `claims`: `email`, optional `display_name`, `email_attestation`,
   `required_claims`.
 
+## How the provider's address counts as verified
+
+Hivemind links a first sign-in to an account by the address in
+`claims.email`, so that address must be verified. `claims.email_attestation`
+says how Hivemind knows it is.
+
+- `verified_claim`: a field of the ID token or of UserInfo proves the
+  address. `selector` names the field and `encoding` its value
+  (`boolean_true` for `true`, `string_true` for `"true"`). The field must be
+  in the same source and object as the address. A sign-in whose field is
+  absent or not true is refused. Use this kind whenever the provider sends
+  such a field.
+- `documented_provider_guarantee`: you declare that this provider only
+  issues addresses it guarantees. `evidence` is mandatory and records why,
+  in your words. The address of a valid token then counts as verified
+  without a proof field.
+
+```toml
+email_attestation = { kind = "documented_provider_guarantee", evidence = "Single-organization directory: only our administrators set the mail attribute, and only addresses of our verified domains can be set" }
+```
+
+The guarantee is off unless you write this kind for a connection, and it
+applies to that connection only. Use it only for a provider that sends no
+proof field and whose directory your organization controls, for example a
+single-organization directory where only your administrators set the
+address and only addresses of your own verified domains can be set.
+
+Every other check still applies: signature, exact issuer (a token of
+another organization of the same provider has another issuer and is
+refused), audience, nonce, PKCE, `required_claims`, the connection's
+admitted e-mail domains (compared exactly), the rules for pending accounts
+and existing bindings, and both sign-in profiles. When the provider does
+send `email_verified`, in the token or in UserInfo, it must be `true` or
+`"true"`; any other value, `false` included, refuses the sign-in.
+
+By declaring the guarantee you accept that:
+
+- whoever can write the address attribute in that provider's directory can
+  present any address of an admitted domain. At a first sign-in this can
+  link a pending account assigned to this connection that carries that
+  address, or create an account under it;
+- an account already bound to a subject keeps that binding, and an active
+  account is never linked to a new subject by its address, so neither can be
+  taken this way. A bound account's address follows the directory at each
+  sign-in, under the usual conflict rules;
+- other functions that rely on a verified address trust it too, for example
+  matching a Claude-issued identity to an account by e-mail.
+
+Your organization is responsible for its directory. The trust decision is
+recorded in [SECURITY.md §3.14](SECURITY.md#314-a-declared-provider-guarantee-makes-the-directory-the-address-authority).
+
 `AUTH_OIDC_CONNECTIONS_FILE` is refused with `HIVEMIND_AUTH=off`. The
 standard-SSO profile stays in `AUTH_OIDC_STANDARD_SSO_CONNECTIONS`.
 
@@ -146,6 +197,45 @@ connection must appear in the same file's `connections` table.
 "ad7e9eec-efd0-4514-b8ad-180a0b191464" = "6f1c2a9e-3b4d-4c5e-8f60-718293a4b5c6"
 ```
 
+### Assign a whole domain
+
+Instead of one entry per user, you can name the connection trusted for every
+pending installed or imported account of an email domain. Each key is a
+lowercase domain written as in `--allowed-domain` (an internationalized domain
+in its `xn--` form); each value is a connection ID from the same file's
+`connections` table:
+
+```toml
+[pending_domain_connections]
+"example.org" = "6f1c2a9e-3b4d-4c5e-8f60-718293a4b5c6"
+```
+
+A domain names one connection, so a second provider that also asserts the
+domain cannot link these accounts. The rule matches the exact domain of the
+account's address: `example.org` does not cover `team.example.org`. Any other
+key or value, or a connection missing from the file, refuses Core startup with
+`oidc_config_invalid`.
+
+At a pending account's first OIDC sign-in, Hivemind uses the account's own
+`pending_user_connections` entry when it has one, even when the domain rule
+names another connection. Otherwise it uses the rule for the account's
+domain. Without either, the sign-in is refused. Only pending accounts created
+by the installer or a 1.6 import, with no OIDC link yet, are concerned; active
+accounts, accounts created in 1.7 and linked accounts never use the rule.
+
+A rule hands every such account of the domain, deployment operators and the
+installation owner included, to whoever holds its address at the named
+provider. Enable it only when that provider's organization controls who gets
+the domain's addresses, including reassigned ones; see
+[SECURITY.md](SECURITY.md#313-pending-account-domain-rule-trusts-the-provider-with-address-reassignment).
+To take one account out of the rule, complete its
+[local setup](AUTH17_LOCAL_CREDENTIALS.md) or give it its own entry naming
+another connection; an entry naming the same connection leaves it exposed in
+the same way. To stop the rule for the whole domain, remove it. Either change
+applies when Core restarts.
+
+### Conditions for both forms
+
 The assigned connection must be active and allow the domain of the account's
 verified email. Addresses compare case-insensitively. If two accounts already
 have the same address in different cases, only a verified email spelled
@@ -154,7 +244,7 @@ exactly as one of them links to it until an operator resolves them (see
 OIDC sign-in. For users without an eligible assignment, use
 [local setup](AUTH17_LOCAL_CREDENTIALS.md). Existing subject bindings, local
 sign-in and JIT creation of new users keep their current policies. Changes to
-the assignment apply at restart. Remove its entries when removing a connection
+either table apply at restart. Remove their entries when removing a connection
 from the file. Keep the file with the deployment configuration used for restore.
 
 ## Provisioning

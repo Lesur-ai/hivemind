@@ -13,12 +13,12 @@ const ORIGIN = 'https://portal-1614.e2e';
 const OUT = path.join(ROOT, '.artifacts/native-spaces-1614');
 const id = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const INCARNATION = '2026-11-01T12:00:00.000000Z';
-const session = operator => ({ user_id: id(1), email: 'owner@example.org', permissions: ['read'],
-  session_id: id(3), tenant_id: id(4),
+const session = (operator, manager = false) => ({ user_id: id(1), email: 'owner@example.org', permissions: ['read'],
+  session_id: id(3), tenant_id: id(4), tenant_admin: manager,
   connection_id: id(2), expires_at_utc: new Date(Date.now() + 3600000).toISOString(),
   operator_scope: operator ? 'deployment_operator' : 'none', operator_available: operator });
 
-async function prepare(page, { operator = true } = {}) {
+async function prepare(page, { operator = true, manager = false } = {}) {
   const state = await serveSpace(page, { origin: ORIGIN, permissions: ['read'] });
   state.present = false; state.nativeCalls = []; state.nativeHeaders = []; state.nameCalls = [];
   state.setupCalls = []; state.grantCalls = []; state.recipients = []; state.lists = []; state.listRefusals = 0;
@@ -27,7 +27,7 @@ async function prepare(page, { operator = true } = {}) {
   await page.route(`${ORIGIN}/api/auth17/browser/**`, async route => {
     const url = new URL(route.request().url());
     const endpoint = url.pathname.split('/browser/')[1];
-    if (endpoint === 'session') return route.fulfill({ json: { ...session(operator), display_name: 'Camille Durand' } });
+    if (endpoint === 'session') return route.fulfill({ json: { ...session(operator, manager), display_name: 'Camille Durand' } });
     if (endpoint === 'activity') return route.fulfill({ json: { expires_at_utc: session(operator).expires_at_utc } });
     if (endpoint === 'tenant' && route.request().method() === 'GET') {
       return route.fulfill({ json: { tenants: [{ tenant_id: id(4), name: 'Research' }] } });
@@ -93,7 +93,7 @@ async function prepare(page, { operator = true } = {}) {
     if (req.tool === 'space_info' && state.infoGate) await state.infoGate; // #2240: holds a refresh pending
     if (req.tool === 'space_info') return route.fulfill({ json: { status: 'ok', space_id: a.space_id, display_name: state.displayName,
       automatic_consolidation: { space_created_at: INCARNATION, global_threshold: 20, source: state.short === undefined || state.short === 'default' ? 'instance' : 'space',
-        threshold: state.short === undefined || state.short === 'default' ? 20 : state.short, authorization_id: state.short === undefined ? null : id(20) },
+        threshold: state.short === undefined || state.short === 'default' ? 20 : state.short, },
       description: 'Team memory', owner: '', created_at: '2026-11-01T12:00:00Z', can_delete: operator, session_actions: operator ? ['manage', 'read', 'write'] : ['read'],
       hive_status_label: 'local_only', live: { notes_count: 0, total_size: 0 }, bank: { files_count: 6, total_size: 1200 }, ...state.detailInfo } });
     if (req.tool === 'space_update' && typeof a.display_name === 'string') {
@@ -105,7 +105,7 @@ async function prepare(page, { operator = true } = {}) {
       state.nativeCalls.push(req); state.nativeHeaders.push(route.request().headers());
       if (req.tool === 'space_create' && state.createGate) await state.createGate;
       if (req.tool === 'space_create' && state.createResponse) return route.fulfill({ json: state.createResponse(req, state.nativeCalls.length) });
-      if (!operator) return route.fulfill({ json: { status: 'error', code: 'access_denied', message: 'Current operator rights are required' } });
+      if (!operator && !(manager && req.tool === 'space_create')) return route.fulfill({ json: { status: 'error', code: 'access_denied', message: 'Current operator rights are required' } });
       if (state.partial && req.tool === 'space_delete') return route.fulfill({ json: { status: 'partial',
         recovery_required: true, marker_preserved: true, files_total: 10, files_deleted: 3,
         failed_keys: ['billing-api/live/retained.md'], message: 'Payload deletion is incomplete.',
@@ -627,8 +627,9 @@ test('an instance default of 0 notes reads as Off in the option and the review, 
   await expect(review.getByText('Off', { exact: true }).first()).toBeVisible();
   await sendCreate(dialog);
   await expect(dialog).toHaveCount(0);
-  // The inherited default is still submitted as the default value, not as a number or as Off.
-  expect(state.setupCalls.map(call => call.arguments.threshold)).toEqual(['default']);
+  // #3721: a new space already follows the instance setting, so choosing the default sends nothing
+  // (never a number or Off in its place).
+  expect(state.setupCalls.map(call => call.arguments.threshold)).toEqual([]);
 });
 
 for (const [eligibility, reason] of [['not_allowlisted', 'This space is outside the instance allowlist.'],
@@ -877,6 +878,25 @@ test('partial deletion stays visible and never navigates as success', async ({ p
   await expect(page).toHaveURL(/billing-api\/settings$/);
   await capture(page, 'partial-deletion');
   expect(state.nativeCalls).toHaveLength(1);
+});
+
+// #3814: the tenant manager role offers Create space without operator authority; starting from an
+// archive and deleting a space stay operator controls.
+test('a tenant manager without operator authority creates an empty space only', async ({ page }) => {
+  const state = await prepare(page, { operator: false, manager: true });
+  await page.goto(`${ORIGIN}/#/spaces`);
+  await expect(page.getByRole('heading', { name: 'Spaces', exact: true })).toBeVisible();
+  const create = await openDialog(page, page.getByRole('button', { name: 'Create space', exact: true }).first());
+  await expect(create.getByRole('radiogroup', { name: 'Start from' })).toHaveCount(0);
+  await create.getByRole('textbox', { name: 'Display name' }).fill('Billing API');
+  await sendCreate(create);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.locator('[data-space-row="billing-api"]')).toBeVisible();
+  expect(state.nativeCalls).toHaveLength(1);
+  expect(state.errors).toEqual([]);
+  await page.goto(`${ORIGIN}/#/spaces/billing-api/settings`);
+  await expect(page.locator('[data-space-base]')).toHaveAttribute('data-read-status', 'ready');
+  await expect(page.getByRole('button', { name: 'Delete space', exact: true })).toHaveCount(0);
 });
 
 test('a signed-in user without operator authority has no lifecycle controls', async ({ page }) => {

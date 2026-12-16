@@ -1101,6 +1101,12 @@ for (const outcome of ['verified', 'uncertain', 'reader']) {
     await expect(page).toHaveURL(/\/memory\/long$/);
     await expect(page.getByText('Memory Vault index needs rebuilding', { exact: true })).toBeVisible();
     await expect(page.getByText('The embedding profile changed.', { exact: false })).toBeVisible();
+    // #3511: the notice leads the tab's alerts, above the archives, whoever reads it.
+    const vault = page.locator('[data-lmem-state="ready"]');
+    const notice = vault.locator('.hm-lmem-body > .hm-lstat').first().locator('[data-slot="banner"]');
+    await expect(notice).toContainText('Memory Vault index needs rebuilding');
+    const [noticeBox, shelfBox] = await Promise.all([notice.boundingBox(), vault.locator('> .hm-archive-shelf').boundingBox()]);
+    expect(noticeBox.y + noticeBox.height, 'the rebuild notice comes before the archives').toBeLessThanOrEqual(shelfBox.y);
     const rebuild = page.getByRole('button', { name: 'Rebuild Memory Vault index…', exact: true });
     if (outcome === 'reader') {
       await expect(rebuild).toHaveCount(0);
@@ -1112,11 +1118,25 @@ for (const outcome of ['verified', 'uncertain', 'reader']) {
       await dialog.getByRole('button', { name: 'Rebuild index', exact: true }).click();
       await expect(page.getByText(outcome === 'verified' ? 'Memory Vault index ready' :
         'Rebuild outcome unconfirmed', { exact: true })).toBeVisible();
+      // The button that opened the dialog is gone: the outcome holds the focus once the dialog has left.
+      await expect(dialog).toHaveCount(0);
+      await expect(vault.getByRole('group', { name: 'Memory Vault index status' })).toBeFocused();
       if (outcome === 'uncertain') {
         await expect(page.getByText('reload this view', { exact: false })).toBeVisible();
         await page.getByRole('button', { name: 'Refresh status', exact: true }).click();
         await expect(rebuild).toHaveCount(0);
       }
+    }
+    // #3511: Documents says that its own reindex leaves the Vault index to rebuild, until the Vault is ready.
+    await page.getByRole('tab', { name: 'Documents', exact: true }).click();
+    const separate = page.locator('[data-lstat="documents"] [data-slot="banner"]').filter({ hasText: 'Memory Vault index needs rebuilding' });
+    if (outcome === 'verified') {
+      await expect(page.locator('[data-lstat="documents"][data-lstat-state="ready"]')).toBeVisible();
+      await expect(separate).toHaveCount(0);
+    } else {
+      await expect(separate).toContainText('The embedding profile changed. Reindexing documents does not rebuild the Memory Vault index.');
+      await separate.getByRole('link', { name: 'Open Memory Vault', exact: true }).click();
+      await expect(page).toHaveURL(/\/memory\/long$/);
     }
     expect(s.calls.filter(call => call.tool === 'long_archive_reindex').map(call => call.arguments)).toEqual(
       outcome === 'reader' ? [] : [{ space_id: 'billing-api' }]);

@@ -15,7 +15,6 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import logging
-import random
 import re
 
 logger = logging.getLogger("live_mem.short_trash")
@@ -25,9 +24,8 @@ VERSION = 1
 ENTRY_BYTES = 1024 * 1024
 DISPOSITIONS = ("integrated", "discarded")
 DISCARD_REASONS = ("already_in_bank", "superseded", "obsolete", "no_bank_value")
-# Cleanup lists one bounded page and reads one bounded window per run.
-CLEANUP_LIST_LIMIT = 512
-CLEANUP_READ_LIMIT = 64
+# The retention pass lists the trash one exact page at a time, to the end (#3759).
+PURGE_PAGE_KEYS = 1000
 
 _ID = re.compile(r"([0-9]{8}T[0-9]{6})-([a-f0-9]{64})")
 _STAMP = re.compile(r"[0-9]{8}T[0-9]{6}")
@@ -127,11 +125,11 @@ def encode(document: dict) -> str:
 
 def validate(raw: object, space_id: str, identifier: str) -> dict:
     """Parse one stored entry and bind it to its own key; never repairs."""
-    if type(raw) is not str or len(raw.encode("utf-8")) > ENTRY_BYTES:
-        raise TrashError("trash_document")
     try:
+        if type(raw) is not str or len(raw.encode("utf-8")) > ENTRY_BYTES:
+            raise TrashError("trash_document")
         document = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):  # Lone surrogate, bad JSON, too deep (#3886).
         raise TrashError("trash_document") from None
     try:
         allowed = {"version", "entry_id", "space_id", "source_key", "source_sha256", "content",
@@ -149,7 +147,7 @@ def validate(raw: object, space_id: str, identifier: str) -> dict:
                 or document.get("reason", None) not in (None, *DISCARD_REASONS)):
             raise TrashError("trash_document")
         _timestamp(document["trashed_at"])
-    except (KeyError, TypeError, AttributeError):
+    except (KeyError, TypeError, AttributeError, UnicodeEncodeError):
         raise TrashError("trash_document") from None
     return document
 
@@ -200,53 +198,63 @@ async def retain(storage, space_id: str, source_key: str, content: str, *,
     return key
 
 
-async def cleanup(storage, space_id: str, *, listing=None, write_guard=None,
-                  now: datetime | None = None, rng=random) -> dict:
-    """Delete at most one bounded window of entries proven expired.
+async def purge(list_page, read, delete, space_id: str, *, now: datetime | None = None,
+                days: int | None = None) -> dict:
+    """Delete every valid entry proven expired, page by page to the end (#3759).
 
-    Never deletes an unreadable, invalid or unexpired entry. ``listing`` is the
-    read-only lister for keys (the plain storage service under a native
-    facade); deletions use ``storage``, the run's authorized mutation path.
+    ``list_page(prefix, start_after=, max_keys=)`` returns ``(rows, truncated)``
+    in key order; ``read(key)`` returns the stored text or ``None``;
+    ``delete(key, raw)`` removes exactly that observed entry through the
+    caller's authorized path. Never deletes an unreadable, invalid or
+    unexpired entry. One failed delete is counted and left for the next pass.
     """
-    lister = listing or storage
-    rows = await lister.list_objects(prefix(space_id), max_keys=CLEANUP_LIST_LIMIT)
-    keys = sorted(row["Key"] for row in rows if trash_key(row["Key"], space_id))
-    if len(keys) > CLEANUP_READ_LIMIT:
-        # A rotating window keeps a few long-lived entries at the head from
-        # starving later expired ones across runs.
-        start = rng.randrange(len(keys))
-        keys = (keys[start:] + keys[:start])[:CLEANUP_READ_LIMIT]
-    moment, days = now or _now(), retention_days()
-    deleted = invalid = 0
-    for key in keys:
-        identifier = identifier_of(key, space_id)
-        try:
-            raw = await storage.get(key)
+    moment, days = now or _now(), retention_days() if days is None else days
+    counts = {"deleted": 0, "invalid": 0, "kept": 0, "failed": 0}
+    after = ""
+    while True:
+        rows, more = await list_page(prefix(space_id), start_after=after, max_keys=PURGE_PAGE_KEYS)
+        for row in rows:
+            key = row.key
+            if not trash_key(key, space_id):
+                continue
+            try:
+                raw = await read(key)
+            except Exception:  # Unreadable (oversized, backend): kept, counted; later keys still run.
+                counts["failed"] += 1
+                continue
             if raw is None:
                 continue
             try:
-                document = validate(raw, space_id, identifier)
+                document = validate(raw, space_id, identifier_of(key, space_id))
             except TrashError:
-                invalid += 1
+                counts["invalid"] += 1
                 continue
-            if not is_expired(document, moment, days):
+            try:
+                expired = is_expired(document, moment, days)
+            except OverflowError:  # Unrepresentable expiry (#3886): kept, counted; later keys still run.
+                counts["invalid"] += 1
                 continue
-            if write_guard is not None:
-                await write_guard([key])
-            await storage.delete(key)
-            deleted += 1
-        finally:
-            _release(storage, key)
-    if invalid:
-        logger.warning("SHORT trash cleanup kept %d invalid entr(y/ies) — space=%s", invalid, space_id)
-    return {"deleted": deleted, "invalid": invalid, "scanned": len(keys)}
+            if not expired:
+                counts["kept"] += 1
+                continue
+            try:
+                await delete(key, raw)
+            except Exception:  # Counted; the next pass retries (cancellation propagates).
+                counts["failed"] += 1
+                continue
+            counts["deleted"] += 1
+        if not more or not rows:
+            break
+        after = rows[-1].key
+    if counts["invalid"]:
+        logger.warning("SHORT trash retention kept %d invalid entr(y/ies) — space=%s", counts["invalid"], space_id)
+    return counts
 
 
 # ── Explicit discovery, reading and restoration ──────────────────────────
 # Callers check space authority before and after these functions; they only
 # shape bounded projections and never disclose backend error text.
 
-LIST_INVENTORY_LIMIT = 20000
 LIST_SCAN_LIMIT = 200
 LIST_SCAN_BYTES = 8 * 1024 * 1024
 LIST_MAX = 50
@@ -299,10 +307,11 @@ async def list_entries(storage, space_id: str, *, query: str = "", agent: str = 
             or type(limit) is not int or not 1 <= limit <= LIST_MAX
             or (cursor and _ID.fullmatch(cursor) is None)):
         raise TrashError("trash_query")
-    rows = await storage.list_objects(prefix(space_id), max_keys=LIST_INVENTORY_LIMIT + 1)
-    keys = sorted((row["Key"] for row in rows if trash_key(row["Key"], space_id)), reverse=True)
-    inventory_complete = len(rows) <= LIST_INVENTORY_LIMIT
-    keys = keys[:LIST_INVENTORY_LIMIT]
+    # Every entry is listed (keys only, a page of metadata at a time): the
+    # newest entries are never dropped for the size of the trash (#3749).
+    from .live import list_keys
+    keys = sorted((key for key in await list_keys(storage, prefix(space_id)) if trash_key(key, space_id)),
+                  reverse=True)
     if cursor:
         keys = [key for key in keys if identifier_of(key, space_id) < cursor]
     moment, days, needle = now or _now(), retention_days(), query.casefold()
@@ -344,7 +353,7 @@ async def list_entries(storage, space_id: str, *, query: str = "", agent: str = 
         "scanned": scanned,
         "expired_hidden": expired,
         "invalid_skipped": invalid,
-        "inventory_complete": inventory_complete,
+        "inventory_complete": True,
         "retention_days": days,
     }
 

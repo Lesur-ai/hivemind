@@ -314,9 +314,10 @@ answer HTTP 403 with `code: auth17_session_unavailable` before
 its handler. A rights refusal is `code: access_denied`, and an absent or invalid
 session is 401 `browser_session_required`. No token or second sign-in is ever
 requested. MCP and native agent routes never admit the browser session. An
-explicit `Authorization` header keeps its existing meaning. Common-space creation and
-eligible deletion use native lifecycle handlers under current operator and
-resource authority (#1614); see [native space lifecycle](NATIVE_SPACE_LIFECYCLE.md).
+explicit `Authorization` header keeps its existing meaning. Common-space creation (by a
+current operator or a manager of the session's tenant, #3814) and eligible deletion
+(by a current operator with resource authority) use native lifecycle handlers
+(#1614); see [native space lifecycle](NATIVE_SPACE_LIFECYCLE.md).
 
 **Mesh controls (#1617).** The existing `/api/admin/mesh/*` HTTP control plane
 accepts the same browser session with a current `deployment_operator` scope
@@ -481,6 +482,27 @@ full inspection and Google's `scope` echo will be refused again by the WAF.
 `code`, `state`, every other argument and every other route remain inspected, and
 the OAuth loopback exclusion keeps id `900510`.
 
+## Providers that send no verified-email field
+
+A connection normally proves the address with a signed field such as
+`email_verified` (`email_attestation` kind `verified_claim`). Some providers
+never send one. For such a provider, when your organization controls its
+directory, the connection can declare instead that the provider guarantees
+its addresses: `email_attestation` kind `documented_provider_guarantee`, with
+a mandatory `evidence` text. The address of a valid token then counts as
+verified at sign-in, at step-up and for the address update at sign-in, for
+that connection only. Nothing else changes: signature, exact issuer,
+audience, nonce, PKCE, required claims, admitted domains, pending-account
+assignments, bindings and both profiles apply as for any connection, and an
+`email_verified` the provider does send must be true.
+
+Declaring it makes that directory the authority for addresses: whoever can
+write the address attribute there can present any address of an admitted
+domain at a first sign-in. Accounts already bound or active cannot be taken
+this way. When to use it and what you accept are in
+[AUTH17_OIDC_CONNECTIONS_FILE.md](AUTH17_OIDC_CONNECTIONS_FILE.md#how-the-providers-address-counts-as-verified)
+and [SECURITY.md §3.14](SECURITY.md#314-a-declared-provider-guarantee-makes-the-directory-the-address-authority).
+
 ## Provider qualification and recovery boundaries
 
 Google Workspace restrictions must select signed `/hd`; a login hint or email
@@ -491,7 +513,10 @@ an email change on an existing exact binding does not adopt another account or
 rewrite directory profile data. Keycloak realms keep independent issuer/JWKS
 and client policy. New email-based first links reject ambiguous, already-bound,
 retired, disabled and out-of-domain identities. Pending installed and imported
-accounts also require an [explicit connection assignment](AUTH17_OIDC_CONNECTIONS_FILE.md#first-oidc-sign-in-for-pending-accounts).
+accounts also require an [explicit connection assignment](AUTH17_OIDC_CONNECTIONS_FILE.md#first-oidc-sign-in-for-pending-accounts):
+their own entry, or else the one connection a per-domain rule names for their
+address's domain. A rule is read at startup and trusts that provider with
+every such account of the domain, operators included.
 SCIM-backed users require their current active SCIM binding. Login never
 provisions or reactivates them.
 

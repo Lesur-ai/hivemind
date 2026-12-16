@@ -108,7 +108,7 @@ Sources: [Inference providers](../install/inference-providers.md),
 | --- | --- |
 | `DEFAULT_RULES_FILE` | Rules applied to a space created without rules. Empty selects the shipped standard rules. |
 | `PERSONAL_RULES_FILE` | Rules applied when a personal space is initialized. Empty selects the shipped personal rules. |
-| `AUTO_CONSOLIDATION_THRESHOLD` | Default number of waiting notes that starts automatic consolidation (50; `0` disables it). It applies to a space only after a person with **Manage** has authorized automatic consolidation for it, signed in to the Portal; a space that was never authorized does not consolidate automatically, whatever this value. The authorization can set its own threshold. No automatic consolidation runs with authentication off. |
+| `AUTO_CONSOLIDATION_THRESHOLD` | Number of waiting notes that starts automatic consolidation in every space without its own setting (50; `0` disables it for those spaces). The deployment runs it under the instance policy: no person has to authorize it. A space's own setting, saved by a person with **Manage**, replaces this value (`0` turns that space off); an operator can only stop a space. No automatic consolidation runs with authentication off. |
 | `MID_AUTO_COMPACT` | Compact oversized bank files after a successful consolidation. Default `true`. |
 | `MID_AUTO_ARCHIVE`, `MID_AUTO_ARCHIVE_SPACES` | Archive bank captures into `long` memory. Default `true`. The optional list restricts archiving to the named spaces; give it a value whenever you set it. |
 | `MID_ARCHIVE_PROJECTION_TIMEOUT_SECONDS` | Time allowed for all the calls to `long` memory that one capture makes in one archiving pass. Default 60 seconds, from 60 to 3600. A pass that runs out of time records `projection_unavailable` and is retried later. Raise it when the calls of a pass answer one after the other and the pass still runs out of time; one request to `long` memory keeps its own timeout, which this does not change. It bounds those calls, not the pass: a pass holds the space's lifecycle lock while it runs, its storage reads and writes included, and the operations that need that lock wait for it. A manual retry keeps its own 60 seconds. Core reads the value at startup. |
@@ -125,7 +125,7 @@ Sources: [Memory operations](https://github.com/Lesur-ai/hivemind/blob/main/docs
 | --- | --- |
 | `ANALYTICS_ENABLED` | Collect activity history for the Portal. Default `true`. Turning it off and on again starts a new history. |
 | `ANALYTICS_RETENTION_DAYS` | Days of history kept. Default 62, from 31 to 400. |
-| `HOURLY_SUMMARIES_ENABLED` | Hourly summaries of each space's activity. Default `false`. When on, bounded note excerpts are sent to the chat provider. Needs analytics; never runs with authentication off. |
+| `HOURLY_SUMMARIES_ENABLED` | Hourly summaries of each space's activity. Default `false`. When on, bounded note excerpts are sent to the chat provider. Needs analytics; never runs with authentication off. If it is on but cannot run, startup logs one warning and Configuration shows the effective state (`blocked`) with the reason. |
 | `HOURLY_SUMMARIES_RETENTION_DAYS`, `HOURLY_SUMMARIES_CONCURRENCY` | Days a summary is served (1 to 62) and concurrent provider requests (1 to 4). |
 
 ## Long memory runtime
@@ -153,7 +153,7 @@ identity.
 | `HIVEMIND_MESH_PRIVATE_KEY` | The deployment's Ed25519 identity key. Secret. |
 | `HIVEMIND_MESH_DISPLAY_NAME` | The name peers see. |
 
-Invitations are valid for 3,600 seconds; that value is fixed.
+Invitations are valid for 3,600 seconds. That value is fixed, not a setting: the Configuration view lists it with the fixed limits. A leftover `HIVEMIND_MESH_INVITATION_TTL_SECONDS=3600` in `.env` is ignored; any other value stops startup until you remove the key.
 
 Source: [Project Mesh](https://github.com/Lesur-ai/hivemind/blob/main/docs/PROJECT_MESH.md).
 

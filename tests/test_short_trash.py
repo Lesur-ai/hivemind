@@ -5,9 +5,9 @@ Reuses the normal-consolidation fakes (``RecordingStorage``, ``_service``,
 ordinary path is pinned by the extended normal-consolidation and
 note-disposition oracles.
 """
+import asyncio
 from datetime import datetime, timedelta, timezone
 import json
-import random
 from types import SimpleNamespace
 
 import pytest
@@ -24,9 +24,15 @@ NOW = datetime(2026, 10, 28, tzinfo=timezone.utc)
 
 
 class TrashStorage(RecordingStorage):
-    async def list_objects(self, prefix, max_keys=0, **_):
-        rows = [{"Key": k, "Size": len(v)} for k, v in sorted(self.objects.items()) if k.startswith(prefix)]
+    async def list_objects(self, prefix, max_keys=0, *, start_after="", **_):
+        rows = [{"Key": k, "Size": len(v)} for k, v in sorted(self.objects.items())
+                if k.startswith(prefix) and k > start_after]
         return rows[:max_keys] if max_keys else rows
+
+    async def list_exact_page(self, prefix, *, start_after, max_keys):
+        rows = [SimpleNamespace(key=k, size=len(v)) for k, v in sorted(self.objects.items())
+                if k.startswith(prefix) and k > start_after]
+        return rows[:max_keys], len(rows) > max_keys
 
     async def put_create_once(self, key, content, *, content_type="application/json"):
         self.events.append(("create", key))
@@ -163,32 +169,84 @@ def _put_entry(storage, index, *, age_days, content=None, space=SPACE):
     return entry, document["entry_id"], key
 
 
-async def test_cleanup_removes_only_valid_entries_proven_expired(retention):
+async def _purge(storage, **kwargs):
+    deleted = []
+
+    async def delete(key, raw):
+        assert storage.objects[key] == raw  # exactly the observed entry
+        deleted.append(key)
+        await storage.delete(key)
+
+    counts = await short_trash.purge(storage.list_exact_page, storage.get, delete, SPACE, **kwargs)
+    return counts, deleted
+
+
+async def test_purge_removes_only_valid_entries_proven_expired(retention):
+    # Replaces test_cleanup_removes_only_valid_entries_proven_expired (#3759).
     storage = TrashStorage()
     old, _, _ = _put_entry(storage, 1, age_days=31)
     fresh, _, _ = _put_entry(storage, 2, age_days=29)
     boundary, _, _ = _put_entry(storage, 3, age_days=30)
     invalid, _, _ = _put_entry(storage, 4, age_days=400)
     storage.objects[invalid] = storage.objects[invalid].replace("note 4", "tampered")
-    result = await short_trash.cleanup(storage, SPACE, now=NOW)
-    assert result == {"deleted": 2, "invalid": 1, "scanned": 4}
+    storage.objects[f"{SPACE}/trash/not-an-entry.json"] = "{}"
+    # #3886: a valid entry whose expiry cannot be represented (first key, so
+    # every later entry depends on the pass going on) is counted and kept.
+    document = short_trash.build(SPACE, f"{SPACE}/live/20260101T000000_alice_observation_0.md", "far",
+                                 disposition="discarded", reason="obsolete",
+                                 trashed_at=datetime(9999, 12, 31, tzinfo=timezone.utc))
+    far = short_trash.entry_key(SPACE, document["entry_id"])
+    storage.objects[far] = short_trash.encode(document)
+    # #3886 R2: malformed Unicode (escaped or raw lone surrogate) and deeply
+    # nested JSON sort before every valid entry; each is counted and kept.
+    identifiers = [f"00000000T000000-{digit * 64}" for digit in "abc"]
+    malformed = [short_trash.entry_key(SPACE, identifier) for identifier in identifiers]
+    surrogate = [dict(document, content="\ud800", entry_id=identifier) for identifier in identifiers]
+    for key, raw in zip(malformed, (json.dumps(surrogate[0]), json.dumps(surrogate[1], ensure_ascii=False),
+                                    "[" * 100_000 + "]" * 100_000)):
+        storage.objects[key] = raw
+    counts, _ = await _purge(storage, now=NOW)
+    assert counts == {"deleted": 2, "invalid": 5, "kept": 1, "failed": 0}
     assert old not in storage.objects and boundary not in storage.objects
-    assert fresh in storage.objects and invalid in storage.objects
-    # A shorter global setting applies to existing entries at the next evaluation.
+    assert fresh in storage.objects and invalid in storage.objects and far in storage.objects
+    assert all(storage.objects[key] for key in malformed)
+    assert f"{SPACE}/trash/not-an-entry.json" in storage.objects
+    # A shorter global setting applies to existing entries at the next pass;
+    # a longer one keeps them.
     retention.short_trash_retention_days = 1
-    assert (await short_trash.cleanup(storage, SPACE, now=NOW))["deleted"] == 1
+    assert (await _purge(storage, now=NOW))[0]["deleted"] == 1
+    _put_entry(storage, 5, age_days=40)
+    retention.short_trash_retention_days = 60
+    assert (await _purge(storage, now=NOW))[0]["deleted"] == 0
 
 
-async def test_cleanup_reads_and_deletes_one_bounded_window():
+async def test_purge_reaches_every_expired_entry_across_pages_in_one_pass():
+    # Replaces test_cleanup_reads_and_deletes_one_bounded_window: no per-pass cap.
     storage = TrashStorage()
-    for index in range(short_trash.CLEANUP_READ_LIMIT + 6):
-        _put_entry(storage, index, age_days=90)
-    result = await short_trash.cleanup(storage, SPACE, now=NOW, rng=random.Random(7))
-    assert result["deleted"] == result["scanned"] == short_trash.CLEANUP_READ_LIMIT
-    assert len([k for k in storage.objects if "/trash/" in k]) == 6
+    entries = [_put_entry(storage, index, age_days=90)[0] for index in range(2 * short_trash.PURGE_PAGE_KEYS + 600)]
+    counts, deleted = await _purge(storage, now=NOW)
+    assert counts["deleted"] == len(entries) and sorted(deleted) == sorted(entries)
+    assert not [k for k in storage.objects if "/trash/" in k]
 
 
-async def test_ordinary_consolidation_runs_cleanup_but_exact_selection_does_not(monkeypatch):
+async def test_purge_counts_a_refused_delete_and_goes_on():
+    storage = TrashStorage()
+    first, _, _ = _put_entry(storage, 1, age_days=90)
+    second, _, _ = _put_entry(storage, 2, age_days=90)
+
+    async def delete(key, _raw):
+        if key == min(first, second):
+            raise RuntimeError("control_conflict")
+        await storage.delete(key)
+
+    counts = await short_trash.purge(storage.list_exact_page, storage.get, delete, SPACE, now=NOW)
+    assert counts == {"deleted": 1, "invalid": 0, "kept": 0, "failed": 1}
+    assert min(first, second) in storage.objects and max(first, second) not in storage.objects
+
+
+async def test_consolidation_no_longer_purges_the_trash(monkeypatch):
+    # Replaces test_ordinary_consolidation_runs_cleanup_but_exact_selection_does_not:
+    # the daily system pass owns the purge (#3759).
     from tests.test_note_disposition import SPACE as SEEDED, _bind_direct_local, _ok, _plan, _seed_bank, _seed_notes, _edit
     for exact in (False, True):
         storage = TrashStorage(); _seed_bank(storage); keys = _seed_notes(storage, 1)
@@ -204,7 +262,7 @@ async def test_ordinary_consolidation_runs_cleanup_but_exact_selection_does_not(
         result = await service.consolidate(space_id=SEEDED, enforce_cooldown=False,
                                            **({"note_keys": keys} if exact else {}))
         assert result["notes_deleted"] == 1, result
-        assert (expired in storage.objects) is exact
+        assert expired in storage.objects
 
 
 # ── Isolation from ordinary SHORT surfaces ──────────────────────────────────
@@ -242,6 +300,17 @@ async def test_list_is_newest_first_bounded_filtered_and_hides_expired():
     for bad in (dict(limit=0), dict(limit=51), dict(cursor="../x")):
         with pytest.raises(short_trash.TrashError):
             await short_trash.list_entries(storage, SPACE, now=NOW, **bad)
+
+
+async def test_list_reaches_the_newest_entries_whatever_the_size_of_the_trash():
+    """#3749: a trash above the former 20,000-entry inventory no longer drops its newest entries."""
+    storage = TrashStorage()
+    for index in range(20_100):  # older, unreadable entries: only the keys matter here
+        storage.objects[short_trash.entry_key(SPACE, f"20250101T{index:06d}-" + f"{index:064x}")] = "{}"
+    ids = [_put_entry(storage, 100_000 + i, age_days=1, content=f"newest {i}")[1] for i in range(3)]
+    page = await short_trash.list_entries(storage, SPACE, limit=3, now=NOW)
+    assert [e["entry_id"] for e in page["entries"]] == [ids[2], ids[1], ids[0]]
+    assert page["inventory_complete"] is True
 
 
 async def test_read_returns_exact_original_bytes_and_per_entry_states():
@@ -632,94 +701,123 @@ async def test_stale_marker_after_failed_cleanup_never_blocks_restore(monkeypatc
     assert markers[0] not in storage.objects and effects[0] == markers[0]  # guarded retirement first
 
 
-# ── Native facade under an auth-mode epoch wrapper (#1414) ──────────────────
+# ── Local mode ``off``: every retention delete proves its epoch (#3759) ────
 
-class _CappedNativeFacade:
-    """Real ``MidStorage`` type whose own listing is capped like the exact facade."""
-
-    @staticmethod
-    def build(plain):
-        from live_mem.core.auth_mid import MidStorage
-
-        class Facade(MidStorage):
-            def __init__(self):
-                self.adapter = SimpleNamespace(runtime=SimpleNamespace(storage=plain))
-                self.space, self.observations = SPACE, {}
-                self.exact_listings = 0
-
-            async def list_objects(self, prefix, max_keys=0):
-                self.exact_listings += 1
-                rows = await plain.list_objects(prefix)
-                if len(rows) > 512:
-                    raise RuntimeError("exact_io_inventory_capacity")
-                return rows
-
-            async def get(self, key):
-                return await plain.get(key)
-
-            async def delete(self, key):
-                return await plain.delete(key)
-
-        return Facade()
-
-
-def _epoch(inner, monkeypatch, proofs):
-    from live_mem.core import local_mode
-
-    async def prove(context, space):
-        proofs.append(space)
-        if proofs.count(space) > proofs.limit:
-            raise local_mode.LocalModeError("mode_changed")
-
-    monkeypatch.setattr(local_mode, "prove_job_effect", prove)
-    return local_mode.EpochJobStorage(inner, {"auth_mode": "on", "mode_epoch": 2}, SPACE)
-
-
-class _Proofs(list):
-    limit = 10 ** 9
-
-
-@pytest.mark.parametrize("wrapped", [False, True])
-def test_native_cleanup_listing_is_the_plain_runtime_storage_with_or_without_epoch(wrapped, monkeypatch):
-    plain = TrashStorage()
-    facade = _CappedNativeFacade.build(plain)
-    storage = _epoch(facade, monkeypatch, _Proofs()) if wrapped else facade
-    assert consolidator_module._trash_cleanup_listing(storage) is plain
-
-
-def test_non_native_cleanup_listing_is_unchanged(monkeypatch):
-    plain = TrashStorage()
-    assert consolidator_module._trash_cleanup_listing(plain) is plain
-    # on/epoch-zero and plain epoch work list through the storage they were given.
-    wrapper = _epoch(plain, monkeypatch, _Proofs())
-    assert consolidator_module._trash_cleanup_listing(wrapper) is wrapper
-
-
-async def test_epoch_native_cleanup_removes_expired_entries_above_the_facade_cap(monkeypatch):
-    plain = TrashStorage()
-    for index in range(520):
-        _put_entry(plain, index, age_days=90)
-    facade = _CappedNativeFacade.build(plain)
-    proofs = _Proofs()
-    storage = _epoch(facade, monkeypatch, proofs)
-    with pytest.raises(RuntimeError):  # the facade alone would defer every cleanup
-        await short_trash.cleanup(storage, SPACE, now=NOW)
-    listing = consolidator_module._trash_cleanup_listing(storage)
-    result = await short_trash.cleanup(storage, SPACE, listing=listing, now=NOW, rng=random.Random(1))
-    assert result["deleted"] == result["scanned"] == short_trash.CLEANUP_READ_LIMIT
-    assert facade.exact_listings == 1
-    assert len(proofs) == result["deleted"]  # every delete re-proved the epoch
-
-
-async def test_epoch_native_cleanup_effects_stay_guarded_when_the_epoch_moves(monkeypatch):
+async def test_local_retention_pass_proves_the_epoch_for_every_delete_and_latches(monkeypatch):
+    # Replaces the #1414 epoch-wrapper cleanup cases: the pass owns the purge.
+    from live_mem.core import local_mode, short_trash_retention, write_sink
     from live_mem.core.local_mode import LocalModeError
     plain = TrashStorage()
-    entries = [_put_entry(plain, index, age_days=90)[0] for index in range(520)]
-    proofs = _Proofs()
-    proofs.limit = 3
-    storage = _epoch(_CappedNativeFacade.build(plain), monkeypatch, proofs)
-    listing = consolidator_module._trash_cleanup_listing(storage)
-    with pytest.raises(LocalModeError, match="mode_changed"):
-        await short_trash.cleanup(storage, SPACE, listing=listing, now=NOW, rng=random.Random(1))
+    entries = [_put_entry(plain, index, age_days=90)[0] for index in range(6)]
+    proofs = []
+
+    async def prove(epoch, space, *, storage):
+        proofs.append(space)
+        if len(proofs) > 3:
+            raise LocalModeError("mode_changed")
+
+    async def admitted(*_args, **_kwargs):
+        return None
+
+    async def unguarded(self, keys):
+        return None
+
+    monkeypatch.setattr(local_mode, "prove_local_effect", prove)
+    monkeypatch.setattr(local_mode, "local_admission", admitted)
+    monkeypatch.setattr(local_mode, "automatic_submission",
+                        lambda: {"local_actor_id": "hivemind-automatic", "origin_instance_id": "i", "mode_epoch": 2})
+    monkeypatch.setattr(local_mode.values, "parse_submission", lambda value: value)
+    monkeypatch.setattr(write_sink.DirectLocalWriteSink, "_assert_mutation_allowed", unguarded)
+    counts = await short_trash_retention._purge_local(plain, SPACE, NOW)
+    assert counts["deleted"] == 3 and counts["failed"] == 3
     assert len([k for k in entries if k not in plain.objects]) == 3
-    assert storage.refused == "mode_changed"  # latched: no later effect is issued
+    assert proofs == [SPACE] * 4  # the refusal latched: no later effect was attempted
+
+
+async def test_purge_skips_an_unreadable_entry_and_reaches_later_ones():
+    # Codex round 1 (#3772), finding 3: one unreadable entry must not starve the rest.
+    storage = TrashStorage()
+    first, _, _ = _put_entry(storage, 1, age_days=90)
+    later, _, _ = _put_entry(storage, 2, age_days=90)
+    bad = min(first, later)
+
+    async def read(key):
+        if key == bad:
+            raise RuntimeError("exact_io_limit")
+        return await storage.get(key)
+
+    async def delete(key, _raw):
+        await storage.delete(key)
+
+    counts = await short_trash.purge(storage.list_exact_page, read, delete, SPACE, now=NOW)
+    assert counts == {"deleted": 1, "invalid": 0, "kept": 0, "failed": 1}
+    assert bad in storage.objects and max(first, later) not in storage.objects
+
+
+async def test_local_retention_never_deletes_an_entry_renewed_after_its_read(monkeypatch):
+    # Codex round 1 (#3772), finding 1: retain() may replace an expired entry at
+    # the same key with a fresh generation between the pass's read and delete.
+    from live_mem.core import local_mode, short_trash_retention, write_sink
+    plain = TrashStorage()
+    entry, _, source = _put_entry(plain, 1, age_days=90)
+    renewed = short_trash.encode(short_trash.build(SPACE, source, "note 1", disposition="discarded",
+                                                   reason="obsolete", trashed_at=NOW))
+    original_get = plain.get
+    reads = []
+
+    async def get(key):
+        reads.append(key)
+        value = await original_get(key)
+        if key == entry and len(reads) == 1:
+            plain.objects[entry] = renewed  # a consolidation renews it right after this read
+        return value
+
+    async def admitted(*_args, **_kwargs):
+        return None
+
+    async def unguarded(self, keys):
+        return None
+
+    plain.get = get
+    monkeypatch.setattr(local_mode, "prove_local_effect", admitted)
+    monkeypatch.setattr(local_mode, "local_admission", admitted)
+    monkeypatch.setattr(local_mode, "automatic_submission",
+                        lambda: {"local_actor_id": "hivemind-automatic", "origin_instance_id": "i", "mode_epoch": 2})
+    monkeypatch.setattr(local_mode.values, "parse_submission", lambda value: value)
+    monkeypatch.setattr(write_sink.DirectLocalWriteSink, "_assert_mutation_allowed", unguarded)
+    counts = await short_trash_retention._purge_local(plain, SPACE, NOW)
+    assert counts["deleted"] == 0 and counts["failed"] == 1
+    assert plain.objects[entry] == renewed
+
+    # #3886: a pass cancelled during its admitted delete keeps the space lock
+    # until that owned delete settles, so a renewal waits and survives.
+    from live_mem.core.locks import get_lock_manager
+    plain.get = original_get
+    plain.objects[entry] = expired = short_trash.encode(short_trash.build(
+        SPACE, source, "note 1", disposition="discarded", reason="obsolete", trashed_at=NOW - timedelta(days=90)))
+    started, gate, original_delete = asyncio.Event(), asyncio.Event(), plain.delete
+
+    async def owned_delete(key):
+        async def effect():
+            started.set()
+            await gate.wait()
+            await original_delete(key)
+        await asyncio.shield(asyncio.ensure_future(effect()))  # like the executor-backed backend
+
+    async def renew():
+        async with get_lock_manager().consolidation(SPACE):
+            plain.objects[entry] = renewed
+
+    plain.delete = owned_delete
+    task = asyncio.ensure_future(short_trash_retention._purge_local(plain, SPACE, NOW))
+    await started.wait()
+    task.cancel()
+    renewal = asyncio.ensure_future(renew())
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not task.done() and not renewal.done() and plain.objects[entry] == expired
+    gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await renewal
+    assert plain.objects[entry] == renewed

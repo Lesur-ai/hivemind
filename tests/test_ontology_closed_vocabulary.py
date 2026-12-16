@@ -51,16 +51,18 @@ async def test_valid_correction_does_not_change_catalogue(extractor, unresolved)
     from tests.test_automatic_ontology_state import YAML
     corrected = payload()
     if unresolved:
-        # #2743: a format correction spends the chunk's only correction; an
-        # endpoint gap left by it goes to the Graph guard, never a third call.
+        # One targeted repair remains. An unanswered gap still goes to Graph.
         corrected = payload().replace('"to_entity": "Router"', '"to_entity": "Ghost"')
-    extractor._complete = AsyncMock(side_effect=[SimpleNamespace(text=payload(relation="INVENTED")), SimpleNamespace(text=corrected)])
+    replies = [SimpleNamespace(text=payload(relation="INVENTED")), SimpleNamespace(text=corrected)]
+    if unresolved:
+        replies.append(SimpleNamespace(text=json.dumps({"entities": [], "relations": [], "withdrawn": []})))
+    extractor._complete = AsyncMock(side_effect=replies)
     result = await extractor.extract_with_ontology("A switch connects to a router.", YAML)
     assert [r.type for r in result.relations] == ["CONNECTS"]
     assert [r.to_entity for r in result.relations] == ["Ghost" if unresolved else "Router"]
-    assert (result.endpoint_corrections, result.relations_withdrawn) == (0, 0)
-    assert extractor._complete.await_count == 2
-    messages = extractor._complete.await_args.args[0]
+    assert (result.endpoint_corrections, result.relations_withdrawn) == (int(unresolved), 0)
+    assert extractor._complete.await_count == 2 + int(unresolved)
+    messages = extractor._complete.await_args.args[0][:4]
     assert [message["role"] for message in messages] == ["system", "user", "assistant", "user"]
     assert messages[2]["content"] == payload(relation="INVENTED")
 
@@ -118,17 +120,28 @@ async def test_explicit_fallbacks_are_retained(extractor, relation):
     assert extractor._complete.await_count == 1
 
 
-async def test_chunked_path_has_same_guard(extractor, monkeypatch):
+@pytest.mark.parametrize("bad, reason", [
+    (payload(relation="INVENTED"), "catalogue_validation"),
+    ("{", "malformed_json"),
+    ("[]", "extraction_schema"),
+])
+async def test_chunked_path_has_same_guard(extractor, monkeypatch, capsys, bad, reason):
     from tests.test_automatic_ontology_state import YAML
     from mcp_memory.core import extractor as module
     monkeypatch.setattr(module, "get_settings", lambda: SimpleNamespace(extraction_chunk_size=5, extraction_max_text_length=1000))
-    monkeypatch.setattr(extractor, "_split_text_for_extraction", lambda *_: ["first", "second"])
-    extractor._complete = AsyncMock(side_effect=[SimpleNamespace(text=payload()), SimpleNamespace(text=payload(relation="INVENTED")), SimpleNamespace(text=payload(relation="INVENTED"))])
+    chunks = [f"section {i}" for i in range(1, 30)]
+    monkeypatch.setattr(extractor, "_split_text_for_extraction", lambda *_: chunks)
+    extractor._complete = AsyncMock(side_effect=[
+        SimpleNamespace(text=text) for text in [payload()] * 18 + [bad, bad]
+    ])
     with pytest.raises(ValueError, match="frozen ontology") as raised:
-        await extractor.extract_with_ontology_chunked("first second", YAML)
-    assert extractor._complete.await_count == 3
-    assert raised.value.safe_payload()["category"] == "catalogue_validation"
+        await extractor.extract_with_ontology_chunked(" ".join(chunks), YAML)
+    assert extractor._complete.await_count == 20
+    assert raised.value.safe_payload()["category"] == reason
     assert raised.value.safe_payload()["finish_reason"] is None
+    logs = capsys.readouterr().err
+    assert f"Chunk 19/29 rejected: category={reason} finish_reason=None" in logs
+    assert "INVENTED" not in logs
 
 
 def test_legacy_parser_remains_tolerant(extractor):

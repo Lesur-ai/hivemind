@@ -1,7 +1,7 @@
 # 🖥️ CLI, shell et tests Hivemind
 
 > CLI scriptable, shell interactif et scripts de test opérationnels pour
-> Hivemind `1.7.2`.
+> Hivemind `1.7.3`.
 
 🇬🇧 [English version](README.md)
 
@@ -438,4 +438,4 @@ scripts/
 
 ---
 
-*CLI Hivemind — 1.7.2*
+*CLI Hivemind — 1.7.3*

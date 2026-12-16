@@ -15,6 +15,7 @@ export const archiveIndexHold = value => value?.code === 'archive_reindex_requir
 export const archiveIndexReason = value => value?.reason === 'static_profile_mismatch'
   ? 'The embedding profile changed.'
   : 'The current embedding index cannot be used.';
+export const vaultHref = spaceId => `#/spaces/${encodeURIComponent(spaceId)}/memory/long`;
 
 /** A non-negative integer, else the honest word: an unknown count is never 0. */
 export const countText = value => (knownCount(value) === null ? 'Unavailable' : value.toLocaleString('en-GB'));
@@ -97,6 +98,7 @@ export function documentsStatus(snapshot) {
   const rowText = value => (present(value) ? String(value) : null);
   return {
     kind: 'ready', stale: read.stale, partial: read.partial,
+    vaultHold: archiveIndexHold(graph.mid_archive_projection?.hold) ? graph.mid_archive_projection.hold : null,
     connection: connectionOf(graph, unbound),
     binding: unbound ? 'Unbound' : graph.connected === false ? 'Not configured'
       : graph.binding === 'embedded' ? 'Embedded long runtime' : graph.binding === 'explicit' ? 'Explicit Graph Memory runtime' : 'Unknown',

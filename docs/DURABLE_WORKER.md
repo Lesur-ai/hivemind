@@ -8,6 +8,11 @@ service; apply the same deployment overlays and environment as Core, except do
 not provide the Core Mesh signing key `HIVEMIND_MESH_PRIVATE_KEY` to the worker,
 including in deployments outside Compose. The bundled Compose configuration
 masks it for the worker.
+
+Core verifies the audit trail at startup and in full daily, and the worker
+verifies it once at startup, replaying from the last usable checkpoint or
+from the audit anchor if none is available.
+
 For example, with the authority overlay configured:
 
 ```sh

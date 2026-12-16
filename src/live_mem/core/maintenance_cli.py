@@ -106,7 +106,7 @@ def authority_main(argv):
     from .storage import get_storage
     parser = argparse.ArgumentParser(description='Authority store maintenance')
     parser.add_argument('action', choices=('snapshot', 'verify-audit', 'export-audit', 'restore', 'auth-mode', 'pending-users', 'email-collisions',
-                                           'oidc-bindings-review', 'migrate', 'claude-domains'))
+                                           'oidc-bindings-review', 'migrate', 'migrate-preflight', 'claude-domains'))
     backend = parser.add_mutually_exclusive_group(required=True)
     backend.add_argument('--store-path')
     backend.add_argument('--postgres-dsn-file')
@@ -127,7 +127,8 @@ def authority_main(argv):
                         help='Lowercase domain admitted by Claude Auto-connect (repeat; replaces the list)')
     parser.add_argument('--clear', action='store_true', help='Admit no Claude Auto-connect address in the tenant')
     parser.add_argument('--connections-file',
-                        help='OIDC connections file whose pending_user_connections oidc-bindings-review compares'
+                        help='OIDC connections file whose pending_user_connections and pending_domain_connections'
+                             ' oidc-bindings-review compares'
                              ' (default: AUTH_OIDC_CONNECTIONS_FILE)')
     args = parser.parse_args(argv)
     if args.resume_report and (args.action != 'auth-mode' or args.mode != 'on' or not args.confirm_core_stopped):
@@ -141,6 +142,9 @@ def authority_main(argv):
     if args.action == 'migrate':
         if not args.to_version or not args.confirm_core_stopped or args.mode:
             parser.error('migrate requires --to-version and --confirm-core-stopped')
+    elif args.action == 'migrate-preflight':
+        if not args.to_version or args.confirm_core_stopped or args.mode:
+            parser.error('migrate-preflight requires --to-version and changes nothing')
     elif args.action == 'auth-mode':
         if not args.mode or not args.confirm_core_stopped:
             parser.error('auth-mode requires --mode and --confirm-core-stopped')
@@ -153,8 +157,8 @@ def authority_main(argv):
         parser.error('--mode and --confirm-core-stopped are only valid for auth-mode or migrate')
     if (args.tenant or args.domain or args.clear) and args.action != 'claude-domains':
         parser.error('--tenant, --domain and --clear are only valid for claude-domains')
-    if args.to_version and args.action != 'migrate':
-        parser.error('--to-version is only valid for migrate')
+    if args.to_version and args.action not in ('migrate', 'migrate-preflight'):
+        parser.error('--to-version is only valid for migrate and migrate-preflight')
     if args.connections_file and args.action != 'oidc-bindings-review':
         parser.error('--connections-file is only valid for oidc-bindings-review')
     if args.action == 'oidc-bindings-review' and not args.connections_file:
@@ -167,6 +171,16 @@ def authority_main(argv):
     elif args.staging_schema:
         parser.error('--staging-schema is only valid for PostgreSQL restore')
     async def run():
+        if args.action == 'migrate-preflight':
+            # Read-only preflight of every requested step. For schema 7,
+            # how many 1.7 consents become a space setting and how many are dropped (#3721's rule).
+            from hivemind_authority.schema import preflight_postgres, preflight_sqlite
+            if args.postgres_dsn_file:
+                report = preflight_postgres(read_credential(args.postgres_dsn_file), args.postgres_schema, args.to_version)
+            else:
+                report = preflight_sqlite(Path(args.store_path), args.to_version)
+            print(json.dumps({'status': 'ok', 'to_version': args.to_version, 'migration_allowed': True} | report))
+            return
         if args.action == 'migrate':
             from datetime import datetime, timezone
             from uuid import uuid4
@@ -242,11 +256,16 @@ def authority_main(argv):
                 # binding of such an account that is not on the connection the
                 # connections file assigns to it (all of them when no file is
                 # given: over-reporting is safe, under-reporting is not).
-                # Revoking stays an explicit operator action.
-                assigned = {}
+                # Revoking stays an explicit operator action. The assignment is
+                # resolved like the first sign-in: entry, else domain rule (#3702).
+                from .auth_oidc_secrets import load_oidc_connections_file, pending_connection_for
+                by_user, by_domain = {}, {}
                 if args.connections_file:
-                    from .auth_oidc_secrets import load_oidc_connections_file
-                    assigned = dict(load_oidc_connections_file(args.connections_file)['pending_user_connections'])
+                    document = load_oidc_connections_file(args.connections_file)
+                    by_user = dict(document['pending_user_connections'])
+                    by_domain = dict(document['pending_domain_connections'])
+                def assigned(user):
+                    return pending_connection_for(user['user_id'], user['email_normalized'], by_user, by_domain)
                 def review(q):
                     users = {row['user_id']: row for row in q.scan('users')}
                     connections = {row['connection_id']: row['status'] for row in q.scan('oidc_connections')}
@@ -255,13 +274,13 @@ def authority_main(argv):
                         user = users.get(binding['user_id'])
                         if (binding['status'] != 'active' or user is None
                                 or user['origin'] not in ('install', 'import_1_6')
-                                or assigned.get(user['user_id']) == binding['connection_id']):
+                                or assigned(user) == binding['connection_id']):
                             continue
                         result.append(dict(user_id=user['user_id'], email=user['email'], origin=user['origin'],
                                            user_status=user['status'], connection_id=binding['connection_id'],
                                            connection_status=connections.get(binding['connection_id']),
                                            subject=binding['subject'], linked_at=binding['linked_at'],
-                                           assigned_connection_id=assigned.get(user['user_id'])))
+                                           assigned_connection_id=assigned(user)))
                     return sorted(result, key=lambda row: (row['linked_at'], row['connection_id'], row['subject']))
                 print(json.dumps({'status': 'ok', 'assignments_read': bool(args.connections_file),
                                   'oidc_bindings_to_review': store.read(None, review)}))
@@ -303,8 +322,10 @@ def authority_main(argv):
                         version, spaces = store.read(None, lambda q: (q.store_version, [dict(space)
                             for tenant in q.scan('tenants') for space in q.scoped(tenant['tenant_id']).scan('spaces')]))
                         storage = get_storage()
-                        rows = await storage.list_exact_objects('', max_objects=100000)
-                        mesh = {match[1] for row in rows if
+                        # One paged walk of the whole bucket (#3748): only the Mesh space set
+                        # is kept, and no object count refuses the inventory.
+                        from .exact_io import walk_exact
+                        mesh = {match[1] async for row in walk_exact(storage, '') if
                                 (match := re.match(r'^([A-Za-z0-9][A-Za-z0-9_-]{0,63})/_hivemind/', row.key))}
                         if not mesh <= {row['space_id'] for row in spaces}:
                             raise StoreError('auth_mode_off_unsafe')
@@ -399,6 +420,9 @@ def authority_main(argv):
             parser.exit(1, error.code + '\n')
         if args.action == 'claude-domains' and type(error) is ValueError and str(error) in (
                 'claude_domains', 'claude_domains_tenant'):
+            parser.exit(1, str(error) + '\n')
+        from hivemind_authority.schema import MigrationFailure
+        if args.action == 'migrate' and type(error) is MigrationFailure:
             parser.exit(1, str(error) + '\n')
         parser.exit(1, 'maintenance_refused\n')
 

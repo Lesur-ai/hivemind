@@ -1,12 +1,11 @@
 """Store-backed admission and execution of space-scoped maintenance jobs."""
-from live_mem.auth.context import read_authority
 import asyncio
 import json
 import logging
 from uuid import uuid4
 
 from hivemind_authority.job_diagnostics import safe_diagnostic
-from hivemind_authority.jobs import BATCH_FAILURE_CODES, GC_REFUSAL_CODES, JobExecutionError, JobRepository
+from hivemind_authority.jobs import BATCH_FAILURE_CODES, GC_REFUSAL_CODES, JobExecutionError, JobRepository, valid_continuation
 from hivemind_authority.loader import offload_read
 from hivemind_authority.protocol import StoreError
 from .job_identity import capture_job_identity, _space
@@ -61,13 +60,11 @@ class DurableConsolidationQueue:
                 eligible = await service.eligibility(space_id)
                 if eligible['status'] != 'ready':
                     return eligible
-                native_identity = (await read_authority(service.native_identity, space_id))
-                from .auth_automation_values import AutomaticIdentity
-                if type(native_identity) is not AutomaticIdentity or native_identity.purpose != 'consolidate':
-                    raise StoreError('constraint')
+                from .auth_compaction_policy import policy_identity
+                native_identity = await policy_identity(space_id, 'consolidate')
                 trigger = {'kind': 'note_threshold', **{k: eligible[k] for k in
                            ('threshold', 'source', 'eligible_notes', 'space_created_at')}}
-            identity = await capture_job_identity(self.runtime, native_identity, space_id, agent)
+            identity = await capture_job_identity(self.runtime, native_identity, space_id, agent, automatic=automatic)
             if trigger is not None:
                 from datetime import datetime
                 try:
@@ -202,6 +199,29 @@ class DurableConsolidationQueue:
         return dict(running_job_id=next((r['job_id'] for r in rows if r['state'] == 'running'), ''),
                     queued_count=sum(r['state'] == 'queued' for r in rows))
 
+    async def active_automatic_jobs(self):
+        """Every queued or running automatic consolidation job, by space, in one store read (#3727).
+
+        The producer counts its lane bound from this, not from what it remembers, so a Core
+        restart starts from the jobs still in the durable queue.
+        """
+        def automatic(row):
+            try:
+                return row['kind'] == 'consolidation' and json.loads(row['payload'])['work']['requested_by'] == 'automatic'
+            except (ValueError, TypeError, KeyError):
+                return False
+
+        def read(instance):
+            found = {}
+            for tenant in instance.scan('tenants'):
+                q = instance.scoped(tenant['tenant_id'])
+                for space in q.scan('spaces'):
+                    for row in q.active_jobs_for_space(space['space_id']):
+                        if automatic(row):
+                            found[row['space_id']] = row['job_id']
+            return found
+        return await asyncio.to_thread(self.runtime.authority.read, None, read)
+
     async def lane_snapshot(self, space_id):
         summary = await self.get_space_readiness_summary(space_id)
         return bool(summary['running_job_id']), summary['queued_count']
@@ -232,16 +252,22 @@ async def execute_consolidation(runtime, row):
             raise ValueError
         work = json.loads(row['payload'])['work']
         if type(work) is not dict or set(work) not in ({'identity', 'selected', 'requested_by'},
-                                                       {'identity', 'selected', 'requested_by', 'trigger'}):
+                                                       {'identity', 'selected', 'requested_by', 'trigger'},
+                                                       {'identity', 'selected', 'requested_by', 'after'}):
             raise ValueError
         space, selected = row['space_id'], work['selected']
+        # #3722: a follow-up job continues its predecessor's backlog after this key.
+        after = work.get('after', '')
+        if type(after) is not str or after and not valid_continuation(space, after):
+            raise ValueError
         if work['identity']['tenant_id'] != row['tenant_id']:
             raise ValueError
     except (ValueError, TypeError, KeyError):
         raise StoreError('constraint') from None
     from .stop_diagnostics import tag_phase
     try:
-        identity = await restore_job_identity(runtime, work['identity'], space, selected)
+        identity = await restore_job_identity(runtime, work['identity'], space, selected,
+                                              job=dict(work, kind=row['kind']))
     except Exception as error:
         # The same refusal is raised; only its phase is remembered.
         tag_phase(error, 'admission')
@@ -250,9 +276,10 @@ async def execute_consolidation(runtime, row):
         automatic = work.get('trigger')
         if automatic is not None:
             from types import SimpleNamespace
-            from .auth_automation_values import AutomaticIdentity
+            from .auth_compaction_policy import PolicyMaintenanceIdentity
             from .mid_automation import get_auto_consolidation_service
-            if (type(identity) is not AutomaticIdentity or selected or type(automatic) is not dict
+            if (type(identity) is not PolicyMaintenanceIdentity or identity.purpose != 'consolidate'
+                    or selected or type(automatic) is not dict
                     or set(automatic) != {'kind', 'threshold', 'source', 'eligible_notes', 'space_created_at'}
                     or automatic['kind'] != 'note_threshold'
                     or automatic['space_created_at'] != work['identity']['space_created_at']):
@@ -267,6 +294,7 @@ async def execute_consolidation(runtime, row):
         except Exception as error:
             tag_phase(error, 'admission')
             raise
+        storage.scan_after = after
         jobs = JobRepository(runtime.authority, clock=runtime.clock)
         authors_reported = False
 
@@ -312,6 +340,14 @@ async def execute_consolidation(runtime, row):
                     inference_budget_callback=inference_budget)
         finally:
             usage.observe_job(result)
+        more = getattr(storage, 'more_after', None)
+        # #3722: the rest of the backlog follows in a new job. Each link
+        # consumes a note or moves the cursor forward, so a chain ends. The
+        # cursor is recorded with the committed window, so the follow-up is
+        # queued in the transaction that ends this job, however it ends.
+        if (automatic is None and type(result) is dict and result.get('status') == 'ok' and type(more) is str
+                and (more > after or result.get('notes_processed', 0) > 0)):
+            result = dict(result, continue_after=more)
         if continuation is not None and continuation.can_retry(result):
             # Preserve the automatic pending job/charged run. The existing
             # queue will retry under a fresh lease and current admission;

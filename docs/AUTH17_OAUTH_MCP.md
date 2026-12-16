@@ -57,7 +57,7 @@ bounds below.
 | `max_active_families`, `…_per_agent` | ≥ 1, ≥ 1 | Quotas refused with `temporarily_unavailable`. |
 | `static_clients` | boolean | Allows operator-approved pre-registered clients. |
 | `cimd_documents` | ≤ 16 exact HTTPS URLs | Client ID Metadata Documents accepted, each with its declared `native_public` or `web_public` kind. |
-| `dcr` | Optional, 1–16 unique client IDs and redirects | Enables public Dynamic Client Registration for the given tenant and its pre-provisioned `web_public` clients. Requires `static_clients: true`. |
+| `dcr` | Optional, 1–16 unique client IDs and redirects | Earlier way to enable hosted Dynamic Client Registration for one tenant. Served only while no tenant has a profile saved in the Portal; ignored afterwards, with a startup warning. Requires `static_clients: true`. |
 
 `max_active_families` applies per tenant; the other quota applies per agent.
 Total store capacity can therefore grow with the number of tenants. Neither
@@ -99,7 +99,9 @@ at restart, so the rest of the authentication runtime keeps serving.
 | `POST /oauth/revoke` | RFC 7009. Revokes an interactive token family or the presented Claude Auto-connect access token. Unknown tokens or another client's tokens answer `200` without effect. |
 | `POST /oauth/register` | Opt-in RFC 7591 JSON registration over HTTPS for an exact configured hosted callback. Returns `201` and the eligible public client's metadata. |
 | `POST /api/auth17/native/oauth-clients` | Imported 1.6 system operator agent only (native route contract with a client-generated `parent_request_id`): `client_kind`, `redirect_uris`, `scope`. Creates a static public client. |
-| `POST /api/auth17/browser/access/actions`, route `oauth-clients` | Current deployment operator's browser session with a fresh step-up, in the selected tenant (#2645): `{"parent_request_id", "route": "oauth-clients", "request": {"client_kind", "redirect_uris", "scope"}}` with the session's CSRF header. Creates the same static public client; the only way on a fresh installation, which has no imported operator agent. |
+| `POST /api/auth17/browser/access/actions`, route `oauth-clients` | Current deployment operator's browser session with a fresh step-up, in the selected tenant (#2645): `{"parent_request_id", "route": "oauth-clients", "request": {"client_kind", "redirect_uris", "scope"}}` with the session's CSRF header. Creates the same static public client. The Portal's **OAuth clients** screen sends it. |
+| `GET /api/auth17/browser/oauth-clients` | Current deployment operator's browser session, selected tenant (#2655). The tenant's OAuth clients, the hosted registration status as discovery computes it, and the recent refused registrations. A member is refused. |
+| `POST /api/auth17/browser/access/actions`, route `oauth-dcr` | Current deployment operator's browser session with a fresh step-up (#2655): `{"parent_request_id", "route": "oauth-dcr", "request": {"op", "expected_revision", "client_id"?}}`. One change to the selected tenant's complete stored profile: `add` a client (its callback is read from the store), `remove` a client's entry, `off`, or `import` the policy file's profile (the answer's `left_out` names the entries Hivemind cannot keep). A stale `expected_revision` is refused. Audited as `oauth_dcr_profile_set`. |
 
 Responses carry `Cache-Control: no-store`. At the token endpoint, a
 `client_secret`, an `Authorization` header or client assertion is refused:
@@ -243,55 +245,95 @@ in that tenant. Login and client registration alone grant no space access.
 
 ### Enable hosted Dynamic Client Registration
 
-Provision a static `web_public` client with the verified exact callback and
-scope ceiling. Signed in to the Portal as a deployment operator in the target
-tenant, with a fresh step-up, send route `oauth-clients` to
-`POST /api/auth17/browser/access/actions`; an imported 1.6 operator agent can
-use `POST /api/auth17/native/oauth-clients` instead. Both return `client_id`. In the OAuth
-policy JSON, include `static_clients: true` and add the `dcr` object. Replace
-the example IDs and callback with the tenant ID, provisioned client ID and
-callback in your deployment.
+A hosted connector such as ChatGPT or Mistral Vibe Work can register itself
+with `POST /oauth/register`. Hivemind answers with one of the tenant's static
+`web_public` clients, chosen by the exact callback the connector sends. A
+deployment operator sets this up in the Portal, under **Users & Groups ›
+OAuth clients**, in the tenant the connector should reach. Each change asks
+for a fresh step-up and is audited.
 
-```json
-{
-  "tenant_id": "00000000-0000-4000-8000-000000000001",
-  "clients": [
-    {
-      "client_id": "00000000-0000-4000-8000-000000000002",
-      "redirect_uri": "https://connector.example.org/oauth/callback"
-    }
-  ]
-}
-```
+1. Under **Clients**, choose **Create client**: kind **Web**, the connector's
+   exact callback, and the scope ceiling.
+2. Under **Hosted registration**, choose **Add profile…** and pick that
+   client. Discovery advertises `registration_endpoint` on the next request;
+   Core does not restart.
+3. If a connector is refused, **Refused registrations** shows the callback
+   it sent, its name and its user agent. Choose **Create client for this
+   callback…** on that row, then add the client to the profile.
 
-Give each hosted connector a separate profile. A registration request must
-match exactly one configured callback on an active client in the named tenant.
-Registration returns that public client ID without creating or modifying any
-authority records. The response identifies the effective `none` authentication
-method and supported code and refresh grants. If the request specifies a scope,
-it must match the client's durable scope ceiling. The usual Hivemind login,
-consent and PKCE checks govern issuance. The consent screen identifies the
-client by its operator-approved callback host.
+**Refused registrations** keeps the last 16 refusals in Core's memory until
+Core restarts, with printable text only and no address. The screen keeps its
+answer within the Portal's read size: long lists continue with **Show more
+clients**, and older refusals or extra callbacks it leaves out are counted.
+At very small `RESPONSE_MAX_BYTES` values it shows the status alone, says how
+many profile entries and clients it leaves out, and then offers only **Turn off
+hosted registration**. A connector is only
+refused, and therefore listed, while a profile is served: with no profile,
+discovery advertises no registration endpoint and connectors do not try. Take
+the first connector's callback from its own documentation or settings.
+
+Rules:
+
+- `static_clients: true` in the OAuth policy file stays required. With
+  `false`, no profile can be added and registration is not served.
+- One tenant serves hosted registration at a time, because a request is
+  matched on its callback alone. Adding a profile is refused while another
+  tenant serves it; that tenant's operator turns it off first. Two tenants
+  with a profile saved at once (written outside the Portal) serve nothing.
+- A profile entry is usable only while its client is active, static, `web`,
+  and has exactly that one callback. The screen names the reason for each
+  unusable entry, and discovery stops advertising registration when no
+  entry is usable.
+- A stored profile holds at most 16 entries, each with a callback of at most
+  512 printable ASCII characters, and its stored form is at most 16,384
+  characters. Quotes and backslashes count twice there, so 16 long callbacks
+  full of them may not fit: adding a client that would exceed the size is
+  refused, and Hivemind keeps the profile as it was.
+- Registration returns the public client ID without creating or modifying
+  any authority record. The response identifies the `none` authentication
+  method and the code and refresh grants. A requested scope must match the
+  client's scope ceiling. The usual login, consent and PKCE checks govern
+  issuance, and the consent screen names the client by its callback host.
+- **Remove…** on an entry, or **Turn off hosted registration…**, stops new
+  registrations at once. Existing connections keep working: disable the
+  client (**Disable…** under **Clients**) to revoke its grants, refresh
+  families and access tokens, or revoke a single OAuth family.
+
+The profile lives in the authority store (schema 6), in table
+`oauth_dcr_profiles`. A deployment that used the policy file's `dcr` object
+keeps it working after the upgrade: the screen shows that profile as **From
+the policy file**. **Save to Hivemind** stores it from the file Core holds,
+leaving out, and naming, the entries Hivemind cannot keep; the profile can then
+be edited here. **Turn off hosted registration…** also works on a file profile. From the first profile
+saved in any tenant, the file's `dcr` is ignored and Core logs a warning at
+startup; remove the key from the file. When both exist, the stored profile
+always serves. The switch is one-way: a stored profile is never deleted, and
+turning hosted registration off keeps Hivemind as the source. Going back to the
+file means restoring an authority snapshot taken before the first save.
+**Save to Hivemind** shows how many file entries it would leave out (a callback
+Hivemind cannot keep, a client that is missing or disabled, or, in file order,
+an entry that would make the stored profile exceed its size, shown as **Does
+not fit in the stored profile**); those stop being served. It is refused if the file or its clients changed since the screen was
+read. Core reads the policy file only at startup. Restoring an authority snapshot
+restores the profile it contains; an entry whose client the snapshot lacks
+or has disabled is shown unusable and is not served.
+
+For automation, the screen's two calls are documented in the endpoint table
+above: route `oauth-clients` creates a client and route `oauth-dcr` adds or
+removes one profile entry, turns the profile off or imports the file profile,
+both on `POST /api/auth17/browser/access/actions` with a browser session and a
+fresh step-up.
 
 Expose `POST /oauth/register` through the same trusted HTTPS ingress as the
 other OAuth endpoints. The bundled WAF gives this route a separate budget of
 30 requests per minute per peer. Configure an equivalent rate limit if you
 use a different ingress. The server limits JSON bodies to 16 KiB and bounds
 body collection and concurrent requests.
-Removing `dcr` from the policy and restarting stops registration. Use operator
-client disable to revoke that profile's existing credentials, and provision a
-new client before pointing the policy at a replacement ID. To revoke a single
-connection, revoke its OAuth family.
 
 The local HTTP contract tests cover exact profile selection and registration.
-Hosted qualification (#2645): ChatGPT DCR was qualified on a development
-deployment (registration, consent, token exchange and an MCP call). Mistral Vibe
-Work DCR is **not hosted-qualified**: no registration, callback or profile was
-observed against a hosted Mistral deployment, and the owner accepted shipping it
-unqualified. The lifecycle checks (a second independent connection, refresh,
-per-user revocation, client disable and rotation) were not completed for either
-platform. Treat both as opt-in and verify them on your own deployment before
-relying on them.
+Before relying on a connector's profile, check it on your own deployment:
+a second independent connection, refresh, per-user revocation, client disable
+and rotation.
 
 ## Lifecycle, replay and recovery
 
@@ -494,8 +536,8 @@ not established by this evidence.
 
 ## Claude Auto-connect setup
 
-1. Upgrade the [authority store](DEPLOYMENT.md#authority-store-upgrade-to-schema-5)
-   to schema 5 and configure the Claude web CIMD client in the OAuth server
+1. Upgrade the [authority store](DEPLOYMENT.md#authority-store-upgrade-to-schema-7)
+   to the current schema and configure the Claude web CIMD client in the OAuth server
    policy. Serve OAuth discovery, the token endpoint and MCP over HTTPS.
 2. In Claude Team or Enterprise, add the deployment's MCP URL as a custom
    connector. Open **Managed authorization**, choose **Claude-issued** and

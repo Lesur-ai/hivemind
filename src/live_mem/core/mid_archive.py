@@ -15,7 +15,28 @@ ERRORS = {'projection_unavailable', 'invalid_record', 'identity_changed',
           'route_refused', 'archive_unverified', 'document_unverified', 'invalid_output',
           'inference_timeout', 'inference_rate_limited', 'inference_unavailable'}
 REJECTION_REASONS = {'malformed_json', 'schema_failure', 'evidence_failure', 'catalogue_validation', 'unresolved_relation_endpoints'}
-INFERENCE_RETRY_LIMIT = 3
+# A capture that fails is retried by the system, for as long as the space keeps
+# automatic archive on (#3737). The delay doubles from RETRY_BASE_SECONDS with each
+# consecutive failure up to a ceiling. A failure that cost a paid inference call
+# (invalid model output, timeout) has the long ceiling: a capture that never
+# recovers is retried 11 times in its first 24 hours (the delay doubles from 30 s; the
+# 11th retry is at about 17 h), then at most 86400 / PAID_RETRY_CEILING_SECONDS = 2 times a day.
+# This bounds the retries, not the calls inside one: a retry repeats one ingestion
+# of the document that fails, whose model calls each cost up to four attempts (LONG's
+# own bound) and, in frozen mode, one call per chunk.
+# Other failures (LONG or storage unavailable, rate limit) keep their hourly ceiling.
+RETRY_BASE_SECONDS = 30
+RETRY_CEILING_SECONDS = 3600
+PAID_RETRY_CEILING_SECONDS = 12 * 3600
+PAID_RETRIES = {'invalid_output', 'inference_timeout'}
+# From this many consecutive failures status calls the capture persistently failing.
+WARN_AFTER_FAILURES = 3
+
+
+def retry_delay(code, failures):
+    """Seconds to wait after the ``failures``-th consecutive failure ending in ``code``."""
+    ceiling = PAID_RETRY_CEILING_SECONDS if code in PAID_RETRIES else RETRY_CEILING_SECONDS
+    return min(ceiling, RETRY_BASE_SECONDS * 2 ** min(max(failures, 1) - 1, 14))
 
 
 def archive_index_hold(status):
@@ -55,12 +76,6 @@ def projection_diagnostic(value, documents):
     except ValueError:
         pass
     return result
-
-
-def projection_paused(record):
-    return (record.get('invalid_output_failures', 0) >= INFERENCE_RETRY_LIMIT
-            or (record.get('error') == 'inference_timeout'
-                and record.get('failures', 0) >= INFERENCE_RETRY_LIMIT))
 
 
 def archive_eligibility(settings, space_id):
@@ -262,7 +277,7 @@ async def prepare_mid_archive(storage, *, space_id, preimage_id, documents):
 async def projection_status(storage, space_id):
     """Passive status and bounded diagnosis; never provider/source content."""
     result = {'pending': 0, 'oldest_at': None, 'oldest_age_seconds': None, 'error': None,
-              'blocked': 0, 'failures': 0, 'next_attempt_at': None, 'rejection_reason': None,
+              'blocked': 0, 'retrying': 0, 'failures': 0, 'next_attempt_at': None, 'rejection_reason': None,
               'readable': True, 'diagnostic': None}
     try:
         items = await storage.list_objects(pending_prefix(space_id))
@@ -271,9 +286,13 @@ async def projection_status(storage, space_id):
             try:
                 record = validate_record(await storage.get_json(item['Key']), space_id, item['Key'])
                 result['failures'] = max(result['failures'], record['failures'])
-                if projection_paused(record):
+                # #3737: a failing capture is retried at next_attempt_at, not paused:
+                # ``blocked`` counts the persistently failing ones, ``retrying`` all failing.
+                if record['error'] and record['failures'] >= WARN_AFTER_FAILURES:
                     result['blocked'] += 1
-                elif result['next_attempt_at'] is None or record['next_attempt_at'] < result['next_attempt_at']:
+                if record['error'] or record['failures']:
+                    result['retrying'] += 1
+                if result['next_attempt_at'] is None or record['next_attempt_at'] < result['next_attempt_at']:
                     result['next_attempt_at'] = record['next_attempt_at']
                 if record.get('rejection_reason'):
                     result['rejection_reason'] = result['rejection_reason'] or record['rejection_reason']
@@ -371,13 +390,13 @@ async def pending_files(storage, long_engine, space_id, *, limit=25, offset=0):
         file_counts[record['preimage_id']] = file_counts.get(record['preimage_id'], 0) + 1
     groups = {}
     for record, document in selected:
-        paused = projection_paused(record)
+        persistent = bool(record['error']) and record['failures'] >= WARN_AFTER_FAILURES
         detail = projection_diagnostic(record.get('diagnostic'), record['documents'])
         group = groups.setdefault(record['preimage_id'], {
             'preimage_id': record['preimage_id'], 'created_at': record['created_at'], 'archive': record['version'] == 2,
-            'blocked': int(paused), 'failures': record['failures'], 'error': record['error'],
+            'blocked': int(persistent), 'failures': record['failures'], 'error': record['error'],
             'pending_file_count': file_counts[record['preimage_id']],
-            'next_attempt_at': None if paused else record['next_attempt_at'],
+            'next_attempt_at': record['next_attempt_at'],
             'diagnostic': {**detail, 'preimage_id': record['preimage_id']} if detail else None, 'files': [],
         })
         if archive_hold and record['version'] == 2 and record['binding_sha256'] in (None, destinations[2]):
@@ -394,7 +413,7 @@ async def pending_files(storage, long_engine, space_id, *, limit=25, offset=0):
         state = 'pending'
         if job and job['status'] in ('queued', 'running'):
             state = job['status']
-        elif paused or 'hold' in group:
+        elif 'hold' in group:
             state = 'paused'
         elif job and job['status'] in ('succeeded', 'skipped', 'changed_skipped'):
             state = 'verification_pending'

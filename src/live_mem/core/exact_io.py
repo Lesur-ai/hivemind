@@ -87,3 +87,25 @@ async def _finish_local(futures):
         if not future.cancelled():
             future.exception()
     return cancelled
+
+
+async def walk_exact(storage, prefix, *, page_keys=1000):
+    """Every object under ``prefix`` in key order, one physical page at a time (#3748).
+
+    Built on ``list_exact_page``: each page starts after the last returned key,
+    so no object count bounds the walk. A key outside the prefix, a key that does
+    not increase, or a truncated page with no row is refused fail-closed. Nothing
+    is held between pages except the caller's own projection.
+    """
+    after = ''
+    while True:
+        rows, more = await storage.list_exact_page(prefix, start_after=after, max_keys=page_keys)
+        for row in rows:
+            if type(row.key) is not str or not row.key.startswith(prefix) or row.key <= after:
+                raise ExactStorageIOError('exact_io_inventory')
+            after = row.key
+            yield row
+        if not more:
+            return
+        if not rows:
+            raise ExactStorageIOError('exact_io_inventory')

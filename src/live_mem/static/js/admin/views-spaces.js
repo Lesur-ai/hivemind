@@ -27,9 +27,13 @@
         return !!(identity && Array.isArray(identity.permissions) && identity.permissions.includes('admin'));
     }
 
+    // #3814: in a signed-in session, a deployment operator or a manager of the session's tenant creates a
+    // shared space. On this line the session read reports both as `tenant_admin` (a manager membership, or a
+    // current operator who is a member); the server decides every request.
     function _hasManage(identity) {
         if (!identity || !Array.isArray(identity.permissions)) return false;
-        return (identity.auth_mode === 'browser' && identity.operator_scope === 'deployment_operator')
+        return (identity.auth_mode === 'browser'
+                && (identity.operator_scope === 'deployment_operator' || identity.tenant_admin === true))
             || identity.auth_type === 'bootstrap' || identity.permissions.includes('manage') || _isAdmin(identity);
     }
 
@@ -510,6 +514,7 @@ function _longModel(long) {
                     description: String(space.description || ''),
                     notes: _number(space.live_notes_count),
                     files: _number(space.bank_files_count),
+                    vault: _longModel(space.vault),
                     long: _longModel(space.long),
                     createdAt: typeof space.created_at === 'string' ? space.created_at : '',
                     createdBy: _createdByModel(space.created_by),
@@ -1138,12 +1143,12 @@ function _longModel(long) {
             }
             if (!state.shortDone) {
                 if (!state.shortExpected) state.shortExpected = { source: policy.source, threshold: policy.threshold,
-                    space_created_at: policy.space_created_at, authorization_id: policy.authorization_id ?? null };
+                    space_created_at: policy.space_created_at };
                 _saveCreateSetup(state);
                 const desired = state.short === 'default' ? policy.global_threshold : state.short;
                 const source = state.short === 'default' ? 'instance' : 'space';
-                // Read the effective consent before replaying an uncertain configuration.
-                const applied = policy.authorization_id && policy.source === source && policy.threshold === desired;
+                // Read the effective setting before replaying an uncertain configuration (#3721: no consent).
+                const applied = policy.source === source && policy.threshold === desired;
                 if (!applied) {
                     const result = await callTool('space_auto_consolidation', {
                         space_id: spaceId, threshold: state.short, expected: state.shortExpected,

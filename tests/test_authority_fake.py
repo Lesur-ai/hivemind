@@ -473,6 +473,57 @@ def test_durable_job_success_clears_old_retry_diagnostic(store):
     assert store.verify_audit()
 
 
+@pytest.mark.parametrize('ending', ['claim_recovery', 'preserved_failure', 'worker_success', 'partial'])
+def test_recorded_window_cursor_queues_its_follow_up_however_the_job_ends(store, ending):
+    # #3722 (Codex round 1, finding 1). Extends
+    # test_durable_job_success_clears_old_retry_diagnostic: a committed window
+    # with more notes leads to exactly one queued follow-up on every path that
+    # ends the job as succeeded, and to none on a partial end.
+    from hivemind_authority.jobs import JobRepository
+    space = dict(space_id='team', tenant_id=TENANT, owner_user_id=None, kind='common',
+                 created_at=AT, status_changed_at=AT, retired_at=None, status='active')
+    store.transact(TENANT, 1, event(870), lambda tx: tx.put('spaces', space))
+    jobs, job_id = JobRepository(store), str(UUID(int=870))
+    work = {'identity': {'space_id': 'team'}, 'selected': 'agent', 'requested_by': 'agent'}
+    jobs.enqueue(TENANT, job_id, 'team', 'consolidation', work, AT)
+    lease = jobs.acquire_worker('worker', AT, lease_seconds=60, quarantine_seconds=40)
+    native = ending != 'partial'
+    jobs.claim(TENANT, 'worker', AT, lease_seconds=10, **({'worker_term': lease['term']} if native else {}))
+    cursor = 'team/live/20261103T110000_agent_observation_x.md'
+    result = {'status': 'ok', 'notes_processed': 480, 'batches_completed': 160, 'continue_after': cursor}
+    jobs.record_consolidation_result(TENANT, job_id, 'worker', 1, AT, result)
+    with pytest.raises(StoreError, match='^input$'):
+        jobs.record_consolidation_result(TENANT, job_id, 'worker', 1, AT,
+                                         dict(result, continue_after='other/live/x.md'))
+    later = '2026-11-02T20:00:30.000000Z'
+    if ending == 'claim_recovery':
+        # The worker stopped inside the maintenance window, after the checkpoint.
+        follow_up = jobs.claim(TENANT, 'worker', later, lease_seconds=10, worker_term=lease['term'])
+    elif ending == 'preserved_failure':
+        jobs.fail(TENANT, job_id, 'worker', 1, AT, 'worker_failed', result={'status': 'partial', 'notes_processed': 0})
+        follow_up = None
+    elif ending == 'worker_success':
+        jobs.succeed(TENANT, job_id, 'worker', 1, AT, {key: value for key, value in result.items()
+                                                       if key != 'continue_after'})
+        follow_up = None
+    else:
+        jobs.fail(TENANT, job_id, 'worker', 1, AT, 'worker_failed')
+        follow_up = None
+    status = jobs.status(TENANT, job_id)
+    queued = [row for row in store.read(TENANT, lambda q: q.scan('jobs')) if row['state'] == 'queued']
+    if not native:
+        assert status['state'] == 'dead_letter' and 'follow_up_job_id' not in status['result'] and queued == []
+        return
+    assert status['state'] == 'succeeded' and len(queued) == 1, (status, queued)
+    assert status['result']['follow_up_job_id'] == queued[0]['job_id']
+    body = json.loads(queued[0]['payload'])
+    assert body['work'] == dict(work, after=cursor) and body['continues'] == job_id
+    assert 'continue_after' not in json.loads(jobs.get(TENANT, job_id)['payload'])
+    if follow_up is not None:
+        assert follow_up['job_id'] == queued[0]['job_id']  # the same claim takes the follow-up
+    assert store.verify_audit()
+
+
 @pytest.mark.parametrize("processed", [0, 1])
 def test_durable_consolidation_retains_only_closed_quarantine_counts(store, processed):
     from hivemind_authority.jobs import JobRepository

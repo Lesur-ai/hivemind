@@ -479,7 +479,9 @@ def _store_operator_projection(instance, secret, now, runtime, after=None):
     def access_list(kind, identifier):
         return sorted(accesses.get((kind, identifier), ()), key=lambda row: row['grant_id'])
 
-    default_threshold = get_settings().auto_consolidation_threshold
+    from .auth_automation import instance_threshold
+    default_threshold = instance_threshold(get_settings())
+    from .mid_automation import automatic_summary
     tenant_pause = q.get('tenant_maintenance', (tenant_id,))
     spaces = []
     for row in source:
@@ -492,7 +494,8 @@ def _store_operator_projection(instance, secret, now, runtime, after=None):
             owner = dict(user_id=row['owner_user_id'],
                          display_name=None if user is None else user['display_name'] or user['email'])
         binding = q.get('space_bindings', (space_id,))
-        consent = q.get('consolidation_consents', (tenant_id, space_id, row['created_at']))
+        override = q.get('space_auto_consolidation', (tenant_id, space_id))
+        override = override['threshold'] if override is not None and override['space_incarnation'] == row['created_at'] else None
         pause = q.get('space_maintenance', (tenant_id, space_id)) or tenant_pause
         archive = row['mid_archive_enabled']
         spaces.append(dict(
@@ -505,14 +508,11 @@ def _store_operator_projection(instance, secret, now, runtime, after=None):
                 # null: the instance default applies.
                 mid_file_threshold_bytes=row['mid_file_threshold_bytes'],
                 mid_archive_enabled=None if archive is None else bool(archive),
-                # The current incarnation's consent; null threshold: the instance default.
-                automatic_consolidation=None if consent is None else dict(
-                    enabled=consent['revoked_at'] is None and (
-                        default_threshold if consent['threshold'] is None else consent['threshold']) != 0,
-                    threshold=consent['threshold'], consented_by=consent['user_id'],
-                    # The consent generation: a stop (#2196) names it, so a stale
-                    # request never revokes a replacement with the same values.
-                    authorization_id=consent['authorization_id']),
+                # #3721: the space's override decides, otherwise the instance setting. The run
+                # state is read per opened space with the space-setup call, not for the list.
+                automatic_consolidation=automatic_summary(
+                    default_threshold if override is None else override,
+                    'instance' if override is None else 'space', override),
                 maintenance=dict(
                     paused=pause is not None,
                     scope=None if pause is None else 'tenant' if pause is tenant_pause else 'space',
@@ -589,6 +589,29 @@ async def operator_memory_overview(runtime, secret, window, after=None):
     return result
 
 
+AUTOMATIC_STATE_TIMEOUT_SECONDS = 10
+
+
+async def space_automatic_state(space_id):
+    """One space's automatic consolidation state for the Memory Operations drawer (#3721).
+
+    Read at each opening with ``status()``, as the space page reads it, nothing cached;
+    a read that fails or times out is ``unavailable``.
+    """
+    import asyncio
+    from .mid_automation import get_auto_consolidation_service
+    try:
+        status = await asyncio.wait_for(get_auto_consolidation_service().status(space_id),
+                                        AUTOMATIC_STATE_TIMEOUT_SECONDS)
+        # status() reports a state it could not read as blocked/automatic_state_unavailable;
+        # the drawer says "unavailable" for it rather than "needs attention".
+        if status['reason'] == 'automatic_state_unavailable':
+            return dict(state='unavailable', reason='automatic_state_unavailable')
+        return dict(state=status['state'], reason=status['reason'])
+    except Exception:
+        return dict(state='unavailable', reason='automatic_state_unavailable')
+
+
 async def operator_health_batch(runtime, secret, ids=None, *, after=None):
     """Recheck the tenant, authority and each requested incarnation on both sides of Graph I/O."""
     from hivemind_authority.loader import offload_read
@@ -647,7 +670,8 @@ async def operator_health_batch(runtime, secret, ids=None, *, after=None):
 
 
 def space_setup_options(runtime, secret, query, space_id):
-    """Only an operator who can create a space can query its setup inventory.
+    """Only someone who can create a shared space can query its setup inventory: a deployment operator, or a
+    manager of the session's tenant (#3814).
 
     Called without a space context (no query parameters), the answer keeps its shape
     and mid_archive_eligibility has no space to evaluate; the create-space wizard
@@ -655,7 +679,7 @@ def space_setup_options(runtime, secret, query, space_id):
     """
     from ..config import get_settings
     from .auth_browser import hashed
-    from .auth_policy import deny, store_admit, store_current_operator_grant
+    from .auth_policy import deny, store_admit, store_current_operator_grant, store_tenant_manager
     from .mid_archive import archive_eligibility
 
     now = runtime.clock()
@@ -666,7 +690,8 @@ def space_setup_options(runtime, secret, query, space_id):
         q = instance.scoped(identity.tenant_id)
         session = q.get('browser_sessions', (identity.credential_id,))
         operator = store_current_operator_grant(instance, session, runtime)
-        if operator is None or operator['revoked_at'] is not None:
+        if ((operator is None or operator['revoked_at'] is not None)
+                and not store_tenant_manager(instance, identity.tenant_id, identity.principal_id)):
             deny()
         if query is not None:
             rows = q.space_setup_recipients(identity.principal_id, query)
@@ -676,11 +701,16 @@ def space_setup_options(runtime, secret, query, space_id):
                 users[row['member_id']].setdefault('groups', []).append(row['group_id'])
             return {'recipients': recipients, 'has_more': len(rows) > 20}
         settings = get_settings()
+        from .auth_automation import instance_threshold
         agents = [dict(kind='agent', id=row['agent_id'], name=row['name'])
                   for row in q.scan('agents') if row['owner_user_id'] == identity.principal_id
                   and row['kind'] == 'owned' and row['status'] == 'active']
+        # #3721: an existing space of the operator's tenant also gets its automatic state, read
+        # after this store read by the caller; a typed id of a space to create gets none.
+        existing = space_id is not None and q.get('spaces', (space_id,)) is not None
         return dict(agents=sorted(agents, key=lambda row: (row['name'].casefold(), row['id'])),
-                    short_threshold=settings.auto_consolidation_threshold,
+                    short_threshold=instance_threshold(settings),
                     mid_file_threshold_bytes=settings.bank_file_max_size,
-                    mid_archive_eligibility=archive_eligibility(settings, space_id))
+                    mid_archive_eligibility=archive_eligibility(settings, space_id),
+                    **({'_automatic_space': space_id} if existing else {}))
     return runtime.authority.read(None, read)

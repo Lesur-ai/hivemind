@@ -1,9 +1,8 @@
 import { canManagePolicy } from './settings-data.js';
 
 export function expectedAutomaticPolicy(policy) {
-  const expected = { source: policy.source, threshold: policy.threshold, space_created_at: policy.space_created_at };
-  if (Object.hasOwn(policy, 'authorization_id')) expected.authorization_id = policy.authorization_id;
-  return expected;
+  // #3721: the setting the caller saw; no consent generation exists any more.
+  return { source: policy.source, threshold: policy.threshold, space_created_at: policy.space_created_at };
 }
 
 export function automaticPolicyInput(inherit, draft) {

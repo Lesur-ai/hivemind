@@ -120,7 +120,7 @@ def store_oidc_bound_signin(store, now, event_id, state, browser, nonce, verifie
 
 def _store_oidc_bound_signin(store, now, event_id, state, browser, nonce, verifier, redirect_uri, claims, ttl_seconds, *,
                              absolute_seconds, sealed_content, configured_profile, pending_user_connections=None,
-                             per_user=32, total=1024, clock=None, _admitted):
+                             pending_domain_connections=None, per_user=32, total=1024, clock=None, _admitted):
     """Consume a challenge and sign in a verifier-attested subject.
 
     ``claims`` must be produced by the OIDC verifier, never by request JSON.
@@ -196,8 +196,11 @@ def _store_oidc_bound_signin(store, now, event_id, state, browser, nonce, verifi
                     deny()
                 if user['origin'] not in ('import_1_6', 'install'):
                     deny()
-                if (pending_user_connections is None
-                        or pending_user_connections.get(user['user_id']) != challenge['connection_id']):
+                # One authorized connection per pending account (#2464): its
+                # own entry, else its address domain's rule (#3702).
+                from .auth_oidc_secrets import pending_connection_for
+                if pending_connection_for(user['user_id'], user['email_normalized'], pending_user_connections,
+                                          pending_domain_connections) != challenge['connection_id']:
                     deny()
                 if any(row['user_id'] == user['user_id'] for row in q.scan('oidc_bindings')):
                     deny()
@@ -611,6 +614,7 @@ async def store_flow_callback(human, state, browser, code, uri, issuer):
             browser, challenge['nonce'], challenge['verifier'], uri, claims, runtime.browser_session_seconds,
             absolute_seconds=runtime.browser_session_absolute_seconds, sealed_content=content, configured_profile=profile,
             pending_user_connections=getattr(runtime, 'oidc_pending_user_connections', None),
+            pending_domain_connections=getattr(runtime, 'oidc_pending_domain_connections', None),
             per_user=getattr(runtime, 'browser_sessions_per_user', 32), total=getattr(runtime, 'browser_sessions_total', 1024), clock=runtime.clock)
         return result
     finally:

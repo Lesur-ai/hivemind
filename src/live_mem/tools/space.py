@@ -353,15 +353,18 @@ def register(mcp: MCPServer) -> int:
         space_id: Annotated[str, Field(description="Space identifier")],
         threshold: Annotated[StrictInt | Literal['default'], Field(
             description="Eligible SHORT note count; 0 disables, default restores the instance setting")],
-        expected: Annotated[dict | None, Field(description="Optional displayed policy: source, effective threshold, space_created_at and native authorization_id; stale edits are refused")] = None,
+        expected: Annotated[dict | None, Field(description="Optional displayed policy: source, effective threshold and space_created_at; stale edits are refused")] = None,
     ) -> dict:
         """Set a space's automatic consolidation threshold (manage permission).
 
-        The instance default is inherited until overridden. This controls when
-        consolidation starts, not how many notes it processes. Automatic work
-        uses the configured inference provider and may incur inference costs.
-        Supported on classic or explicitly authorized native DirectLocal spaces. Native configuration uses the current user session. Changing policy does not
-        resume an automatic run requiring manual maintenance after a failure.
+        The instance setting applies until overridden. This controls when
+        consolidation starts, not how many notes it processes. The deployment
+        runs automatic work under the instance policy, with no user consent;
+        it uses the configured inference provider and may incur inference
+        costs. Supported on classic or native DirectLocal spaces. Native
+        configuration uses the current user session: an agent credential
+        cannot change it. Changing policy does not resume an automatic run
+        requiring manual maintenance after an uncertain failure.
         """
         from ..auth.context import check_access, check_manage_permission, safe_error
         from ..core.mid_automation import AutomaticConsolidationRefused, get_auto_consolidation_service
@@ -402,7 +405,10 @@ def register(mcp: MCPServer) -> int:
         catalog. Omitted pagination retains the whole-list return contract;
         paginated calls share one versioned 60-second ordering contract.
         Restart, eviction, lifecycle and authority changes invalidate cursors.
-        No request-time object inventory or Graph count reads are performed.
+        Paginated browser lists requesting or sorting on LONG take one bounded
+        session-scoped document count for the signed-in owner's personal space.
+        Browser and local Portal pages requesting LONG also return a bounded
+        count of archived memory for the visible spaces.
         Browser rows include current ``session_actions`` for presentation;
         every mutation still rechecks authority independently.
 
@@ -461,6 +467,9 @@ def register(mcp: MCPServer) -> int:
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def space_info(
         space_id: Annotated[str, Field(description="Space identifier")],
+        agents_cursor: Annotated[
+            str, Field(description="agents.next_cursor of the previous answer, to read the next agents")
+        ] = "",
     ) -> dict:
         """
         Return detailed metadata and statistics for a space.
@@ -469,10 +478,13 @@ def register(mcp: MCPServer) -> int:
         consolidation status, and the agents that wrote in the space (last
         note, notes in the retained history, notes waiting, and the notes
         waiting for each queued consolidation). The person behind an agent is
-        included only for a caller who may already see it.
+        included only for a caller who may already see it. The agents come one
+        page at a time (most recent first): when agents.truncated is true, pass
+        agents.next_cursor as agents_cursor to read the next page.
 
         Args:
             space_id: Space to inspect.
+            agents_cursor: Optional agents.next_cursor of the previous answer.
 
         Returns:
             Space metadata and statistics.
@@ -485,7 +497,12 @@ def register(mcp: MCPServer) -> int:
             if access_err:
                 return access_err
 
-            result = await get_space_service().get_info(space_id)
+            from ..core.space_agents import AgentsCursorError
+            try:
+                result = await get_space_service().get_info(space_id, **({"agents_cursor": agents_cursor} if agents_cursor else {}))
+            except AgentsCursorError:
+                return {"status": "error", "code": "invalid_cursor",
+                        "message": "The cursor is not valid; use an agents.next_cursor returned by this tool."}
             from ..auth.context import session_space_actions, is_browser, get_effective_token_info
             info = get_effective_token_info()
             if is_browser(info) and isinstance(result, dict) and result.get('status') == 'ok':

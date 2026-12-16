@@ -16,7 +16,8 @@ from .activity import count, destination, time_value
 from .store import load_day
 
 MAX_TRACKED = 10000
-MAX_SPACES = 100
+MAX_SPACES = 100  # spaces handled by one snapshot pass; the next cycle continues (#3752)
+MAX_SAMPLES = 10000
 PAGE_SIZE = 100
 HISTORY_PAGES = 5  # Graph's process history is capped at 500 jobs.
 OBSERVER_SECONDS = 60
@@ -24,7 +25,6 @@ SNAPSHOT_SECONDS = 3600
 NETWORK_SECONDS = 60
 CYCLE_SECONDS = 60
 MAX_PENDING = 2999  # + one overflow probe fits three 1000-object pages.
-MAX_ROOT_PREFIXES = 1000
 MAX_STATUS_LOOKUPS = 100
 
 
@@ -50,6 +50,20 @@ class LongActivity:
         self.status_cursor = 0
         self._targets = {}
         self._source_failures = set()
+        # Last space of the previous snapshot pass; None when the rotation is complete (memory only:
+        # a restart starts a rotation of ceil(spaces / MAX_SPACES) cycles).
+        self._rotation_after = None
+        # A rotation is unfinished from its first batch until a pass observes the last space: the cursor
+        # alone cannot say so (it is None before the first batch completes, after an interrupted first
+        # batch, and after a skipped single space) (#3845).
+        self._rotation_open = False
+        self._pass_open = False
+        self._pass_start = None
+        self._pass_first = None
+        self._skipped_spaces = set()
+        self._pass_spaces = ()
+        self._pass_size = 0
+        self._batch_size = None  # None = MAX_SPACES; halves after an interrupted pass, regrows after a full one
 
     def _key(self, row):
         return (row['space'], row['family'], row['op'])
@@ -163,7 +177,6 @@ class LongActivity:
                 self._emit(row)
 
     def archive(self, space, record, *, state=None, failed=False, started=False):
-        from ..mid_archive import projection_paused
         op = record['preimage_id']
         key = (space, 'long_archive', op)
         if key not in self.rows and len(self.rows)>=MAX_TRACKED and all(r['state'] in rec.ACTIVE_STATES for r in self.rows.values()):
@@ -175,7 +188,7 @@ class LongActivity:
         if previous is not None and previous['state'] in rec.TERMINAL_STATES:
             if not (previous['state']=='unknown' and state=='succeeded'):
                 return  # A later positive projector receipt may correct derived unknown.
-        state = state or ('blocked' if record.get('error') or projection_paused(record) else 'queued')
+        state = state or ('blocked' if record.get('error') else 'queued')
         jobs = self.archive_jobs.setdefault(key,set())
         if len(jobs) + len(record.get('jobs',{})) <= 500:
             jobs.update(record.get('jobs',{}).values())
@@ -313,12 +326,42 @@ class LongActivity:
             self._seed_inventory()  # index may have warmed during the failed await
             if not self._inventory_seeded:
                 self._inventory_failed_at = self._inventory_failed_at or self.writer._now()
+            interrupted = self._pass_open
+            if interrupted:
+                # A snapshot pass was interrupted: its queued Graph observations are lost, so the
+                # whole batch is redone at the next cycle (observations are idempotent).
+                if self._pass_size > 1:
+                    # Too many spaces for one deadline: retry the batch smaller, so the rotation always advances.
+                    self._batch_size = self._pass_size//2
+                    self._rotation_after = self._pass_start
+                else:
+                    # One space alone cannot finish: leave it out of this rotation (marked unavailable
+                    # below); the next rotation tries it again.
+                    self._skipped_spaces.add(self._pass_first)
+                    self._rotation_after = self._pass_start
+                self._pass_open = False
+                self.last_snapshot = self.writer._now()-timedelta(seconds=SNAPSHOT_SECONDS)
+            # A failure before a batch opened (the catalog read itself) during an unfinished rotation
+            # (#3845): the cursor is kept, earlier observations stay valid and the next cycle retries.
+            # A first-ever failure (no rotation started) keeps the hourly schedule.
+            continuing = not interrupted and self._rotation_open
+            if continuing:
+                self.last_snapshot = self.writer._now()-timedelta(seconds=SNAPSHOT_SECONDS)
             spaces = {r['space'] for r in self.rows.values() if self._current(r)}
-            spaces.update(self.inventory_spaces)
-            spaces.update(k[1] for k in self.samples if k[0] in ('space','source'))
+            inventory = set(spaces)
+            if interrupted or continuing:
+                # Only the interrupted batch's inventory is uncertain: spaces observed by earlier passes
+                # keep their proof, even with retained operation rows (sources stay uncertain for all rows).
+                inventory = set(self._pass_spaces) if interrupted else set()
+                spaces.update(inventory)
+            else:
+                spaces.update(self.inventory_spaces)
+                spaces.update(k[1] for k in self.samples if k[0] in ('space','source'))
+                inventory = spaces
             for space in spaces:
                 self._source(space,'long_document',False)
                 self._source(space,'long_archive',False)
+            for space in inventory:
                 self._inventory_unavailable(space,self.writer._now())
 
     async def _cycle(self):
@@ -376,7 +419,9 @@ class LongActivity:
             except Exception:
                 self._source(row['space'],row['family'],False)
         if sample:
-            await self._snapshots(now,groups)
+            if not await self._snapshots(now,groups):
+                # The rotation has spaces left: the next cycle continues, not the next hour.
+                self.last_snapshot = now-timedelta(seconds=SNAPSHOT_SECONDS)
         for target,(client,memory,rows,stats,pins) in groups.items():
             calls = [('memory_list',{})] if pins else []
             document_rows = [r for r in rows if r['family']=='long_document']
@@ -430,6 +475,11 @@ class LongActivity:
                         self._source(row['space'],row['family'],False)
                 if stats:
                     self._stats(target,now,None)
+        if self._pass_open:
+            self._pass_open = False  # the pass is fully observed
+            if self._rotation_after is None:
+                self._batch_size = None  # the batch size is restored only once the rotation is complete
+                self._rotation_open = False
 
     def _jobs(self, rows, pages, documents, statuses=None):
         statuses = statuses or {}
@@ -517,21 +567,13 @@ class LongActivity:
             archive_retrying=None),space=space,binding=binding)
 
     async def _snapshots(self, now, groups):
-        from ..mid_archive import pending_prefix, validate_record, projection_paused
+        from ..mid_archive import pending_prefix, validate_record
         inventory = getattr(self.writer, 'inventory', None)
         if inventory is None:
             raise ValueError('space_inventory_unavailable')
         # The shared catalog inventory (OP5): no root LIST or metadata GET here.
         known = await inventory.spaces()
         self._seed_inventory()
-        if len(known)>MAX_ROOT_PREFIXES:
-            spaces = {r['space'] for r in self.rows.values() if self._current(r)}
-            spaces.update(self.inventory_spaces)
-            spaces.update(k[1] for k in self.samples if k[0] in ('space','source'))
-            for space in spaces:
-                self._source(space,'long_archive',False,limited=True)
-                self._inventory_unavailable(space,now)
-            return  # No truncated root inventory can report an exact scope.
         spaces = []
         for space in sorted(known):
             # Catalog rows are Hivemind spaces only (never Graph document
@@ -545,14 +587,21 @@ class LongActivity:
             spaces.append((space,{'created_at': created}))
         # Absent, invalid or out-of-envelope spaces lose prior proof even if
         # their sample keys were evicted. This also bounds membership over time.
-        selected = {space for space,_ in spaces[:MAX_SPACES]}
-        for space in self.inventory_spaces - selected:
+        for space in self.inventory_spaces - {space for space,_ in spaces}:
             self._inventory_unavailable(space,now)
-        for space,_ in spaces[MAX_SPACES:]:
-            self._source(space,'long_archive',False,limited=True)
-            self._source(space,'long_document',False,limited=True)
-            self._sample(('space',space),now,dict(archive_inventory_available=False),space=space)
-        for space,meta in spaces[:MAX_SPACES]:
+        # Rotation (#3752): at most MAX_SPACES spaces per pass, in id order after the previous
+        # pass's last space; spaces outside this pass keep their previous observation. A full
+        # rotation takes ceil(spaces / MAX_SPACES) cycles of CYCLE_SECONDS, then waits for the
+        # hourly pass: 150 spaces = 2 cycles, 1,000 spaces = 10 cycles.
+        waiting = [item for item in spaces if (self._rotation_after is None or item[0]>self._rotation_after)
+                   and item[0] not in self._skipped_spaces]
+        size = min(MAX_SPACES,self._batch_size or MAX_SPACES)
+        batch = waiting[:size]
+        complete = len(waiting)<=size
+        self._pass_open, self._pass_start, self._rotation_open = True, self._rotation_after, True
+        self._pass_first, self._pass_size = batch[0][0] if batch else None, len(batch)
+        self._pass_spaces = tuple(space for space,_ in batch)
+        for space,meta in batch:
             bound = self.writer.registry.binding(space)
             try:
                 entries = await self.writer._storage.list_objects(pending_prefix(space),max_keys=MAX_PENDING+1)
@@ -571,8 +620,8 @@ class LongActivity:
                 # Local MID discovery is independent of Graph provisioning.
                 gauges = dict(archive_inventory_available=True,archive_pending=len(pending),
                     archive_oldest_at=min((time_value(r['created_at']) for r in pending),default=None),
-                    archive_blocked=sum(bool(r.get('error')) or projection_paused(r) for r in pending),
-                    archive_retrying=sum(r['failures']>0 and not projection_paused(r) for r in pending))
+                    archive_blocked=sum(bool(r.get('error')) for r in pending),
+                    archive_retrying=sum(r['failures']>0 for r in pending))
                 # LIST absence is not an ACK. The projector may be awaiting
                 # a DELETE response whose effect the inventory already sees.
                 self._sample(('space',space),now,gauges,space=space,binding=bound)
@@ -597,6 +646,11 @@ class LongActivity:
                     raise
                 except Exception:
                     self._source(space,'long_archive' if archive else 'long_document',False)
+        # The pass stays open until _cycle has observed the Graph targets of the batch.
+        self._rotation_after = None if complete else batch[-1][0]
+        if complete:
+            self._skipped_spaces.clear()
+        return complete
 
     def _stats(self, target, now, result):
         ok = type(result) is dict and result.get('status')=='ok'
@@ -614,7 +668,7 @@ class LongActivity:
         if previous is None or previous[0] != gauges or previous[1].date()!=now.date():
             sample = key[2]+"_source" if key[0]=="source" else ("long_archive_backlog" if key[0]=="space" else "long_destination")
             self.writer.emit(rec.snapshot, as_of=now, gauges=gauges, sample=sample, **scope)
-            if key not in self.samples and len(self.samples)>=6*MAX_SPACES:
+            if key not in self.samples and len(self.samples)>=MAX_SAMPLES:
                 oldest=min(self.samples,key=lambda k:self.samples[k][1])
                 self.samples.pop(oldest)
             self.samples[key] = (gauges,now)

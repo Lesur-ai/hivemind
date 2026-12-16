@@ -287,17 +287,24 @@ test('1429: a failed page keeps the loaded rows and Retry continues; a stale cur
     await expect(listRows(page).first().locator('.hm-spaces-name')).toHaveText('space-000');
 });
 
-test('1429: LONG distinguishes real zero, unknown, unavailable and not connected', async ({ page }) => {
+test('LONG shows one empty label for zero and unbound spaces', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
-    await serveMany(page);
+    const spaces = MANY.map((row, i) => ({ ...row,
+        vault: i < 2 ? { state: 'known', documents: i === 0 ? 4 : 1 } : { state: 'not_connected' },
+    }));
+    await serveMany(page, { spaces });
     const long = index => listRows(page).nth(index).locator('[data-long-state]');
     await expect(long(0)).toHaveText('12');
-    await expect(long(1)).toHaveText('0');
+    await expect(long(1)).toHaveText('No documents yet');
     await expect(long(1)).toHaveAttribute('data-long-state', 'known');
     await expect(long(2)).toHaveText('Unknown');
     await expect(long(3)).toHaveText('Unavailable');
-    await expect(long(4)).toHaveText('Not connected');
+    await expect(long(4)).toHaveText('No documents yet');
     await expect(long(0)).toHaveAttribute('title', /^As of /);
+    const vault = index => listRows(page).nth(index).locator('[data-vault-state]');
+    await expect(vault(0)).toHaveText('4 captures');
+    await expect(vault(1)).toHaveText('1 capture');
+    await expect(vault(2)).toHaveText('No captures yet');
 });
 
 // #2810 rewrote this case: the Owner sort and filter are gone; the Consolidation
@@ -309,19 +316,19 @@ test('1429: only server sorts are offered; a filter is a removable tag', async (
     for (const name of ['Description', 'Consolidation', 'Action']) await expect(head(name).locator('button')).toHaveCount(0);
     // #1449: SHORT, MID and LONG sort on the server (#1448), as the other columns do.
     const name = index => listRows(page).nth(index).locator('.hm-spaces-name');
-    await head('SHORT notes').getByRole('button').click();
+    await head('Short-term memory').getByRole('button').click();
     await expect.poll(() => state.reads('space_list').at(-1).arguments).toMatchObject({ sort: 'short', order: 'asc', statuses: [] });
-    await expect(head('SHORT notes')).toHaveAttribute('aria-sort', 'ascending');
-    await head('SHORT notes').getByRole('button').click();
-    await expect(head('SHORT notes')).toHaveAttribute('aria-sort', 'descending');
+    await expect(head('Short-term memory')).toHaveAttribute('aria-sort', 'ascending');
+    await head('Short-term memory').getByRole('button').click();
+    await expect(head('Short-term memory')).toHaveAttribute('aria-sort', 'descending');
     await expect(name(0)).toHaveText('space-119');
-    await head('MID files').getByRole('button').click();
+    await head('Mid-term memory').getByRole('button').click();
     await expect.poll(() => state.reads('space_list').at(-1).arguments).toMatchObject({ sort: 'mid', order: 'asc' });
     await expect(name(0)).toHaveText('space-000');
-    await head('LONG documents').getByRole('button').click();
-    await head('LONG documents').getByRole('button').click();
+    await head('Documents').getByRole('button').click();
+    await head('Documents').getByRole('button').click();
     await expect.poll(() => state.reads('space_list').at(-1).arguments).toMatchObject({ sort: 'long', order: 'desc' });
-    await expect(head('LONG documents')).toHaveAttribute('aria-sort', 'descending');
+    await expect(head('Documents')).toHaveAttribute('aria-sort', 'descending');
     await expect(listRows(page).first().locator('[data-long-state]')).toHaveText('12');
     // Values without a known count stay after the known ones: the server's order, untouched.
     await toBottom(page);
@@ -375,7 +382,7 @@ test('2810: the removed owner label has no column, sort, filter or space_list ar
     const state = await serveMany(page, { spaces: MANY.map((space, index) => ({
         ...space, owner: label, created_by: index === 1 ? fallback : createdBy,
     })) });
-    await expect(page.locator('#spacesPage thead th:not([data-row-select])')).toHaveText(['Space', 'Description', 'Created by', 'SHORT notes', 'MID files', 'LONG documents', 'Consolidation', 'Last consolidated', 'Action']);
+    await expect(page.locator('#spacesPage thead th:not([data-row-select])')).toHaveText(['Space', 'Description', 'Created by', 'Short-term memory', 'Mid-term memory', 'Memory Vault', 'Documents', 'Consolidation', 'Last consolidated', 'Action']);
     await expect(page.locator('#spacesPage [data-sort="owner"]')).toHaveCount(0);
     // #2810: "Created by" is read-only: no sort control, no filter option, never a query argument.
     await expect(page.locator('#spacesPage thead th').filter({ hasText: 'Created by' }).locator('button, [data-sort]')).toHaveCount(0);
@@ -503,30 +510,37 @@ test('1449: an expired status snapshot restarts the list', async ({ page }) => {
 test('1429: Display keeps the chosen columns per browser and ignores unusable storage', async ({ page, context }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await serveMany(page);
+    await page.evaluate(() => localStorage.setItem('hivemind.portal.spaces.columns',
+        JSON.stringify(['description', 'createdBy', 'notes', 'files', 'long', 'consolidation', 'last'])));
+    await page.reload();
+    await expect(listRows(page)).toHaveCount(50);
     const heads = () => page.locator('#spacesPage thead th').allTextContents();
     expect(await heads()).not.toContain('Created');
+    expect(await heads()).toContain('Memory Vault');
     await page.locator('#spacesDisplayBtn').click();
     await expect(page.getByRole('checkbox', { name: 'Space', exact: true })).toBeDisabled();
     await page.getByRole('checkbox', { name: 'Description', exact: true }).click();
+    await page.getByRole('checkbox', { name: 'Memory Vault', exact: true }).click();
     await page.getByRole('checkbox', { name: 'Created', exact: true }).click();
     await page.keyboard.press('Escape');
     await expect.poll(heads).toContain('Created');
     expect(await heads()).not.toContain('Description');
-    expect(JSON.parse(await page.evaluate(() => localStorage.getItem('hivemind.portal.spaces.columns')))).not.toContain('description');
+    expect(JSON.parse(await page.evaluate(() => localStorage.getItem('hivemind.portal.spaces.columns.v2')))).not.toContain('description');
     await page.reload();
     await expect(listRows(page)).toHaveCount(50);
+    expect(await heads()).not.toContain('Memory Vault');
     expect(await heads()).toContain('Created');
     expect(await heads()).not.toContain('Description');
     // Unknown keys or a throwing storage fall back to the default columns.
-    await page.evaluate(() => localStorage.setItem('hivemind.portal.spaces.columns', JSON.stringify(['owner', 'bogus'])));
+    await page.evaluate(() => localStorage.setItem('hivemind.portal.spaces.columns.v2', JSON.stringify(['owner', 'bogus'])));
     await page.reload();
     // #2810: a saved 'owner' key is dropped, and 'bogus' alone still falls back.
-    await expect(page.locator('#spacesPage thead th:not([data-row-select])')).toHaveText(['Space', 'Description', 'Created by', 'SHORT notes', 'MID files', 'LONG documents', 'Consolidation', 'Last consolidated', 'Action']);
+    await expect(page.locator('#spacesPage thead th:not([data-row-select])')).toHaveText(['Space', 'Description', 'Created by', 'Short-term memory', 'Mid-term memory', 'Memory Vault', 'Documents', 'Consolidation', 'Last consolidated', 'Action']);
     const broken = await context.newPage();
     await broken.setViewportSize({ width: 1440, height: 900 });
     await broken.addInitScript(() => { Storage.prototype.getItem = () => { throw new Error('blocked'); }; Storage.prototype.setItem = () => { throw new Error('blocked'); }; });
     await serveMany(broken);
-    await expect(broken.locator('#spacesPage thead th:not([data-row-select])')).toHaveText(['Space', 'Description', 'Created by', 'SHORT notes', 'MID files', 'LONG documents', 'Consolidation', 'Last consolidated', 'Action']);
+    await expect(broken.locator('#spacesPage thead th:not([data-row-select])')).toHaveText(['Space', 'Description', 'Created by', 'Short-term memory', 'Mid-term memory', 'Memory Vault', 'Documents', 'Consolidation', 'Last consolidated', 'Action']);
     await broken.locator('#spacesDisplayBtn').click();
     await expect(broken.getByRole('checkbox', { name: 'Owner', exact: true })).toHaveCount(0);
     await broken.getByRole('checkbox', { name: 'Description', exact: true }).click();
@@ -977,7 +991,7 @@ for (const count of [36, 300]) test(`1492: ${count} spaces, catalog paging and w
     await page.locator('#spacesDisplayBtn').click();
     await page.getByRole('checkbox', { name: 'Created', exact: true }).click();
     await page.keyboard.press('Escape');
-    for (const [label, sort] of [['SHORT notes', 'short'], ['MID files', 'mid'], ['LONG documents', 'long'], ['Created', 'created_at'], ['Last consolidated', 'last_consolidation'], ['Space', 'name']]) {
+    for (const [label, sort] of [['Short-term memory', 'short'], ['Mid-term memory', 'mid'], ['Documents', 'long'], ['Created', 'created_at'], ['Last consolidated', 'last_consolidation'], ['Space', 'name']]) {
         start = performance.now();
         await page.locator('#spacesPage thead th').filter({ hasText: new RegExp(`^${label}$`) }).getByRole('button').click();
         await expect.poll(() => state.reads('space_list').at(-1).arguments.sort).toBe(sort);
@@ -1146,7 +1160,7 @@ for (const theme of ['light', 'dark']) for (const viewport of VIEWPORTS) test(`1
     await expect(unknown.locator('td').filter({ hasText: /^—$/ })).toHaveCount(2); // SHORT and MID (Created is hidden by default)
     await audit(page, `catalog-unknown-${viewport.join('x')}`);
     // All viewports retain the same keyboard-operable sort, including offscreen cells.
-    await page.locator('#spacesPage thead th').filter({ hasText: /^SHORT notes$/ }).getByRole('button').press('Enter');
+    await page.locator('#spacesPage thead th').filter({ hasText: /^Short-term memory$/ }).getByRole('button').press('Enter');
     await expect(listRows(page).last().locator('.hm-spaces-name')).toHaveText('delta');
     await page.locator('#spacesSearch').fill('delta');
     await expect(listRows(page)).toHaveCount(1);

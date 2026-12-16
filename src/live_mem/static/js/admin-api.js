@@ -306,9 +306,52 @@ async function meshAdminAvailability() {
  * authoritative readiness/status projection for the Mesh view, never a
  * fabricated {enabled:false} shape. */
 async function meshAdminStatus() {
-    const body = await _meshFetch('status');
-    return body && body.status === 'ok' ? body : null;
+    // The source-readiness list is served in bounded pages (128 spaces each) bound to
+    // one inventory snapshot: follow the cursor to the end, whatever the number of
+    // spaces. If the inventory changes between pages the server answers
+    // mesh_status_inventory_changed and the walk restarts from the first page; after
+    // MESH_STATUS_RESTARTS consecutive changes the list is explicitly unavailable.
+    // A failing page or a cursor that does not advance also leaves it unavailable
+    // (never partial, never stale).
+    const unavailable = (body, reason) => {
+        const out = { ...body, source_readiness: [], eligible_spaces: [],
+            source_readiness_unavailable: true, source_readiness_unavailable_reason: reason };
+        delete out.source_readiness_next_cursor;
+        return out;
+    };
+    let first = null;
+    for (let restart = 0; restart <= MESH_STATUS_RESTARTS; restart += 1) {
+        let body = await _meshFetch('status');
+        if (!(body && body.status === 'ok')) {
+            if (body && body.code === 'mesh_status_inventory_changed') continue;
+            return first ? unavailable(first, 'mesh_status_inventory_unavailable') : null;
+        }
+        first = body;
+        const seen = new Set();
+        let cursor = body.source_readiness_next_cursor;
+        let changed = false;
+        while (cursor) {
+            if (seen.has(cursor)) return unavailable(body, 'mesh_status_inventory_unavailable');
+            seen.add(cursor);
+            const next = await _meshFetch('status?source_cursor=' + encodeURIComponent(cursor));
+            if (!(next && next.status === 'ok')) {
+                if (next && next.code === 'mesh_status_inventory_changed') { changed = true; break; }
+                return unavailable(body, 'mesh_status_inventory_unavailable');
+            }
+            body = { ...body, source_readiness: body.source_readiness.concat(next.source_readiness || []),
+                eligible_spaces: body.eligible_spaces.concat(next.eligible_spaces || []),
+                source_readiness_unavailable: next.source_readiness_unavailable === true,
+                source_readiness_unavailable_reason: next.source_readiness_unavailable_reason || '' };
+            cursor = next.source_readiness_next_cursor;
+        }
+        if (changed) continue;
+        delete body.source_readiness_next_cursor;
+        return body;
+    }
+    // Never invent a status when no first page ever succeeded.
+    return first ? unavailable(first, 'mesh_status_inventory_changed') : null;
 }
+const MESH_STATUS_RESTARTS = 3;
 
 /** GET /api/admin/mesh/source-readiness/<spaceId>. */
 async function meshAdminSourceReadiness(spaceId) {

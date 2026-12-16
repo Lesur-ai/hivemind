@@ -1648,8 +1648,10 @@ def managed_discovery_names(token_info: Mapping[str, Any] | None) -> tuple[str, 
 
     The read tier when managed resource access is active, plus the native
     names already qualified on this runtime (MID consolidation only with the
-    delete qualification). Discovery grants nothing: every handler still
-    evaluates the current resource right.
+    delete qualification). ``long_push`` shares the read tier's condition: the
+    Graph gate admits it at ``write`` whenever the native route is ready
+    (#3620). Discovery grants nothing: every handler still evaluates the
+    current resource right.
     """
 
     from ..core.auth_runtime import get_auth_runtime
@@ -1658,7 +1660,7 @@ def managed_discovery_names(token_info: Mapping[str, Any] | None) -> tuple[str, 
     if (runtime is None or not runtime.native_route_ready or not isinstance(token_info, Mapping)
             or token_info.get("mode") != "managed"):
         return ()
-    names = [name for name in _FROZEN_READ_NAMES if MANAGED_ACCESS[name] is _MREAD] + ["short_note"]
+    names = [name for name in _FROZEN_READ_NAMES if MANAGED_ACCESS[name] is _MREAD] + ["short_note", "long_push"]
     try:
         from ..core.auth_policy import store_managed_identity
         q = runtime.authority_reader()

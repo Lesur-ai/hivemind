@@ -326,6 +326,13 @@ Graph identity that a background worker must not mint, and a sealed local-mode
 space is absent from every count: both publish state 8 without any Graph call.
 Personal-space LONG counts therefore stay request-scoped (a named gap for OP6).
 
+The Portal can enrich a catalogue page with an authorized personal document
+count and a separate count of indexed archive captures. This optional work
+runs after releasing the catalogue reader slot, with independent admission
+and deadlines. Saturation leaves a count unavailable and does not queue more
+Graph work. The response still rechecks the catalogue incarnation and caller
+authority. The shared Documents observation and its cadence are unchanged.
+
 **Lane privacy.** Only `running` and `queued` are stored: no outcome, result,
 partial/failure detail, requester or agent, so the row is safe for every reader.
 Terminal history stays in the process and Analytics, and callers who need it keep

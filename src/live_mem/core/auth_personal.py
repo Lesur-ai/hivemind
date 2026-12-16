@@ -35,7 +35,6 @@ async def store_initialize_personal(runtime, cookie=None, csrf=None, *, claude=N
     """Finish one store reservation under the physical space lifecycle lock."""
     import hmac
     from hivemind_authority.protocol import Audit
-    from .auth_automation import PERSONAL_DEFAULT, store_personal_default
     from .auth_browser import hashed
     from .auth_policy import deny, store_admit, store_managed_identity
     from .auth_spaces import store_prepare_marker, _store_personal_owner_grant
@@ -158,7 +157,7 @@ async def store_initialize_personal(runtime, cookie=None, csrf=None, *, claude=N
         now = runtime.clock()
         actor_kind, credential_kind = ('user', 'session') if claude is None else ('agent', 'credential')
         audit = Audit(str(uuid4()), now, actor_kind, identity.principal_id, credential_kind, identity.credential_id,
-                      'space_activate', 'space', space, 'success', encode({'reason': PERSONAL_DEFAULT}).decode())
+                      'space_activate', 'space', space, 'success')
         def activate(q):
             live_identity, live_row, _ = current(q)
             if live_identity != identity or live_row != row:
@@ -167,7 +166,6 @@ async def store_initialize_personal(runtime, cookie=None, csrf=None, *, claude=N
             active = row | {'status': 'active', 'status_changed_at': now}
             scoped.put('spaces', active)
             _store_personal_owner_grant(scoped, active)
-            store_personal_default(scoped, active, now)
         try:
             await transact(version, audit, activate)
         finally:

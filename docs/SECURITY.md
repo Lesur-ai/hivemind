@@ -458,6 +458,74 @@ quarantine, cleanup runs once, and the request gate remains permanently failed.
 The guard does not claim to forcibly kill Python code; process recycle is the
 only recovery boundary.
 
+### 3.13 Pending-account domain rule trusts the provider with address reassignment
+
+Accounts created by the installer or imported from 1.6 stay pending until their
+first sign-in. Their first OIDC sign-in is admitted only through one connection
+the deployment authorizes for that account. By default this is an entry per
+account in the OIDC connections file. The optional `pending_domain_connections`
+table instead names one connection for every pending account of an email
+domain. A domain names a single connection, and an account's own entry takes
+precedence over the rule.
+
+**Changed trust assumption.** With a rule, every pending installed or imported
+account of the domain, deployment operators and the installation owner
+included, can be taken by whoever holds its address at the named provider when
+they first sign in. Hivemind checks the provider's verified email claim and the
+connection's allowed domains; it cannot tell whether the address still belongs
+to the person it was issued to. Pending accounts do not expire, so this
+exposure lasts as long as the rule and the account do.
+
+**Deployer responsibility.** The organization that enables a rule is
+responsible for address reassignment at its provider. Before reassigning the
+address of a pending account of the domain, complete that account's first
+sign-in or its [local setup](AUTH17_LOCAL_CREDENTIALS.md), or give it its own
+entry naming another connection through which the address still reaches the
+original holder. An own entry naming the same connection as the rule changes
+nothing: the new holder of the address can still claim the account. Removing
+the rule or changing an entry takes effect only when Core restarts. Review the
+pending accounts, deployment operators first, before adding a rule; prefer
+local setup for operators who must not depend on the rule; and remove the rule
+once the accounts it was meant for have signed in.
+
+### 3.14 A declared provider guarantee makes the directory the address authority
+
+Hivemind links a first OIDC sign-in to an account by e-mail address and
+requires that address to be verified. A connection proves it either with a
+signed field (`email_attestation` kind `verified_claim`) or, when the
+operator declares it, with the provider's guarantee (kind
+`documented_provider_guarantee`, with a mandatory written `evidence`). The
+second kind is off unless written for a connection and applies to that
+connection only. With it, the address of a valid token counts as verified
+at sign-in, at step-up and for the address update at sign-in; an
+`email_verified` the provider does send must still be true, and every other
+check is unchanged: signature, exact issuer (another organization of the
+same provider is refused), audience, nonce, PKCE, required claims, admitted
+domains compared exactly, pending-account assignments, existing bindings,
+both sign-in profiles.
+
+* **Trust decision**: for such a connection, the provider's directory is the
+  authority for addresses. Whoever can write the address attribute in that
+  directory can present any address of an admitted domain; at a first
+  sign-in this can link a pending account assigned to that connection that
+  carries the address, or create an account under it. Accounts already
+  bound to a subject, and active accounts, cannot be taken this way.
+  Functions that rely on a verified address, such as matching a
+  Claude-issued identity by e-mail, trust it too.
+* **Lifted on purpose**: the security audit of November 2026 recorded as a
+  protection that a `documented_provider_guarantee` connection could never
+  sign in (fail closed). That property is lifted by the owner's
+  decision, so that providers that never send a verified-email field can be
+  used under an explicit operator declaration.
+* **Deployer responsibility**: declare the guarantee only for a provider
+  whose directory your organization controls (for example a
+  single-organization directory where only your administrators set the
+  address and only your own verified domains can be set), keep the
+  connection's admitted domains to those domains, and keep `evidence`
+  accurate. Use `verified_claim` whenever the provider sends a proof field.
+  Details are in
+  [`AUTH17_OIDC_CONNECTIONS_FILE.md`](AUTH17_OIDC_CONNECTIONS_FILE.md#how-the-providers-address-counts-as-verified).
+
 ---
 
 ## 4. `long` / graph memory — local-only credentials & config

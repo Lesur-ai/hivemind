@@ -318,8 +318,15 @@ def test_all_core_settings_are_explicitly_classified(settings):
         with pytest.raises(DraftRefused, match='setting_not_editable'):
             validate_settings_changes(settings, CORE_FIELDS, {key: 'different'})
     from live_mem.core.configuration import mesh_rows
-    from live_mem.mesh.config import _MESH_ENV_NAMES
-    assert {row['key'] for row in mesh_rows()} | {'HIVEMIND_MESH_ENABLED'} == set(_MESH_ENV_NAMES)
+    from live_mem.core.operating_limits import fixed_rows
+    from live_mem.mesh.config import _MESH_ENV_NAMES, MESH_INVITATION_TTL_ENV
+    # The retired invitation-lifetime key is read only to be refused or ignored; it is no setting.
+    assert {row['key'] for row in mesh_rows()} | {'HIVEMIND_MESH_ENABLED', MESH_INVITATION_TTL_ENV} == set(_MESH_ENV_NAMES)
+    limit = next(row for row in fixed_rows('core') if row['key'] == 'live_mem.mesh.config.MESH_INVITATION_TTL_SECONDS')
+    assert (limit['value'], limit['unit'], limit['source'], limit['editable']) == (3600, 'seconds', 'version_constant', False)
+    note = next(row for row in fixed_rows('core') if row['key'] == 'live_mem.core.short_capacity.MAX_NOTE_BYTES')
+    assert (note['value'], note['source'], note['editable']) == (1024**2, 'version_constant', False)  # #3744
+    assert not any(row['key'].endswith(('MAX_ACTIVE_OBJECTS', 'MAX_ACTIVE_BYTES')) for row in fixed_rows('core'))
 
 
 def test_authority_settings_are_read_only_and_hide_dsn_file(settings):
@@ -497,3 +504,32 @@ def test_complete_configurable_inventory_is_not_reduced_to_convenience_keys(sett
               for row in rows if row['editable'] and not row.get('origin_only')}
     normalized, removals = validate_settings_changes(settings, CORE_FIELDS, values)
     assert set(normalized) | set(removals) == set(values)
+
+
+@pytest.mark.parametrize('hourly, analytics, local, state, reason', [
+    (False, True, False, 'off', None),
+    (True, True, False, 'running', None),
+    (True, False, False, 'blocked', 'analytics disabled'),
+    (True, True, True, 'blocked', 'local mode off'),
+])
+def test_configuration_shows_the_effective_state_of_hourly_summaries(settings, monkeypatch, hourly, analytics, local, state, reason):
+    # #3742: computed from the running process, not from the static definition.
+    import live_mem.core.local_mode as local_mode
+    monkeypatch.setattr(local_mode, 'local_mode_active', lambda: local)
+    settings.hourly_summaries_enabled, settings.analytics_enabled = hourly, analytics
+    profile = ResolvedChatProfile('openai-compatible', 'openai-compatible', 'https://models.example/v1',
+                                  'SENTINEL-PROFILE-KEY', 'm', 65536, 4096, 0.2, 'low')
+    rows = {row['key']: row for row in configuration_snapshot(settings, InferenceConfig(profile, None, False))['entries']}
+    row = rows['HOURLY_SUMMARIES_ENABLED']
+    assert (row['effective_state'], row['effective_reason']) == (state, reason)
+    assert row['value'] is hourly and row['state'] == 'active'
+    assert ('blocked' in row['help']) is (state == 'blocked')
+    assert rows['ANALYTICS_ENABLED']['effective_state'] == ('running' if analytics else 'off')
+    assert 'effective_state' not in rows['MCP_SERVER_PORT']
+
+
+def test_configuration_reports_a_missing_chat_profile_for_hourly_summaries(settings):
+    settings.hourly_summaries_enabled, settings.analytics_enabled = True, True
+    rows = {row['key']: row for row in configuration_snapshot(settings, InferenceConfig(None, None, False))['entries']}
+    assert (rows['HOURLY_SUMMARIES_ENABLED']['effective_state'], rows['HOURLY_SUMMARIES_ENABLED']['effective_reason']) == (
+        'blocked', 'no chat profile')

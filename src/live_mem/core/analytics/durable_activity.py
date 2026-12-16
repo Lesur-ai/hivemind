@@ -13,8 +13,9 @@ from .activity import MEASURES, count
 from .index import OpRow
 
 FAMILIES = frozenset({'consolidation', 'compaction'})
-MAX_JOBS = 10_000
-MAX_SPACES = 1000
+# #3778: jobs are read one space at a time, in pages, never refused for their
+# number of jobs or spaces. A page is the bound of one query, not of the view.
+PAGE_JOBS = 1000
 # These rows are never emitted by a writer or classified as process-local work.
 SOURCE_ID = '0' * 32
 
@@ -197,12 +198,18 @@ def _usage(row, job, start, cutoff):
 
 
 def _snapshot(store, scopes, partitions, start, cutoff):
-    rows = store.read(None, lambda q: q.maintenance_activity_jobs(scopes, start, cutoff, MAX_JOBS + 1))
-    if len(rows) > MAX_JOBS:
-        raise ValueError('maintenance_activity_limit')
+    """Every maintenance job of the scopes, in one read transaction (one snapshot).
+
+    Each space is read on its own, in keyset pages (#3778): with the space
+    fixed, ``jobs_space_fifo(tenant_id, space_id, enqueue_seq)`` returns the
+    rows in order and stops at the page, so a page costs one page of rows on
+    every dialect. Each page is folded into the projection at once, so memory
+    holds one page of rows plus the derived projection, never every raw row.
+    """
     operations, gaps, usage, unknown = [], [], [], []
     start_time, end_time = rec.parse_time(start), rec.parse_time(cutoff)
-    for row in rows:
+
+    def fold(row):
         minutes, spans = _usage(row, JobRepository.project(row), start_time, end_time)
         usage.extend(minutes)
         unknown.extend((row['space_id'], a, b) for a, b in spans)
@@ -216,8 +223,25 @@ def _snapshot(store, scopes, partitions, start, cutoff):
             if left < right:
                 family = 'compaction' if job['kind'] == 'compaction' else 'consolidation'
                 gaps.append(Gap(job['space_id'], family, left, right, 'maintenance_unbound'))
-            continue
+            return
         operations.extend(_rows(row, partitions[row['space_id']], cutoff))
+
+    def collect(q):
+        for scope in scopes:
+            batch, after = (scope,), None
+            while True:
+                rows = q.maintenance_activity_jobs(batch, start, cutoff, PAGE_JOBS, after)
+                keys = [(row['space_id'], row['enqueue_seq']) for row in rows]
+                if keys != sorted(set(keys)) or (after is not None and keys and keys[0] <= after):
+                    # A page that does not strictly advance would loop or repeat: fail closed.
+                    raise ValueError('maintenance_activity_order')
+                for row in rows:
+                    fold(row)
+                if len(rows) < PAGE_JOBS:
+                    break
+                after = (rows[-1]['space_id'], rows[-1]['enqueue_seq'])
+
+    store.read(None, collect)
     return Projection(operations, tuple(gaps), tuple(usage), tuple(unknown))
 
 
@@ -225,10 +249,8 @@ async def read(store, generations, *, start, cutoff):
     """One bounded read transaction, plus safe operation shaping off-loop."""
     if not generations or cutoff <= start:
         return Projection([])
-    if len(generations) > MAX_SPACES:
-        raise ValueError('maintenance_activity_scope_limit')
     scopes = tuple((space, _utc(generation.created_at), generation.gen, _utc(generation.started_at))
-                   for space, generation in generations.items())
+                   for space, generation in sorted(generations.items()))
     partitions = {space: generation.gen for space, generation in generations.items()}
     result = await offload_read(store, _snapshot, store, scopes, partitions, _utc(start), _utc(cutoff))
     gaps = list(result.gaps)

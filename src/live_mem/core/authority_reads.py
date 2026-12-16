@@ -27,16 +27,17 @@ _KEYS = {
     'operator_grants': ('user_id',),
     'agent_operator_grants': ('agent_id',), 'oidc_challenges': ('challenge_id',),
     'consolidation_consents': ('tenant_id', 'space_id', 'space_incarnation'),
+    'space_auto_consolidation': ('tenant_id', 'space_id'),
     'command_receipts': ('parent_request_id',),
     'audit_bindings': ('binding_id',), 'claude_verified_emails': ('user_id',),
-    'claude_provisioned_users': ('user_id',), 'claude_tenant_trust': ('tenant_id',), 'claude_tenant_domains': ('tenant_id',), 'claude_agent_bindings': ('tenant_id', 'user_id'),
+    'claude_provisioned_users': ('user_id',), 'claude_tenant_trust': ('tenant_id',), 'claude_tenant_domains': ('tenant_id',), 'oauth_dcr_profiles': ('tenant_id',), 'claude_agent_bindings': ('tenant_id', 'user_id'),
     'claude_access': ('credential_id',),
 }
 _TENANT_TABLES = frozenset((
     'tenant_members', 'credentials', 'agents', 'groups', 'group_members', 'projects',
     'space_bindings', 'spaces', 'space_maintenance', 'tenant_maintenance', 'grants', 'browser_sessions', 'oauth_clients',
     'oauth_grants', 'publications', 'publication_revisions',
-    'consolidation_consents', 'command_receipts', 'claude_tenant_trust', 'claude_tenant_domains', 'claude_agent_bindings', 'claude_provisioned_users', 'claude_access',
+    'consolidation_consents', 'space_auto_consolidation', 'command_receipts', 'claude_tenant_trust', 'claude_tenant_domains', 'oauth_dcr_profiles', 'claude_agent_bindings', 'claude_provisioned_users', 'claude_access',
 ))
 _RESOLVES = {
     'credential': ('credentials', 'secret_hash'),

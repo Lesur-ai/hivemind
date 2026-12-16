@@ -1,8 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Banner, Button, Collapsible, Dialog, DialogClose, Link, Lozenge, Spinner } from '@lesur-ai/hivemind-ui';
 import { Time } from './parts.jsx';
 import { activityHash } from '../activity-route.js';
-import { archiveIndexReason, captureStatus, countText, documentsStatus } from './status-model.js';
+import { archiveIndexReason, captureStatus, countText, documentsStatus, vaultHref } from './status-model.js';
 import { archiveReindexAvailable } from './job-actions.js';
 
 const present = value => value !== null && value !== undefined && value !== '';
@@ -62,6 +62,11 @@ export function DocumentsStatus({ snapshot }) {
     {status.partial ? <Banner status="warning" title="Partial LONG status">Some data may be unavailable, so these figures are lower bounds.</Banner> : null}
     {connection.banner ? <Banner status={connection.banner.status} title={connection.banner.title}>
       {connection.banner.copy}{connection.message ? <span className="hm-lstat-server">{connection.message}</span> : null}
+    </Banner> : null}
+    {/* #3511: the two indexes are rebuilt separately, and Reindex on this tab covers the documents only. */}
+    {status.vaultHold ? <Banner status="warning" title="Memory Vault index needs rebuilding"
+      actions={<Link href={vaultHref(snapshot.identity.spaceId)}>Open Memory Vault</Link>}>
+      {archiveIndexReason(status.vaultHold)} Reindexing documents does not rebuild the Memory Vault index.
     </Banner> : null}
     <Dialog open={diagnostics} onOpenChange={setDiagnostics} size="lg" title="Documents diagnostics"
       description="Connection, configuration and projection details of this space's LONG documents." footer={<DialogClose>Close</DialogClose>}>
@@ -150,6 +155,9 @@ export function ArchiveReindex({ snapshot, section }) {
   const canRebuild = section?.status === 'ready' && archiveReindexAvailable(data);
   const showOutcome = outcome && (outcome.status !== 'ok' || !needsRebuild || section?.status !== 'ready');
   const refresh = () => { void snapshot.refresh?.()?.catch?.(() => {}); };
+  const region = useRef(null);
+  // A rebuild removes or disables the button that opened the dialog: its outcome takes the focus.
+  useEffect(() => { if (outcome) region.current?.focus({ preventScroll: true }); }, [outcome]);
   async function submit() {
     setBusy(true);
     let result;
@@ -157,7 +165,7 @@ export function ArchiveReindex({ snapshot, section }) {
     setOutcome(result); setBusy(false); setOpen(false); refresh();
   }
   if (!needsRebuild && !outcome) return null;
-  return <div className="hm-lstat">
+  return <div ref={region} tabIndex={-1} role="group" aria-label="Memory Vault index status" className="hm-lstat">
     {needsRebuild && !(showOutcome && outcome.status === 'ok') ? <Banner status="warning" title="Memory Vault index needs rebuilding"
       actions={canRebuild && outcome?.status !== 'unknown'
         ? <Button variant="secondary" size="sm" disabled={busy || snapshot.busy} onClick={() => setOpen(true)}>Rebuild Memory Vault index…</Button>

@@ -43,6 +43,56 @@ async def test_unbound_archive_status_requires_verified_empty_pin_inventory(
     case.client.call_tool.assert_not_awaited()
 
 
+@pytest.mark.parametrize('reply, expected', [
+    ('absent', ('not_connected', None)),
+    ({'status': 'ok', 'capture_count': 0}, ('known', 0)),
+    ({'status': 'ok', 'capture_count': 3, 'document_count': 17}, ('known', 3)),
+    ({'status': 'ok', 'document_count': 17}, ('unknown', None)),
+    ({'status': 'ok', 'capture_count': True}, ('unknown', None)),
+    ({'status': 'error'}, ('unavailable', None)),
+    ('timeout', ('unavailable', None)),
+])
+async def test_vault_counts_classify_archive_capture_results(archive_case, monkeypatch, reply, expected):
+    import asyncio
+    from live_mem.auth.context import current_token_info, graph_session_caller
+    from live_mem.core import auth_runtime, graph_bridge
+
+    c = archive_case
+    if reply != 'absent':
+        assert (await c.engine.prepare_archive_ingest('space-a', preimage_id='capture-1'))['status'] == 'ok'
+    before = c.storage.snapshot()
+    previous = c.client.call_tool.side_effect
+    seen = []
+
+    async def read(tool, arguments):
+        if tool == 'memory_stats':
+            seen.append((arguments, graph_session_caller()))
+            if reply == 'timeout':
+                await asyncio.Event().wait()
+            return reply
+        return await previous(tool, arguments)
+
+    c.client.call_tool.side_effect = read
+    monkeypatch.setattr(auth_runtime, 'get_auth_runtime', lambda: object())
+    if reply == 'timeout':
+        monkeypatch.setattr(graph_bridge, '_SPACE_LONG_TIMEOUT', .1)
+    token = current_token_info.set(dict(type='auth17', mode='browser', session_id='session',
+                                        user_id='owner', binding_id=None))
+    try:
+        row = (await c.bridge.vault_counts(['space-a']))['space-a']
+    finally:
+        current_token_info.reset(token)
+    assert (row['state'], row['documents']) == expected
+    assert c.storage.snapshot() == before and graph_session_caller() is None
+    if reply == 'absent':
+        assert seen == []
+    else:
+        [(arguments, caller)] = seen
+        pin = await read_archive_pin(c)
+        assert arguments == {'memory_id': pin['memory_id'], 'archive_captures': True}
+        assert caller['session_id'] == 'session' and caller['space_id'] == 'space-a'
+
+
 async def storage_pin(storage, memory_id, space_id="space-a"):
     return await storage.get_json(f"{space_id}/_mid_archive_bindings/{memory_id}.json")
 
@@ -678,11 +728,9 @@ async def test_exact_metadata_write_invalidates_archive_pin_when_settled(archive
     assert bridge._archive_meta_generation['space-a'] == generation + 2
 
 
-@pytest.mark.parametrize('version', [1, 2])
-async def test_pending_files_use_the_real_pinned_job_read_without_provisioning(archive_case, version):
-    from live_mem.core.mid_archive import pending_files, prepare_mid_archive, source_path, space_identity
+async def prepare_recorded_job(c, version, job_id):
+    from live_mem.core.mid_archive import prepare_mid_archive, source_path, space_identity
     import hashlib
-    c = archive_case
     capture = 'space-a/2026-10-27T06-41-43-' + 'a' * 32
     await c.storage.put('_backups/' + capture + '/bank/activeContext.md', 'private captured content')
     docs = [{'bank_path': 'activeContext.md', 'sha256': hashlib.sha256(b'private captured content').hexdigest(), 'size_bytes': 24}]
@@ -692,8 +740,16 @@ async def test_pending_files_use_the_real_pinned_job_read_without_provisioning(a
     record = await c.storage.get_json(key)
     record['version'] = version
     record['binding_sha256'] = space_identity(await c.storage.get_json('space-a/_meta.json'), 'space-a', archive=version == 2)[1]
-    record['jobs'] = {source_path(record, docs[0]): 'recorded-job'}
+    record['jobs'] = {source_path(record, docs[0]): job_id}
     await c.storage.put_json(key, record)
+    return capture, key, marker, record, docs
+
+
+@pytest.mark.parametrize('version', [1, 2])
+async def test_pending_files_use_the_real_pinned_job_read_without_provisioning(archive_case, version):
+    from live_mem.core.mid_archive import pending_files, source_path
+    c = archive_case
+    capture, _, marker, record, docs = await prepare_recorded_job(c, version, 'recorded-job')
     original = c.client.call_tool.side_effect
     async def read(name, arguments):
         if name == 'ingest_job_list':
@@ -1459,7 +1515,7 @@ async def test_operator_archive_health_is_bound_to_pin_and_returns_no_content(ar
     graph = observers.LongView('unavailable', 'timeout', None, 'stale', None)
     result = await operator_health.inspect_space(runtime, space, caller)
     assert not result['complete'] and result['incidents'] == []
-    from live_mem.core.mid_archive import INFERENCE_RETRY_LIMIT, prepare_mid_archive
+    from live_mem.core.mid_archive import WARN_AFTER_FAILURES, prepare_mid_archive
     import hashlib
     capture = 'space-a/2026-10-27T06-41-43-' + 'b' * 32
     await c.storage.put('_backups/' + capture + '/bank/note.md', 'x')
@@ -1468,7 +1524,7 @@ async def test_operator_archive_health_is_bound_to_pin_and_returns_no_content(ar
     record = await c.storage.get_json(key)
     graph = observers.LongView('known', None, 0, 'fresh', None)
     for code, failures, expected in [('projection_unavailable', 1, False), ('inference_rate_limited', 1, False),
-                                      ('projection_unavailable', INFERENCE_RETRY_LIMIT, True), ('route_refused', 1, True)]:
+                                      ('projection_unavailable', WARN_AFTER_FAILURES, True), ('route_refused', 1, True)]:
         await c.storage.put_json(key, dict(record, error=code, failures=failures))
         health = await operator_health.inspect_space(runtime, space, caller)
         assert health['complete']
@@ -1538,3 +1594,80 @@ async def test_archive_health_observes_only_the_latest_attempt_on_this_incarnati
             await (await db.run('MATCH (n) WHERE (n:Memory AND n.id=$id) OR (n:Document AND n.memory_id=$id) '
                                 'DELETE n', id=memory)).consume()
         await driver.close()
+
+
+@pytest.mark.parametrize("manage", [False, True])
+async def test_browser_retry_session_proves_pinned_job_read(archive_case, monkeypatch, manage):
+    from uuid import uuid4
+    from live_mem.auth import context
+    from live_mem.core import auth_runtime, auth_maintenance, graph_bridge
+    from live_mem.core.engines import EngineRegistry
+    from live_mem.core.locks import LockManager
+    from live_mem.core.memory_id import derive_memory_id
+    from live_mem.core.mid_archive_projection import MidArchiveProjector
+
+    c = archive_case
+    await local_archive_case(c, monkeypatch, binding="embedded")
+    primary = derive_memory_id("space-a")
+    meta = await c.storage.get_json("space-a/_meta.json")
+    meta["graph_memory"]["memory_id"] = primary
+    await c.storage.put_json("space-a/_meta.json", meta)
+    c.remote[primary] = {**c.remote.pop("documentary"), "id": primary}
+    capture, key, pin, record, _ = await prepare_recorded_job(c, 2, "old-job")
+    record.update(error="projection_unavailable", failures=3, next_attempt_at=1)
+    await c.storage.put_json(key, record)
+    before = c.storage.snapshot()
+    worker = MidArchiveProjector(storage=c.storage, long_engine=c.engine,
+        registry=EngineRegistry(storage=c.storage), locks=LockManager())
+    caller = dict(session_id=str(uuid4()), user_id=str(uuid4()), binding_id=str(uuid4()))
+    info = dict(caller, type="auth17", mode="browser")
+    # No Mesh binding or archive-policy override on this DirectLocal space.
+    authority = SimpleNamespace(read=Mock(return_value=False))
+    runtime = SimpleNamespace(authority=authority, state="ready", native_route_ready=True,
+                              authority_snapshot=lambda: SimpleNamespace(tables={"spaces": []}),
+                              mid=SimpleNamespace(authorize=AsyncMock(), facade=AsyncMock(return_value=c.storage)))
+    monkeypatch.setattr(auth_runtime, "get_auth_runtime", lambda: runtime)
+    monkeypatch.setattr(context, "get_effective_token_info", lambda: info)
+    rights = {"read", "write", "manage"} if manage else {"read", "write"}
+    monkeypatch.setattr(auth_maintenance, "read_authority", AsyncMock(return_value=rights))
+    embedded = graph_bridge.GraphMemoryClient("https://GRAPH.EXAMPLE.COM", "test-secret")
+    header = "X-Hivemind-Auth17-Session-Caller"
+    seen = []
+    previous = c.client.call_tool.side_effect
+
+    async def transport(name, args):
+        seen.append((name, args, embedded._headers.get(header)))
+        if name == "ingest_job_status":
+            return {"status": "not_found"}
+        return await previous(name, args)
+
+    c.client.call_tool.side_effect = transport
+    read_job = c.engine.archive_ingest_status
+
+    async def check_missing_job(*args):
+        job = await read_job(*args)
+        assert job["status"] == "not_found"
+        return job
+
+    monkeypatch.setattr(c.engine, "archive_ingest_status", check_missing_job)
+    result = await auth_maintenance.call(
+        worker.retry_capture, "mid_archive_retry", "space-a", ("space-a", capture), {},
+    )
+    assert context.graph_session_caller() is None and header not in embedded._headers
+    if not manage:
+        assert result["status"] == "error" and not seen
+        runtime.mid.authorize.assert_not_awaited()
+        runtime.mid.facade.assert_not_awaited()
+        assert c.storage.snapshot() == before
+        return
+    runtime.mid.authorize.assert_awaited_once()
+    runtime.mid.facade.assert_awaited_once_with(*runtime.mid.authorize.await_args.args)
+    assert result["outcome"] == "accepted" and result["resumed"] is True
+    scheduled = await c.storage.get_json(key)
+    assert scheduled["error"] is None and scheduled["failures"] == scheduled["next_attempt_at"] == 0
+    assert scheduled["jobs"] == record["jobs"] and not scheduled.get("completed")
+    assert not any(name in ("memory_create", "memory_ingest_batch_async") for name, _, _ in seen)
+    assert ("memory_embedding_status", {"memory_id": pin["memory_id"]}) in [row[:2] for row in seen]
+    assert seen[-1][:2] == ("ingest_job_status", {"job_id": "old-job", "expected_memory_id": pin["memory_id"]})
+    for _, _, proof in seen:
+        assert proof and json.loads(proof) == dict(caller, space_id="space-a", memory_id=primary)

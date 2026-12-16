@@ -29,39 +29,57 @@ should apply. The relevant decision boundaries are summarized in the
   mandatory, derived-only, non-authoritative component (ADR-0019 / ADR-0010).
 
 
-## Authority store upgrade to schema 5
+## Authority store upgrade to schema 7
 
 Existing SQLite and PostgreSQL stores using an earlier schema require an offline
-upgrade before starting a Core image that requires schema 5. Stop Core and its
-workers, preserve a pre-upgrade backup and use the new image or checkout. For a
-schema 1 store, run the steps in order:
+upgrade before starting a Core image that requires schema 7. Stop Core and its
+workers, preserve a pre-upgrade backup and use the new image or checkout. Run one
+command for any store at schema 1 through 6. From 1.7.2 (schema 5), it
+applies steps 6 and 7 in order.
 
 ```bash
-python -m live_mem.core.maintenance_cli migrate --to-version 2 \
-  --confirm-core-stopped --output-directory /path/to/private-snapshots \
-  --store-path /path/to/authority.sqlite
-python -m live_mem.core.maintenance_cli migrate --to-version 3 \
-  --confirm-core-stopped --output-directory /path/to/private-snapshots \
-  --store-path /path/to/authority.sqlite
-python -m live_mem.core.maintenance_cli migrate --to-version 4 \
-  --confirm-core-stopped --output-directory /path/to/private-snapshots \
-  --store-path /path/to/authority.sqlite
-python -m live_mem.core.maintenance_cli migrate --to-version 5 \
+python -m live_mem.core.maintenance_cli migrate --to-version 7 \
   --confirm-core-stopped --output-directory /path/to/private-snapshots \
   --store-path /path/to/authority.sqlite
 ```
 
-Start at the command for the next schema version if the store is already on schema 2, 3 or 4.
+The command verifies the audit chain, writes and reads back one snapshot of
+the starting store, then commits each step with its own `authority.migrate`
+event. It verifies the full chain and checks integrity at the end.
+
 Schema 5 adds the per-tenant Claude Auto-connect domains; every tenant starts
 with an empty list, which admits no Claude assertion until an operator sets it
 (see [Claude Auto-connect domains](AUTH17_OAUTH_MCP.md#claude-auto-connect-domains)).
+Schema 6 adds the hosted Dynamic Client Registration profile that operators set
+in the Portal. It starts empty: a `dcr` object in the OAuth policy file keeps
+serving until an operator saves a profile (see
+[Enable hosted Dynamic Client Registration](AUTH17_OAUTH_MCP.md#enable-hosted-dynamic-client-registration)).
+Schema 7 (#3727, the step of #3721) makes automatic consolidation follow the
+instance setting `AUTO_CONSOLIDATION_THRESHOLD`: the deployment runs it under
+its own identity, with no user consent and no run quota. The step adds each
+space's own setting (`space_auto_consolidation`), present or absent, and
+converts the 1.7 consents with one rule: an active consent (`revoked_at` NULL)
+with an explicit threshold (`0` or a number) for the space's active incarnation
+becomes the space's setting; every other row (a `NULL` threshold, any revoked
+row, including an operator stop and a removed member, a stale or retired
+incarnation) leaves none. Every consent row is then deleted and
+`consolidation_consents` is closed to writes. The step records the number of
+settings it wrote as `count` in its `authority.migrate` event. A read-only
+`migrate-preflight --to-version 7` (same store options) reports
+`automatic_consolidation: {converted, dropped}` without changing anything.
+**After the upgrade, every space without a setting starts consolidating
+automatically** (see
+[Automatic consolidation after 1.7.3](product/operate/upgrade.md#automatic-consolidation-after-173)).
 
 For PostgreSQL, replace `--store-path` with `--postgres-dsn-file` and
-`--postgres-schema`, and use a `pg_dump` compatible with the server. The command
-verifies the authority, saves a snapshot at the previous version, and commits
-the migration and its audit event together. Preserve the original snapshot with
-the old tooling. A rollback to the old image requires restoring that snapshot
-and discards changes written after the upgrade.
+`--postgres-schema`, and use a `pg_dump` compatible with the server.
+
+If a multi-step upgrade fails, keep Core stopped. The error names the snapshot and reports
+the current schema version if readable. If step 7 rolls back, the store stays
+at schema 6. Correct the cause and repeat the same command to continue from
+there. Each retry takes a new snapshot. To return to 1.7.2, restore the first
+schema 5 snapshot with its manifest and matching binary into an empty store.
+Going back discards subsequent changes.
 
 Claude Auto-connect admits at most 16 unrevoked, unexpired Claude access tokens
 per owned agent. Revoking a token frees a slot immediately. Qualify the real

@@ -47,8 +47,9 @@ isolation has not yet been audited in depth: we recommend not treating it as air
 
 **Tenant member roles.** Each member is a `manager` or a `member`. Membership is what
 counts: it lets the person select the tenant for a session, and their groups, owned
-agents and personal space in that tenant depend on it. In 1.7.0 the `manager` role grants
-no right that `member` lacks. Creating, renaming or suspending a tenant and adding,
+agents and personal space in that tenant depend on it. Since 1.7.3 the `manager` role
+grants one right that `member` lacks: creating a shared space of the tenant from the Portal
+(#3814, see [native space lifecycle](NATIVE_SPACE_LIFECYCLE.md)). Creating, renaming or suspending a tenant and adding,
 re-roling or removing a member require a deployment operator grant, whatever the role; a
 manager without one is refused. The session read reports `tenant_admin: true` for a
 manager and for an operator who is a member, but the Portal shows the **Claude
@@ -359,11 +360,15 @@ memory operations of its selected tenant with
 - every project, and the current grants on each space and project (recipient kind
   and ID, actions); grants of deleted groups and revoked grants are not listed;
 - each space's settings held by the authority: MID file threshold and archive
-  preference (`null` when the instance default applies), the automatic
-  consolidation consent of the current incarnation (enabled, threshold, who
-  consented, and its `authorization_id`, which identifies that consent: every
-  save creates a new one) and any maintenance pause (space or tenant, mode,
-  time);
+  preference (`null` when the instance default applies), automatic
+  consolidation (`source`: `space` or `instance`; effective `threshold`, 0 when
+  disabled; the space's `override`, `null` when it inherits, #3721; the list
+  makes no object read for it) and any maintenance pause
+  (space or tenant, mode, time);
+- the opened space's automatic consolidation `state` and `reason` come with its
+  `space-setup?space=` read, from the same status the space page shows, read
+  again at each opening and never cached; `unavailable` when that read fails
+  (#3721);
 - for each space, the number of consolidations, compactions and ingestions
   (LONG document and MID-archive projection work) that succeeded, failed or
   partly failed in the window, with the time and category of the last failure.
@@ -430,15 +435,15 @@ on 2026-11-10; nothing else is reachable this way:
 | --- | --- | --- |
 | `mid_file_threshold_bytes` | an integer from 1 to 2^53-1, or `null` for the instance default | MID compaction target per bank file, used by the next compaction |
 | `mid_archive_enabled` | `false`, or `null` for the instance policy | `false` stops new MID-to-LONG archive projections; retained captures stay pending. `true` is refused: a space can only opt out of the instance policy |
-| `automatic_consolidation` | `"stop"` | revokes the current consent: no new automatic consolidation or follow-up compaction. A run in progress may leave work for the existing manual recovery, as when a manager saves `0` |
+| `automatic_consolidation` | `"stop"` | writes the space's override `0` (#3721): no new automatic consolidation or follow-up compaction. A run in progress may leave work for the existing manual recovery, as when a manager saves `0` |
 
 Submit `POST /api/auth17/browser/access/actions` with route `space-settings`
 and request `{space_id, space_created_at, expected, changes}`. `changes` holds
-the settings to change, either MID settings or the consent stop, not both;
+the settings to change, either MID settings or the automatic stop, not both;
 `expected` holds, for the same keys, the values the operator saw in
-`GET /api/auth17/browser/operations` (for the consent: its `authorization_id`,
-so that a delayed stop never revokes a consent a manager saved again, even with
-the same user and threshold). `space_created_at` is the space's creation time from the same
+`GET /api/auth17/browser/operations` (for the stop: `{override}`, the space's
+own value or `null` when it inherits, so that a delayed stop never overrides a
+setting a manager changed since). `space_created_at` is the space's creation time from the same
 read. The route needs a step-up, like the operator's other rights changes.
 
 The change is refused, and nothing is written:
@@ -449,11 +454,12 @@ The change is refused, and nothing is written:
   space. An agent has no browser session and is refused before any route;
 - `503 control_conflict` when a value no longer matches `expected`, the space
   was recreated under the same ID, is retiring or bound to Mesh (whose spaces
-  ignore these MID overrides), or the current consent is not the one named
-  (already stopped, or saved again since);
+  ignore these MID overrides), or the space's current override is not the one
+  named (changed since);
 - `400 control_input` for any other key or value, including `true` for the
   archive, enabling or retuning automatic consolidation, a value equal to the
-  one seen, or MID settings and the consent stop in one request.
+  one seen (a stop of a space already at `0`), or MID settings and the stop in
+  one request.
 
 An accepted change, its audit event (`space_mid_policy_set` or
 `automatic_policy_stop`, naming the operator, the space and the time) and its
@@ -464,8 +470,8 @@ values are in the space row and in the operations read; the audit event carries
 no values, since the store's audit detail is a closed list this change does not
 extend. The change reads no object, creates no grant and leaves the operator
 without `read`, `write` or `manage` on the space. Enabling or retuning automatic
-consolidation stays with a user holding `manage`, `read` and `write`, because
-the consent is the authority automatic MID writes run under. Rules, description,
+consolidation stays with a user holding `manage`, `read` and `write`; the
+deployment, not that user, runs automatic consolidation. Rules, description,
 ontology, LONG connection, publication policy, bindings, grants, retirement,
 maintenance pauses and operations (relaunch, cancel, reindex) are not part of
 this list.
@@ -579,23 +585,28 @@ second login:
   spaces. Access is omitted in local mode.
 - **Automatic consolidation threshold** (`space_auto_consolidation`) uses the
   same Google/OIDC or local session and current per-space manage/read/write
-  rights. Saving explicitly configures durable, purpose-bound authorization;
-  no browser cookie or agent credential becomes the worker identity. Settings
-  and the existing Configuration space panel expose actual execution and its
-  durable result. Unconfigured native spaces stay disabled; `0` stops new work.
-  The producer checks the relational authority every polling pass and only
-  reads object storage for active spaces with matching, enabled consent, or
-  to observe an already retained uncertain automatic-control attempt. Disabled
-  consent does not authorize settlement or resubmission: unresolved audit holds
-  remain blocking until operator settlement. The producer waits 30 seconds
-  between passes; enabling a policy is discovered on the next pass. Candidate
-  selection never replaces fresh permission, incarnation or Mesh checks at admission.
-  Native 1.7.0 automatic effect allocation scales with the actual note packet
-  and compaction inventory, while the three-start quota per authorization/epoch
-  and eight bank effects per batch remain. `automation_capacity` is an explicit
-  quota pause. Saving an idle policy creates a new consent and fresh quota;
-  restarting does not reset an existing consent's consumed starts.
-  Unsupported routes and lost authority remain visibly unavailable/blocked.
+  rights. Saving writes the space's own setting, which names no user; no
+  browser cookie or agent credential becomes the worker identity. The
+  deployment runs automatic consolidation under the instance policy (#3721):
+  every space without its own setting inherits `AUTO_CONSOLIDATION_THRESHOLD`,
+  with no consent and no run quota. Settings and the existing Configuration
+  space panel expose actual execution and its durable result; `0` stops new
+  work. The producer checks the relational authority every polling pass and
+  only reads object storage for active, local spaces whose effective threshold
+  is above 0, or to observe an already retained uncertain automatic-control
+  attempt. A disabled space costs nothing; a space below its threshold costs
+  one key-only listing of its SHORT prefix per pass and no object read. At
+  most four automatic jobs this producer admitted are
+  counted at a time (a fixed bound on this line); after a Core restart, jobs queued before it are not
+  counted, so the first passes can admit up to one bound more. Passes
+  never overlap: the next one starts 30 seconds after the previous ends. A disabled policy does not authorize settlement or resubmission:
+  unresolved audit holds remain blocking until operator settlement. The
+  producer waits 30 seconds between passes; a change is discovered on the next
+  pass. Candidate selection never replaces fresh policy, incarnation or Mesh
+  checks at admission and at every effect. Automatic effect allocation scales
+  with the actual note packet and compaction inventory, as a planning preview
+  that never refuses a run. Unsupported routes and a policy that no longer admits the space
+  remain visibly unavailable/blocked.
   See [maintenance](PORTAL_MAINTENANCE.md) for pending recovery and rollback.
 - **Manual LONG binding** (`long_connect`, `long_disconnect`) is excluded from the
   human Portal journey, and no Portal control calls them. A custom Graph binding

@@ -1,6 +1,7 @@
 """Portable provider shapes for ingestion. Source grounding and vocabulary stay local."""
 
 import json
+from copy import deepcopy
 
 
 def parse_json(raw):
@@ -95,3 +96,33 @@ def graph_schema(*, temporal=False, repair=False):
         occurrences=_array(occurrence),
     )
     return {**_object(properties), "$defs": definitions}
+
+
+# Keep each enum within the portable gateway limit. The union still contains
+# every label, including fallbacks.
+_ENUM_BRANCH_SIZE = 250
+
+
+def _label_schema(labels):
+    ordered = sorted(labels)
+    if len(ordered) <= _ENUM_BRANCH_SIZE:
+        return {"type": "string", "enum": ordered}
+    return {"anyOf": [
+        {"type": "string", "enum": ordered[start:start + _ENUM_BRANCH_SIZE]}
+        for start in range(0, len(ordered), _ENUM_BRANCH_SIZE)
+    ]}
+
+
+def frozen_graph_wire_schema(shape, entity_types, relation_types):
+    """Constrain generation without changing the local normalization contract."""
+    schema = deepcopy(shape)
+    properties = schema["properties"]
+    properties["entities"]["items"]["properties"]["type"] = _label_schema(entity_types)
+    relation_label = _label_schema(relation_types)
+    if "occurrences" in properties:
+        definitions = schema["$defs"]
+        definitions["CatalogueRelationType"] = relation_label
+        relation_label = {"$ref": "#/$defs/CatalogueRelationType"}
+        definitions["Fact"]["properties"]["type"] = relation_label
+    properties["relations"]["items"]["properties"]["type"] = relation_label
+    return schema

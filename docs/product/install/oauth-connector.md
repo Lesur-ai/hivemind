@@ -173,7 +173,11 @@ Use this when a client cannot use CIMD, or when you want to hand members a
 client ID. The example below fits Claude Code, Codex and OpenCode, which all
 call back on `/callback`; OpenCode takes the client ID in `oauth.client_id`,
 without `client_secret`. With `static_clients` set to `true`, a current deployment operator
-creates a static public client through the native API, using their operator
+creates a static public client in the Portal, under **Users & Groups › OAuth
+clients › Create client**: kind **Native**, the callbacks below separated by
+spaces, and the scope ceiling. The screen lists the tenant's clients and
+disables one with **Disable…**; each change asks for a fresh step-up. An
+imported 1.6 operator agent can do the same through the native API, with its
 bearer credential:
 
 ```http
@@ -188,8 +192,9 @@ Authorization: Bearer <token>
 
 The answer contains the new `client_id`. Loopback redirects match any port;
 HTTPS redirects match exactly. Reuse the same `parent_request_id` to retry
-safely. This route has no Portal form; it is not available to a browser
-session.
+safely. A hosted connector that registers itself (ChatGPT, Mistral Vibe Work)
+needs a web client and a hosted registration profile, set on the same screen;
+see [Enable hosted Dynamic Client Registration](https://github.com/Lesur-ai/hivemind/blob/main/docs/AUTH17_OAUTH_MCP.md#enable-hosted-dynamic-client-registration).
 
 ## The consent page
 

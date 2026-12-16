@@ -5,7 +5,7 @@ CREATE TABLE deployment (
  auth_mode TEXT NOT NULL DEFAULT 'on' CHECK(auth_mode IN ('on','off')),
  auth_mode_epoch INTEGER NOT NULL DEFAULT 0 CHECK(auth_mode_epoch>=0),
  default_tenant_id TEXT REFERENCES tenants DEFERRABLE INITIALLY DEFERRED,
- schema_version INTEGER NOT NULL CHECK(schema_version=5), store_version INTEGER NOT NULL CHECK(store_version>=0),
+ schema_version INTEGER NOT NULL CHECK(schema_version=7), store_version INTEGER NOT NULL CHECK(store_version>=0),
  audit_anchor_seq INTEGER NOT NULL DEFAULT 0 CHECK(audit_anchor_seq>=0), audit_anchor_hash TEXT NOT NULL DEFAULT '',
  audit_anchor_version INTEGER NOT NULL DEFAULT 0 CHECK(audit_anchor_version>=0),
  audit_anchor_at_utc TEXT NOT NULL DEFAULT '',
@@ -211,6 +211,15 @@ CREATE TABLE claude_provisioned_users (
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE claude_tenant_domains (
  tenant_id TEXT PRIMARY KEY REFERENCES tenants, allowed_email_domains TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>0)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE oauth_dcr_profiles (
+ tenant_id TEXT PRIMARY KEY REFERENCES tenants, clients TEXT NOT NULL CHECK(length(clients)<=16384),
+ revision INTEGER NOT NULL CHECK(revision>0)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE space_auto_consolidation (
+ tenant_id TEXT NOT NULL, space_id TEXT NOT NULL, space_incarnation TEXT NOT NULL,
+ threshold INTEGER NOT NULL CHECK(threshold>=0), updated_at TEXT NOT NULL, PRIMARY KEY(tenant_id,space_id),
+ FOREIGN KEY(tenant_id,space_id) REFERENCES spaces(tenant_id,space_id)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE publications (
  publication_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, source_space_id TEXT NOT NULL, owner_user_id TEXT NOT NULL,

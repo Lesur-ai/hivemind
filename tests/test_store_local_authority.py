@@ -35,6 +35,7 @@ async def unrelated():
 
 for name in ("_validate_inference_startup", "_start_mid_archive_projection", "_stop_mid_archive_projection",
              "_start_analytics", "_stop_analytics", "_start_auto_consolidation", "_stop_auto_consolidation",
+             "_start_trash_retention", "_stop_trash_retention",
              "_close_inference_runtime"):
     setattr(server, name, unrelated)
 server.main()

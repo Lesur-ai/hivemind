@@ -130,11 +130,13 @@ class ShortEngine:
         category: str = "",
         agent: str = "",
         since: str = "",
+        cursor: str = "",
     ) -> dict:
         """Delegate verbatim to ``LiveService.read_notes`` (read-only; NOT a
         WriteSink path)."""
         return await self._live.read_notes(
-            space_id, limit=limit, category=category, agent=agent, since=since
+            space_id, limit=limit, category=category, agent=agent, since=since,
+            **({"cursor": cursor} if cursor else {}),
         )
 
     async def search_notes(
@@ -142,7 +144,9 @@ class ShortEngine:
         space_id: str,
         query: str,
         limit: int = 20,
+        cursor: str = "",
     ) -> dict:
         """Delegate verbatim to ``LiveService.search_notes`` (read-only; NOT a
         WriteSink path)."""
-        return await self._live.search_notes(space_id, query, limit=limit)
+        return await self._live.search_notes(
+            space_id, query, limit=limit, **({"cursor": cursor} if cursor else {}))

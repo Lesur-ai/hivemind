@@ -1787,7 +1787,7 @@ for (const width of [1440, 768, 720, 390, 320]) {
         // #1429: one fact per column in the React entry (Created is optional and hidden by default).
         // #1446: writers' leading selection column has no visible title.
         await expect(page.locator('#spacesTableWrap th:not([data-row-select])')).toHaveText(REACT_ENTRY
-            ? ['Space', 'Description', 'Created by', 'SHORT notes', 'MID files', 'LONG documents', 'Consolidation', 'Last consolidated', 'Action']  // #2810: no Owner
+            ? ['Space', 'Description', 'Created by', 'Short-term memory', 'Mid-term memory', 'Memory Vault', 'Documents', 'Consolidation', 'Last consolidated', 'Action']  // #2810: no Owner
             : ['Space', 'Memory', 'Consolidation']);
         const rows = page.locator(REACT_ENTRY ? '#spacesTableWrap tbody tr:not([data-spaces-end])' : '#spacesTableWrap tbody tr');
         // React: the whole row opens the Space (SpacesView.jsx:180); the name is its first fact.

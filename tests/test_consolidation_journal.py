@@ -1292,3 +1292,398 @@ async def test_backend_date_seek_keeps_opaque_continuation(conditioned):
     assert calls[0]['StartAfter'].endswith('/2') and 'ContinuationToken' not in calls[0]
     assert all('StartAfter' not in kw and 'ContinuationToken' in kw for kw in calls[1:])
     await s.close_exact_io(); await s.close_legacy_io()
+
+
+
+# ── #3780: every record is reachable page by page ───────────────────────────
+
+async def _many_records(storage, journal, count, monkeypatch, *, finish=True):
+    """``count`` distinct consolidation records, one per second, newest last."""
+    clock = iter(f"2026-10-27T10:{index // 60:02}:{index % 60:02}Z" for index in range(count + 5))
+    monkeypatch.setattr("live_mem.core.consolidation_journal.now", lambda: next(clock))
+    ids = []
+    for index in range(count):
+        notes, plan, batch, bank = inputs(storage)
+        key = f"{SPACE}/live/20261027T1000{index:02}_agent_decision_{index:08x}.md"
+        raw = SOURCE.replace("Exact source", f"Exact source {index}")
+        storage.objects[key] = raw
+        record = await journal.prepare([{"key": key, "content": raw}], plan, batch, bank)
+        if finish and index % 2 == 0:
+            await journal.finish(record, {"status": "partial", "persistence_failed": True})
+        ids.append(record["consolidation_id"])
+    return ids
+
+
+@pytest.mark.parametrize("limit", [100, 2])
+async def test_query_reaches_every_record_past_the_scan_limit(monkeypatch, limit):
+    monkeypatch.setattr("live_mem.core.consolidation_journal.SCAN_LIMIT", 3)
+    s = JournalStorage(); journal = Journal(s, SPACE)
+    ids = await _many_records(s, journal, 9, monkeypatch)
+    pages, cursor = [], ""
+    while True:
+        page = await journal.query(limit=limit, **({"cursor": cursor} if cursor else {}))
+        pages.append(page)
+        if not page["has_more"]:
+            break
+        assert page["next_cursor"]
+        cursor = page["next_cursor"]
+    seen = [row["consolidation_id"] for page in pages for row in page["entries"]]
+    assert seen == list(reversed(ids)) and len(set(seen)) == 9  # newest first, none skipped or repeated
+    assert pages[-1]["next_cursor"] == ""
+    first = await journal.query(limit=limit)  # no cursor: today's first page, plus next_cursor
+    assert first == pages[0] and first["has_more"] is True
+
+
+async def test_query_paging_is_stable_when_a_newer_record_arrives(monkeypatch):
+    monkeypatch.setattr("live_mem.core.consolidation_journal.SCAN_LIMIT", 3)
+    s = JournalStorage(); journal = Journal(s, SPACE)
+    ids = await _many_records(s, journal, 8, monkeypatch)
+    first = await journal.query(limit=100)
+    monkeypatch.setattr("live_mem.core.consolidation_journal.now", lambda: "2026-10-28T00:00:00Z")
+    notes, plan, batch, bank = inputs(s)
+    key = f"{SPACE}/live/20261028T000000_agent_decision_ffffffff.md"
+    raw = SOURCE.replace("Exact source", "Exact source newer")
+    s.objects[key] = raw
+    await journal.prepare([{"key": key, "content": raw}], plan, batch, bank)
+    second = await journal.query(limit=100, cursor=first["next_cursor"])
+    third = await journal.query(limit=100, cursor=second["next_cursor"])
+    seen = [row["consolidation_id"] for page in (first, second, third) for row in page["entries"]]
+    assert seen == list(reversed(ids)) and not third["has_more"]
+
+
+@pytest.mark.parametrize("cursor", ["!!", "e30", "x" * 600,
+                                    "eyJ2IjoxLCJhZnRlciI6IjEyMyJ9", "eyJ2IjoyLCJhZnRlciI6InJlY2VudC8wLTAuanNvbiJ9"])
+async def test_query_refuses_a_cursor_this_server_did_not_issue(cursor):
+    s = JournalStorage(); journal = Journal(s, SPACE)
+    await journal.prepare(*inputs(s))
+    with pytest.raises(JournalError, match="journal_cursor"):
+        await journal.query(cursor=cursor)
+
+
+async def test_a_record_not_yet_readable_is_partial_and_never_a_page_without_a_next_one(monkeypatch):
+    """Round 1 finding: a marker written before its record must not give has_more with an empty cursor."""
+    s = JournalStorage(); journal = Journal(s, SPACE)
+    ids = await _many_records(s, journal, 3, monkeypatch, finish=False)  # pending markers, newest last
+    original = journal.record
+    newest = await original(ids[-1])
+    del s.objects[journal.recent_key(newest["recorded_at"], ids[-1])]  # marker only: no index row, no record yet
+
+    async def unreadable_newest(identifier):
+        return None if identifier == ids[-1] else await original(identifier)
+    monkeypatch.setattr(journal, "record", unreadable_newest)
+    result = await journal.query(limit=100)
+    assert [row["consolidation_id"] for row in result["entries"]] == [ids[1], ids[0]]
+    assert result["partial"] is True and result["has_more"] is False and result["next_cursor"] == ""
+    only = JournalStorage(); alone = Journal(only, SPACE)
+    [lone] = await _many_records(only, alone, 1, monkeypatch, finish=False)
+    row = await alone.record(lone)
+    del only.objects[alone.recent_key(row["recorded_at"], lone)]
+
+    async def nothing(identifier):
+        return None
+    monkeypatch.setattr(alone, "record", nothing)
+    result = await alone.query()
+    assert result["entries"] == [] and result["partial"] is True and result["has_more"] is False
+    assert result["next_cursor"] == ""  # a client looping on has_more stops; it retries later because partial
+
+
+async def test_a_gap_is_visible_on_every_page_of_the_read_and_gone_once_the_record_is_readable(monkeypatch):
+    """Round 2 finding: limit=1 pages must not let a cursor cross an unreadable record silently."""
+    s = JournalStorage(); journal = Journal(s, SPACE)
+    ids = await _many_records(s, journal, 3, monkeypatch, finish=False)
+    original = journal.record
+    newest = await original(ids[-1])
+    index_key = journal.recent_key(newest["recorded_at"], ids[-1])
+    index_row = s.objects.pop(index_key)
+
+    async def unreadable_newest(identifier):
+        return None if identifier == ids[-1] else await original(identifier)
+    monkeypatch.setattr(journal, "record", unreadable_newest)
+    pages, cursor = [], ""
+    while True:
+        page = await journal.query(limit=1, **({"cursor": cursor} if cursor else {}))
+        pages.append(page)
+        if not page["has_more"]:
+            break
+        cursor = page["next_cursor"]
+    assert [row["consolidation_id"] for p in pages for row in p["entries"]] == [ids[1], ids[0]]
+    assert all(p["partial"] is True for p in pages)  # the gap is flagged on the last page too
+    monkeypatch.setattr(journal, "record", original)  # the record is readable now: a fresh read has no gap
+    s.objects[index_key] = index_row
+    fresh = await journal.query(limit=100)
+    assert [row["consolidation_id"] for row in fresh["entries"]] == [ids[2], ids[1], ids[0]]
+    assert fresh["partial"] is False
+
+
+# ── #3846: pending markers never cap the history ────────────────────────────
+
+async def _read_all(journal, limit):
+    pages, cursor = [], ""
+    while True:
+        page = await journal.query(limit=limit, **({"cursor": cursor} if cursor else {}))
+        pages.append(page)
+        if not page["has_more"]:
+            return pages
+        assert page["next_cursor"]
+        cursor = page["next_cursor"]
+
+
+@pytest.mark.parametrize("count", [3, 4, 5, 7, 8, 9, 11])  # around SCAN_LIMIT+1 (4) and the prune threshold 2*(SCAN_LIMIT+1) (8)
+@pytest.mark.parametrize("limit", [100, 2])
+async def test_query_pages_past_the_pending_marker_list_and_keeps_order_with_unindexed_markers(monkeypatch, limit, count):
+    """Search: test_query_reaches_every_record_past_the_scan_limit (same fixture, SCAN_LIMIT only) and
+    test_a_gap_is_visible_on_every_page_of_the_read_and_gone_once_the_record_is_readable (unindexed marker).
+    Extended: the pending list is read in pages smaller than the marker count, markers without an index row
+    interleave by time, and no page refuses with journal_pending_capacity."""
+    monkeypatch.setattr("live_mem.core.consolidation_journal.SCAN_LIMIT", 3)
+    monkeypatch.setattr("live_mem.core.consolidation_journal.PENDING_LIMIT", 2)
+    s = JournalStorage(); journal = Journal(s, SPACE)
+    ids = await _many_records(s, journal, count, monkeypatch, finish=False)  # every one still pending
+    for identifier in [ids[i] for i in (2, 7, 10) if i < count]:  # a marker and a record, no index row yet
+        s.objects.pop(journal.recent_key((await journal.record(identifier))["recorded_at"], identifier))
+    pages = await _read_all(journal, limit)
+    seen = [row["consolidation_id"] for page in pages for row in page["entries"]]
+    assert seen == list(reversed(ids)) and len(set(seen)) == count
+    assert pages[-1]["next_cursor"] == "" and pages[-1]["partial"] is False  # no gap: the last page is complete
+
+
+async def test_query_reads_more_than_one_thousand_pending_markers_and_more_than_eight_mib():
+    """The real bounds: 1,001 markers, then markers whose data exceeds SCAN_BYTES. Records are not readable
+    yet, so the read is partial (the gap stays visible) and answers instead of refusing."""
+    from live_mem.core.consolidation_journal import SCAN_BYTES, PENDING_LIMIT, digest, encoded
+    s = JournalStorage(); journal = Journal(s, SPACE)
+
+    def add(index, sources):
+        identifier = digest(encoded(sources))
+        stamp = "2026-10-27T10:%02d:%02dZ" % (index // 60 % 60, index % 60)
+        s.objects[journal.pending_key(identifier)] = encoded(dict(
+            version=1, consolidation_id=identifier, recorded_at=stamp, sources=sources))
+    for index in range(PENDING_LIMIT + 1):
+        add(index, [["%s/live/n%05d.md" % (SPACE, index), "a" * 64]])
+    page = await journal.query()
+    assert page["status"] == "ok" and page["entries"] == [] and page["partial"] is True
+    s.objects.clear(); total = 0; index = 0
+    while total <= SCAN_BYTES:
+        sources = [["%s/live/n%05d-%04d.md" % (SPACE, index, n), "b" * 64] for n in range(1000)]
+        add(index, sources); total += len(encoded(sources).encode()); index += 1
+    page = await journal.query()
+    assert page["status"] == "ok" and page["partial"] is True and index > 1
+
+
+def _serve_pending(storage, mode):
+    """Make the pending listing misbehave; every other listing stays faithful."""
+    honest = JournalStorage.list_objects
+
+    async def listing(prefix, max_keys=0, *, start_after=""):
+        rows = await honest(storage, prefix, max_keys, start_after=start_after)
+        if not prefix.endswith("/pending/"):
+            return rows
+        first = await honest(storage, prefix, max_keys)
+        if mode == "stuck":  # ignores the cursor: the same full page again
+            return first
+        if mode == "overlap":  # the next page repeats the key it started after
+            return [{"Key": start_after}] + rows[:max_keys - 1] if start_after else rows
+        if mode == "behind":  # a page that goes back before the cursor
+            return first if start_after else rows
+        if mode == "unsorted":
+            return list(reversed(rows))
+        if mode == "duplicate":
+            return rows[:1] * 2 + rows[1:max_keys - 1] if len(rows) > 1 else rows
+        if mode == "oversize":  # more keys than asked for
+            return await honest(storage, prefix, 0, start_after=start_after)
+        return rows
+    storage.list_objects = listing
+
+
+@pytest.mark.parametrize("mode", ["stuck", "overlap", "behind", "unsorted", "duplicate", "oversize"])
+async def test_a_pending_listing_that_does_not_advance_is_refused_never_read_as_complete(monkeypatch, mode):
+    """Search: tests above (well-formed pending lists only) and test_query_reaches_every_record_past_the_scan_limit.
+    Extended: the pending list is paged by key, so a page that repeats, overlaps, goes back, is unsorted,
+    holds a duplicate or exceeds the page size must refuse (journal_document), not end the list as complete."""
+    monkeypatch.setattr("live_mem.core.consolidation_journal.SCAN_LIMIT", 3)
+    monkeypatch.setattr("live_mem.core.consolidation_journal.PENDING_LIMIT", 2)
+    s = JournalStorage(); journal = Journal(s, SPACE)
+    await _many_records(s, journal, 7, monkeypatch, finish=False)
+    _serve_pending(s, mode)
+    with pytest.raises(JournalError, match="journal_document"):
+        await journal.query(limit=100)
+
+
+async def test_a_short_pending_page_is_not_the_end_of_the_list(monkeypatch):
+    """Extended: only an empty page ends the list; a storage that returns fewer keys than asked
+    (a lower server cap) must not hide the markers after the short page."""
+    monkeypatch.setattr("live_mem.core.consolidation_journal.SCAN_LIMIT", 3)
+    monkeypatch.setattr("live_mem.core.consolidation_journal.PENDING_LIMIT", 4)
+    s = JournalStorage(); journal = Journal(s, SPACE)
+    ids = await _many_records(s, journal, 7, monkeypatch, finish=False)
+    honest = JournalStorage.list_objects
+
+    async def capped(prefix, max_keys=0, *, start_after=""):
+        return await honest(s, prefix, min(max_keys or 2, 2) if prefix.endswith("/pending/") else max_keys, start_after=start_after)
+    s.list_objects = capped
+    pending, _ = await journal._pending_page(None, None, "")
+    assert set(pending) == set(ids[-4:])  # the SCAN_LIMIT+1 smallest keys of all 7
+
+
+@pytest.mark.parametrize("count", [3, 4, 5, 8, 9, 20])
+async def test_pending_page_keeps_only_recorded_at_of_the_oldest_and_bounds_memory(monkeypatch, count):
+    """Extended: the kept entries carry the marker's recorded_at only (no sources payload), at most
+    SCAN_LIMIT+1 of the smallest keys, and the working set never exceeds 2*(SCAN_LIMIT+1)."""
+    import heapq
+    monkeypatch.setattr("live_mem.core.consolidation_journal.SCAN_LIMIT", 3)
+    monkeypatch.setattr("live_mem.core.consolidation_journal.PENDING_LIMIT", 2)
+    s = JournalStorage(); journal = Journal(s, SPACE)
+    ids = await _many_records(s, journal, count, monkeypatch, finish=False)
+    widest = []
+    real = heapq.nsmallest
+    monkeypatch.setattr(heapq, "nsmallest", lambda n, items: (widest.append(len(items)), real(n, items))[1])
+    pending, bound = await journal._pending_page(None, None, "")
+    assert all(type(value) is str for value in pending.values())
+    assert set(pending) == set(ids[-min(count, 4):])  # newest first: the smallest recent keys are the newest records
+    assert max(widest, default=0) <= 2 * 4 + 1  # the prune fires once one more than 2*(SCAN_LIMIT+1) is held
+    assert (bound != "") == (count > 4)
+
+
+# ── #3846 R1: pending discovery is bounded per request ──────────────────────
+
+def _scans_held():
+    from live_mem.core import consolidation_journal
+    return consolidation_journal._scans
+
+
+def _count_marker_reads(monkeypatch, journal):
+    reads = []
+    original = journal._marker
+
+    async def counting(identifier):
+        reads.append(identifier)
+        return await original(identifier)
+    monkeypatch.setattr(journal, "_marker", counting)
+    return reads
+
+
+@pytest.mark.parametrize("limit", [100, 2])
+async def test_every_query_and_continuation_reads_a_bounded_number_of_pending_markers(monkeypatch, limit):
+    """Search: test_query_pages_past_the_pending_marker_list_and_keeps_order_with_unindexed_markers (order and
+    completeness, no read count) and test_query_reads_more_than_one_thousand_pending_markers_and_more_than_eight_mib
+    (first request only). Extended: marker reads per request (first page and every continuation) stay within
+    PENDING_READS while the read still returns every record newest first, none skipped or repeated."""
+    monkeypatch.setattr("live_mem.core.consolidation_journal.PENDING_READS", 5)
+    s = JournalStorage(); journal = Journal(s, SPACE)
+    ids = await _many_records(s, journal, 23, monkeypatch, finish=False)
+    for identifier in ids[::3]:  # some markers have no index row yet
+        s.objects.pop(journal.recent_key((await journal.record(identifier))["recorded_at"], identifier))
+    reads = _count_marker_reads(monkeypatch, journal)
+    pages, cursor = [], ""
+    while True:
+        before = len(reads)
+        page = await journal.query(limit=limit, **({"cursor": cursor} if cursor else {}))
+        assert len(reads) - before <= 5
+        pages.append(page)
+        if not page["has_more"]:
+            break
+        assert page["next_cursor"]
+        cursor = page["next_cursor"]
+    seen = [row["consolidation_id"] for page in pages for row in page["entries"]]
+    assert seen == list(reversed(ids)) and pages[-1]["partial"] is False
+    assert pages[0]["entries"] == [] and pages[0]["has_more"] is True and pages[0]["partial"] is True  # progress only
+    assert len(_scans_held()) <= 16
+
+
+async def test_pending_discovery_is_also_bounded_in_bytes(monkeypatch):
+    """Extended: the byte budget ends a request after the marker that crosses it, whatever the read count."""
+    monkeypatch.setattr("live_mem.core.consolidation_journal.SCAN_BYTES", 1)
+    s = JournalStorage(); journal = Journal(s, SPACE)
+    ids = await _many_records(s, journal, 6, monkeypatch, finish=False)
+    reads = _count_marker_reads(monkeypatch, journal)
+    page = await journal.query(limit=100)
+    assert len(reads) == 1 and page["entries"] == [] and page["has_more"] is True
+    monkeypatch.setattr("live_mem.core.consolidation_journal.SCAN_BYTES", 8 * 1024 * 1024)
+    seen = []
+    while page["has_more"]:
+        page = await journal.query(limit=100, cursor=page["next_cursor"])
+        seen += [row["consolidation_id"] for row in page["entries"]]
+    assert seen == list(reversed(ids))
+
+
+async def test_a_progress_cursor_is_bound_to_its_read_and_refused_when_unknown(monkeypatch):
+    """Extended: the saved scan is looked up by the supplied token and must belong to the same space, dates and
+    position: a changed, foreign, forged or lost token is refused."""
+    monkeypatch.setattr("live_mem.core.consolidation_journal.PENDING_READS", 2)
+    s = JournalStorage(); journal = Journal(s, SPACE)
+    await _many_records(s, journal, 7, monkeypatch, finish=False)
+    first = await journal.query(limit=100)
+    with pytest.raises(JournalError, match="journal_cursor"):
+        await journal.query(limit=100, from_="2026-10-01", cursor=first["next_cursor"])
+    other = Journal(s, "other-space")  # a token of one space never opens another space's scan
+    with pytest.raises(JournalError, match="journal_cursor"):
+        await other.query(cursor=first["next_cursor"])
+    forged = journal.cursor("", False, "0" * 64)
+    with pytest.raises(JournalError, match="journal_cursor"):
+        await journal.query(limit=100, cursor=forged)
+    second = await journal.query(limit=100, cursor=first["next_cursor"])
+    _scans_held().clear()
+    with pytest.raises(JournalError, match="journal_cursor"):
+        await journal.query(limit=100, cursor=second["next_cursor"])
+
+
+async def _drain(journal, page, **query):
+    seen = [row["consolidation_id"] for row in page["entries"]]
+    while page["has_more"]:
+        page = await journal.query(limit=100, cursor=page["next_cursor"], **query)
+        seen += [row["consolidation_id"] for row in page["entries"]]
+    return seen
+
+
+async def test_identical_reads_interleave_and_a_retried_progress_page_repeats_without_gaps(monkeypatch):
+    """Search: no earlier case interleaves reads or retries a progress cursor. Two identical fresh reads keep their
+    own progress; a retried cursor answers the same candidates with a new cursor, and each continuation still
+    ends with every record exactly once."""
+    monkeypatch.setattr("live_mem.core.consolidation_journal.PENDING_READS", 2)
+    s = JournalStorage(); journal = Journal(s, SPACE)
+    ids = await _many_records(s, journal, 7, monkeypatch, finish=False)
+    _scans_held().clear()
+    a = await journal.query(limit=100); b = await journal.query(limit=100)
+    assert a["next_cursor"] != b["next_cursor"] and len(_scans_held()) == 2
+    a2 = await journal.query(limit=100, cursor=a["next_cursor"])  # b's progress was not replaced by a
+    a2_again = await journal.query(limit=100, cursor=a["next_cursor"])
+    assert len({a["next_cursor"], a2["next_cursor"], a2_again["next_cursor"]}) == 3
+    assert {k: v for k, v in a2.items() if k != "next_cursor"} == {k: v for k, v in a2_again.items() if k != "next_cursor"}
+    expected = list(reversed(ids))
+    assert await _drain(journal, a2) == await _drain(journal, a2_again) == await _drain(journal, b) == expected
+    _scans_held().clear()  # only progress pages keep a snapshot: a page that completes its discovery keeps none
+    page, progress = await journal.query(limit=100), 1
+    while page["has_more"]:
+        page = await journal.query(limit=100, cursor=page["next_cursor"])
+        progress += page["entries"] == [] and page["has_more"]
+    assert len(_scans_held()) == progress
+
+
+async def test_resuming_does_not_change_the_saved_scan_and_a_second_active_scan_is_unaffected(monkeypatch):
+    """Extended: resuming works on a private copy; the saved snapshot keeps its position and candidates."""
+    monkeypatch.setattr("live_mem.core.consolidation_journal.PENDING_READS", 2)
+    monkeypatch.setattr("live_mem.core.consolidation_journal.SCAN_LIMIT", 3)
+    s = JournalStorage(); journal = Journal(s, SPACE)
+    ids = await _many_records(s, journal, 12, monkeypatch, finish=False)
+    _scans_held().clear()
+    first = await journal.query(limit=100)
+    token = journal.after(first["next_cursor"])[2]
+    saved = _scans_held()[token]
+    before = (saved.start, list(saved.kept), dict(saved.stamps), saved.truncated)
+    other = await journal.query(from_="2026-10-01", limit=100)  # a second active scan, other dates
+    await journal.query(limit=100, cursor=first["next_cursor"])
+    assert _scans_held()[token] is saved and before == (saved.start, saved.kept, saved.stamps, saved.truncated)
+    assert await _drain(journal, other, from_="2026-10-01") == list(reversed(ids))
+
+
+async def test_held_scans_stay_few_and_small(monkeypatch):
+    """Extended: retained discovery state is a handful of entries of at most 2*(SCAN_LIMIT+1) candidates."""
+    monkeypatch.setattr("live_mem.core.consolidation_journal.PENDING_READS", 1)
+    monkeypatch.setattr("live_mem.core.consolidation_journal.SCAN_LIMIT", 3)
+    _scans_held().clear()
+    s = JournalStorage(); journal = Journal(s, SPACE)
+    await _many_records(s, journal, 20, monkeypatch, finish=False)
+    for day in range(30):  # many distinct reads, each leaving one unfinished scan
+        await journal.query(from_="2026-10-%02d" % (day % 28 + 1))
+    assert len(_scans_held()) <= 16
+    assert all(len(scan.kept) <= 2 * 4 for scan in _scans_held().values())

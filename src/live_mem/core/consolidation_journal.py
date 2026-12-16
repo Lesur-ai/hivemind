@@ -6,20 +6,47 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from functools import cache
 from hashlib import sha256
+import base64
 import json
 import re
+import secrets
+import time
+from collections import OrderedDict
 
 RECORD_BYTES = 1024 * 1024
 OUTPUT_BYTES = 2 * RECORD_BYTES
 PENDING_LIMIT = 1000
 SCAN_LIMIT = 200
 SCAN_BYTES = 8 * 1024 * 1024
+PENDING_READS = 200  # pending markers read by one request; a longer discovery resumes by cursor (#3846)
 _ID = re.compile(r"[a-f0-9]{64}")
 _KEY = re.compile(r"([a-f0-9]{64})\.(prepare|result|partial)\.json")
 
 
 _PENDING = re.compile(r"pending/([a-f0-9]{64})\.json")
 _RECENT = re.compile(r"recent/([0-9]{20})-([a-f0-9]{64})\.json")
+
+
+class _Scan:
+    """Where a pending discovery stands: the last listed key and the smallest candidates so far."""
+    __slots__ = ('start','kept','stamps','truncated','binding','at')
+
+    def __init__(self, binding=''):
+        self.start = ''; self.kept = []; self.stamps = {}; self.truncated = False; self.binding = binding; self.at = 0.0
+
+    def copy(self):
+        private = _Scan(self.binding); private.start = self.start; private.truncated = self.truncated
+        private.kept = list(self.kept); private.stamps = dict(self.stamps)
+        return private
+
+
+# Discovery of a long pending backlog spans several requests, each within PENDING_READS marker reads and
+# SCAN_BYTES. Its small state lives in process memory only, like the agents roster order (#3846):
+# random token -> saved _Scan, never mutated once saved (a request resumes from a private copy). A scan
+# not found, bound to another read, expired, evicted or from another process is refused, never guessed.
+SCANS = 16
+SCAN_SECONDS = 600
+_scans: OrderedDict[str, _Scan] = OrderedDict()
 
 
 class JournalError(ValueError):
@@ -373,6 +400,68 @@ class Journal:
             result.append(marker)
         return result
 
+    async def _pending_page(self, lower, upper, after, scan=None, budget=False):
+        """The pending markers a read may need, streamed so that no count or size caps the history (#3846).
+
+        Listed ``PENDING_LIMIT`` keys at a time and read one by one (each marker is already bounded),
+        only the ``SCAN_LIMIT + 1`` smallest recent keys after ``after`` are kept, each as its
+        ``recorded_at`` alone. Returns ``({id: recorded_at}, bound)``: ``bound`` is the recent key up to
+        which that list is complete (``''`` when nothing was left out). A marker consumed while the read
+        runs is skipped: its record is indexed and read from ``recent/``. The listing must advance
+        strictly (sorted, no duplicate, nothing at or before the cursor, no page above the size asked):
+        anything else is refused, never read as the end of the list. Only an empty page ends it.
+
+        With ``budget`` one call reads at most ``PENDING_READS`` markers and ``SCAN_BYTES``, then returns
+        ``None``: ``scan`` keeps the listing position and the kept candidates for the next call.
+        """
+        import heapq
+        prefix = self.prefix+'pending/'
+        scan = _Scan() if scan is None else scan
+        reads = read_bytes = 0
+        while not budget or (reads < PENDING_READS and read_bytes < SCAN_BYTES):
+            asked = min(PENDING_LIMIT,PENDING_READS-reads) if budget else PENDING_LIMIT
+            rows = await self.storage.list_objects(prefix,max_keys=asked,**({'start_after':scan.start} if scan.start else {}))
+            if not rows: break
+            keys = [row['Key'] for row in rows]
+            if (len(keys) > asked or keys[0] <= scan.start
+                    or any(earlier >= later for earlier,later in zip(keys,keys[1:]))):
+                raise JournalError('journal_document')
+            for key in keys:
+                match = _PENDING.fullmatch(key[len(self.prefix):])
+                if not match or not key.startswith(prefix) or not journal_key(key,self.space): raise JournalError('journal_document')
+                marker = await self._marker(match[1])
+                if marker is not None:
+                    read_bytes += len(encoded(marker).encode('utf8'))
+                    stamp = timestamp(marker['recorded_at'])
+                    recent = self.recent_key(marker['recorded_at'],match[1])
+                    if not ((lower and stamp < lower) or (upper and stamp > upper) or (after and recent <= after)):
+                        heapq.heappush(scan.kept,(recent,match[1]))
+                        scan.stamps[match[1]] = marker['recorded_at']
+                        if len(scan.kept) > 2*(SCAN_LIMIT+1):  # memory stays bounded whatever the pending count
+                            scan.kept = heapq.nsmallest(SCAN_LIMIT+1,scan.kept); heapq.heapify(scan.kept)
+                            scan.stamps = {identifier:scan.stamps[identifier] for _,identifier in scan.kept}; scan.truncated = True
+                scan.start = key; reads += 1  # the position moves only past a key fully handled
+                if read_bytes >= SCAN_BYTES: break
+        else:
+            return None
+        smallest = heapq.nsmallest(SCAN_LIMIT+1,scan.kept)
+        bound = smallest[-1][0] if scan.truncated or len(scan.kept) > SCAN_LIMIT+1 else ''
+        return {identifier:scan.stamps[identifier] for _,identifier in smallest}, bound
+
+    @staticmethod
+    def _scan(token, binding):
+        held = _scans.get(token)
+        if held is None or held.binding != binding or time.monotonic() - held.at > SCAN_SECONDS: raise JournalError('journal_cursor')
+        return held.copy()
+
+    @staticmethod
+    def _keep(scan):
+        now_ = time.monotonic()
+        for stale in [t for t,held in _scans.items() if now_ - held.at > SCAN_SECONDS]: _scans.pop(stale,None)
+        token = secrets.token_hex(32); scan.at = now_; _scans[token] = scan
+        while len(_scans) > SCANS: _scans.popitem(last=False)
+        return token
+
     async def _ensure_indexes(self, record):
         await self._create(self.pending_key(record['consolidation_id']),self.marker(record))
         await self._create(self.recent_key(record['recorded_at'],record['consolidation_id']),
@@ -635,24 +724,65 @@ class Journal:
             if previous is None: await self._create(self.key(record['consolidation_id'],'partial'),outcome)
         if result.get('status') == 'ok' and not applied: raise JournalError('journal_verification_failed')
 
-    async def query(self, *, text='', file='', section='', from_='', to='', limit=20):
+    def cursor(self, key, gap=False, scan=''):
+        """An opaque position: the index key (below ``recent/``) of the last record consumed.
+
+        ``gap`` records that a record could not be read yet earlier in this read: every
+        later page of it then answers ``partial`` too, so the gap is never silent.
+        """
+        raw = json.dumps({'v': 1, **({'after': key[len(self.prefix):]} if key else {}), **({'p': 1} if gap else {}),
+                          **({'s': scan} if scan else {})}, separators=(',', ':')).encode()
+        return base64.urlsafe_b64encode(raw).decode().rstrip('=')
+
+    def after(self, cursor):
+        """The ``(index key, gap, scan)`` a cursor stands after; a cursor this server did not issue is refused.
+
+        ``scan`` names a pending discovery still in progress (empty once it is complete).
+        """
+        try:
+            if type(cursor) is not str or not 1 <= len(cursor) <= 512 or not re.fullmatch(r'[A-Za-z0-9_-]+', cursor):
+                raise ValueError
+            value = json.loads(base64.urlsafe_b64decode(cursor + '=' * (-len(cursor) % 4)))
+            if (type(value) is not dict or not {'v'} <= set(value) <= {'v', 'after', 'p', 's'} or value['v'] != 1
+                    or not {'after', 's'} & set(value)
+                    or value.get('p', 1) != 1 or type(value.get('p', 1)) is not int
+                    or ('after' in value and (type(value['after']) is not str or _RECENT.fullmatch(value['after']) is None))
+                    or ('s' in value and (type(value['s']) is not str or _ID.fullmatch(value['s']) is None))):
+                raise ValueError
+        except (ValueError, TypeError):
+            raise JournalError('journal_cursor') from None
+        return (self.prefix + value['after'] if 'after' in value else ''), 'p' in value, value.get('s', '')
+
+    def _scan_token(self, lower, upper, after):
+        """One discovery per read position: the same read always names the same scan."""
+        return digest(encoded([self.prefix, lower and lower.isoformat(), upper and upper.isoformat(), after]))
+
+    async def query(self, *, text='', file='', section='', from_='', to='', limit=20, cursor=''):
         if section and not file: return dict(status='error',message='journal_section_requires_file')
         if file: file_path(file)
         if any(type(v) is not str or len(v)>1024 for v in (text,section,from_,to)) or type(limit) is not int or not 1<=limit<=100:
             raise JournalError('journal_query')
         lower,upper = timestamp(from_,date_only=True) if from_ else None,timestamp(to,date_only=True) if to else None
         if lower and upper and lower>upper: raise JournalError('journal_date')
+        after, gap, token = self.after(cursor) if cursor else ('', False, '')
         direct = await self.record(text.lower()) if _ID.fullmatch(text.lower()) else None
         if _ID.fullmatch(text.lower()):
             # Exact batch lookup is also the CLI show path, independent of age.
             marker = await self._marker(text.lower())
             if direct is None and (await self._raw(self.key(text.lower(),'result')) is not None or await self._raw(self.key(text.lower(),'partial')) is not None):
                 raise JournalError('journal_binding')
-            pending = {text.lower():marker} if marker else {}; rows = []
+            pending = {text.lower():marker['recorded_at']} if marker else {}; rows = []; limit_key = ''
         else:
-            pending = {m['consolidation_id']:m for m in await self._pending()
-                       if (not lower or timestamp(m['recorded_at']) >= lower) and (not upper or timestamp(m['recorded_at']) <= upper)}
-            seek = {'start_after':self.recent_key(upper.isoformat(),'0'*64).rsplit('-',1)[0]+'-'} if upper else {}
+            binding = self._scan_token(lower,upper,after)
+            scan = self._scan(token,binding) if token else _Scan(binding)
+            found = await self._pending_page(lower,upper,after,scan,budget=True)
+            if found is None:
+                # Discovery is not finished: progress only, nothing is returned before the order is known.
+                return dict(status='ok',entries=[],has_more=True,partial=True,history_complete=False,history_start=None,
+                            next_cursor=self.cursor(after,gap,self._keep(scan)))
+            pending, limit_key = found
+            start = max(self.recent_key(upper.isoformat(),'0'*64).rsplit('-',1)[0]+'-' if upper else '', after)
+            seek = {'start_after':start} if start else {}
             rows = await self.storage.list_objects(self.prefix+'recent/',max_keys=SCAN_LIMIT+1,**seek)
         candidates = {}; indexed = set()
         for row in rows[:SCAN_LIMIT]:
@@ -660,32 +790,46 @@ class Journal:
             if not match or not journal_key(key,self.space): raise JournalError('journal_document')
             identifier = f'{(1 << 256)-1-int(match[2],16):064x}'
             candidates[identifier] = key; indexed.add(identifier)
-        candidates.update({identifier:self.recent_key(m['recorded_at'],identifier) for identifier,m in pending.items()})
+        # More index rows than one scan: only the records up to the last listed row are
+        # taken now, so the cursor after them never skips an unlisted row (#3780).
+        horizon = rows[SCAN_LIMIT-1]['Key'] if len(rows) > SCAN_LIMIT else ''
+        if limit_key:
+            # Pending markers left out: nothing past the last one kept is known yet.
+            horizon = min(horizon,limit_key) if horizon else limit_key
+            candidates = {i:k for i,k in candidates.items() if k <= horizon}
+        candidates.update({identifier:key for identifier,recorded_at in pending.items()
+                           for key in [self.recent_key(recorded_at,identifier)] if not horizon or key <= horizon})
         if direct is not None: candidates = {direct['consolidation_id']:self.recent_key(direct['recorded_at'],direct['consolidation_id'])}
-        result = dict(status='ok',entries=[],has_more=False,partial=False,history_complete=False,history_start=None)
+        result = dict(status='ok',entries=[],has_more=False,partial=gap,history_complete=False,history_start=None,next_cursor='')
         read_bytes = 0
+        consumed = ''  # the last candidate fully handled: where the next page resumes
+        def stop(position):
+            result.update(partial=True,has_more=True,next_cursor=self.cursor(position,gap) if position else '')
         for scanned,(identifier,key) in enumerate(sorted(candidates.items(),key=lambda pair:pair[1]),1):
+            previous = consumed
             if scanned > SCAN_LIMIT:
-                result.update(partial=True,has_more=True); break
+                stop(previous); break
             record = await self.record(identifier)
             if record is None:
                 if identifier in indexed: raise JournalError('journal_binding')
-                result.update(partial=True,has_more=True); continue
+                # Not readable yet (a marker written before its record, or an interrupted
+                # preparation): partial, to retry later; it never makes a page that has no next one.
+                gap = True; result['partial'] = True; consumed = key; continue
             if self.recent_key(record['recorded_at'],identifier) != key: raise JournalError('journal_binding')
             read_bytes += len(encoded(record).encode('utf8'))
             if read_bytes > SCAN_BYTES:
-                result.update(partial=True,has_more=True); break
+                stop(previous); break
             stamp = timestamp(record['recorded_at'])
             if lower and stamp<lower: return result
-            if upper and stamp>upper: continue
+            if upper and stamp>upper: consumed = key; continue
             edits = [e for e in record['edits'] if (not file or e['file']==file) and (not section or e['section']==section)]
-            if file and not edits: continue
+            if file and not edits: consumed = key; continue
             notes = record['notes']
             if file:
                 attributed = {n for e in edits for n in e['notes']}; notes = [n for n in notes if n['id'] in attributed]
-            if text and text.lower() not in identifier and not any(text.lower() in n['content'].lower() for n in notes): continue
+            if text and text.lower() not in identifier and not any(text.lower() in n['content'].lower() for n in notes): consumed = key; continue
             if len(result['entries']) == limit:
-                result['has_more'] = True; break
+                result.update(has_more=True,next_cursor=self.cursor(previous,gap) if previous else ''); break
             outcome = await self.outcome(record)
             row = dict(consolidation_id=identifier,recorded_at=record['recorded_at'],
                 application_status=outcome['application_status'] if outcome else 'pending',
@@ -703,9 +847,10 @@ class Journal:
                         projected['authorship'] = asdict(author)
             result['entries'].append(row)
             if len(encoded({**result,'has_more':True,'partial':True}).encode('utf8')) > OUTPUT_BYTES:
-                result['entries'].pop(); result.update(partial=True,has_more=True); break
+                result['entries'].pop(); stop(previous); break
+            consumed = key
         else:
-            if len(rows)>SCAN_LIMIT: result.update(partial=True,has_more=True)
+            if horizon: stop(horizon)
         return result
 
     async def purge(self):

@@ -748,7 +748,7 @@ async def test_health_sample_stores_statuses_only():
 @pytest.fixture
 def wired(monkeypatch):
     storage = FakeStorage()
-    settings = SimpleNamespace(analytics_enabled=True, analytics_retention_days=62)
+    settings = SimpleNamespace(analytics_enabled=True, analytics_retention_days=62, hourly_summaries_enabled=False)
     monkeypatch.setattr("live_mem.config.get_settings", lambda: settings)
     monkeypatch.setattr("live_mem.core.storage.get_storage", lambda: storage)
     spool = MemorySpool()  # the started process-owned operational runtime (OP4)

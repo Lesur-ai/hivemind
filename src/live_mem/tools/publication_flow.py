@@ -183,8 +183,9 @@ def register(mcp: MCPServer) -> int:
     async def publication_list(
         role: Annotated[Literal["source", "target"], Field(description="Whose publications to list")] = "source",
         space_id: Annotated[str, Field(description="Target space (required for role 'target')")] = "",
+        cursor: Annotated[str, Field(description="next_cursor of the previous page; empty for the first page")] = "",
     ) -> dict:
-        """List your own publications, or the submitted snapshots of a space you manage."""
+        """List your own publications, or the submitted snapshots of a space you manage, newest first, 200 a page."""
 
         from ..auth.context import get_effective_token_info
 
@@ -195,8 +196,10 @@ def register(mcp: MCPServer) -> int:
         async def action():
             service = _service()
             if role == "source":
-                return {"publications": await service.list_source(_caller(info))}
-            return {"publications": await service.list_target(_caller(info), space_id)}
+                rows, more = await service.list_source_page(_caller(info), cursor)
+            else:
+                rows, more = await service.list_target_page(_caller(info), space_id, cursor)
+            return {"publications": rows, "has_more": more is not None, "next_cursor": more}
 
         return await _run("publication_list", action)
 

@@ -82,7 +82,7 @@ class Authority:
                           frozenset({('user', OWNER)} | self.groups))
         raise PublicationRefusal('publication_authority')
 
-    async def source(self, caller, *, human_only=False):
+    async def source(self, caller, *, human_only=False, write=False):
         return self._source(caller, human_only)
 
     async def source_current(self, source, author, submitter=None):
@@ -252,16 +252,44 @@ async def test_invalid_selection_is_refused_without_a_record(env, selection):
     assert refusal.value.code == 'publication_input' and not storage.objects
 
 
-async def test_one_owner_cannot_create_unbounded_records(env, monkeypatch):
+async def test_open_drafts_per_owner_are_bounded_but_history_never_counts(env, monkeypatch):
+    # #3746: the abuse bound counts only open records; terminal ones are history, however many.
     from live_mem.core import publication_workflow as w
     service, storage, authority, reader = env
-    monkeypatch.setattr(w, 'MAX_PER_OWNER', 2)
-    for _ in range(2):
-        await service.draft(AGENT_CALLER, destination=TARGET, selection=SELECTION)
+    assert not hasattr(w, 'MAX_PER_OWNER')
+    monkeypatch.setattr(w, 'MAX_OPEN_PER_OWNER', 2)
+    opened = [await service.draft(AGENT_CALLER, destination=TARGET, selection=SELECTION) for _ in range(2)]
     with pytest.raises(PublicationRefusal) as refusal:
         await service.draft(AGENT_CALLER, destination=TARGET, selection=SELECTION)
     assert refusal.value.code == 'publication_capacity'
     assert len([k for k in storage.objects if k.startswith('_publication-workflow/records/')]) == 2
+    for _ in range(4):  # 6 records over the lifetime, never more than 2 open
+        await service.cancel(AGENT_CALLER, opened.pop(0)['publication_id'])
+        opened.append(await service.draft(AGENT_CALLER, destination=TARGET, selection=SELECTION))
+    assert len(await service.list_source(AGENT_CALLER)) == 6
+
+
+async def test_listings_page_with_an_opaque_cursor_without_gap_or_duplicate(env, monkeypatch):
+    # #3746: every record is reachable, newest first, whatever the page size.
+    from live_mem.core import publication_workflow as w
+    service, storage, authority, reader = env
+    monkeypatch.setattr(w, 'MAX_LIST', 3)
+    ids = [(await service.draft(AGENT_CALLER, destination=TARGET, selection=SELECTION))['publication_id'] for _ in range(8)]
+    seen, cursor, pages = [], None, 0
+    while True:
+        rows, cursor = await service.list_source_page(AGENT_CALLER, cursor)
+        seen += [r['publication_id'] for r in rows]
+        pages += 1
+        assert len(rows) <= 3
+        if cursor is None:
+            break
+    assert pages == 3 and sorted(seen) == sorted(ids) and len(set(seen)) == 8
+    assert [r['publication_id'] for r in await service.list_source(AGENT_CALLER)] == seen[:3]
+    assert sorted(seen[:3], reverse=True) == sorted(ids, reverse=True)[:3]  # the page boundary is by identifier
+    for bad in ('not a cursor!', 'x' * 200, 'QUJD', 123):
+        with pytest.raises(PublicationRefusal) as refusal:
+            await service.list_source_page(AGENT_CALLER, bad)
+        assert refusal.value.code == 'publication_input'
 
 
 async def test_payload_over_the_bound_is_refused(env):
@@ -296,20 +324,26 @@ async def test_agent_cannot_confirm_and_nothing_is_visible_to_the_target_before_
 
 
 async def test_only_confirmation_asks_the_authority_for_the_human_owner(env):
+    """Confirmation asks for the human owner; the four mutating source tools ask for write (#2782)."""
     service, storage, authority, reader = env
     asked = []
     real = authority.source
 
-    async def recording(caller, *, human_only=False):
-        asked.append(human_only)
-        return await real(caller, human_only=human_only)
+    async def recording(caller, *, human_only=False, write=False):
+        asked.append((human_only, write))
+        return await real(caller, human_only=human_only, write=write)
     authority.source = recording
     await allow(service, authority)
     draft = await service.draft(AGENT_CALLER, destination=TARGET, selection=SELECTION)
-    confirmed_view = await service.confirm(OWNER_CALLER, draft['publication_id'], claim(draft))
-    await service.submit(AGENT_CALLER, draft['publication_id'], claim(confirmed_view))
-    await service.cancel(AGENT_CALLER, draft['publication_id'])
-    assert asked == [False, True, False, False]
+    pid = draft['publication_id']
+    revised = await service.revise(AGENT_CALLER, pid, expected_revision=draft['revision'], selection=SELECTION[:1])
+    confirmed_view = await service.confirm(OWNER_CALLER, pid, claim(revised))
+    await service.submit(AGENT_CALLER, pid, claim(confirmed_view))
+    await service.get_source(AGENT_CALLER, pid)
+    await service.list_source(AGENT_CALLER)
+    await service.cancel(AGENT_CALLER, pid)
+    assert asked == [(False, True), (False, True), (True, False), (False, True), (False, False), (False, False),
+                     (False, True)]
 
 
 async def test_confirmation_binds_the_exact_snapshot_and_destination(env):
@@ -333,7 +367,7 @@ async def test_other_users_cannot_see_or_touch_a_publication(env):
     authority._source_orig = authority._source
     stranger = Source(OTHER, 'p_' + 'b' * 32, 'x', {'kind': 'user', 'id': OTHER}, True, None, None, frozenset({('user', OTHER)}))
 
-    async def source(caller, *, human_only=False):
+    async def source(caller, *, human_only=False, write=False):
         return stranger
     authority.source = source
     for call in (service.get_source(OWNER_CALLER, draft['publication_id']),
@@ -1061,3 +1095,74 @@ async def test_real_note_timestamps_reach_the_applier_in_its_canonical_utc_form(
     with pytest.raises(PublicationRefusal):  # a non-canonical stamp can never enter a snapshot
         v.build_payload([dict(kind='note', label='x', text='t', locator={'filename': 'n.md'},
                               origin={'created_at': '2026-10-26T12:52:38+00:00'})])
+
+
+def test_portal_listing_links_to_the_next_page_and_reads_only_a_cursor():
+    # #3746: the Portal page pages with ?cursor= and refuses any other query on the listing.
+    from live_mem.auth.publication_page import _cursor_only, list_page, more_link
+    assert more_link('/publications?', None) == ''
+    assert 'href="/publications?cursor=abc"' in more_link('/publications?', 'abc')
+    assert _cursor_only({'query_string': b''}) == ''
+    assert _cursor_only({'query_string': b'cursor=abc'}) == 'abc'
+    assert _cursor_only({'query_string': b'cursor=abc&x=1'}) is False
+    assert _cursor_only({'query_string': b'x=1'}) is False
+    assert 'Show older' in list_page([], 'csrf', 'abc')[1] and 'Show older' not in list_page([], 'csrf')[1]
+
+
+async def test_a_page_reads_a_bounded_number_of_records_whatever_the_history(env, monkeypatch):
+    # #3746 round 1: only the page's records are loaded, not the owner's whole history.
+    from live_mem.core import publication_workflow as w
+    service, storage, authority, reader = env
+    monkeypatch.setattr(w, 'MAX_LIST', 3)
+    monkeypatch.setattr(w, 'MAX_OPEN_PER_OWNER', 1000)
+    for _ in range(20):
+        await service.draft(AGENT_CALLER, destination=TARGET, selection=SELECTION)
+    loads = []
+    real = service.store.get
+
+    async def counting(pid):
+        loads.append(pid)
+        return await real(pid)
+    monkeypatch.setattr(service.store, 'get', counting)
+    rows, cursor = await service.list_source_page(AGENT_CALLER)
+    assert len(rows) == 3 and cursor is not None and len(loads) == 4  # the page plus one to know there is more
+    loads.clear()
+    rows, cursor = await service.list_source_page(AGENT_CALLER, cursor)
+    assert len(rows) == 3 and len(loads) == 4
+
+
+async def test_rows_of_a_page_are_ordered_by_last_update_whatever_the_identifier_kind(env, monkeypatch):
+    # #3746: pages are cut by identifier, but a page reads newest update first (mixed uuid4 / uuid7 rows).
+    from uuid import UUID
+    from live_mem.core import publication_workflow as w
+    service, storage, authority, reader = env
+    monkeypatch.setattr(w, 'MAX_LIST', 4)
+    ids = ['0b5f2c7a-1d3e-4a6b-8c9d-0e1f2a3b4c5d', 'f3a9c1d2-5b7e-4c8f-9a0b-1c2d3e4f5a6b',   # uuid4-looking
+           '019cd5e0-0000-7000-8000-000000000001', '019cd5e0-0000-7000-8000-000000000002']  # uuid7-looking
+    updated = {ids[0]: '2026-12-15T10:00:00Z', ids[1]: '2026-12-15T08:00:00Z',
+               ids[2]: '2026-12-15T09:00:00Z', ids[3]: '2026-12-15T07:00:00Z'}
+
+    async def fake_ids(kind, owner):
+        return sorted(ids)
+
+    async def fake_get(pid):
+        return {'publication_id': pid, 'source': {'user_id': 'u'}, 'updated_at': updated[pid]}
+
+    class Source:
+        user_id = 'u'
+
+    async def fake_source(caller, **kwargs):
+        return Source()
+    service.auth.source = fake_source
+    monkeypatch.setattr(service.store, 'ids', fake_ids)
+    monkeypatch.setattr(service.store, 'get', fake_get)
+    monkeypatch.setattr(service, '_summary', staticmethod(lambda r: {'publication_id': r['publication_id'], 'updated_at': r['updated_at']}))
+    rows, cursor = await service.list_source_page(AGENT_CALLER)
+    assert cursor is None
+    assert [r['updated_at'] for r in rows] == sorted(updated.values(), reverse=True)
+    monkeypatch.setattr(w, 'MAX_LIST', 2)
+    first, cursor = await service.list_source_page(AGENT_CALLER)
+    # The boundary is by identifier (the two largest ids), the order inside the page by update.
+    assert [r['publication_id'] for r in first] == [ids[0], ids[1]]  # the two largest ids, newest update first
+    second, last = await service.list_source_page(AGENT_CALLER, cursor)
+    assert last is None and {r['publication_id'] for r in first + second} == set(ids)

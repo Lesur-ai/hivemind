@@ -89,6 +89,21 @@ CORE_FIELDS = {
 }
 
 
+def effective_rows(entries, settings, inference):
+    """#3742: the configured value stays; add what the running process really does and why."""
+    from .hourly.state import hourly_effective_state
+    from .local_mode import local_mode_active
+    hourly, reason = hourly_effective_state(settings, local_mode=local_mode_active(),
+                                            chat_configured=inference.chat is not None)
+    effective = {'HOURLY_SUMMARIES_ENABLED': (hourly, reason),
+                 'ANALYTICS_ENABLED': ('running' if settings.analytics_enabled else 'off', None)}
+    for row in entries:
+        if row['key'] in effective:
+            row['effective_state'], row['effective_reason'] = effective[row['key']]
+            if row['effective_reason']:
+                row['help'] += f" Effective state: {row['effective_state']} ({row['effective_reason']})."
+
+
 def configuration_snapshot(settings, inference):
     entries = field_rows(settings, CORE_FIELDS, 'core')
     # Resolved legacy rows deliberately replace compatibility rows sharing the
@@ -96,6 +111,7 @@ def configuration_snapshot(settings, inference):
     active = profile_rows(inference, 'core')
     active_keys = {row['key'] for row in active}
     entries = [row for row in entries if row['key'] not in active_keys] + active
+    effective_rows(entries, settings, inference)
     return dict(status='ok', service='core', entries=entries)
 
 
@@ -131,7 +147,6 @@ def mesh_rows():
         ('PUBLIC_URL', 'public_url', 'Peer origin', '', None),
         ('DISPLAY_NAME', 'display_name', 'Peer display name', '', None),
         ('PRIVATE_KEY', None, 'Peer signing credential', '', None),
-        ('INVITATION_TTL_SECONDS', 'invitation_ttl_seconds', 'Invitation lifetime', 'seconds', mesh.DEFAULT_MESH_INVITATION_TTL_SECONDS),
         ('CONTROL_MAX_BYTES', 'control_max_bytes', 'Control request ceiling', 'bytes', mesh.DEFAULT_MESH_CONTROL_MAX_BYTES),
         ('BOOTSTRAP_MAX_BYTES', 'bootstrap_max_bytes', 'Bootstrap byte ceiling', 'bytes', mesh.DEFAULT_MESH_BOOTSTRAP_MAX_BYTES),
         ('BOOTSTRAP_MAX_OBJECTS', 'bootstrap_max_objects', 'Bootstrap object ceiling', 'objects', mesh.DEFAULT_MESH_BOOTSTRAP_MAX_OBJECTS),

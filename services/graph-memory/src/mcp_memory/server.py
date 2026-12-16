@@ -617,7 +617,8 @@ async def memory_embedding_status(
 
 @mcp.tool(description="Return statistics for a memory.")
 async def memory_stats(
-    memory_id: Annotated[str, Field(description="Memory identifier")]
+    memory_id: Annotated[str, Field(description="Memory identifier")],
+    archive_captures: Annotated[bool, Field(description="Return only the distinct indexed archive capture count")] = False,
 ) -> dict:
     """
     Récupère les statistiques d'une mémoire.
@@ -634,8 +635,12 @@ async def memory_stats(
         if access_err:
             return access_err
         
+        observer = (current_auth.get() or {}).get('type') == 'auth17-long-observer'
+        if archive_captures and not observer:
+            count = await get_graph().count_archived_captures(memory_id)
+            return {'status': 'ok', 'memory_id': memory_id, 'capture_count': count}
         stats = await get_graph().get_memory_stats(memory_id)
-        if (current_auth.get() or {}).get('type') == 'auth17-long-observer':
+        if observer:
             return {'status': 'ok', 'memory_id': memory_id, 'document_count': stats.document_count}
         try:
             embedding_collection = await get_vector_store().get_collection_info(
