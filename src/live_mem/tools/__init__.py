@@ -15,6 +15,7 @@ Usage dans server.py :
 
 import json as _json
 import logging
+import re
 
 from mcp.server.mcpserver import MCPServer
 
@@ -98,6 +99,54 @@ def register_all_tools(mcp: MCPServer) -> int:
     return count
 
 
+INVALID_ARGUMENTS = "invalid_arguments"
+_ARGUMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+
+
+def _invalid_arguments(names) -> dict:
+    """The fixed answer to arguments the tool's model refuses (#3122).
+
+    It names the offending arguments, when they are plain identifiers, and
+    never carries the validator's text or the internal model's name.
+    """
+    named = sorted({key for key in names if type(key) is str and _ARGUMENT_NAME.fullmatch(key)})
+    answer = {"status": "error", "code": INVALID_ARGUMENTS, "message": "Invalid tool arguments"}
+    if named:
+        answer["arguments"] = named[:8]
+    return answer
+
+
+def _validated_arguments(tool_obj, arguments) -> tuple[dict | None, dict | None]:
+    """The keyword arguments of one call, validated by the tool's own model.
+
+    The model is the one /mcp validates with, applied in strict mode, and,
+    unlike /mcp (#2793, undecided there), an argument the tool does not
+    declare is refused instead of dropped. Returns ``(kwargs, None)``, or
+    ``(None, answer)`` with the fixed answer when the call must not run.
+    """
+    from pydantic import ValidationError
+
+    metadata = getattr(tool_obj, "fn_metadata", None)
+    if metadata is None or type(arguments) is not dict:
+        return None, _invalid_arguments(())
+    fields = metadata.arg_model.model_fields
+    declared = {info.alias or field for field, info in fields.items()}
+    unexpected = [key for key in arguments if key not in declared]
+    if unexpected:
+        return None, _invalid_arguments(unexpected)
+    try:
+        # Strict: the Portal sends JSON types, and a handler's own type guard
+        # (``type(confirm) is bool``) must not be defeated by coercion.
+        model = metadata.arg_model.model_validate(metadata.pre_parse_json(arguments), strict=True)
+        return model.model_dump_one_level(), None
+    except ValidationError as error:
+        return None, _invalid_arguments(
+            str(item["loc"][0]) for item in error.errors() if item.get("loc"))
+    except Exception:
+        _log.warning("Tool arguments could not be validated", exc_info=True)
+        return None, _invalid_arguments(())
+
+
 async def call_tool_direct(name: str, arguments: dict) -> dict:
     """
     Call an MCP tool directly, bypassing the MCP protocol layer.
@@ -138,6 +187,20 @@ async def call_tool_direct(name: str, arguments: dict) -> dict:
             [a for a in dir(tool_obj) if not a.startswith("__")],
         )
         return {"status": "error", "message": f"Tool {name}: internal error"}
+
+    # #2476: the proxy calls ``tool.fn`` as the SDK does on /mcp, after the
+    # gate's refusal and with the tool's own argument model; nothing the
+    # caller sends reaches the gate or the handler unvalidated.
+    gate_refusal = getattr(fn, "__gate_refusal__", None)
+    if gate_refusal is None:
+        _log.error("Tool %s: the managed gate is not installed", name)
+        return {"status": "error", "message": f"Tool {name}: internal error"}
+    refusal = gate_refusal(arguments if type(arguments) is dict else {})
+    if refusal is not None:
+        return refusal
+    arguments, invalid = _validated_arguments(tool_obj, arguments)
+    if invalid is not None:
+        return invalid
 
     # #2171: a call through this proxy is a Portal view, never an agent read.
     from ..core.analytics.activity import portal_call

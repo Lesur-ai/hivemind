@@ -143,6 +143,36 @@ def request_token_info_from_request(request: Any) -> Optional[dict[str, Any]]:
     return request_token_info_snapshot(token_info)
 
 
+def mcp_session_user(token_info: Mapping[str, Any]) -> Any:
+    """The principal an MCP session belongs to, or ``None`` when none is known.
+
+    The SDK's session manager records ``scope["user"]`` when a session opens
+    and answers any later request of another principal, on every method, exactly
+    like an unknown session. It binds nothing when the value is missing, so
+    ``AuthMiddleware`` must always supply it on ``/mcp``.
+
+    The agent is the principal: a rotated static credential, an OAuth refresh or
+    a repeated assertion exchange keeps its session. ``credential_id`` and
+    ``token_hash`` change on each of them. A legacy token has no identity beyond
+    its hash. The bearer itself is never carried.
+    """
+    from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+    from mcp.server.auth.provider import AccessToken
+
+    kind = token_info.get("type")
+    if kind == "auth17":
+        parts = ("agent", token_info.get("tenant_id"), token_info.get("agent_id"))
+    elif kind == "token":
+        parts = ("token", token_info.get("token_hash"))
+    elif kind == "bootstrap":
+        parts = ("bootstrap",)
+    else:
+        return None
+    if not all(type(part) is str and part for part in parts):
+        return None
+    return AuthenticatedUser(AccessToken(token="", client_id=":".join(parts), scopes=[]))
+
+
 _mcp_request_identity: ContextVar[tuple[bool, Optional[dict[str, Any]]]] = ContextVar(
     "mcp_request_identity", default=(False, None)
 )
@@ -248,6 +278,12 @@ def update_fresh_token(token_info: dict) -> None:
     figées dans le contextvar et ne sont jamais publiées ici — c'est
     volontaire et inoffensif (le bootstrap est toujours admin total).
     """
+    # #2548: a managed authority-store identity is never cached. Every decision
+    # re-admits the credential in the store and requests carry their own
+    # identity, so the entry would only grow with each OAuth rotation or
+    # credential, with no expiry or purge on revocation.
+    if token_info.get("type") == "auth17" and token_info.get("mode") == "managed":
+        return
     token_hash = token_info.get("token_hash")
     if token_hash:
         _fresh_token_store[token_hash] = token_info

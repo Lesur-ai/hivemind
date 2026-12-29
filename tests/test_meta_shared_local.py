@@ -121,7 +121,7 @@ def test_unknown_future_field_falls_local_not_shared():
 def test_mask_masks_graph_memory_token_without_mutating_input():
     m = _full_meta()
     masked = mask_meta_secrets(m)
-    assert masked["graph_memory"]["token"] == "supersec..."  # token[:8] + "..."
+    assert masked["graph_memory"]["token"] == "***"  # constant mask, no prefix (#2788)
     assert m["graph_memory"]["token"] == "supersecrettoken-abc123"  # input untouched
 
 

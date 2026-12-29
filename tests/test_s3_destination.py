@@ -64,11 +64,14 @@ def destination(conditioned, monkeypatch):
     import threading
     state.apply_lock = threading.RLock()
     cache = {}
+    building = threading.Lock()
     def once(**kw):
         metadata = kw.get('metadata', False)
-        if metadata not in cache:
-            cache[metadata] = client(**kw)
-        return cache[metadata]
+        # Two first writers would otherwise both wrap the one owned client.
+        with building:
+            if metadata not in cache:
+                cache[metadata] = client(**kw)
+            return cache[metadata]
     monkeypatch.setattr(state.storage, '_owned_exact_client', once)
     return state
 

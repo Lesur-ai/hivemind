@@ -313,8 +313,8 @@ def test_graph_runtime_transitives_are_hash_locked_and_installed_fail_closed():
 
     dockerfile = (_SVC / "Dockerfile").read_text(encoding="utf-8")
     assert (
-        "FROM python:3.14.8-slim-trixie@sha256:"
-        "fbecd461fc72d21b2143c6eaba25143738079154a6d0ea3da3aec724f50eed4a"
+        "FROM python:3.14.11-slim-trixie@sha256:"
+        "6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0"
     ) in dockerfile
     assert "aiohttp==3.14.5" in lock
     assert "boto3==1.43.118" in lock

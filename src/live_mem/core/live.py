@@ -319,8 +319,10 @@ class LiveService:
         return await self._read_notes(space_id, limit, agent_id=agent_id, offset=offset)
 
     async def _read_notes(self, space_id, limit, category='', agent='', since='', *, agent_id=None, offset=0, cursor=''):
-        # VULN-10 fix : borner le limit
-        limit = min(limit, MAX_LIVE_READ_LIMIT)
+        # VULN-10 fix : borner le limit ; #2476 (AUDIT-07-F3) : aussi par le
+        # bas, une limite ou un offset négatif ne contourne plus le plafond.
+        limit = min(max(limit, 0), MAX_LIVE_READ_LIMIT)
+        offset = max(offset, 0)
 
         storage = self._read_storage if self._read_storage is not None else get_storage()
         if not await storage.exists(f"{space_id}/_meta.json"):
@@ -435,7 +437,9 @@ class LiveService:
         is_hive = await _is_confirmed_hive(storage, space_id)
         after = decode_cursor(cursor) if cursor else None
         query_lower = query.lower()
-        # #3749: one page per call; the cursor reaches the rest.
+        # #2476 (AUDIT-07-F3): one page answers at most the read cap; #3749: the
+        # cursor reaches the rest.
+        limit = min(max(limit, 0), MAX_LIVE_READ_LIMIT)
         notes, more, last = await _note_page(
             storage, space_id, is_hive, lambda note: query_lower in note["content"].lower(), limit, after)
 

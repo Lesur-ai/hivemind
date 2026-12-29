@@ -449,6 +449,66 @@ async def test_export_declares_occurrences_only_when_present(monkeypatch, extrac
         await service.export_memory_data(MEMORY)
 
 
+async def test_export_leaves_out_the_deleted_origin_of_a_kept_entity_or_relation(monkeypatch):
+    """#4251: older deletions left these ids behind; the archive validation refuses a missing document."""
+    def responder(query, params):
+        if "RETURN d\n" in query:
+            return [{"d": {"id": DOC_A, "filename": "a.md"}}]
+        if "RETURN e, [" in query:
+            assert "MATCH (:Document {memory_id: $memory_id, id: doc_id})" in query
+            return [{"e": {"name": name, "type": "Device", "source_docs": docs}, "absent_docs": ["gone"]}
+                    for name, docs in (("Mira", ["gone", DOC_A]), ("Pip", ["gone"]))] + [
+                {"e": {"name": "Old", "type": "Device"}, "absent_docs": None}]
+        if "r.source_doc as source_doc" in query:
+            assert "MATCH (:Document {memory_id: $memory_id, id: r.source_doc})" in query
+            return [{"from_name": "Mira", "to_name": "Pip", "rel_type": kind, "description": None,
+                     "weight": 1.0, "source_doc": doc, "source_doc_exists": doc == DOC_A, "created_at": None}
+                    for kind, doc in (("CONNECTS", "gone"), ("USES", DOC_A), ("OWNS", None))]
+        return _export_responder([])(query, params)
+    exported = await _graph_service(monkeypatch, _Session(responder)).export_memory_data(MEMORY)
+    assert {e["name"]: e.get("source_docs") for e in exported["entities"]} == {
+        "Mira": [DOC_A], "Pip": [], "Old": None}
+    assert {r["type"]: r["source_doc"] for r in exported["relations"]} == {
+        "CONNECTS": None, "USES": DOC_A, "OWNS": None}
+
+
+async def test_streamed_export_does_not_remember_the_documents_it_has_sent(monkeypatch):
+    """#4251: the origin filter must not keep one id per document of the space."""
+    import weakref
+
+    class DocumentId(str):
+        """A string that can be watched."""
+    sent = []
+
+    class Documents(_Result):
+        def __aiter__(self):
+            async def rows():
+                for number in range(50):
+                    doc_id = DocumentId(f"doc-{number}")
+                    sent.append(weakref.ref(doc_id))
+                    yield {"d": {"id": doc_id, "filename": "a.md"}}
+                    del doc_id
+            return rows()
+
+    class Session(_Session):
+        async def run(self, query, **params):
+            return Documents([]) if "RETURN d\n" in query else await super().run(query, **params)
+
+    def responder(query, params):
+        if "RETURN e, [" in query:
+            return [{"e": {"name": "Mira", "type": "Device", "source_docs": ["doc-1"]}, "absent_docs": []}]
+        return _export_responder([])(query, params)
+    stream = _graph_service(monkeypatch, Session(responder)).export_memory_records(MEMORY)
+    async for kind, value in stream:
+        if kind == "entities":
+            assert value["source_docs"] == ["doc-1"]
+            assert len(sent) == 50 and [ref() for ref in sent if ref() is not None] == []
+            break
+    else:
+        pytest.fail("the entity was not exported")
+    await stream.aclose()
+
+
 def _temporal_export(rows, memory_id=MEMORY):
     return {
         "memory": {"id": memory_id, "name": "M", "ontology": "general"},
@@ -670,6 +730,9 @@ async def test_real_neo4j_lifecycle_restart_and_round_trip(monkeypatch, extracto
     from mcp_memory.core.maintenance import reset_maintenance_coordinator_for_tests
     from mcp_memory.core import graph as graph_module
     from mcp_memory.core.temporal import TemporalOccurrenceConflict
+    from hivemind_inference.space_archive_files import Workspace
+    from mcp_memory.core.space_snapshot_records import LongIndex, export_records
+    from tests.test_p13_qdrant_backup_identity import IDENTITY
     import neo4j
 
     apply_graph_memory_baseline_env(monkeypatch)
@@ -699,6 +762,38 @@ async def test_real_neo4j_lifecycle_restart_and_round_trip(monkeypatch, extracto
                 "MATCH (o:TemporalOccurrence {memory_id: $m}) RETURN o.doc_id AS d, o.record_json AS r",
                 m=memory)
             return {(r["d"], r["r"]) async for r in result}
+
+    async def origins(service):
+        """The documents each entity and relation cites, as stored."""
+        async with service.session() as session:
+            entities = await session.run(
+                "MATCH (e:Entity {memory_id: $m}) RETURN e.name AS name, e.source_docs AS docs", m=memory)
+            found = {r["name"]: sorted(r["docs"]) async for r in entities}
+            relations = await session.run(
+                "MATCH (a:Entity {memory_id: $m})-[r:RELATED_TO]->(b) "
+                "RETURN a.name + ' > ' + b.name AS name, r.source_doc AS doc", m=memory)
+            return found | {r["name"]: r["doc"] async for r in relations}
+
+    async def archived(service):
+        """The records of the complete archive, accepted by its own unchanged validation."""
+        async def ontology(_memory):
+            return dict(status="ok", kind="named", state="ready", frozen=True,
+                        content=YAML.replace("name: example", "name: default"))
+
+        async def no_points(_memory, _offset=None):
+            return dict(identity=IDENTITY, count=0, points=[], next=None)
+        workspace, index = Workspace(), None
+        try:
+            path = workspace.new()
+            await export_records(path, service, SimpleNamespace(export_snapshot_page=no_points),
+                                 SimpleNamespace(_bucket="test-bucket"), memory, ontology)
+            index = LongIndex(path, workspace)
+            index.validate(expected_memory=memory)
+            return {kind: sorted(index.values(kind), key=str) for kind in ("documents", "entities", "relations")}
+        finally:
+            if index is not None:
+                index.close()
+            workspace.close()
 
     service = graph_module.GraphService()
     try:
@@ -771,6 +866,17 @@ async def test_real_neo4j_lifecycle_restart_and_round_trip(monkeypatch, extracto
         assert set(await read(service)) == {doc_b, doc_c}
         assert (await service.delete_document(memory, doc_a))["occurrences_deleted"] == 1
         assert {d for d, _ in await stored(service)} == {doc_b, doc_c}
+
+        # #4251: what outlives the replaced document stops citing it, and the space can still be archived.
+        kept = await archived(service)
+        assert await origins(service) == {"Mira": [doc_b, doc_c], "Pip": [doc_b, doc_c], "Mira > Pip": None}
+        async with service.session() as session:  # A space damaged before the fix.
+            await (await session.run("""
+                MATCH (e:Entity {memory_id: $m}) SET e.source_docs = ['gone'] + e.source_docs
+                WITH e MATCH (e)-[r:RELATED_TO]->() SET r.source_doc = 'gone'
+                """, m=memory)).consume()
+        assert (await origins(service))["Mira > Pip"] == "gone"
+        assert await archived(service) == kept
 
         # Rollback/cancellation of a candidate removes only that generation.
         await document(service, doc_d, "running")

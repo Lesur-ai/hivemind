@@ -196,8 +196,8 @@ test('Users manages email and deployment operator access, then retains a deleted
   await page.getByRole('button', { name: 'Retry the same unconfirmed request', exact: true }).click();
   await expect(section(drawer, 'Profile')).toContainText('Deleted');
   await expect(section(drawer, 'Sign-in')).not.toContainText('Local password + TOTP');
-  // A deleted user has no action: the drawer only offers Close.
-  expect(await drawerActions(drawer)).toEqual([]);
+  // A deleted user offers nothing but the merge of its reserved address (#2747).
+  expect(await drawerActions(drawer)).toEqual(['Merge…']);
   await closeUser(page, drawer);
   await expect(row('renamed@example.org')).toContainText('Deleted');
   await expect(row('renamed@example.org')).not.toContainText('Local password + TOTP');
@@ -224,6 +224,70 @@ test('Users manages email and deployment operator access, then retains a deleted
   await page.getByRole('button', { name: 'Refresh access', exact: true }).click();
   await expect(row('unconfirmed@example.org')).toBeVisible();
 });
+
+for (const view of views.slice(0, 3)) for (const theme of ['light', 'dark']) {
+  test(`2747 Users merges a duplicate account at ${view.width}x${view.height} ${theme}`, async ({ page }, info) => {
+    const revision = '2026-11-07T08:00:00.000000Z';
+    const user = (user_id, display_email, status = 'active') => ({ user_id, display_email, status, deployment_grant_id: null,
+      email_revision: revision, display_name_revision: revision, merged_into_user_id: null, sign_in: {}, effective_rights: [] });
+    const duplicate = user(id(10), 'duplicate@claude.example');
+    const owner = { ...user(id(2), 'owner@example.org'), deployment_grant_id: id(40) };
+    await harness(page, theme, { session: operator(), access: { ...access(true),
+      users: [owner, duplicate, user(id(11), 'member@example.org'), user(id(12), 'suspended@example.org', 'suspended')] } });
+    const requests = [];
+    await page.route(`${ORIGIN}/api/auth17/browser/access/actions`, route => {
+      const body = route.request().postDataJSON();
+      requests.push(body);
+      if (requests.length === 1) return route.fulfill({ status: 503, json: { error: 'control_conflict' } });
+      duplicate.status = 'deleted'; duplicate.merged_into_user_id = body.request.into_user_id;
+      return route.fulfill({ json: { status: 'committed', parent_request_id: body.parent_request_id } });
+    });
+    await page.setViewportSize(view);
+    await page.goto(`${ORIGIN}/#/identity/users`);
+    // Not on one's own account: the operator would retire the session's own user.
+    const own = await openUser(page, 'owner@example.org');
+    await expect(own.getByRole('button', { name: 'Merge…', exact: true })).toHaveCount(0);
+    await closeUser(page, own);
+    const drawer = await openUser(page, 'duplicate@claude.example');
+    await drawer.getByRole('button', { name: 'Merge…', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Merge account', exact: true });
+    const submit = dialog.getByRole('button', { name: 'Merge account', exact: true });
+    await expect(dialog).toContainText('permanently deleted');
+    await expect(dialog).toContainText('Personal-space notes are not moved');
+    await expect(submit).toBeDisabled();
+    await dialog.getByRole('combobox', { name: 'Account to keep' }).click();
+    // Only active accounts other than the retired one can be kept.
+    await expect(page.getByRole('option')).toHaveText(['owner@example.org', 'member@example.org']);
+    await page.getByRole('option', { name: 'member@example.org', exact: true }).click();
+    await expect(submit).toBeDisabled();
+    await dialog.getByRole('checkbox').check();
+    await noHorizontalScroll(page);
+    expect(await smallTouchTargets(page, '[role="dialog"] button')).toEqual([]);
+    const label = `2747-merge-${view.width}x${view.height}-${theme}`;
+    const proof = process.env.HIVEMIND_QA2747_DIR;
+    if (proof) fs.mkdirSync(proof, { recursive: true });
+    const shot = name => page.screenshot({ path: proof ? path.join(proof, `${name}.png`) : info.outputPath(`${name}.png`), animations: 'disabled' });
+    await shot(label);
+    await compareDashboardDesignSystem(page, label, null, { scope: '[role="dialog"] .hm-coss', minimum: 2, ...(proof ? { outputDir: proof } : {}) });
+    await submit.click();
+    // A refusal shows in the form and tracks nothing; the same choice can be sent again.
+    await expect(dialog.getByRole('alert')).toContainText('cannot be merged as they stand now');
+    await submit.click();
+    await expect(dialog).toHaveCount(0);
+    await expect(drawer.getByRole('region', { name: 'Profile', exact: true })).toContainText('Deleted');
+    // The action survives, so a wrong choice is corrected from the same place, and focus returns to it.
+    await expect(drawer.getByRole('button', { name: 'Merge…', exact: true })).toBeFocused();
+    await expect(drawer.getByRole('region', { name: 'Profile', exact: true })).toContainText('Claude connects this address as member@example.org.');
+    await shot(`${label}-after`);
+    expect(requests.map(({ route, request }) => ({ route, request }))).toEqual(Array(2).fill({ route: 'reductions', request: {
+      tag: 'user_merge', user_id: id(10), into_user_id: id(11), expected_revision: revision, expected_into_user_id: null } }));
+    expect(requests[0].parent_request_id).not.toBe(requests[1].parent_request_id);
+    // Correcting it offers the other accounts only.
+    await drawer.getByRole('button', { name: 'Merge…', exact: true }).click();
+    await dialog.getByRole('combobox', { name: 'Account to keep' }).click();
+    await expect(page.getByRole('option')).toHaveText(['owner@example.org']);
+  });
+}
 
 const EVIDENCE = path.join(ROOT, '.artifacts/identity-routes-1682');
 const hash = page => page.evaluate(() => location.hash);

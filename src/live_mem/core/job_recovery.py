@@ -2,7 +2,10 @@
 import asyncio
 import json
 import logging
+import os
 import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from hashlib import sha256
 from uuid import UUID, uuid5
@@ -175,22 +178,87 @@ def _report_delete(detail_space, job_id, target):
     logger.warning('Worker DELETE needs operator settlement: space=%s, job=%s, event=%s', detail_space, job_id, target)
 
 
-async def recover_worker_effects(jobs, storage, *, owner, term, clock, store_call=None):
-    """Resolve each old worker attempt using exact object evidence or refusal.
+RECOVERY_MARKER = 'worker-recovery.json'
 
-    The authority transaction rechecks the current deployment lease, quarantine,
-    original attempt and all audit fields immediately before writing the result.
+
+@contextmanager
+def startup_recovery(settings, *, owner, term):
+    """Report startup recovery from the first read of the trail until jobs can be dispatched (#4310).
+
+    Yields the counts to fill. The worker serves no endpoint and shares only the
+    store and the operational volume with Core, so a marker there lets Core's
+    /health show the recovery. It is display only: nothing decides from it, and
+    recovery runs without it when the volume cannot be written.
+    """
+    from .operational import operational_directory
+    # Warning level: the worker process configures no logging, so an info line would not be printed.
+    logger.warning('Worker startup recovery started: term=%s', term)
+    started, counts = time.monotonic(), dict.fromkeys(('settled', 'committed', 'refused', 'kept'), 0)
+    path, complete = None, False
+    try:
+        path = operational_directory(settings) / RECOVERY_MARKER
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w') as stream:
+            json.dump([owner, term], stream)
+    except Exception as error:
+        logger.warning('Worker startup recovery is not shown in /health (%s)', type(error).__name__)
+    try:
+        yield counts
+        complete = True
+    finally:
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as error:
+                logger.warning('Worker startup recovery marker not removed (%s)', type(error).__name__)
+        logger.warning('Worker startup recovery %s: term=%s examined=%s committed=%s refused=%s '
+                       'already_settled=%s operator_needed=%s seconds=%.1f', 'finished' if complete else 'stopped',
+                       term, sum(counts.values()), counts['committed'], counts['refused'], counts['settled'],
+                       counts['kept'], time.monotonic() - started)
+
+
+def announced_worker(settings):
+    """The (worker_id, term) that announced a recovery, or ``None``.
+
+    A stopped worker can leave its marker behind: the caller matches it with
+    the live worker lease.
+    """
+    from .operational import operational_directory
+    try:
+        fd = os.open(operational_directory(settings) / RECOVERY_MARKER, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'rb') as stream:
+            owner, term = json.loads(stream.read(1024))
+        return owner, term
+    except Exception:
+        return None
+
+
+async def recover_worker_effects(jobs, storage, *, owner, term, clock, store_call=None, attempts=None, counts=None):
+    """Resolve each old worker attempt that no committed row settles, by exact evidence or refusal.
+
+    Committed history is not examined (owner decision, #4310), so the work does
+    not grow with it. A commit that contradicts its attempt is refused when a
+    job of its space is claimed. The authority transaction rechecks the current
+    deployment lease, quarantine, original attempt and all audit fields
+    immediately before writing the result. ``attempts`` is the list when the
+    caller already read it under this worker's lease: the store then refuses any
+    append of an earlier term, so none can be missing. ``counts`` receives the
+    number per state.
     """
     call = store_call or asyncio.to_thread
     await call(jobs.check_worker, owner, term, clock())
-    attempts = await call(jobs.store.read, None, lambda q: q.worker_attempts())
+    if attempts is None:
+        attempts = await call(jobs.store.uncommitted_worker_attempts)
     for attempt in attempts:
         try:
             detail = json.loads(attempt['detail'])
             if 'job_id' not in detail:
                 continue
-            if await _reconcile_attempt(jobs, storage, attempt, owner=owner, term=term, clock=clock,
-                                        call=call, own=False) == 'kept':
+            state = await _reconcile_attempt(jobs, storage, attempt, owner=owner, term=term, clock=clock,
+                                             call=call, own=False)
+            if counts is not None:
+                counts[state] += 1
+            if state == 'kept':
                 _report_delete(detail['space_id'], detail['job_id'], detail['settles_event_id'])
         except (ValueError, KeyError, TypeError, AttributeError):
             raise StoreError('audit') from None

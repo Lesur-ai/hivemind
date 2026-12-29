@@ -220,8 +220,17 @@ class ExtractionSource:
 
         scopes.append(SourceScope("s0", 0, len(text), None,
                                   intro(0, headings[0][1] if headings else len(text))))
+        # #2533 (AUDIT-11-R2): a heading's scope ends at the next heading of the
+        # same or a higher level. One pass with a stack of open headings,
+        # instead of rescanning the list from each heading.
+        ends = [len(text)] * len(headings)
+        open_headings = []
+        for i, (level, start, _, _) in enumerate(headings):
+            while open_headings and headings[open_headings[-1]][0] >= level:
+                ends[open_headings.pop()] = start
+            open_headings.append(i)
         for i, (level, start, heading_end, body_start) in enumerate(headings):
-            end = next((h[1] for h in islice(headings, i + 1, None) if h[0] <= level), len(text))
+            end = ends[i]
             first_child = headings[i + 1][1] if i + 1 < len(headings) and headings[i + 1][1] < end else end
             scopes.append(SourceScope(f"s{len(scopes)}", start, end,
                                       Span(start=start, end=heading_end, quote=text[start:heading_end]),

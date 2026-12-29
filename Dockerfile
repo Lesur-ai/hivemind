@@ -62,12 +62,17 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # store holding one group member no longer opens (#2214). Multi-architecture
 # index verified 2026-11-10; the builder stage only assembles wheels and stays
 # on its own pinned image.
-FROM python:3.14.8-slim-trixie@sha256:fbecd461fc72d21b2143c6eaba25143738079154a6d0ea3da3aec724f50eed4a
+FROM python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
 
 WORKDIR /app
 
+# Nothing in the product runs Perl: only Debian installation tools do. The
+# interpreter is removed, and the build fails if one remains (#4393). dpkg has to
+# be forced because Debian marks the package as essential.
 RUN apt-get update && apt-get install -y --no-install-recommends libpq5 libzstd1 liblz4-1 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && dpkg --purge --force-remove-essential perl-base \
+    && ! command -v perl
 COPY --from=pgclient /usr/lib/postgresql/16/bin/pg_dump /usr/local/bin/pg_dump
 
 # Créer l'utilisateur non-root et le mountpoint secret AVANT tout COPY. Le

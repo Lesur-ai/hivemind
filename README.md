@@ -15,7 +15,7 @@ Agents notice what others are doing, inherit what others have learned, and
 understand complex projects together.
 
 [![protocol](https://img.shields.io/badge/protocol-MCP-00A7C7?style=flat-square)](#what-hivemind-is)
-[![version](https://img.shields.io/badge/version-1.7.3-9CA3AF?style=flat-square)](https://docs.hivemind.lesur.ai/releases/)
+[![version](https://img.shields.io/badge/version-1.7.4-9CA3AF?style=flat-square)](https://docs.hivemind.lesur.ai/releases/)
 [![CI](https://github.com/Lesur-ai/hivemind/actions/workflows/ci.yml/badge.svg)](https://github.com/Lesur-ai/hivemind/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-Apache--2.0-111827?style=flat-square)](#license)
 [![python](https://img.shields.io/badge/python-3.14-F59E0B?style=flat-square)](#i-want-to-try-it-on-my-computer)
@@ -129,7 +129,7 @@ OpenAI-compatible server.
 
 ## Works today · Next · Planned
 
-| ✅ Works today (1.7.3) | 🚧 Next (1.8.0) | 💭 Planned (1.8.0) |
+| ✅ Works today (1.7.4) | 🚧 Next (1.8.0) | 💭 Planned (1.8.0) |
 | --- | --- | --- |
 | Notes, summaries and connected knowledge (`short`, `mid`, `long`) | Dated facts in long memory, so agents can answer when something happened | Projects that people create and manage themselves |
 | Document ingestion as background jobs, searched by meaning |  | Agents that resume on their own when an answer lands |

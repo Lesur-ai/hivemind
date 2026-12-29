@@ -32,6 +32,17 @@ def _revoke_claude_access_on_email_change(tx, user, normalized, now):
             tx.scoped(credential['tenant_id']).put('credentials', dict(credential, revoked_at=now))
 
 
+def revoke_all_claude_access(tx, tenant_id, user_id, now):
+    """#2747: end every Claude access of one account in one tenant, whichever address obtained it.
+
+    An access does not record that address. Expired rows are revoked too: a durable job stays admitted past
+    its access's lifetime (#2925) and must stop with it. The connector obtains a new access by itself.
+    """
+    for credential in tx.claude_credentials_to_revoke(user_id, '1970-01-01T00:00:00.000000Z'):
+        if credential['tenant_id'] == tenant_id:
+            tx.scoped(tenant_id).put('credentials', dict(credential, revoked_at=now))
+
+
 def _store_email_change(tx, tenant_id, user_id, email, normalized, expected_revision, now):
     from .auth_policy import deny
     user = tx.scoped(tenant_id).get('users', (user_id,))

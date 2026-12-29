@@ -60,7 +60,7 @@ extra_css:
   - stylesheets/brand.css
 
 extra:
-  product_version: 1.7.3
+  product_version: 1.7.4
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/Lesur-ai/hivemind

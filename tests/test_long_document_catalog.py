@@ -57,7 +57,8 @@ from tests.fakes.neo4j_fakes import bind_fake_neo4j
     ("Quel logiciel utilise le matériel R9700 ?", {"r9700"}),
     ("Quel changement correspond à a8d44a2d0a70ca1a83698b44130dce1351de991f ?", {"a8d44a2d0a70ca1a83698b44130dce1351de991f"}),
 ])
-async def test_graph_entity_search_preserves_numeric_identifiers(query, identifiers, fallback):
+async def test_graph_entity_search_preserves_numeric_identifiers(query, identifiers, fallback, capfd):
+    import re
     from mcp_memory.core.graph import GraphService
     service = GraphService()
     service._fulltext_index_ready = True
@@ -75,6 +76,12 @@ async def test_graph_entity_search_preserves_numeric_identifiers(query, identifi
         assert contains.await_args.args[0] == "mem-search" and contains.await_args.args[3] == 8
     else:
         contains.assert_not_awaited()
+    # #2530: the query, its tokens and matched entity names never reach ordinary logs.
+    logs = capfd.readouterr().err.lower()
+    assert "matching entity" not in logs
+    for word in re.findall(r"[a-zA-ZÀ-ÿ0-9]+", query.lower()):
+        if len(word) > 3:
+            assert word not in logs, word
 
 
 async def test_catalog_text_query_uses_neo4j_parameter_mapping():
@@ -249,8 +256,10 @@ async def test_document_get_rejects_non_boolean_include_content():
                 "include_content": "false",
             },
         )
-        assert res["status"] == "error"
-        assert "'include_content' must be a boolean" in res["message"]
+        # #2476: /api/tool now refuses a wrong type with the tool's model,
+        # before the handler, naming the argument.
+        assert res == {"status": "error", "code": "invalid_arguments",
+                       "message": "Invalid tool arguments", "arguments": ["include_content"]}
 
         res2 = await call_tool_direct(
             "long_document_get",
@@ -260,8 +269,7 @@ async def test_document_get_rejects_non_boolean_include_content():
                 "include_content": 123,
             },
         )
-        assert res2["status"] == "error"
-        assert "'include_content' must be a boolean" in res2["message"]
+        assert res2 == res
     finally:
         current_token_info.reset(tok)
 
@@ -277,7 +285,11 @@ async def test_document_get_refuses_invalid_content_format_before_engine(value, 
         result = await call_tool_direct("long_document_get", {
             "space_id": "test-space", "source_path": "/docs/test.md", "content_format": value,
         })
-        assert result == {"status": "error", "message": "content_format must be 'text' or 'raw'"}
+        if isinstance(value, str):
+            assert result == {"status": "error", "message": "content_format must be 'text' or 'raw'"}
+        else:  # #2476: a wrong type is refused by the tool's model first.
+            assert result == {"status": "error", "code": "invalid_arguments",
+                              "message": "Invalid tool arguments", "arguments": ["content_format"]}
         lookup.assert_not_called()
     finally:
         current_token_info.reset(tok)

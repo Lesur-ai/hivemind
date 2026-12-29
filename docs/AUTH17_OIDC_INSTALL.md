@@ -139,8 +139,10 @@ The browser entry prepares a same-origin JSON POST to `/api/auth17/browser/login
 with `connection_id`, then performs top-level navigation to its returned provider
 `redirect`. Form-encoded callers retain the 303 response. The JSON preparation
 also serves email verification without relaxing CSP `form-action`. The provider must register the exact configured HTTPS callback.
-The correlation cookie is Secure/HttpOnly/SameSite=Lax, scoped to that callback;
-it is consumed on a top-level GET, never a cross-site POST. The existing JSON
+The correlation cookie `__Host-auth17_enrollment` is Secure/HttpOnly/SameSite=Lax,
+host-only with `Path=/` as the `__Host-` prefix requires, so another host under
+the same parent domain cannot set or replace it; the callback reads no other
+cookie name. It is consumed on a top-level GET, never a cross-site POST. The existing JSON
 `/api/auth17/enroll/begin` entry still produces only enrollment without a session.
 On a strict connection (the default) every browser login requests `prompt=login`
 and `max_age=0`, and requires a signed fresh `auth_time`. Standard SSO keeps a

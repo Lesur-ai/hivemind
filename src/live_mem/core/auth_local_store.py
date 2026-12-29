@@ -27,6 +27,11 @@ from .auth_oidc_secrets import encoded as encode
 from .control_errors import ControlError
 
 ATTEMPTS, SETUP_SECONDS, WINDOW = 8, 86400, 300
+# #2468: operations bound to a live session (step-up, codes, password, replace)
+# have their own failure budget per user, held in memory like step-up
+# confirmations, so an anonymous failure streak never blocks them.
+HELD_OPERATIONS = frozenset(('stepup', 'codes', 'password', 'replace'))
+MAX_HELD_FAILURE_USERS = 4096
 MAX_LOCAL_PENDING_PER_USER, MAX_LOCAL_PENDING_TOTAL = 5, 1000
 MAX_LOCAL_SETUP_TOTAL = 1000
 MAX_LOCAL_PRIVATE_NAMES = 3500
@@ -114,18 +119,43 @@ def _bounded(method):
     return run
 
 
+def _later(stamp, seconds):
+    return (utc(stamp) + timedelta(seconds=seconds)).strftime(STAMP)
+
+
 class StoreLocalCredentials:
     def __init__(self, human):
         self.human, self.runtime, self.store = human, human.runtime, human.runtime.authority
         self.hasher = PasswordHasher()
         self.dummy = self.hasher.hash(secrets.token_urlsafe(32))
         self.inflight = 0
+        self.held_failures = {}
         if not hasattr(human.store, '_store_local_lifecycle_lock'):
             human.store._store_local_lifecycle_lock = asyncio.Lock()
         self.collect_lock = human.store._store_local_lifecycle_lock
 
     async def read(self, callback):
         return await _store_call(self.store, self.store.read, None, callback)
+
+    def _held_locked(self, user_id, now):
+        entry = self.held_failures.get(user_id)
+        return entry is not None and entry[1] is not None and now < entry[1]
+
+    def _held_failure(self, user_id, now):
+        """Count one failed proof of a live session's holder; never touches the anonymous lock (#2468).
+
+        At most ATTEMPTS failures within WINDOW seconds of the first one; the
+        lock then lasts WINDOW seconds. A committed proof clears the count.
+        """
+        attempts, until, since = self.held_failures.pop(user_id, (0, None, now))
+        if until is not None and now >= until or until is None and now >= _later(since, WINDOW):
+            attempts, since = 0, now
+        attempts += 1
+        until = _later(now, WINDOW) if attempts >= ATTEMPTS else None
+        if len(self.held_failures) >= MAX_HELD_FAILURE_USERS:
+            # Insertion order is age order: the oldest entry gives way.
+            del self.held_failures[next(iter(self.held_failures))]
+        self.held_failures[user_id] = (attempts, until, since)
 
     async def command(self, audit, validate, mutate, *, attempts=3):
         for _ in range(attempts):
@@ -410,11 +440,6 @@ class StoreLocalCredentials:
         now = self.runtime.clock()
         if user is None or cred is None or user['status'] != 'active':
             raise ControlError('control_authority')
-        if cred['locked_until'] is not None and now < cred['locked_until']:
-            raise ControlError('control_authority')
-        if not valid:
-            await self._failure(user['user_id'], cred, now)
-            raise ControlError('control_authority')
         from .auth_policy import store_admit
         if operation != 'signin' and type(cookie) is not str:
             raise ControlError('control_authority')
@@ -430,7 +455,25 @@ class StoreLocalCredentials:
             if identity.principal_id != user['user_id'] or operation == 'stepup' and session['auth_profile'] != 'local':
                 raise ControlError('control_authority')
             return dict(session)
+        if operation == 'signin':
+            if cred['locked_until'] is not None and now < cred['locked_until']:
+                raise ControlError('control_authority')
+            if not valid:
+                await self._failure(user['user_id'], cred, now)
+                raise ControlError('control_authority')
+        # #2468: only the holder of a live session of this user reaches its own budget, so an anonymous
+        # caller can neither spend it nor be blocked by it; the anonymous lock does not apply here.
         parent = await self.read(held)
+        if operation != 'signin':
+            if self._held_locked(user['user_id'], now):
+                raise ControlError('control_authority')
+            if not valid:
+                self._held_failure(user['user_id'], now)
+                from .auth_native import _store_audit_refusal
+                await _store_call(self.store, _store_audit_refusal, self.store, now, 'user', user['user_id'],
+                                  'session', parent['session_id'], 'local_proof_failure', 'user', user['user_id'],
+                                  ControlError('control_authority'))
+                raise ControlError('control_authority')
         challenge_id, token, csrf = str(uuid4()), secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         next_hash = await asyncio.to_thread(self.hasher.hash, new_password) if operation == 'password' else None
         content = encode(dict(version=1, csrf_hash=hashed(csrf), held_hash=held_hash, new_password_hash=next_hash,
@@ -447,6 +490,12 @@ class StoreLocalCredentials:
         await self.reserve(audit, validate, row, attempts=16)
         await self._stage(challenge_id, content)
         return dict(challenge=challenge_id + '.' + token, csrf=csrf)
+
+    def _locked(self, operation, user_id, credential, now):
+        """The budget an operation answers to: its session holder's, or the anonymous lock (#2468)."""
+        if operation in HELD_OPERATIONS:
+            return self._held_locked(user_id, now)
+        return credential['locked_until'] is not None and now < credential['locked_until']
 
     async def _failure(self, user_id, credential, now):
         audit = Audit(str(uuid4()), now, 'system', 'local-auth', 'local_credential', user_id,
@@ -465,6 +514,12 @@ class StoreLocalCredentials:
 
     @_bounded
     async def finish(self, challenge, csrf, code):
+        user_id, result = await self._finish(challenge, csrf, code)
+        # #2468: a committed proof clears the session holder's budget, as it clears the sign-in counter.
+        self.held_failures.pop(user_id, None)
+        return result
+
+    async def _finish(self, challenge, csrf, code):
         identifier, token = _split(challenge)
         now = self.runtime.clock()
         if type(csrf) is not str or type(code) is not str:
@@ -522,7 +577,8 @@ class StoreLocalCredentials:
                 raise ControlError('control_authority')
             seed, last = payload['seed'], -1
         else:
-            if credential is None or user['status'] != 'active' or credential['locked_until'] is not None and now < credential['locked_until']:
+            if (credential is None or user['status'] != 'active'
+                    or self._locked(row['operation'], user['user_id'], credential, now)):
                 raise ControlError('control_authority')
             seed, last = self._unseal(user['user_id'], credential['totp_secret_enc']), credential['last_totp_step']
         step = _totp(seed, code, now, last)
@@ -578,7 +634,7 @@ class StoreLocalCredentials:
             except TenantMembershipRequired as error:
                 await record_membership_refusal(error)
                 raise
-            return dict(challenge=next_id + '.' + next_token, csrf=next_csrf, seed=next_seed,
+            return user['user_id'], dict(challenge=next_id + '.' + next_token, csrf=next_csrf, seed=next_seed,
                         uri=pyotp.TOTP(next_seed).provisioning_uri(user['email'], issuer_name='Hivemind'))
         if step is None:
             audit = Audit(str(uuid4()), now, 'system', 'local-auth', 'local_challenge', identifier,
@@ -594,8 +650,8 @@ class StoreLocalCredentials:
                 actual = self.runtime.clock()
                 if (live_row != original_row or current_user != user or live_credential != original_credential
                         or not now <= actual < row['expires_at']
-                        or current_credential is not None and current_credential['locked_until'] is not None
-                           and actual < current_credential['locked_until']
+                        or current_credential is not None
+                           and self._locked(row['operation'], row['user_id'], current_credential, actual)
                         or _totp(seed, code, actual, last) is not None):
                     raise ControlError('control_authority')
                 held_hash = payload.get('held_hash')
@@ -609,12 +665,14 @@ class StoreLocalCredentials:
             def fail(q, current):
                 challenge_row, _, current_credential = current
                 q.put('local_challenges', challenge_row | {'failed_attempts': challenge_row['failed_attempts'] + 1})
-                if current_credential is not None:
+                if current_credential is not None and row['operation'] not in HELD_OPERATIONS:
                     attempts = (0 if current_credential['locked_until'] is not None and now >= current_credential['locked_until']
                                 else current_credential['failed_attempts']) + 1
                     until = (utc(now) + timedelta(seconds=WINDOW)).strftime(STAMP) if attempts >= ATTEMPTS else None
                     q.put('local_credentials', current_credential | {'failed_attempts': attempts, 'locked_until': until})
             await self.command(audit, validate_failure, fail, attempts=16)
+            if row['operation'] in HELD_OPERATIONS:
+                self._held_failure(row['user_id'], now)
             raise ControlError('control_authority')
         if row['operation'] == 'stepup':
             audit = Audit(str(uuid4()), now, 'user', user['user_id'], 'local_challenge', identifier,
@@ -649,7 +707,7 @@ class StoreLocalCredentials:
                 confirmation = self.runtime.step_ups.record(held, 'local', now, now)
             finally:
                 self.runtime.step_ups.release(held.session_id)
-            return dict(step_up='confirmed', confirmed_until_utc=confirmation.until_utc)
+            return user['user_id'], dict(step_up='confirmed', confirmed_until_utc=confirmation.until_utc)
         cookie, next_csrf, session_id = secrets.token_urlsafe(32), secrets.token_urlsafe(32), str(uuid4())
         codes = [secrets.token_urlsafe(18) for _ in range(8)] if enrolling or row['operation'] == 'codes' else None
         encrypted_seed = self._seal(user['user_id'], seed) if enrolling else None
@@ -726,5 +784,5 @@ class StoreLocalCredentials:
                 audit.actor_kind, audit.actor_id, audit.credential_kind, audit.credential_id,
                 audit.action, audit.target_kind, audit.target_id, error)
             raise
-        return dict(cookie=cookie, csrf=next_csrf, expires_at_utc=end, personal_prepare=personal_prepare,
+        return user['user_id'], dict(cookie=cookie, csrf=next_csrf, expires_at_utc=end, personal_prepare=personal_prepare,
                     **({'recovery_codes': codes} if codes is not None else {}))

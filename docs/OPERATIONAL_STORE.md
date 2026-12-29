@@ -419,7 +419,7 @@ Reuse LS1's private directory/file/inode/local-filesystem checks, supported
 Linux/macOS families and overlay-creation refusal. Connections require
 `journal_mode=DELETE`, `synchronous=EXTRA`, `fullfsync=ON`, mmap disabled and
 bounded cache/lock waits. The actual linked runtime must pass LS1's minimum
-qualification. The pinned Python 3.14.8 runtime image links SQLite **3.46.1**
+qualification. The pinned Python 3.14.11 runtime image links SQLite **3.46.1**
 (Debian trixie since #2214; 3.40.1 before); WAL is deliberately disabled because
 that library is not WAL-race qualified either. The image build prints its
 runtime version/source ID and fails on a SQLite older than 3.41.0 or whose

@@ -2069,6 +2069,8 @@ class GraphService:
         2. Les relations MENTIONS du document
         3. Les entités orphelines (non mentionnées par d'autres documents)
         4. Les relations RELATED_TO impliquant des entités orphelines
+
+        Les entités et relations conservées ne citent plus ce document (#4251).
         """
         async with self.session() as session:
             # D'abord, récupérer les entités mentionnées UNIQUEMENT par ce document
@@ -2116,6 +2118,20 @@ class GraphService:
                 orphan_deleted = await delete_orphans.single()
                 entities_deleted = orphan_deleted["deleted"] if orphan_deleted else 0
             
+            # #4251: what is kept stops citing this document, before it is gone:
+            # an interruption in between never leaves an id without a document.
+            for query in (
+                """
+                MATCH (e:Entity {memory_id: $memory_id}) WHERE $doc_id IN e.source_docs
+                SET e.source_docs = [id IN e.source_docs WHERE id <> $doc_id]
+                """,
+                """
+                MATCH (:Entity {memory_id: $memory_id})-[r:RELATED_TO {source_doc: $doc_id}]->()
+                REMOVE r.source_doc
+                """,
+            ):
+                await (await session.run(query, doc_id=doc_id, memory_id=memory_id)).consume()
+
             # Puis supprimer le document lui-même, avec dans la MÊME instruction
             # les seules occurrences temporelles de cette génération (T04) :
             # jamais celles d'une autre source partageant le triplet.
@@ -2609,7 +2625,8 @@ class GraphService:
         meaningful_raw = [t for t in raw_tokens_all if (len(t) > 2 or t.isdigit()) and t not in STOP_WORDS]
         meaningful_normalized = [_normalize(t) for t in meaningful_raw]
         
-        print(f"🔤 [Search] Tokenization: '{search_query}' → raw={meaningful_raw}, normalized={meaningful_normalized}", file=sys.stderr)
+        # #2530: token counts only; the query and its tokens are operator content.
+        print(f"🔤 [Search] Tokenization: {len(meaningful_raw)} meaningful tokens", file=sys.stderr)
         
         if not meaningful_raw:
             print("⚠️ [Search] No significant token found → empty result", file=sys.stderr)
@@ -2623,10 +2640,7 @@ class GraphService:
         entities = await self._search_fulltext(memory_id, meaningful_raw, limit)
         
         if entities:
-            top3 = ", ".join(
-                e["name"] + "=" + str(e.get("score", 0))
-                for e in entities[:3]
-            )
+            top3 = ", ".join(str(e.get("score", 0)) for e in entities[:3])
             print(f"✅ [Search] Full-text: {len(entities)} results (scores: {top3}...)",
                   file=sys.stderr)
             return entities
@@ -2636,7 +2650,7 @@ class GraphService:
         entities = await self._search_contains(memory_id, meaningful_raw, meaningful_normalized, limit)
         
         print(f"{'✅' if entities else '❌'} [Search] CONTAINS fallback: {len(entities)} results "
-              f"(tokens: {list(set(meaningful_raw + meaningful_normalized))})", file=sys.stderr)
+              f"({len(set(meaningful_raw + meaningful_normalized))} tokens)", file=sys.stderr)
         return entities
     
     async def get_entity_context(
@@ -3087,10 +3101,16 @@ class GraphService:
                 yield "documents", props
             
             # 3. Exporter les Entities
+            # #4251: deletions once left their document's id on what they kept.
+            # The archive validation refuses such an id, so it is not exported.
+            # Neo4j names the absent documents of each record: remembering every
+            # exported id here would make memory grow with the space.
             ents_result = await session.run(
                 """
                 MATCH (e:Entity {memory_id: $memory_id})
-                RETURN e
+                RETURN e, [doc_id IN e.source_docs WHERE NOT EXISTS {
+                    MATCH (:Document {memory_id: $memory_id, id: doc_id})
+                }] AS absent_docs
                 ORDER BY e.name
                 """,
                 memory_id=memory_id
@@ -3102,6 +3122,9 @@ class GraphService:
                         props[k] = v.to_native().isoformat()
                     elif isinstance(v, list):
                         props[k] = list(v)  # Convertir les listes Neo4j
+                if props.get("source_docs"):
+                    absent = set(record["absent_docs"])
+                    props["source_docs"] = [doc for doc in props["source_docs"] if doc not in absent]
                 yield "entities", props
             
             # 4. Exporter les relations RELATED_TO
@@ -3111,6 +3134,9 @@ class GraphService:
                 RETURN from.name as from_name, to.name as to_name,
                        r.type as rel_type, r.description as description,
                        r.weight as weight, r.source_doc as source_doc,
+                       EXISTS {
+                           MATCH (:Document {memory_id: $memory_id, id: r.source_doc})
+                       } as source_doc_exists,
                        r.created_at as created_at
                 """,
                 memory_id=memory_id
@@ -3122,7 +3148,7 @@ class GraphService:
                     "type": record["rel_type"],
                     "description": record["description"],
                     "weight": record["weight"],
-                    "source_doc": record["source_doc"],
+                    "source_doc": record["source_doc"] if record["source_doc_exists"] else None,
                 }
                 if record["created_at"] and hasattr(record["created_at"], 'to_native'):
                     rel["created_at"] = record["created_at"].to_native().isoformat()

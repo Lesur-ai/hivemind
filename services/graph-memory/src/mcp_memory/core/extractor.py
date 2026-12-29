@@ -99,6 +99,25 @@ class FrozenOntologyOutputError(ValueError):
         }
 
 
+def check_extraction_text_length(text: str) -> None:
+    """Refuse a text over the extraction input ceiling.
+
+    Garde-fou anti-DoS LLM : avec des chunks de 25K chars, un document de 950K
+    = ~38 chunks. Ingestion also calls it before building any source index of
+    the text (#2533, AUDIT-11-R1); the extractor keeps it for its other callers.
+    """
+    settings = get_settings()
+    max_text_length = settings.extraction_max_text_length
+    if len(text) > max_text_length:
+        chunk_size = settings.extraction_chunk_size
+        raise ValueError(
+            f"Document is too large for extraction: {len(text):,} characters "
+            f"(limit: {max_text_length:,}, configurable through EXTRACTION_MAX_TEXT_LENGTH). "
+            f"With {chunk_size:,}-character chunks, this would require about "
+            f"{len(text) // chunk_size} LLM calls."
+        )
+
+
 class ExtractorService:
     """
     Service d'extraction via la frontière d'inférence partagée.
@@ -783,18 +802,7 @@ class ExtractorService:
             raise TemporalOutputError("temporal_source_text_mismatch")
         settings = get_settings()
         chunk_size = settings.extraction_chunk_size
-        
-        # Garde-fou : rejeter les documents trop volumineux (anti-DoS LLM)
-        # Avec des chunks de 25K chars, un document de 950K = ~38 chunks → raisonnable.
-        # Au-delà, le coût LLM et le temps d'extraction deviennent prohibitifs.
-        max_text_length = settings.extraction_max_text_length
-        if len(text) > max_text_length:
-            raise ValueError(
-                f"Document is too large for extraction: {len(text):,} characters "
-                f"(limit: {max_text_length:,}, configurable through EXTRACTION_MAX_TEXT_LENGTH). "
-                f"With {chunk_size:,}-character chunks, this would require about "
-                f"{len(text) // chunk_size} LLM calls."
-            )
+        check_extraction_text_length(text)
         
         # Si le texte tient dans un seul chunk, pas besoin de découper
         if len(text) <= chunk_size:

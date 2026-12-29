@@ -25,6 +25,7 @@ from .context import (
     REQUEST_TOKEN_INFO_STATE_KEY,
     current_token_info,
     check_access,
+    mcp_session_user,
     update_fresh_token,
     _get_effective_token_info,
     request_token_info_snapshot,
@@ -289,6 +290,11 @@ class AuthMiddleware:
             if len(headers) != 1 or headers[0] != b'Bearer ' + token.encode():
                 token_info = None
 
+        # A caller without a session principal would share the unbound MCP sessions.
+        session_user = None if token_info is None else mcp_session_user(token_info)
+        if session_user is None and path in ("/mcp", "/mcp/"):
+            token_info = None
+
         # Bloquer si pas de token valide sur route non-publique
         if token_info is None:
             body = json.dumps({"error": "Authorization header required"}).encode()
@@ -320,6 +326,10 @@ class AuthMiddleware:
         if not isinstance(state, dict):
             raise RuntimeError("ASGI request state must be a dictionary")
         state[REQUEST_TOKEN_INFO_STATE_KEY] = request_token_info_snapshot(token_info)
+
+        # The MCP SDK binds each session to this principal (GET, POST and DELETE).
+        if session_user is not None:
+            scope["user"] = session_user
 
         # Injecter dans le contextvar
         tok = current_token_info.set(token_info)
@@ -1108,6 +1118,7 @@ class StaticFilesMiddleware:
                 await self._send_json(send, access_err, 403)
                 return
 
+            from ..core.models import GRAPH_TOKEN_MASK
             from ..core.space import get_space_service
             from ..core.storage import get_storage
 
@@ -1130,9 +1141,7 @@ class StaticFilesMiddleware:
                     # VULN-12 fix : masquer le token Graph Memory dans la réponse
                     gm = dict(meta["graph_memory"])
                     if gm.get("token"):
-                        gm["token"] = (
-                            gm["token"][:8] + "..." if len(gm["token"]) > 8 else "***"
-                        )
+                        gm["token"] = GRAPH_TOKEN_MASK
                     info["graph_memory"] = gm
 
             await self._send_json(send, info)

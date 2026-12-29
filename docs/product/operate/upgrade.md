@@ -15,7 +15,8 @@ copy of your deployment before touching production.
 | No Hivemind data to keep | [Fresh installation](../install/production.md). Use a new, empty bucket; never initialize over an existing 1.6 bucket. |
 | A running 1.6 deployment | [Upgrade from 1.6 to 1.7](#upgrade-from-16-to-17), below. It is a one-time, offline import of the 1.6 token registry into the 1.7 authority store. |
 | A 1.7 release or candidate, whose authority store uses schema 1 to 6 | [Upgrade the authority store to schema 7](#upgrade-the-authority-store-to-schema-7), below. |
-| A 1.7.2 deployment moving to 1.7.3 | [Upgrade to schema 7](#upgrade-the-authority-store-to-schema-7), then read [Automatic consolidation after 1.7.3](#automatic-consolidation-after-173). |
+| A 1.7.2 deployment moving to 1.7.3 or 1.7.4 | [Upgrade to schema 7](#upgrade-the-authority-store-to-schema-7), then read [Automatic consolidation after 1.7.3](#automatic-consolidation-after-173). |
+| A 1.7.3 deployment moving to 1.7.4 | No store upgrade: the authority store stays at schema 7. Keep a recovery point, then switch to the 1.7.4 images. Once two accounts have been merged, the audit verification of 1.7.3 fails on that store: going back needs the recovery point. |
 | A 1.7 candidate installed before the single Core volume (its Graph credential still in the `hivemind_secrets` volume) | [Move to the single Core volume](#move-an-earlier-17-deployment-to-the-single-core-volume), below. |
 | A 1.7 candidate that had an OIDC connection | After the steps above, [review its OIDC links](#review-oidc-links-from-an-earlier-17-candidate), below. |
 | A development instance with a native v3 registry | Not migrated. Reinstall it. |

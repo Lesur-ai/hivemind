@@ -562,6 +562,12 @@ not established by this evidence.
    personal space. The member can initialize it with `space_personal`.
    Each eligible member gets a dedicated `claude-auto-connect` agent in the
    selected tenant. Later exchanges reuse it.
+   A deployment operator can [merge an account](AUTH17_PORTAL_ACCESS.md) into
+   another active account of the tenant. An assertion with the retired
+   account's address, and its Claude subject when one was bound to it, is then
+   admitted as the surviving account's dedicated agent. That account must
+   still be able to sign in to Hivemind by itself, and the merged address must
+   be in the tenant's Claude domains.
 5. Run Claude's connection test. From an eligible Claude account, exercise
    an allowed tool and confirm that an ungranted space is refused. The
    [Claude setup guide](https://claude.com/docs/connectors/building/enterprise-managed-auth)

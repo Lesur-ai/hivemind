@@ -144,6 +144,17 @@ async def test_chunked_path_has_same_guard(extractor, monkeypatch, capsys, bad, 
     assert "INVENTED" not in logs
 
 
+async def test_chunked_path_refuses_text_over_the_extraction_ceiling_before_any_call(extractor, monkeypatch):
+    """#2533: ingestion now checks the ceiling earlier; the extractor keeps its own guard."""
+    from tests.test_automatic_ontology_state import YAML
+    from mcp_memory.core import extractor as module
+    monkeypatch.setattr(module, "get_settings", lambda: SimpleNamespace(extraction_chunk_size=5, extraction_max_text_length=10))
+    extractor._complete = AsyncMock(side_effect=AssertionError("no provider call over the ceiling"))
+    with pytest.raises(ValueError, match="too large for extraction"):
+        await extractor.extract_with_ontology_chunked("x" * 11, YAML)
+    extractor._complete.assert_not_called()
+
+
 def test_legacy_parser_remains_tolerant(extractor):
     assert extractor._parse_extraction("not-json").entities == []
     assert extractor._parse_extraction(payload(relation="INVENTED")).relations[0].type == "INVENTED"

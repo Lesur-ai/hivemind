@@ -227,6 +227,18 @@ credentials across all tenants. The deleted account remains visible as a
 read-only record. The email stays reserved and personal spaces and stored work
 are retained.
 
+**Merge…** (`reductions`, tag `user_merge`: `user_id`, `into_user_id`,
+`expected_revision`, `expected_into_user_id`) retires an account of the selected tenant, deleting it if
+it is not deleted yet, and points its Claude Auto-connect binding at the
+dedicated agent of the active account kept. Deletion, binding and the
+`user_merge` audit event, whose detail names `into_user_id`, commit in one
+transaction. The retired address stays reserved. The operator's own account,
+an account still active in another tenant, and a merge already in effect are
+refused. Merging a retired account again corrects the choice and revokes the
+Claude access of the account named before, running jobs included.
+`expected_into_user_id` is the account it is currently merged into, or null, as
+`merged_into_user_id` shows it; another value is refused.
+
 Operators can create a standalone agent or associate it with an active user in
 the selected tenant. Creation can include one grant on an active common space
 or a project in that tenant. The agent and grant commit with the audit event,
@@ -324,8 +336,12 @@ credential. A successful first denial does not imply that all work has drained.
 Ordinary browser-session delegation refuses recipients carrying deployment
 authority: operator users (direct or through active groups), their linked agents,
 deployment-authority groups, and ordinary groups containing such users or agents.
-This applies to creation and reductions, including pure retained revalidation.
+This applies to creation and reductions, including pure retained revalidation,
+on both the Space Settings access editor and the `grants` route.
 Group-grant removal also requires covering the group's whole resource exposure.
+Only an operator gives a group its first resource grant: a manager can share a
+resource with a group that already has access somewhere, never with a group that
+has none.
 Existing managed-agent token delegation (#1258) remains creation-only: within
 its current scope it may share with operator recipients, but cannot start grant
 or membership reductions. Changing membership of a deployment-authority group

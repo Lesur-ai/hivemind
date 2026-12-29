@@ -174,6 +174,75 @@ def store_suspend_principal(store, cookie, csrf, now, event_id, principal_kind, 
                                     principal_kind, principal_id, suspend, retry=retry)
 
 
+def store_merge_user(store, cookie, csrf, now, event_id, user_id, into_user_id, expected_revision,
+                     expected_into_user_id, *, retry):
+    """#2747: retire ``user_id`` and make its address and Claude identity resolve to ``into_user_id``.
+
+    The retired account is deleted as **Delete user** deletes it, unless it already was, and keeps its address
+    reserved. Its Claude binding then names the surviving account's dedicated agent; nothing else moves.
+    ``expected_into_user_id`` is the account it was shown merged into, or ``None``: a deleted account's own
+    revision never changes, so this is what refuses the second of two confirmations.
+    """
+    from hivemind_authority.claude import USER_MERGE_ACTION
+    from hivemind_authority.protocol import canonical_utc
+    from hivemind_identity.email import rows_with_email
+    from .auth_claude_exchange import CLAUDE_AGENT_NAME
+    from .auth_email import revoke_all_claude_access
+    from .auth_native import _store_human_transaction
+    from .auth_policy import deny
+    from .canonical_json import encode
+
+    if (type(user_id) is not str or type(into_user_id) is not str or user_id == into_user_id
+            or type(expected_revision) is not str or not canonical_utc(expected_revision)
+            or expected_into_user_id is not None and type(expected_into_user_id) is not str):
+        raise ControlError('control_input')
+
+    def merge(tx, session):
+        operator = store_current_operator_grant(tx, session)
+        if operator is None or operator['revoked_at'] is not None or user_id == session['user_id']:
+            deny()
+        tenant = session['tenant_id']
+        q = tx.scoped(tenant)
+        source, successor = q.get('users', (user_id,)), q.get('users', (into_user_id,))
+        if source is None or successor is None:
+            deny()
+        membership = q.get('tenant_members', (tenant, into_user_id))
+        binding = q.get('claude_agent_bindings', (tenant, user_id))
+        named = None if binding is None else q.get('agents', (binding['agent_id'],))['owner_user_id']
+        previous = None if named == user_id else named
+        if (previous != expected_into_user_id or previous == into_user_id
+                or source['updated_at'] != expected_revision or successor['status'] != 'active'
+                or membership is None or membership['revoked_at'] is not None
+                # ADR-0038: a live account holding the same address in another case keeps it.
+                or any(row['user_id'] != user_id and row['status'] != 'deleted'
+                       for row in rows_with_email(tx.scan('users'), source['email_normalized']))):
+            raise ControlError('control_conflict')
+        if source['status'] != 'deleted':
+            # Retiring the account ends it everywhere, so it may not still serve another tenant.
+            for other in tx.scan('tenants'):
+                row = tx.scoped(other['tenant_id']).get('tenant_members', (other['tenant_id'], user_id))
+                if other['tenant_id'] != tenant and row is not None and row['revoked_at'] is None:
+                    raise ControlError('control_conflict')
+            _store_delete(tx, tenant, 'user', user_id, now)
+        agent_id, retired_agent = claude_agent_id(tenant, into_user_id), claude_agent_id(tenant, user_id)
+        agent = q.get('agents', (agent_id,))
+        if agent is None:
+            agent = dict(agent_id=agent_id, tenant_id=tenant, name=CLAUDE_AGENT_NAME, kind='owned', status='active',
+                         owner_user_id=into_user_id, revision=1)
+            q.put('agents', agent)
+        if previous is not None:
+            # Correcting an earlier merge: the account it named keeps no access obtained through this address.
+            revoke_all_claude_access(tx, tenant, previous, now)
+        moved = [(user_id, binding)] + [(row['user_id'], row) for row in q.scan('claude_agent_bindings')
+                                        if row['agent_id'] == retired_agent and row['user_id'] != user_id]
+        for merged_id, row in moved:
+            q.put('claude_agent_bindings', dict(tenant_id=tenant, user_id=merged_id, agent_id=agent_id,
+                  agent_revision=agent['revision'], revision=1 if row is None else row['revision'] + 1, enabled=1))
+
+    return _store_human_transaction(store, cookie, csrf, now, event_id, USER_MERGE_ACTION, 'user', user_id, merge,
+                                    retry=retry, detail=encode({'into_user_id': into_user_id}).decode())
+
+
 def store_manage_owned_agent(store, cookie, csrf, now, event_id, agent_id, expected_revision, operation, *, name=None, retry):
     """Change an agent owned by the current browser user in the selected tenant."""
     from .auth_native import _store_human_transaction
@@ -240,6 +309,12 @@ def _store_tenant_member_change(tx, tenant_id, user_id, operation, role, now):
         return
     # Retain the FK anchor for historical sessions, owned agents and content.
     q.put('tenant_members', dict(member) | {'revoked_at': now})
+    binding = q.get('claude_agent_bindings', (tenant_id, user_id))
+    named = None if binding is None else q.get('agents', (binding['agent_id'],))['owner_user_id']
+    if named not in (None, user_id):
+        # #2747: this account's address opened access to the account it was merged into; that access ends with it.
+        from .auth_email import revoke_all_claude_access
+        revoke_all_claude_access(tx, tenant_id, named, now)
     operator = tx.get('operator_grants', (user_id,))
     if user['status'] == 'active' and operator is not None and operator['revoked_at'] is None:
         if (not _store_membership_operators(tx) or tenant_id == tx.default_tenant_id

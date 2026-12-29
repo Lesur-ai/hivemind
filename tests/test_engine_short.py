@@ -430,6 +430,33 @@ def test_short_engine_enumerates_single_writesink_call_site() -> None:
     assert site["content_type"] == "text/plain; charset=utf-8"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["read_notes", "search_notes"])
+async def test_short_reads_bound_the_limit_from_both_sides(method, monkeypatch) -> None:
+    """#2476 (AUDIT-07-F3): a negative limit no longer slices to all notes but
+    the last, and search answers at most the read cap like read."""
+    import live_mem.core.live as live
+
+    storage = LiveFakeStorage()
+    storage.objects["space-a/_meta.json"] = "{}"
+    _set_token("cline")
+    monkeypatch.setattr(live, "MAX_LIVE_READ_LIMIT", 2)
+
+    async def call(limit):
+        if method == "read_notes":
+            return await LiveService().read_notes("space-a", limit=limit)
+        return await LiveService().search_notes("space-a", "find-me", limit=limit)
+
+    with patch("live_mem.core.live.get_storage", return_value=storage):
+        for index in range(4):
+            await LiveService().write_note("space-a", "observation", f"find-me {index}")
+        negative = await call(-1)
+        over = await call(10)
+
+    assert negative["status"] == "ok" and negative["notes"] == []
+    assert len(over["notes"]) == 2 and over["has_more"] is True
+
+
 # =============================================================================
 # #3749 — every note is reachable page by page; a page reads only its notes
 # =============================================================================

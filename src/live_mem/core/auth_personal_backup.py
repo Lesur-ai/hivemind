@@ -350,6 +350,22 @@ class PersonalBackupReadStorage:
                 points[stamp] = (meta, files)
         return current, groups, points
 
+    async def inventory(self, prefix):
+        """#2537: the eligibility and bounds of ``list_and_get``, reading no payload."""
+        require(self.ordinary_prefix(prefix), 'backup_status_unverifiable')
+        current = await self.current()
+        marker = prefix + '_meta.json'
+        meta = await self.get_json(marker)
+        if not _matches_owner(meta, self.space, current) or RETIRED_BY in meta:
+            return []
+        rows = await self.runtime.storage.list_exact_objects(prefix, max_objects=MAX_BACKUP_OBJECTS)
+        require(any(row.key == marker for row in rows) and sum(row.size for row in rows) <= MAX_BACKUP_BYTES,
+                'backup_archive_capacity')
+        for row in rows:
+            require(row.key.startswith(prefix) and self.runtime.mid.backup_key_space(row.key) == self.sid,
+                    'backup_status_unverifiable')
+        return [dict(key=row.key, size=row.size) for row in rows]
+
     async def list_and_get(self, prefix, *, exclude_keep=False):
         require(self.ordinary_prefix(prefix), 'backup_status_unverifiable')
         current = await self.current()

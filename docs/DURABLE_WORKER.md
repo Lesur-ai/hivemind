@@ -188,7 +188,18 @@ exits with `worker_already_active` and Compose restarts it. The restart
 interrupts the worker for every space. Startup reconciliation records an
 attempted PUT as committed when the stored bytes match its recorded size and
 digest, and as refused when the object is missing or different. It leaves an
-attempted DELETE unsettled. The operator steps are in
+attempted DELETE unsettled. It examines only attempts that no
+committed row settles; the new worker reads them from the audit trail during the
+quarantine. Committed history is not examined: a commit that contradicts its
+attempt is refused when a job of its space is claimed, which stops the worker.
+It logs `Worker startup recovery started` and `Worker startup recovery finished`
+(or `stopped`) with the counts and the duration, quarantine included, and no job
+is dispatched in between. While it runs,
+Core's `/health` reports `degraded` with `services.jobs.recovering: true`: the
+worker leaves the marker `worker-recovery.json` on the operational volume it
+shares with Core, and Core shows it only while the live worker lease is that
+worker's. Core samples health every 30 seconds, so a shorter recovery may not
+appear there. The operator steps are in
 [Troubleshooting](product/operate/troubleshooting.md#a-consolidation-stays-running-and-later-jobs-of-its-space-wait).
 Until reconciliation or an authorized operator settlement resolves the effect,
 the affected lane stays blocked while other eligible spaces continue. Use the

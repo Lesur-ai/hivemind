@@ -346,3 +346,21 @@ async def test_update_meta_hivemind_via_tool_surfaces_safe_error() -> None:
 
     assert res["status"] == "error"  # safe_error, not a propagated exception
     assert storage.objects == before  # nothing written
+
+
+@pytest.mark.asyncio
+async def test_update_refuses_a_description_over_the_creation_bound():
+    """#2476 (AUDIT-07-F3): space_update keeps the 500-character description
+    bound that creation applies, and writes nothing when it refuses."""
+    from live_mem.core.space import MAX_DESCRIPTION_SIZE
+
+    storage = GuardFakeStorage()
+    await storage.put_json("plain/_meta.json", {"space_id": "plain", "description": "old"})
+    before = dict(storage.objects)
+
+    with _Patched(storage):
+        refused = await SpaceService().update("plain", description="x" * (MAX_DESCRIPTION_SIZE + 1))
+        assert refused["status"] == "error" and "too long" in refused["message"]
+        assert storage.objects == before
+        accepted = await SpaceService().update("plain", description="x" * MAX_DESCRIPTION_SIZE)
+    assert accepted["status"] == "ok"

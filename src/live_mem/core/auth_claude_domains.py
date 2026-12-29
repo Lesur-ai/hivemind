@@ -57,6 +57,7 @@ def store_set_claude_domains(store, tenant_id, domains, at, *, event_id=None):
     """Replace the tenant's list in one audited transaction; an unchanged list writes nothing."""
     if type(tenant_id) is not str or not tenant_id:
         raise ValueError('claude_domains_tenant')
+    from .auth_email import revoke_all_claude_access
     text = canonical_claude_domains(domains)
     version, current = store.read(None, lambda q: (q.store_version, _current(q, tenant_id)))
     if current is not None and current['allowed_email_domains'] == text:
@@ -69,7 +70,18 @@ def store_set_claude_domains(store, tenant_id, domains, at, *, event_id=None):
     def apply(tx):
         if _current(tx, tenant_id) != current:
             raise StoreError('conflict')
-        tx.scoped(tenant_id).put('claude_tenant_domains', row)
+        q = tx.scoped(tenant_id)
+        # #2747: an account may be admitted through its own address and through merged ones, and its access does
+        # not record which. When a merged address stops being admitted, that access ends; the others reconnect.
+        merged = []
+        for binding in q.scan('claude_agent_bindings'):
+            source, agent = q.get('users', (binding['user_id'],)), q.get('agents', (binding['agent_id'],))
+            if (source is not None and agent['owner_user_id'] != source['user_id']
+                    and claude_domain_admitted(q, tenant_id, source['email_normalized'])):
+                merged.append((agent['owner_user_id'], source['email_normalized']))
+        q.put('claude_tenant_domains', row)
+        for user_id in sorted({user_id for user_id, email in merged if not claude_domain_admitted(q, tenant_id, email)}):
+            revoke_all_claude_access(tx, tenant_id, user_id, at)
 
     store.transact(None, version, audit, apply)
     return store_claude_domains(store, tenant_id), True

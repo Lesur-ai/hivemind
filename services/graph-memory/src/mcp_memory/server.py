@@ -1423,12 +1423,14 @@ async def question_answer(
             return access_err
         
         # 1. Rechercher les entités pertinentes dans le graphe
-        print(f"🔎 [Q&A] Graph search: memory={memory_id}, question='{question}', limit={limit}", file=sys.stderr)
+        # #2530: ordinary logs carry counts and identifiers, never the question,
+        # entity names or passage text (ADR-0027 operator content).
+        print(f"🔎 [Q&A] Graph search: memory={memory_id}, question_chars={len(question)}, limit={limit}",
+              file=sys.stderr)
         entities = await get_graph().search_entities(memory_id, search_query=question, limit=limit)
         
         if entities:
-            entity_summary = ", ".join(f"{e['name']} ({e.get('type','?')})" for e in entities)
-            print(f"📊 [Q&A] Graph: found {len(entities)} entities → {entity_summary}", file=sys.stderr)
+            print(f"📊 [Q&A] Graph: found {len(entities)} entities", file=sys.stderr)
         else:
             print("📊 [Q&A] Graph: found 0 entities → RAG-only fallback", file=sys.stderr)
         
@@ -1558,20 +1560,14 @@ async def question_answer(
                   f" | all active documents; {len(graph_doc_ids)} graph source docs", 
                   file=sys.stderr)
             
-            # Log détaillé : score + section + aperçu texte de chaque chunk RETENU
+            # Relevance diagnostics: scores and chunk positions only, no section
+            # title or passage text (#2530).
             for i, cr in enumerate(chunk_results):
-                section = cr.chunk.section_title or cr.chunk.article_number or "—"
-                preview = cr.chunk.text[:80].replace('\n', ' ').strip()
-                print(f"   📎 [{i+1}] score={cr.score:.4f} ✅ | {section} | \"{preview}...\"", file=sys.stderr)
-            
-            # Log des chunks FILTRÉS (sous le seuil) — diagnostic de pertinence RAG
+                print(f"   📎 [{i+1}] score={cr.score:.4f} ✅ | chunk={cr.chunk.index}", file=sys.stderr)
             if filtered_out > 0:
-                # Recalculer les chunks filtrés pour le log
                 filtered_chunks = [cr for cr in all_chunk_results if cr.score < score_threshold]
                 for i, cr in enumerate(filtered_chunks[:5]):  # Max 5 pour ne pas surcharger
-                    section = cr.chunk.section_title or cr.chunk.article_number or "—"
-                    preview = cr.chunk.text[:60].replace('\n', ' ').strip()
-                    print(f"   📎 [F{i+1}] score={cr.score:.4f} ❌ | {section} | \"{preview}...\"", file=sys.stderr)
+                    print(f"   📎 [F{i+1}] score={cr.score:.4f} ❌ | chunk={cr.chunk.index}", file=sys.stderr)
 
         except (
             EmbeddingCollectionReindexRequired,
@@ -1716,12 +1712,13 @@ async def memory_query(
             return {"status": "error", "message": "capture_selection must be 'all' or 'latest'"}
         
         # 1. Rechercher les entités pertinentes dans le graphe
-        print(f"🔎 [Query] Graph search: memory={memory_id}, query='{query}', limit={limit}", file=sys.stderr)
+        # #2530: counts and identifiers only, never the query or entity names.
+        print(f"🔎 [Query] Graph search: memory={memory_id}, query_chars={len(query)}, limit={limit}",
+              file=sys.stderr)
         entities = await get_graph().search_entities(memory_id, search_query=query, limit=limit)
         
         if entities:
-            entity_summary = ", ".join(f"{e['name']} ({e.get('type','?')})" for e in entities)
-            print(f"📊 [Query] Graph: found {len(entities)} entities → {entity_summary}", file=sys.stderr)
+            print(f"📊 [Query] Graph: found {len(entities)} entities", file=sys.stderr)
         else:
             print("📊 [Query] Graph: found 0 entities → RAG-only fallback", file=sys.stderr)
         

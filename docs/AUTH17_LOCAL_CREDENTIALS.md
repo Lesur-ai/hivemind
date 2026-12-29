@@ -148,13 +148,20 @@ current 30-second UTC interval or an adjacent interval, regardless of the
 server's configured time zone. A durable counter watermark prevents reuse of
 that interval or earlier ones. The same native mutation lane atomically consumes
 the code and publishes the session. Each account permits at most eight failed verifications per
-five-minute window, durably across restart and challenge replacement. Anonymous
+five-minute window, durably across restart and challenge replacement. That
+window covers sign-in only. Step-up, recovery-code renewal, password change and
+second-factor replacement need a live session of the account and have their own
+budget of eight failed verifications per five-minute window, kept in memory like
+step-up confirmations and cleared by a successful proof: failures without that
+session never count against it,
+and a sign-in lockout never blocks it. Anonymous
 queued password work is bounded to four. Unknown identifiers receive a dummy
 Argon2 verification. Existing proxy limits remain applicable.
 
 These are bounded protections, not constant-time account-state hiding or NIST
 certification. Online guessing can continue at the window rate, and someone
-who knows an email can repeatedly exhaust that account's window. Setup,
+who knows an email can repeatedly exhaust that account's sign-in window, though
+not the step-up of a session already signed in. Setup,
 disabled and exhausted accounts can be distinguished from unknown identifiers
 by timing. Four anonymous tasks can saturate local sign-in; Argon2 verification
 holds the shared control lane and queues other mutations. Each local request

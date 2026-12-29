@@ -88,12 +88,12 @@ def test_coraza_does_not_consume_the_guarded_mesh_stream() -> None:
     source = _source()
     # Coraza retains URI/header inspection. The downstream application/proxy
     # consumes the request_body-wrapped stream, preserving the typed 413 at +1.
-    assert source.count('SecRule REQUEST_URI "@beginsWith /mesh/v1"') == 1
+    assert source.count('SecRule REQUEST_URI_RAW "@beginsWith /mesh/v1"') == 1
     assert source.count("id:900490") == 1
     # Mesh, /api/tool and the exact backup-archive stream exception (#1586).
     assert source.count("ctl:requestBodyAccess=Off") == 3
     mesh_import = (
-        'import hivemind_coraza `SecRule REQUEST_URI "@beginsWith /mesh/v1" '
+        'import hivemind_coraza `SecRule REQUEST_URI_RAW "@beginsWith /mesh/v1" '
         '"id:900490,phase:1,pass,nolog,ctl:requestBodyAccess=Off"`'
     )
     assert mesh_import in source
@@ -129,7 +129,7 @@ def test_auth17_waf_exclusions_are_exact_scoped_and_have_unique_rule_ids() -> No
     ) in flat
     # #1586: only the binary archive endpoint may remove CRS's MIME-type rule.
     archive_rule = (
-        'SecRule REQUEST_URI "@rx ^/api/backups/archive(?:\\?|$)" '
+        'SecRule REQUEST_URI_RAW "@rx ^/api/backups/archive(?:\\?|$)" '
         '"id:900540,phase:1,pass,nolog,ctl:requestBodyAccess=Off,'
         'ctl:responseBodyAccess=Off,ctl:ruleRemoveById=920420"'
     )
@@ -315,8 +315,11 @@ def _real_waf(selector: str = "rate-limits.caddy"):
             def call(method: str, path: str, body: object = None) -> tuple[int, bool]:
                 before = len(_Upstream.seen)
                 connection = http.client.HTTPConnection("127.0.0.1", front, timeout=15)
-                connection.request(method, path, None if body is None else json.dumps(body),
-                                   {"Host": "hivemind.example", "Content-Type": "application/json"})
+                # A string is an already encoded form, bytes are raw JSON; anything else is sent as JSON.
+                form = isinstance(body, str)
+                connection.request(method, path, body if form or body is None or isinstance(body, bytes) else json.dumps(body),
+                                   {"Host": "hivemind.example", "Content-Type":
+                                    "application/x-www-form-urlencoded" if form else "application/json"})
                 status = connection.getresponse().status
                 connection.close()
                 return status, len(_Upstream.seen) > before
@@ -354,13 +357,22 @@ def test_real_coraza_admits_the_scoped_auth17_requests_and_still_blocks_everythi
     callback = "/auth/oidc/google/callback"
     valid = query(state="abc_DEF-123", code="4/0AX4XfWh-example", scope=scope, authuser="0",
                   hd="example.org", prompt="consent", iss="https://accounts.google.com")
+    markup = {"q": "<script>alert(1)</script>"}
     admitted = [
         ("POST", "/api/auth17/oidc/install", install),
+        # #4362: ordinary project text stays accepted (CRS 4.31 refuses these file names).
+        ("POST", "/api/example", {"text": "Update pyproject.toml and go.mod, see .claude/settings.json"}),
+        # The body exclusions on their own paths.
+        ("POST", "/api/tool", markup),
+        ("POST", "/api/backups/archive?space_id=a", markup),
         ("GET", callback + valid, None),
         # The pre-existing OAuth loopback exclusion (900510) is untouched.
         ("GET", "/oauth/authorize" + query(redirect_uri="http://127.0.0.1:43117/callback", response_type="code"), None),
     ]
     blocked = [
+        # #4362: Coraza 3.9 decodes REQUEST_URI; a body exclusion must not follow it to an encoded path.
+        ("tool exclusion on an encoded path", "POST", "/api/%74ool", markup),
+        ("archive exclusion on an encoded query mark", "POST", "/api/backups/archive%3Fx", markup),
         ("secrets on another route", "POST", "/api/other", {"secrets": [secret]}),
         ("secrets on another auth17 route", "POST", "/api/auth17/human/setup", {"secrets": [secret]}),
         ("file path in another install field", "POST", "/api/auth17/oidc/install",
@@ -380,6 +392,50 @@ def test_real_coraza_admits_the_scoped_auth17_requests_and_still_blocks_everythi
             assert call(method, path, body) == (200, True), (method, path.split("?")[0])
         for label, method, path, body in blocked:
             assert call(method, path, body) == (403, False), label
+
+
+@pytest.mark.optional
+@pytest.mark.skipif(
+    not (os.environ.get("HIVEMIND_TEST_CADDY_BIN") or os.environ.get("HIVEMIND_TEST_WAF_IMAGE")),
+    reason="set HIVEMIND_TEST_CADDY_BIN (Caddy+Coraza+ratelimit binary) or HIVEMIND_TEST_WAF_IMAGE",
+)
+def test_real_waf_never_forwards_arguments_it_did_not_inspect() -> None:
+    """#4294 (CVE-2026-41510) through the actual WAF: an attack padded beyond
+    the argument limit is refused in every source, and a request at the limit
+    still passes."""
+    limit = 1000
+    attack = "<script>alert(1)</script>' OR '1'='1"
+
+    def pairs(count: int, *extra: str) -> str:
+        return "&".join([*(f"a{index}=1" for index in range(count)), *extra])
+
+    hidden = f"q={quote(attack, safe='')}"
+    values = {f"a{index}": 1 for index in range(limit)}
+    with _real_waf() as call:
+        # Control: the same attack is caught by CRS when nothing hides it.
+        assert call("GET", "/api/example?" + hidden) == (403, False)
+        assert call("POST", "/api/example", {"q": attack}) == (403, False)
+        assert call("POST", "/api/example", hidden) == (403, False)
+        # At the limit, everything was inspected: an ordinary request passes.
+        assert call("GET", "/api/example?" + pairs(limit)) == (200, True)
+        assert call("POST", "/api/example", values) == (200, True)
+        assert call("POST", "/api/example", pairs(limit)) == (200, True)
+        # Beyond it, the dropped arguments were never inspected: refused.
+        assert call("GET", "/api/example?" + pairs(limit + 500, hidden)) == (400, False)
+        assert call("POST", "/api/example", {**values, "q": attack}) == (400, False)
+        assert call("POST", "/api/example", pairs(limit, hidden)) == (400, False)
+
+
+@pytest.mark.optional
+@pytest.mark.skipif(
+    not (os.environ.get("HIVEMIND_TEST_CADDY_BIN") or os.environ.get("HIVEMIND_TEST_WAF_IMAGE")),
+    reason="set HIVEMIND_TEST_CADDY_BIN (Caddy+Coraza+ratelimit binary) or HIVEMIND_TEST_WAF_IMAGE",
+)
+def test_real_waf_survives_deeply_nested_json() -> None:
+    """#4294 (CVE-2026-107826): 13 MB of opening brackets stopped Coraza 3.7.0."""
+    with _real_waf() as call:
+        assert call("POST", "/api/example", b"[" * 13_000_000) == (400, False)
+        assert call("GET", "/health") == (200, True)
 
 
 @pytest.mark.optional

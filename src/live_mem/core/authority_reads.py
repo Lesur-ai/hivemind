@@ -202,6 +202,25 @@ class SnapshotQueries:
 
         return tuple(self._memo(('claude-members', self.scope), build).get(email, ()))
 
+    def claude_merged_sources(self, agent_id):
+        """#2747: as the SQL lookup, for the snapshot admission of an issued access."""
+        if self.scope is None or type(agent_id) is not str:
+            raise StoreError('scope')
+        agent = self.get('agents', (agent_id,))
+        ids = sorted(row['user_id'] for row in self.scan('claude_agent_bindings') if row['agent_id'] == agent_id)
+        users = (self.get('users', (user_id,)) for user_id in ids)
+        return tuple(user for user in users if agent is not None and user is not None
+                     and user['status'] == 'deleted' and user['user_id'] != agent['owner_user_id'])
+
+    def user_has_sign_in(self, user_id):
+        if self.scope is not None or type(user_id) is not str:
+            raise StoreError('scope')
+        if self.get('local_credentials', (user_id,)) is not None:
+            return True
+        active = {row['connection_id'] for row in self.scan('oidc_connections') if row['status'] == 'active'}
+        return any(row['user_id'] == user_id and row['status'] == 'active' and row['connection_id'] in active
+                   for row in self.scan('oidc_bindings'))
+
     def claude_replay_clock(self):
         if self.scope is not None:
             raise StoreError('scope')

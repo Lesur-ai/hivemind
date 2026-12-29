@@ -967,6 +967,12 @@ class SpaceService:
                 display_name = normalize_display_name(display_name)
             except ValueError as error:
                 return dict(status="error", code="space_display_name_invalid", message=str(error))
+        # #2476 (AUDIT-07-F3): an update keeps the bound creation applies.
+        if description is not None and len(description) > MAX_DESCRIPTION_SIZE:
+            return {
+                "status": "error",
+                "message": f"Description is too long ({len(description)} characters, maximum {MAX_DESCRIPTION_SIZE})",
+            }
         await assert_space_not_reserved(space_id)
         storage = get_storage()
 

@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 
 from . import analytics
 from .core_catalog import catalog_mutation
-from .storage import get_storage, inventory_object_size
+from .storage import ExactStorageIOError, get_storage, inventory_object_size
 from .locks import get_lock_manager
 from .models import mask_meta_secrets
 from .memory_id import reserved_space_error
@@ -145,6 +145,67 @@ def restored_metadata(meta, origin):
     """The archive supplies content, never the new local lifecycle or authorizer."""
     return {**meta, 'catalog_incarnation': uuid.uuid4().hex,
             'catalog_restore_origin': origin}
+
+
+# #2537: bounds of a legacy (timestamp-form) backup archive built in memory.
+# Raw bytes read are capped at the binary transfer's archive ceiling.
+LEGACY_ARCHIVE_MAX_OBJECTS = 20_000
+from hivemind_inference.space_archive import MAX_ARCHIVE as LEGACY_ARCHIVE_MAX_BYTES  # noqa: E402
+
+
+def _legacy_archive_slots():
+    """Process-wide admission of legacy archive construction (#2537)."""
+    global _LEGACY_ARCHIVE_SLOTS
+    if _LEGACY_ARCHIVE_SLOTS is None:
+        from ..config import get_settings
+        _LEGACY_ARCHIVE_SLOTS = asyncio.Semaphore(get_settings().backup_transfer_concurrency)
+    return _LEGACY_ARCHIVE_SLOTS
+
+
+_LEGACY_ARCHIVE_SLOTS = None
+# One bounded exact read is at most 32 MiB (StorageService._exact_inputs).
+_EXACT_READ_MAX_BYTES = 32 * 1024 * 1024
+_LEGACY_META_MAX_BYTES = 1024 * 1024
+
+
+async def _legacy_json(storage, key):
+    """A small JSON object read with a bound when the storage offers one."""
+    if not hasattr(storage, "list_objects"):
+        return await storage.get_json(key)  # the personal reader bounds it
+    try:
+        body = await storage.read_exact_bytes(key, max_bytes=_LEGACY_META_MAX_BYTES)
+        return None if body is None else _json.loads(body)
+    except (ExactStorageIOError, ValueError, TypeError):
+        return None
+
+
+def _legacy_archive(backup_prefix, meta_key, all_objects):
+    """tar.gz and base64 of the read objects, off the event loop (#2537)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for obj in all_objects:
+            arcname = obj["key"][len(backup_prefix) :]
+            content = obj["content"]
+
+            # LM2-03 fix : masquer le token GM dans _meta.json avant export
+            if obj["key"] == meta_key:
+                try:
+                    meta_raw = _json.loads(content)
+                    meta_masked = mask_meta_secrets(meta_raw)
+                    content = _json.dumps(
+                        meta_masked, indent=2, ensure_ascii=False
+                    )
+                except (_json.JSONDecodeError, TypeError):
+                    # Best-effort : on n'écrit pas en clair si parse échoue
+                    # → on remplace par un meta vide protecteur.
+                    content = "{}"
+
+            data = content if isinstance(content, bytes) else content.encode("utf-8")
+            info = tarfile.TarInfo(name=arcname)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    archive_bytes = buf.getvalue()
+    return archive_bytes, base64.b64encode(archive_bytes).decode("ascii")
 
 
 class BackupService:
@@ -1634,58 +1695,111 @@ class BackupService:
         if namespace_error is not None:
             return namespace_error
         backup_prefix = f"_backups/{space_id}/{timestamp}/"
-
-        all_objects = await storage.list_and_get(backup_prefix, exclude_keep=False)
-        if not all_objects:
-            return {
-                "status": "not_found",
-                "message": f"Backup '{backup_id}' not found",
-            }
-
-        # Créer l'archive tar.gz
-        buf = io.BytesIO()
         meta_key = f"{backup_prefix}_meta.json"
-        if space is not None:
+        not_found = {"status": "not_found", "message": f"Backup '{backup_id}' not found"}
+        capacity = {"status": "error", "code": "backup_archive_capacity",
+                    "message": "Backup operation refused: backup_archive_capacity"}
+
+        # #2537: inventory first, bounded in objects and bytes, before reading
+        # any content. A storage without a listing (the personal-space reader,
+        # bounded on its own) exposes an inventory without payload instead.
+        from .complete_backup import TRANSFER
+        transfer = TRANSFER.get()
+        check = transfer is not None and bool(transfer.get("check"))
+        listing = hasattr(storage, "list_objects")
+        keys = None
+        if listing:
+            listed = await storage.list_objects(backup_prefix, max_keys=LEGACY_ARCHIVE_MAX_OBJECTS + 1)
+            if not listed:
+                return not_found
+            if (len(listed) > LEGACY_ARCHIVE_MAX_OBJECTS
+                    or sum(inventory_object_size(obj, missing_as_zero=True) for obj in listed)
+                    > LEGACY_ARCHIVE_MAX_BYTES):
+                return capacity
+            keys = [obj["Key"] for obj in listed]
+        elif check:
+            rows = await storage.inventory(backup_prefix)
+            if not rows:
+                return not_found
+            keys = [row["key"] for row in rows]
+
+        async def incarnation(meta):
+            if space is None:
+                return
             from .backup_incarnation import matches_metadata
             from hivemind_inference.space_archive import require
-            try:
-                raw = next((item["content"] for item in all_objects if item["key"] == meta_key), None)
-                meta = _json.loads(raw)
-            except (ValueError, TypeError):
-                meta = None
-            current = await storage.get_json(f'{space_id}/_meta.json')
+            current = await _legacy_json(storage, f'{space_id}/_meta.json')
             require(current is not None and matches_metadata(meta, space, current), 'backup_authority_refused')
-        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-            for obj in all_objects:
-                arcname = obj["key"][len(backup_prefix) :]
-                content = obj["content"]
 
-                # LM2-03 fix : masquer le token GM dans _meta.json avant export
-                if obj["key"] == meta_key:
+        if keys is not None and space is not None:
+            await incarnation(await _legacy_json(storage, meta_key) if meta_key in keys else None)
+
+        # #2537: a Portal transfer check stops after authorization and the
+        # bounded inventory; it never reads, compresses or encodes the archive.
+        if check:
+            return {"status": "ok", "backup_id": backup_id}
+
+        # #2537: archive construction is admitted per Core process, whatever
+        # the route (Portal transfer or /api/tool); no waiting queue. The slot
+        # is held until the compression worker has really finished.
+        from hivemind_inference.space_archive_files import settled
+        slots = _legacy_archive_slots()
+        if slots.locked():
+            return {"status": "error", "code": "backup_transfer_busy",
+                    "message": "Backup operation refused: backup_transfer_busy"}
+        async def admitted():
+            if keys is None:
+                all_objects = await storage.list_and_get(backup_prefix, exclude_keep=False)
+                if not all_objects:
+                    return not_found
+                if space is not None:
+                    raw = next((item["content"] for item in all_objects if item["key"] == meta_key), None)
                     try:
-                        meta_raw = _json.loads(content)
-                        meta_masked = mask_meta_secrets(meta_raw)
-                        content = _json.dumps(
-                            meta_masked, indent=2, ensure_ascii=False
-                        )
-                    except (_json.JSONDecodeError, TypeError):
-                        # Best-effort : on n'écrit pas en clair si parse échoue
-                        # → on remplace par un meta vide protecteur.
-                        content = "{}"
+                        meta = _json.loads(raw)
+                    except (ValueError, TypeError):
+                        meta = None
+                    await incarnation(meta)
+            else:
+                all_objects, used = [], 0
+                for key in keys:
+                    remaining = LEGACY_ARCHIVE_MAX_BYTES - used
+                    if remaining < 1:
+                        return capacity
+                    # Bounded read: an object larger than listed (or than what
+                    # is left) is refused before its bytes are retained.
+                    try:
+                        content = await storage.read_exact_bytes(
+                            key, max_bytes=min(remaining, _EXACT_READ_MAX_BYTES))
+                    except ExactStorageIOError as error:
+                        if str(error) == "exact_io_limit":
+                            return capacity
+                        raise
+                    if content is None:
+                        continue
+                    used += len(content)
+                    all_objects.append({"key": key, "content": content})
+                if not all_objects:
+                    return not_found
+            archive = await asyncio.to_thread(_legacy_archive, backup_prefix, meta_key, all_objects)
+            return archive + (len(all_objects),)
 
-                data = content if isinstance(content, bytes) else content.encode("utf-8")
-                info = tarfile.TarInfo(name=arcname)
-                info.size = len(data)
-                tar.addfile(info, io.BytesIO(data))
-
-        archive_bytes = buf.getvalue()
+        # The admitted work (storage reads and compression, whose workers
+        # outlive a cancelled await) runs to its end before the slot returns.
+        await slots.acquire()
+        try:
+            outcome = await settled(admitted())
+        finally:
+            slots.release()
+        if isinstance(outcome, dict):
+            return outcome
+        archive_bytes, encoded, files_count = outcome
 
         return {
             "status": "ok",
             "backup_id": backup_id,
-            "archive_base64": base64.b64encode(archive_bytes).decode("ascii"),
+            "archive_base64": encoded,
             "archive_size": len(archive_bytes),
-            "files_count": len(all_objects),
+            "files_count": files_count,
         }
 
     async def delete(self, backup_id: str, *, storage=None, space=None) -> dict:

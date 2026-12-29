@@ -49,7 +49,7 @@ neither satisfied nor explicitly accepted.
 | Check | How to satisfy it |
 | --- | --- |
 | Public traffic uses HTTPS only: `SITE_ADDRESS` names the public host, or a trusted upstream proxy terminates TLS | [Security model: accepted risks](https://github.com/Lesur-ai/hivemind/blob/main/docs/SECURITY.md#3-accepted-risks--deployer-responsibilities) (TLS at the WAF) |
-| Behind an upstream proxy, the WAF's plain HTTP listener accepts only that proxy, and `AUTH_BROWSER_TRUSTED_PROXIES` lists only the immediate proxy address or subnet | [Install in production](production.md#prepare-the-host-and-configuration) |
+| Behind an upstream proxy, the WAF's plain HTTP listener accepts only that proxy, and `AUTH_BROWSER_TRUSTED_PROXIES` lists only the immediate proxy: its fixed address, or the subnet of a network that holds only the proxy and Hivemind's own containers | [Install in production](production.md#prepare-the-host-and-configuration) |
 | The WAF is the only entry point: no host port is published for Hivemind's internal port, Graph Memory, Neo4j or Qdrant | [Security checklist](https://github.com/Lesur-ai/hivemind/blob/main/docs/SECURITY.md#5-secure-by-default-operator-checklist) |
 | The bundled WAF route table, rate limits, security headers and cookie attributes are unchanged | [WAF route table](https://github.com/Lesur-ai/hivemind/blob/main/docs/DEPLOYMENT.md#waf-route-table) |
 | An operator-managed OWASP CRS WAF in front carries the equivalent exclusions, and member credential issuance was tested through it | [Running behind your own WAF](https://github.com/Lesur-ai/hivemind/blob/main/docs/DEPLOYMENT.md#running-behind-your-own-owasp-crs-waf) |

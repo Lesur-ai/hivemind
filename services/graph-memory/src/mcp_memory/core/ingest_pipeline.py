@@ -514,6 +514,9 @@ async def run_ingest_pipeline(
             return result
 
         await _report("text_extract", 15, f"📄 Extracted {len(text)} characters")
+        # #2533 (AUDIT-11-R1): the size ceiling applies before any index of the text.
+        from .extractor import check_extraction_text_length
+        check_extraction_text_length(text)
         del content
         gc.collect()
 
@@ -543,7 +546,8 @@ async def run_ingest_pipeline(
         ontology_label = get_ontology_manager().get_ontology_label(ontology_to_use)
         await _report("llm_extract", 15, f"🔍 Starting LLM extraction (ontology: {ontology_label})...")
         from .temporal import ExtractionSource, bind_context_only, bind_source
-        source_context = ExtractionSource(text, markdown=file_ext == "md")
+        # The source index is linear in the text but still large: off the loop.
+        source_context = await asyncio.to_thread(ExtractionSource, text, markdown=file_ext == "md")
         # Occurrence extraction is experimental and off unless explicitly True
         # (#999): off, the provider receives exactly the 1.6.2 extraction
         # request and spontaneous temporal output is discarded unvalidated.

@@ -166,6 +166,11 @@ In the table below, 🔓 means that the tool handler adds no permission or
 space-scope check beyond the already-authenticated MCP transport; it does not
 mean that `/mcp` can be called without authentication.
 
+A session (`Mcp-Session-Id`) belongs to the agent that opened it. It stays valid
+when that agent's credential is rotated or its OAuth token refreshed. For any
+other agent it answers `404`, like an unknown or expired session: send a new
+`initialize` without `Mcp-Session-Id`.
+
 | Symbol | Permission | Description                                                        |
 | ------ | ---------- | ----------------------------------------------------------------- |
 | 🔓     | MCP baseline | Valid token required by `/mcp`; no additional handler permission |
@@ -233,7 +238,9 @@ store, `services.jobs` reports `{"status": "ok" | "warning" | "error",
 ended more than five minutes ago, which block their space's lane (a write the
 worker cannot settle by itself, or a stopped worker). Any held job, or a failed
 read (`held_jobs: -1`), makes the status `degraded`, never `unhealthy`; the
-block names no space, job or tenant. Local mode has no `jobs` block. `service_name` follows
+block names no space, job or tenant. From the start of a worker until it can
+run jobs, while it waits for the quarantine and examines the writes its
+predecessor left unconfirmed, the block also has `"recovering": true` and the status is `degraded`. Local mode has no `jobs` block. `service_name` follows
 `MCP_SERVER_NAME` (default `Hivemind`) and `version` is read from `VERSION`.
 Authenticated health remains discovery-only and never initiates paid inference.
 When a fresh, exact-profile result from `inference_self_test` already exists,

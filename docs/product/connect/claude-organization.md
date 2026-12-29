@@ -338,15 +338,26 @@ Every successful exchange is recorded in the authority audit as
 Reconnecting from Claude never undoes one of these actions by itself. In
 particular, Hivemind does not create a second account for a member it created
 automatically and then removed: an operator must add that member back to the
-tenant.
+tenant. The address of a deleted account stays refused until a deployment
+operator [merges that account](../administer/identity-access.md#merge-a-duplicate-account)
+into the person's other account.
 
 After an email change, the way back depends on the account's origin:
 
 | Account | To connect again |
 | --- | --- |
-| Created automatically at a first Claude connection | Not possible by reconnecting. The account stays bound to the Claude issuer, the Claude subject and the address of its first connection, and Hivemind refuses both the old and the new address. Do not change the email of such an account. If the member's address must change, plan it with the deployment operator first. |
+| Created automatically at a first Claude connection | Not possible by reconnecting, except through a merge (below). The account stays bound to the Claude issuer, the Claude subject and the address of its first connection, and Hivemind refuses both the old and the new address. Do not change the email of such an account. If the member's address must change, plan it with the deployment operator first. |
 | Local account created by an operator | The address recorded in Hivemind must equal the address of the member's Claude account. The next connection then succeeds. |
 | Any other account, including one imported from Hivemind 1.6 | The member signs in to Hivemind through OIDC again, so that the new address is verified, and that address must equal the address of their Claude account. |
+
+If the new address created, or belongs to, another account of the same
+person, a deployment operator can
+[merge that account](../administer/identity-access.md#merge-a-duplicate-account)
+into the first one: Claude then connects the member to the first account at
+the new address. If the domain of a merged address is later removed from the
+tenant's Claude domains, or the retired account is removed from the tenant, the
+access of the account kept ends; it reconnects with an address that is still
+admitted.
 
 Hivemind protects the `claude-auto-connect` agent from deletion, suspension
 and owner reassignment, because its identity must stay stable across
@@ -360,8 +371,11 @@ does not delete or transfer their personal space.
 - Auto-connect covers the Claude organization's own connector. Claude Code
   and Codex connect with their own entries: see
   [Connect Claude Code](claude-code.md) and [Connect Codex](codex.md).
-- A member whose email differs between Claude and Hivemind is refused. There
-  is no alias or domain mapping.
+- A member whose Claude address differs from the address of their Hivemind
+  account is not recognized. If no account holds the Claude address, Hivemind
+  creates a second account for it, with its own personal space and no shared
+  space. A deployment operator then
+  [merges it into the existing account](../administer/identity-access.md#merge-a-duplicate-account).
 - Claude Auto-connect admits only the tenant's Claude domains, at most 64,
   set with the `claude-domains` command while Core is stopped. Removing a
   domain ends the access of its members on their next request.
@@ -378,6 +392,7 @@ does not delete or transfer their personal space.
 | The `curl` check in step 1 prints nothing | The Claude web client is missing from the OAuth policy file. | Add the `web_public` entry and restart Core. |
 | The connection test fails at the token request with `invalid_grant` | The issuer saved in the Portal is not the one Claude shows, the tenant ID is wrong, the tenant has no Claude domain for the test account's address, or the account is not eligible. | Compare the issuer URL character for character, paste the tenant ID again, read the tenant's list with `claude-domains` (step 3), then check the account against the table in step 4. |
 | The connection test passes but no member is connected | Managed authorization was tested but not enabled, or the member's role is not applied. | Click **Enable and continue**, then check **Applied roles** on the connector's **Configuration** tab. |
+| A member is connected but sees none of their shared spaces, or their notes are missing | Their Claude address differs from the address of their Hivemind account, so Auto-connect created a second account. | A deployment operator [merges the second account](../administer/identity-access.md#merge-a-duplicate-account) into the existing one. |
 | A member sees a **Connect** prompt, others are connected | Hivemind refused that member's assertion: their address's domain is not in the tenant's Claude domains, their account is not active, their email differs, their OIDC email is not verified, or they cannot read any space yet. | Have them sign in to the Portal once with the address of their Claude account, through OIDC unless an operator created their account locally. If Hivemind created the account automatically and its email was changed, see [Remove access](#remove-access). |
 | `space_personal` answers that the space is provisioned at first sign-in | The account existed before Auto-connect and has never signed in to the Portal. | Have the member sign in to the Portal once. |
 | Claude answers without reading memory | The instructions were saved less than an hour ago, or the member's role does not have the connector. | Wait, then check **Applied roles** on the connector's **Configuration** tab. |

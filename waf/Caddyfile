@@ -88,7 +88,9 @@
             # Closed binary route: the application validates MIME, gzip/tar,
             # manifest and all hashes before any restore effect. CRS still
             # inspects URI/headers and rate limiting remains unchanged.
-            SecRule REQUEST_URI "@rx ^/api/backups/archive(?:\?|$)" \
+            # The body exclusions match REQUEST_URI_RAW: Coraza 3.9 decodes
+            # REQUEST_URI, which would extend them to encoded paths (#4362).
+            SecRule REQUEST_URI_RAW "@rx ^/api/backups/archive(?:\?|$)" \
                 "id:900540,phase:1,pass,nolog,ctl:requestBodyAccess=Off,ctl:responseBodyAccess=Off,ctl:ruleRemoveById=920420"
 			Include @owasp_crs/*.conf
 
@@ -125,7 +127,7 @@
 			# du CORPS pour ce seul chemin (même logique assumée que /mcp*).
 			# Restent actifs : rate-limiting, limites de taille, inspection
 			# de l'URI et des headers (path traversal, scanners, etc.).
-			SecRule REQUEST_URI "@beginsWith /api/tool" \
+			SecRule REQUEST_URI_RAW "@beginsWith /api/tool" \
 				"id:900500,phase:1,pass,nolog,ctl:requestBodyAccess=Off"
 
 			# ---------------------------------------------------------
@@ -342,7 +344,7 @@
 		# Mesh bodies are canonical signed payloads with their own strict parser.
 		# Leave only this enabled handle's body to request_body + application;
 		# otherwise Coraza consumes the guarded stream and wraps typed 413 as 500.
-		import hivemind_coraza `SecRule REQUEST_URI "@beginsWith /mesh/v1" "id:900490,phase:1,pass,nolog,ctl:requestBodyAccess=Off"`
+		import hivemind_coraza `SecRule REQUEST_URI_RAW "@beginsWith /mesh/v1" "id:900490,phase:1,pass,nolog,ctl:requestBodyAccess=Off"`
 		reverse_proxy hivemind:8002 {
 			transport http {
 				read_timeout 300s

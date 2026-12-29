@@ -8,6 +8,7 @@ from hashlib import sha256
 from types import MappingProxyType
 from uuid import UUID, uuid5
 
+from .claude import valid_merge_detail
 from .effect_window import current
 from .protocol import Audit, StoreError, canonical_utc
 
@@ -378,7 +379,8 @@ def validate_audit(audit):
                 or audit.detail != encode(detail).decode() or len(audit.detail.encode()) > 2048
                 or any(type(v) not in (str, int, bool) and not (k == 'expected_prior_version' and v is None) for k, v in detail.items())
                 or not valid_receipt_detail(detail)
-                or set(detail) - {'space_id', 'object_key', 'content_sha256', 'request_sha256', 'content_bytes', 'space_incarnation', 'expected_prior_version', 'effect', 'object_digest', 'image_digest', 'imported_operator', 'dropped_space_references', 'revision', 'reason', 'mode', 'evidence_sha256', 'core_instance_id', 'core_term', 'count', 'settles_event_id', 'supersedes_event_id', 'mesh_owner', 'from_version', 'to_version', 'operation_id', 'ungranted_spaces_count', 'ungranted_spaces_digest', 'attempt_id', 'job_id', 'job_term', 'worker_id', 'worker_term', 'actions', 'worker_digest', 'operation', 'binding_id', 'preimage_id', 'capture_sha256', 'dcr_op', 'client_id'}
+                or not valid_merge_detail(audit, detail)  # #2747
+                or set(detail) - {'space_id', 'object_key', 'content_sha256', 'request_sha256', 'content_bytes', 'space_incarnation', 'expected_prior_version', 'effect', 'object_digest', 'image_digest', 'imported_operator', 'dropped_space_references', 'revision', 'reason', 'mode', 'evidence_sha256', 'core_instance_id', 'core_term', 'count', 'settles_event_id', 'supersedes_event_id', 'mesh_owner', 'from_version', 'to_version', 'operation_id', 'ungranted_spaces_count', 'ungranted_spaces_digest', 'attempt_id', 'job_id', 'job_term', 'worker_id', 'worker_term', 'actions', 'worker_digest', 'operation', 'binding_id', 'preimage_id', 'capture_sha256', 'dcr_op', 'client_id', 'into_user_id'}
                 or bool(set(detail) & {'actions', 'worker_digest', 'operation', 'binding_id', 'preimage_id', 'capture_sha256'}) and audit.action != 'long.commit'
                 or bool(set(detail) & {'object_key', 'content_sha256', 'content_bytes'}) and audit.action not in ('short.write', 'mid.write')
                 or bool(set(detail) & {'request_sha256', 'space_incarnation'}) and audit.action not in ('short.write', 'mid.write') and not mesh

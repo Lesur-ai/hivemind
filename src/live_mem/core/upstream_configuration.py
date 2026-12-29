@@ -13,7 +13,7 @@ MAX_AGE_SECONDS = 300
 ROUTES = {'mcp': '/mcp', 'api': '/api/example', 'mesh': '/mesh/v1/state'}
 ARCHIVE_PATH = '/api/backups/archive'
 ARCHIVE_EXCLUSION = (
-    r'SecRule REQUEST_URI "@rx ^/api/backups/archive(?:\?|$)" '
+    r'SecRule REQUEST_URI_RAW "@rx ^/api/backups/archive(?:\?|$)" '
     '"id:900540,phase:1,pass,nolog,ctl:requestBodyAccess=Off,'
     'ctl:responseBodyAccess=Off,ctl:ruleRemoveById=920420"'
 )
@@ -163,7 +163,7 @@ def _matches(matchers, path, host, mesh_enabled):
 # This is a qualified subset of the bundled policy, not a Coraza interpreter.
 QUALIFIED_CORAZA_BLOCKS = (
     (
-        'SecRule REQUEST_URI "@rx ^/api/backups/archive(?:\\?|$)" "id:900540,phase:1,pass,nolog,ctl:requestBodyAccess=Off,ctl:responseBodyAccess=Off,ctl:ruleRemoveById=920420"',
+        'SecRule REQUEST_URI_RAW "@rx ^/api/backups/archive(?:\\?|$)" "id:900540,phase:1,pass,nolog,ctl:requestBodyAccess=Off,ctl:responseBodyAccess=Off,ctl:ruleRemoveById=920420"',
     ),
     (
         'SecAction "id:900110,phase:1,pass,nolog,setvar:tx.inbound_anomaly_score_threshold=5,setvar:tx.outbound_anomaly_score_threshold=4"',
@@ -172,7 +172,7 @@ QUALIFIED_CORAZA_BLOCKS = (
         'SecAction "id:900220,phase:1,pass,nolog,setvar:\'tx.allowed_request_content_type=|application/json|text/plain|multipart/form-data|application/x-www-form-urlencoded|application/octet-stream|\'"',
     ),
     (
-        'SecRule REQUEST_URI "@beginsWith /api/tool" "id:900500,phase:1,pass,nolog,ctl:requestBodyAccess=Off"',
+        'SecRule REQUEST_URI_RAW "@beginsWith /api/tool" "id:900500,phase:1,pass,nolog,ctl:requestBodyAccess=Off"',
     ),
     (
         'SecRule REQUEST_FILENAME "@rx ^/oauth/(?:authorize|token)$" "id:900510,phase:1,pass,nolog,ctl:ruleRemoveTargetById=931100;ARGS:redirect_uri,ctl:ruleRemoveTargetById=934110;ARGS:redirect_uri"',
@@ -190,13 +190,13 @@ QUALIFIED_CORAZA_BLOCKS = (
         'SecRule REQUEST_FILENAME "@streq /api/auth17/browser/access/actions" "ctl:ruleRemoveTargetById=930120;ARGS:json.route"',
     ),
     (
-        'SecRule REQUEST_URI "@beginsWith /mesh/v1" "id:900490,phase:1,pass,nolog,ctl:requestBodyAccess=Off"',
+        'SecRule REQUEST_URI_RAW "@beginsWith /mesh/v1" "id:900490,phase:1,pass,nolog,ctl:requestBodyAccess=Off"',
     ),
 )
 
 
 def _qualify_coraza(directives):
-    # Coraza v3.7 skips each physical comment before accumulating continued
+    # Coraza v3.9 skips each physical comment before accumulating continued
     # lines. Joining first would hide an override after a comment ending in \.
     # Reject alternate separators/backtick blocks rather than reinterpret them.
     if any((ord(char) < 32 and char not in '\n\t') or char in '`\x85\u2028\u2029'
@@ -204,11 +204,19 @@ def _qualify_coraza(directives):
         raise ValueError('unqualified inspection line syntax')
     lines, pending = [], None
     for physical in directives.split('\n'):
-        # Coraza's default bufio.Scanner silently stops at its 64 KiB bound,
-        # even on a comment. Never claim settings beyond that physical line.
+        # Coraza before v3.8 silently stopped at a 64 KiB physical line, even on
+        # a comment. Never claim settings beyond such a line.
         if len(physical.encode('utf-8')) >= 65535:
             raise ValueError('unqualified inspection line length')
         line = physical.strip()
+        # Coraza v3.9 ends a continued directive on an empty line, reads "#" as
+        # text inside a SecRule operator, and puts a blank before an indented
+        # continued line (harmless after a blank or a comma).
+        if pending is not None and (
+                not line
+                or line.startswith('#') and pending.lower().startswith('secrule')
+                or not line.startswith('#') and physical[0] in ' \t' and pending[-1:] not in (' ', '\t', ',')):
+            raise ValueError('unqualified inspection continuation')
         if not line or line.startswith('#'):
             continue
         if line.endswith('\\'):
@@ -256,7 +264,7 @@ def _qualify_coraza(directives):
                     raise ValueError('unqualified inspection duplicate rule')
                 seen_blocks.add(block)
                 for prefix in ('/api/tool', '/mesh/v1'):
-                    if block[0].startswith('SecRule REQUEST_URI "@beginsWith ' + prefix + '" '):
+                    if block[0].startswith('SecRule REQUEST_URI_RAW "@beginsWith ' + prefix + '" '):
                         exclusions.add(prefix)
                 index += len(block)
                 break
@@ -321,8 +329,10 @@ def extract_routes(config, *, host, mesh_enabled=True, listener_port=None):
                             raise ValueError('unsupported request body handler options')
                         bodies.append(handler['max_size'])
                     elif kind == 'waf':
-                        if (set(handler) - {'handler', 'directives', 'include', 'load_owasp_crs'}
+                        if (set(handler) - {'handler', 'directives', 'include', 'load_owasp_crs',
+                                                'tx_id_req_header'}
                                 or handler.get('include') not in (None, [])
+                                or handler.get('tx_id_req_header') not in (None, '')
                                 or handler.get('load_owasp_crs') is not True):
                             raise ValueError('unsupported waf handler options')
                         wafs.append(handler)

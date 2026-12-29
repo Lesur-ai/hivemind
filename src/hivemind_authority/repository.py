@@ -3,6 +3,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime as _datetime, timedelta as _timedelta
+from itertools import batched
 import json
 import logging
 import time
@@ -14,7 +15,7 @@ from uuid import UUID, uuid5
 from . import effect_window
 from .audit import AuditOperations, EMPTY_ANCHOR, digest, encode, receipt_audit_tail, receipt_audit_count, fence_audit_clock, AUDIT_FENCE
 from .audit import check_memory_target_reservation
-from .claude import claude_domains, is_claude_agent
+from .claude import USER_MERGE_ACTION, claude_agent_id, claude_domains, is_claude_agent
 from .oauth_dcr import dcr_clients
 from .protocol import AUTHORITY_SCHEMA_VERSION, Audit, StoreError, canonical_utc
 
@@ -370,6 +371,47 @@ def agent_manage_spaces(view, agent_id):
         "SELECT scope_id FROM grants WHERE tenant_id=? AND subject_kind='agent' AND subject_id=?"
         " AND revoked_at IS NULL AND level='manage' AND scope_kind='space'", (view.scope, agent_id))
     return tuple(row[0] for row in rows)
+
+
+def claude_merged_account(view, email):
+    """#2747: the retired account holding this address and the owner it was merged into, or ``None``.
+
+    The retired account's own ``claude_agent_bindings`` row names its successor's dedicated agent. Its address
+    stays reserved by its immutable row, so no other account can hold it.
+    """
+    if view.scope is None or not view.active[0] or type(email) is not str:
+        raise StoreError('scope')
+    rows = view.store._db.execute(
+        'SELECT u.user_id AS source_user_id, a.owner_user_id AS user_id FROM users u '
+        'JOIN claude_agent_bindings b ON b.user_id=u.user_id '
+        'JOIN agents a ON a.tenant_id=b.tenant_id AND a.agent_id=b.agent_id '
+        'JOIN tenant_members m ON m.tenant_id=b.tenant_id AND m.user_id=u.user_id AND m.revoked_at IS NULL '
+        "WHERE b.tenant_id=? AND u.status='deleted' AND a.owner_user_id<>u.user_id AND LOWER(u.email_normalized)=? LIMIT 2",
+        (view.scope, email)).fetchall()
+    return MappingProxyType(dict(rows[0])) if len(rows) == 1 else None
+
+
+def claude_merged_sources(view, agent_id):
+    """#2747: the retired accounts merged into the owner of this dedicated agent."""
+    if view.scope is None or not view.active[0] or type(agent_id) is not str:
+        raise StoreError('scope')
+    rows = view.store._db.execute(
+        'SELECT u.* FROM claude_agent_bindings b JOIN agents a ON a.tenant_id=b.tenant_id AND a.agent_id=b.agent_id '
+        'JOIN users u ON u.user_id=b.user_id '
+        'JOIN tenant_members m ON m.tenant_id=b.tenant_id AND m.user_id=u.user_id AND m.revoked_at IS NULL '
+        "WHERE b.tenant_id=? AND b.agent_id=? AND u.status='deleted' AND a.owner_user_id<>u.user_id ORDER BY u.user_id",
+        (view.scope, agent_id))
+    return tuple(MappingProxyType(dict(row)) for row in rows)
+
+
+def user_has_sign_in(view, user_id):
+    """Whether the account holds a local credential or an active binding on an active connection."""
+    if view.scope is not None or not view.active[0] or type(user_id) is not str:
+        raise StoreError('scope')
+    return bool(view.store._db.execute(
+        'SELECT EXISTS(SELECT 1 FROM local_credentials WHERE user_id=? UNION ALL '
+        'SELECT 1 FROM oidc_bindings b JOIN oidc_connections c ON c.connection_id=b.connection_id '
+        "WHERE b.user_id=? AND b.status='active' AND c.status='active')", (user_id, user_id)).fetchone()[0])
 
 
 def claude_provisioned_subject(view, issuer, subject):
@@ -761,6 +803,9 @@ class _Queries:
     publication_open_count = publication_open_count
     claude_credentials_to_revoke = claude_credentials_to_revoke
     claude_provisioned_subject = claude_provisioned_subject
+    claude_merged_account = claude_merged_account
+    claude_merged_sources = claude_merged_sources
+    user_has_sign_in = user_has_sign_in
     agent_manage_spaces = agent_manage_spaces
     agent_manage_projects = agent_manage_projects
     claude_member_has_readable_space = claude_member_has_readable_space
@@ -976,6 +1021,26 @@ class Repository(AuditOperations):
         # the completed rebuild, including after a retention batch.
         with self._refresh_lock, self._session():
             return effect_window.refresh(self)
+
+    def uncommitted_worker_attempts(self):
+        """Attempted memory writes that no committed row settles, oldest first (#4310).
+
+        The effect window, which the first job claim needs anyway, narrows the
+        trail in one pass; what it keeps for a doubtful commit is left to that
+        claim, which refuses the space.
+        """
+        window = self._prepare_effects()
+        target = ("CAST(a.detail AS json)->>'settles_event_id'" if self.dialect == 'postgres'
+                  else "json_extract(a.detail,'$.settles_event_id')")
+        def attempts(q):
+            rows = []
+            for group in batched(window.recheck, 400):
+                rows.extend(q.store._immutable_rows(
+                    "SELECT * FROM audit_events a WHERE a.outcome='attempted' AND a.event_id IN ("
+                    + ','.join('?' for _ in group) + ') AND NOT EXISTS (SELECT 1 FROM audit_events c '
+                    f"WHERE c.event_id={target} AND c.outcome='committed')", group))
+            return tuple(sorted(rows, key=lambda row: row['seq']))
+        return self.read(None, attempts)
 
     @contextmanager
     def _command_session(self, audit):
@@ -1314,6 +1379,24 @@ def check_auto_consolidation_put(store, row):
         raise StoreError('constraint')
 
 
+def _check_merged_binding(store, row, existing):
+    """#2747: an operator's merge points the retired account's binding at its successor's dedicated agent.
+
+    The retired account is the audit target. An account merged into it earlier moves with it, so its address
+    keeps resolving to the surviving account.
+    """
+    audit, tenant = store._transaction_audit, row['tenant_id']
+    source, successor = audit.target_id, json.loads(audit.detail).get('into_user_id')
+    follows = existing is not None and existing['agent_id'] == claude_agent_id(tenant, source)
+    retired = store._row('users', (row['user_id'],))
+    if ((audit.actor_kind, audit.credential_kind, audit.target_kind, audit.outcome) != ('user', 'session', 'user', 'success')
+            or successor in (source, row['user_id']) or row['user_id'] != source and not follows
+            or row['agent_id'] != claude_agent_id(tenant, successor) or row['enabled'] != 1
+            or retired is None or retired['status'] != 'deleted'
+            or row['revision'] != (1 if existing is None else existing['revision'] + 1)):
+        raise StoreError('constraint')
+
+
 def validate_put(store, table, row, existing, expected_authorization_id=None):
     """Wave-1 durable-record guards, shared by fake and SQL backends."""
     if table == 'claude_provisioned_users':
@@ -1353,7 +1436,11 @@ def validate_put(store, table, row, existing, expected_authorization_id=None):
                 != ('oauth_dcr_profile_set', 'user', 'session', 'tenant', row['tenant_id'], 'success')
                 or row['revision'] != (1 if existing is None else existing['revision'] + 1)):
             raise StoreError('constraint')
-    if table in ('claude_verified_emails', 'claude_agent_bindings', 'claude_replays', 'claude_access'):
+    merge = table == 'claude_agent_bindings' and store._transaction_audit is not None \
+        and store._transaction_audit.action == USER_MERGE_ACTION
+    if merge:
+        _check_merged_binding(store, row, existing)
+    elif table in ('claude_verified_emails', 'claude_agent_bindings', 'claude_replays', 'claude_access'):
         audit = store._transaction_audit
         action = {'claude_verified_emails': 'browser_login', 'claude_agent_bindings': 'claude_oauth_issue',
                   'claude_replays': 'claude_oauth_issue', 'claude_access': 'claude_oauth_issue'}[table]

@@ -29,10 +29,12 @@ LIMIT = 1024 * 1024
 # numbers is ever refused: they only decide where one run stops.
 NOTE_WINDOW = 480
 NOTE_WINDOW_BYTES = 16 * 1024 * 1024
-# Retained observations, counted separately for SHORT notes and for every
-# other read of the same job (bank, metadata, synthesis).
+# SHORT and auxiliary observations retain their slot guards. Bank preimages
+# share the non-SHORT byte envelope, with keys and a minimum entry charge (#3912).
 OBSERVATION_COUNT = 512
 OBSERVATION_BYTES = 32 * LIMIT
+# StorageService._exact_etag admits at most 512 ASCII bytes; reserve them even for absence.
+BANK_OBSERVATION_OVERHEAD = 512 + 512  # entry/map overhead + maximum eventual ETag
 _PAGE_KEYS = 1000
 # #3759: system purposes admitted as background work (a background-only pause stops them).
 SYSTEM_BACKGROUND_PURPOSES = ('trash-retention',)
@@ -716,6 +718,8 @@ class MidStorage:
     def __init__(self, adapter, identity, space, selected):
         self.adapter, self.identity, self.space, self.selected = adapter, identity, space, selected
         self.observations = {}
+        self._observation_counts = [0, 0]
+        self._observation_bytes = [0, 0]
         self._write_attempts = {}
         self._backup_attempts = {}
         self.note_sources = {}
@@ -761,21 +765,42 @@ class MidStorage:
         observation = await self.adapter.runtime.storage.read_exact_observation(key, max_bytes=LIMIT)
         if key in self.observations and self.observations[key] != observation:
             raise ControlError('control_conflict')
-        self.observations[key] = observation
-        self._check_observations()
+        self._remember_observation(key, observation)
         return None if observation is None else observation.content.decode('utf8')
 
-    def _check_observations(self):
-        # A job's memory stays bounded: the note window keeps live notes below
-        # their budget, so this guard only stops a defect, never a backlog.
-        live = self.space + '/live/'
-        counts, sizes = [0, 0], [0, 0]
-        for key, value in self.observations.items():
-            kind = int(key.startswith(live))
-            counts[kind] += 1
-            sizes[kind] += len(value.content) if value else 0
-        if max(counts) > OBSERVATION_COUNT or max(sizes) > OBSERVATION_BYTES:
+    def _observation_cost(self, key, value, *, content_size=None):
+        kind = int(key.startswith(self.space + '/live/'))
+        bank = key.startswith(self.space + '/bank/')
+        size = (len(value.content) if value is not None else 0) if content_size is None else content_size
+        if bank:
+            # Empty files and absent preimages still retain a key and map/object slots.
+            size += BANK_OBSERVATION_OVERHEAD + len(key.encode('utf8'))
+        return kind, int(not bank), size
+
+    def _observation_totals(self, key, value, *, check=True, content_size=None):
+        counts, sizes = self._observation_counts.copy(), self._observation_bytes.copy()
+        if key in self.observations:
+            kind, count, size = self._observation_cost(key, self.observations[key])
+            counts[kind] -= count
+            sizes[kind] -= size
+        kind, count, size = self._observation_cost(key, value, content_size=content_size)
+        counts[kind] += count
+        sizes[kind] += size
+        if check and (max(counts) > OBSERVATION_COUNT or max(sizes) > OBSERVATION_BYTES):
             raise ControlError('control_capacity')
+        return counts, sizes
+
+    def _remember_observation(self, key, value, *, check=True):
+        # Subclass/readback assignments retain their existing admission boundary, but are counted.
+        counts, sizes = self._observation_totals(key, value, check=check)
+        self.observations[key] = value
+        self._observation_counts, self._observation_bytes = counts, sizes
+
+    def _forget_observation(self, key):
+        if key in self.observations:
+            kind, count, size = self._observation_cost(key, self.observations.pop(key))
+            self._observation_counts[kind] -= count
+            self._observation_bytes[kind] -= size
 
     async def _pages(self, prefix, after=''):
         """Every listed object after ``after``, one exact page at a time."""
@@ -810,9 +835,17 @@ class MidStorage:
     async def list_and_get(self, prefix, exclude_keep=True, *, nested=None):
         if prefix == self.space + '/live/':
             return await self._live_window(exclude_keep, nested)
-        rows = await self.list_objects(prefix)
+        async def rows():
+            if prefix == self.space + '/bank/':
+                # Charge each preimage before fetching another page; no whole-bank key list.
+                self.key(prefix)
+                async for row in self._pages(prefix):
+                    yield dict(Key=row.key, Size=row.size)
+            else:
+                for row in await self.list_objects(prefix):
+                    yield row
         result = []
-        for row in rows:
+        async for row in rows():
             if exclude_keep and row['Key'].endswith('/.keep'):
                 continue
             if nested is not None and '/' in row['Key'][len(prefix):]:
@@ -857,10 +890,10 @@ class MidStorage:
             nonlocal size
             content = await self.get(key)
             if content is None:
-                self.observations.pop(key, None)
+                self._forget_observation(key)
                 return
             if not self.selected_note(content):
-                self.observations.pop(key, None)
+                self._forget_observation(key)
                 return
             result.append(dict(key=key, size=listed_size, content=content))
             size += len(content.encode('utf8'))
@@ -965,12 +998,17 @@ class MidStorage:
                 and await continuation.written(key, content)):
             await self.guard()
             return
+        if key.startswith(self.space + '/bank/'):
+            # Same charge before/after PUT, including an ETag that does not exist yet.
+            if type(content) is not str:
+                raise ControlError('control_input')
+            self._observation_totals(key, None, content_size=len(content.encode('utf8')))
         await self._commit_effect(key, 'put', content,
             None if previous is None else previous.etag, None if previous is None else previous.content.decode('utf8'))
         observed = await self.adapter.runtime.storage.read_exact_observation(key, max_bytes=LIMIT)
         if observed is None or observed.content != content.encode():
             raise ControlError('control_conflict')
-        self.observations[key] = observed
+        self._remember_observation(key, observed, check=False)
         self._write_attempts.pop(key, None)
 
     async def put_json(self, key, data):
@@ -1049,7 +1087,7 @@ class MidStorage:
         from .short_trash import trash_key
         if (journal_key(key, self.space) or trash_key(key, self.space)
                 or (key.startswith(self.space+'/live/') and self.observations.get(key) is None)):
-            self.observations.pop(key, None)
+            self._forget_observation(key)
 
     async def delete(self, key):
         self.key(key)
@@ -1063,7 +1101,7 @@ class MidStorage:
             raise ControlError('control_conflict')
         await self._commit_effect(key, 'delete',
             previous.content.decode('utf8'), previous.etag, previous.content.decode('utf8'))
-        self.observations[key] = None
+        self._remember_observation(key, None, check=False)
         self._write_attempts.pop(key, None)
 
 

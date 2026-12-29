@@ -2206,6 +2206,15 @@ class GraphBridgeService:
                     "pushed": 0, "pushed_files": [], "deleted": 0, "errors": len(result.get("errors", [])),
                     "skipped_volatile": skipped_volatile}
 
+        if managed_ingest_caller(space_id) is not None:
+            # #4404, owner decision of 2026-12-29: an agent projects its bank only through the
+            # admitted batch above. A space created before ontology setups existed keeps the
+            # synchronous projection below, which was never fenced for a store credential; it is
+            # refused here, before any binding, Graph call or metadata write.
+            return {"status": "error", "code": "ontology_setup_required", "space_id": space_id, "errors": 0,
+                    "message": f"Space '{space_id}' has no ontology setup; an agent cannot send its "
+                               "bank to long memory from it."}
+
         # P7-3 : chemin d'écriture → résout (et auto-bind embedded si non lié).
         # ``gm_config`` est le bloc brut (token sentinel pour un embedded) que le
         # tail ré-persiste ; ``config`` porte le token VIVANT pour le client.

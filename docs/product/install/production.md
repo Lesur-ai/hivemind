@@ -50,9 +50,14 @@ credential; the first owner is established by the installer and verified login.
 Use the bundled WAF with its own TLS certificate or a trusted upstream TLS
 proxy. For browser sign-in, configure `AUTH_BROWSER_TRUSTED_PROXIES` for the
 actual immediate WAF address or subnet; do not trust arbitrary forwarded
-headers. With an upstream proxy, restrict the WAF's plain HTTP listener to that
-proxy and configure its forwarded HTTPS information as described in the
-deployment guide.
+headers. With the bundled WAF, list the subnet of `hivemind-network`, which
+by default holds only Hivemind's own containers. Docker can give a container
+another address after a host reboot, so list a single container address only if
+it is fixed (`ipv4_address` in Compose). If your proxy shares a network with
+other containers, fix its address and list only that address: any container in
+a trusted subnet can attest HTTPS. With an upstream proxy, restrict the WAF's
+plain HTTP listener to that proxy and configure its forwarded HTTPS
+information as described in the deployment guide.
 
 ## Install and start
 
