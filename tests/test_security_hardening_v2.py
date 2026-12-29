@@ -390,9 +390,9 @@ class TestLM2_03_MaskMetaSecrets:
         masked = mask_meta_secrets(meta)
         assert masked is not None
         assert masked["graph_memory"]["token"] != meta["graph_memory"]["token"]
-        assert masked["graph_memory"]["token"].endswith("...")
-        # Seul un préfixe court doit être visible
-        assert len(masked["graph_memory"]["token"]) <= 12
+        # #2788 : aucune partie du token n'est conservée (pas de préfixe)
+        assert masked["graph_memory"]["token"] == "***"
+        assert "lm_" not in masked["graph_memory"]["token"]
 
     def test_masks_short_token(self):
         meta = {"graph_memory": {"token": "short"}}
@@ -462,6 +462,19 @@ class TestLM2_07_FreshTokenStoreInvalidation:
 
         invalidate_token_in_store(h)
         assert h not in _fresh_token_store, "Sans fix : token fantôme"
+
+    def test_managed_store_identity_is_never_cached(self):
+        """#2548: credential churn must not grow the process-wide cache."""
+        for index in range(50):
+            digest = f"{index:064x}"
+            update_fresh_token(dict(
+                type="auth17", mode="managed", token_hash=digest,
+                permissions=[], allowed_resources=[],
+            ))
+        assert _fresh_token_store == {}
+        h = "sha256:" + "d" * 64
+        update_fresh_token(_make_token_info(hash_=h))
+        assert h in _fresh_token_store  # the legacy v2 slot is unchanged
 
     def test_invalidate_is_idempotent(self):
         """Idempotence : appels multiples ne lèvent pas d'exception."""
@@ -1014,7 +1027,7 @@ class TestLM2_26_DependencyBounds:
         expected = {
             "cryptography": ((50, 0, 0), "CVE-2026-69247"),
             "aiohttp": ((3, 14, 4), "CVE-2026-111063/111064, GHSA-2g87-pp6c-29x5"),
-            "pypdf": ((6, 21, 4), "GHSA-763m-79hh-57f2, CVE-2026-113792/113793/113794/113795, "
+            "pypdf": ((7, 2, 0), "CVE-2026-150312, GHSA-763m-79hh-57f2, CVE-2026-113792/113793/113794/113795, "
                       "GHSA-5hx5-vpf9-5wcv, CVE-2026-115572/115580/115585, "
                       "CVE-2026-119203 through CVE-2026-119209, GHSA-62m5-6wh8-28x7, "
                       "GHSA-42gh-23hr-vphw, GHSA-x3rh-gjgm-fmqc, GHSA-4vqv-7265-gm2w, "
@@ -1036,7 +1049,7 @@ class TestLM2_26_DependencyBounds:
             )
 
     @pytest.mark.parametrize("package,minimum", [
-        ("pypdf", (6, 21, 4)), ("h2", (4, 4, 1)),
+        ("pypdf", (7, 2, 0)), ("h2", (4, 4, 1)),
         ("pyjwt", (2, 15, 1)), ("urllib3", (2, 8, 0)),
     ])
     def test_document_dependency_floors_cover_root_and_embedded_locks(self, package, minimum):

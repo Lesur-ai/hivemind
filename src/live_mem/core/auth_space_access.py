@@ -8,7 +8,7 @@ from .auth_browser import hashed
 from .auth_native import _change_direct_space_grant, _direct_space_grant_id, _store_human_transaction
 from .auth_policy import (
     deny, store_admit, store_agent_actions, store_current_operator_grant,
-    store_group_manageable, store_user_actions,
+    store_group_delegable, store_user_actions,
 )
 from .auth_portal import _InventoryQueries
 from .auth_stepup import require
@@ -43,7 +43,7 @@ def _recipient(q, actor, kind, identifier, *, allow_pending=False):
     return row
 
 
-def _may_delegate(instance, q, session, kind, identifier, actions, *, reducing=False):
+def _may_delegate(instance, q, session, kind, identifier, actions, *, creating=False, reducing=False):
     if kind == 'agent':
         return True  # The caller owns this active agent, as checked by _recipient.
     if 'manage' not in actions:
@@ -52,13 +52,10 @@ def _may_delegate(instance, q, session, kind, identifier, actions, *, reducing=F
     if operator is not None and operator['revoked_at'] is None:
         return True
     if kind == 'group':
-        if reducing and not store_group_manageable(q, session['user_id'], identifier):
-            return False
-        users = (row['member_id'] for row in q.scan('group_members') if row['group_id'] == identifier)
-    else:
-        users = (identifier,)
-    return all((grant := instance.get('operator_grants', (user,))) is None or grant['revoked_at'] is not None
-               for user in users)
+        return store_group_delegable(instance, q, session['user_id'], identifier,
+                                     creating=creating, reducing=reducing)
+    grant = instance.get('operator_grants', (identifier,))
+    return grant is None or grant['revoked_at'] is not None
 
 
 def change_space_access(runtime, secret, csrf, event_id, space_id, space_incarnation, session_id, recipient_kind,
@@ -81,7 +78,8 @@ def change_space_access(runtime, secret, csrf, event_id, space_id, space_incarna
         recipient = _recipient(q, session['user_id'], recipient_kind, recipient_id, allow_pending=reducing)
         if (space['created_at'] != space_incarnation or recipient is None
                 or level is not None and not LEVELS[level] <= actions
-                or not _may_delegate(tx, q, session, recipient_kind, recipient_id, actions, reducing=reducing)):
+                or not _may_delegate(tx, q, session, recipient_kind, recipient_id, actions,
+                                     creating=previous_level is None, reducing=reducing)):
             deny()
         if recipient_kind == 'agent' and recipient['revision'] != expected_revision:
             raise ControlError('control_conflict')
@@ -126,7 +124,7 @@ def space_access_view(runtime, secret, csrf, space_id, session_id, query):
                 deny()
             matches = q.space_setup_recipients(actor, query)
             recipients = [dict(row) for row in matches[:20]
-                          if _may_delegate(instance, q, session, row['kind'], row['id'], actions)]
+                          if _may_delegate(instance, q, session, row['kind'], row['id'], actions, creating=True)]
             return dict(recipients=recipients, has_more=len(matches) > 20)
 
         agents = {row['agent_id']: row for row in q.scan('agents')

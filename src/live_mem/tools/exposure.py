@@ -1419,8 +1419,6 @@ def install_managed_gate(mcp: MCPServer, registry: Sequence[ToolExposure] = TOOL
     and the ``/api/tool`` proxy both invoke ``tool.fn``.
     """
 
-    import functools
-
     validate_managed_access(registry)
     from ..core.analytics.activity import READ_TOOLS
     from ..core.local_mode import validate_local_access
@@ -1436,57 +1434,73 @@ def install_managed_gate(mcp: MCPServer, registry: Sequence[ToolExposure] = TOOL
         canonical = entry.canonical_name
         gated = wrappers.get(id(handler))
         if gated is None:
-
-            @functools.wraps(handler)
-            async def gated(*args, __handler=handler, __name=canonical, __space=entry.space_scope_argument,
-                            __operation=entry.operation, **kwargs):
-                # One gate for MCP tools/call, every alias and /api/tool (LOCAL-2 §5).
-                refusal = local_refusal(__name)
-                if refusal is not None:
-                    return refusal
-                refusal = managed_refusal(__name, space_id=kwargs.get(__space))
-                if refusal is not None:
-                    return refusal
-                from hivemind_inference.selective_maintenance import operation
-                from hivemind_inference.maintenance import MaintenanceError
-                from ..auth.context import enter_browser_operator, leave_browser_operator
-                kind = ('read' if __operation is _R else
-                        'short' if __name == 'short_note' else 'mutation')
-                # #1618: the handler's operator checks honour exactly this call.
-                operator_scope = enter_browser_operator(__name)
-                try:
-                    async with operation('core', kwargs.get(__space) or '*', kind):
-                        async def dispatch():
-                            from ..auth.context import get_effective_token_info, is_browser
-                            from ..core.auth_maintenance import TOOLS, call
-                            if is_browser(get_effective_token_info()) and __name in TOOLS:
-                                return await call(__handler, __name, kwargs.get(__space), args, kwargs)
-                            if MANAGED_ACCESS.get(__name) is _MTICKET:
-                                return await _managed_commit_call(__handler, __name, kwargs.get(__space), args, kwargs)
-                            if managed_access_for(__name) is _MGRAPH:
-                                return await _managed_graph_call(__handler, __name, kwargs.get(__space), args, kwargs)
-                            if (MANAGED_ACCESS.get(__name) is _MREAD and __space
-                                    and (__name.startswith('long_') or
-                                         __name == 'ontology_get' and kwargs.get('scope') is not None)):
-                                return await _managed_personal_long_read(__handler, kwargs.get(__space), args, kwargs)
-                            return await __handler(*args, **kwargs)
-                        if __operation is not _R and __space and __name not in _LOCAL_UNPAUSED:
-                            # #2962: under ``off`` a mutating call on a space is, whole,
-                            # one effect behind the maintenance pause (no-op otherwise).
-                            from ..core.local_mode import local_tool_call
-                            return await local_tool_call(kwargs.get(__space), dispatch)
-                        return await dispatch()
-                except MaintenanceError as error:
-                    return {'status': 'error', 'code': str(error),
-                            'message': 'Maintenance admission refused; inspect the current operation.'}
-                finally:
-                    leave_browser_operator(operator_scope)
-
-            gated.__managed_gate__ = True
+            gated = _gate(handler, canonical, entry.space_scope_argument, entry.operation)
             if canonical in READ_TOOLS:
                 gated = _counting_reads(gated, canonical, entry.space_scope_argument)
             wrappers[id(handler)] = gated
         tool.fn = gated
+
+
+def _gate(handler, name, space_argument, tool_operation):
+    """The managed gate of one handler, its state bound in this closure.
+
+    #2476: the gate's handler, name, scope argument and operation are free
+    variables of the returned wrapper, never parameters, so no call-time
+    keyword (``/api/tool`` passes caller JSON) can rebind them.
+    """
+
+    import functools
+
+    def refusal_for(kwargs):
+        # One gate for MCP tools/call, every alias and /api/tool (LOCAL-2 §5).
+        refusal = local_refusal(name)
+        if refusal is not None:
+            return refusal
+        return managed_refusal(name, space_id=kwargs.get(space_argument))
+
+    @functools.wraps(handler)
+    async def gated(*args, **kwargs):
+        refusal = refusal_for(kwargs)
+        if refusal is not None:
+            return refusal
+        from hivemind_inference.selective_maintenance import operation
+        from hivemind_inference.maintenance import MaintenanceError
+        from ..auth.context import enter_browser_operator, leave_browser_operator
+        kind = ('read' if tool_operation is _R else
+                'short' if name == 'short_note' else 'mutation')
+        # #1618: the handler's operator checks honour exactly this call.
+        operator_scope = enter_browser_operator(name)
+        try:
+            async with operation('core', kwargs.get(space_argument) or '*', kind):
+                async def dispatch():
+                    from ..auth.context import get_effective_token_info, is_browser
+                    from ..core.auth_maintenance import TOOLS, call
+                    if is_browser(get_effective_token_info()) and name in TOOLS:
+                        return await call(handler, name, kwargs.get(space_argument), args, kwargs)
+                    if MANAGED_ACCESS.get(name) is _MTICKET:
+                        return await _managed_commit_call(handler, name, kwargs.get(space_argument), args, kwargs)
+                    if managed_access_for(name) is _MGRAPH:
+                        return await _managed_graph_call(handler, name, kwargs.get(space_argument), args, kwargs)
+                    if (MANAGED_ACCESS.get(name) is _MREAD and space_argument
+                            and (name.startswith('long_') or
+                                 name == 'ontology_get' and kwargs.get('scope') is not None)):
+                        return await _managed_personal_long_read(handler, kwargs.get(space_argument), args, kwargs)
+                    return await handler(*args, **kwargs)
+                if tool_operation is not _R and space_argument and name not in _LOCAL_UNPAUSED:
+                    # #2962: under ``off`` a mutating call on a space is, whole,
+                    # one effect behind the maintenance pause (no-op otherwise).
+                    from ..core.local_mode import local_tool_call
+                    return await local_tool_call(kwargs.get(space_argument), dispatch)
+                return await dispatch()
+        except MaintenanceError as error:
+            return {'status': 'error', 'code': str(error),
+                    'message': 'Maintenance admission refused; inspect the current operation.'}
+        finally:
+            leave_browser_operator(operator_scope)
+
+    gated.__managed_gate__ = True
+    gated.__gate_refusal__ = refusal_for
+    return gated
 
 
 def _counting_reads(gated, name, space_argument):
@@ -1607,9 +1621,12 @@ async def _managed_graph_call(handler, name, space_id, args, kwargs):
     if type(space_id) is not str or not _LEVEL_ACTIONS[level] <= (await read_authority(managed_actions, info, space_id)):
         return {"status": "error", "message": f"Access denied to space '{space_id}'"}
     ingest = name == "long_ingest_async"
+    # #4408 (port of #4404): the bank projection of ``long_push`` deposits the bank's own files through
+    # the same asynchronous admission, so it carries the operation marker too: the initial embedded
+    # binding and Graph's batch admission both require it.
     caller = dict(agent_id=info["agent_id"], credential_id=info["credential_id"],
                   association_revision=info["association_revision"], space_id=space_id,
-                  level=level, ingest=ingest)
+                  level=level, ingest=ingest or name == "long_push")
     token = _managed_commit.set((space_id, level))
     try:
         with graph_caller_scope(caller):

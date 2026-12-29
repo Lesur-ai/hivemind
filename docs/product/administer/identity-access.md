@@ -133,6 +133,41 @@ Requires: deployment operator.
 Keep at least two independently controlled operators. Every active operator
 must also stay an active member of a tenant.
 
+### Merge a duplicate account
+
+Requires: deployment operator, working in the tenant both accounts belong to;
+not available on your own account. Every merge asks you to confirm your
+identity and is recorded in the audit as `user_merge`.
+
+Use it when one person has two accounts, most often because Claude
+Auto-connect created a second account for a Claude address that differs from
+the address of their existing account.
+
+1. Check that both accounts belong to the same person: from then on, whoever
+   Claude vouches for at the merged address acts with the rights of the
+   account you keep.
+2. Open **Users & Groups → Users** and open the account to retire. It can be
+   active, suspended or already deleted.
+3. Select **Merge…**, choose the **Account to keep**, check the confirmation
+   and select **Merge account**.
+
+| Moved to the account you keep | Not moved |
+| --- | --- |
+| The retired account's address, for Claude Auto-connect only | Its other sign-in methods: they stop |
+| The Claude identity bound to it, if Auto-connect created it | Its grants, group memberships and agents: grant again what is still needed |
+| Addresses merged into it earlier | Its personal space and notes: they are retained, but the person no longer reaches them |
+
+The retired account is deleted as **Delete user** does it and its address
+stays reserved. The account you keep must be active; its own address, sign-in
+and personal space do not change, and its later sign-ins do not undo the
+merge. An account that is still a member of another tenant is refused: remove
+it there first.
+
+A merge cannot be undone. If you chose the wrong account, open the retired
+account again and merge it into the right one: Claude access already given to
+the wrong account stops at once. Addresses that had been merged into the
+retired account before stay with the wrong one: correct each of them the same way.
+
 ### Manage tenants and their members
 
 Requires: deployment operator.

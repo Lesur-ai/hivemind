@@ -61,7 +61,7 @@ class MaintenanceStorage(MidStorage):
         observed = await self.adapter.runtime.storage.read_exact_observation(key, max_bytes=LIMIT)
         if observed is None or observed.content != content.encode():
             raise ControlError('control_conflict')
-        self.observations[key] = observed
+        self._remember_observation(key, observed, check=False)
 
     async def _restore_entry(self, key, content):
         if self.identity.purpose != 'trash-restore' or not key.startswith(self.space + '/live/'):
@@ -90,7 +90,7 @@ class MaintenanceStorage(MidStorage):
         entry = content if self.identity.purpose == 'trash-restore' and key.startswith(self.space + '/trash/') else None
         await self.adapter.commit(self.identity, self.space, self.selected, key, 'delete', content,
             previous.etag, content, trash_entry=entry)
-        self.observations[key] = None
+        self._remember_observation(key, None, check=False)
 
     async def copy_object(self, source, target):
         if self.identity.purpose != 'compact':

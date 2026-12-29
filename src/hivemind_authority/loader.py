@@ -13,6 +13,9 @@ from .protocol import Row, Table
 # Storage/analytics use the loop's default executor. Authority must never queue
 # behind unrelated S3 calls. Bound its workers independently of that pool.
 _READ_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix='authority-read')
+# The OAuth consent page resolves the rights of every owned agent on every space.
+# Reopened pages queue here, one at a time, and never take a shared thread (#4104).
+_CONSENT_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix='authority-consent')
 
 
 async def offload_read(store, call, /, *args, **kwargs):
@@ -21,12 +24,25 @@ async def offload_read(store, call, /, *args, **kwargs):
     The in-memory fake is thread-affine and performs no filesystem IO.
     A missing store supports pure policy doubles and uninstalled runtimes.
     """
+    return await _offload(_READ_EXECUTOR, store, call, *args, **kwargs)
+
+
+async def offload_consent_read(store, call, /, *args, **kwargs):
+    """``offload_read`` for the consent inventory, on its own single thread.
+
+    A lock around ``offload_read`` would not hold the bound: a cancelled request
+    releases it while its thread still runs.
+    """
+    return await _offload(_CONSENT_EXECUTOR, store, call, *args, **kwargs)
+
+
+async def _offload(executor, store, call, /, *args, **kwargs):
     import asyncio
     from .fake import FakeAuthority
     if store is None or isinstance(store, FakeAuthority):
         return call(*args, **kwargs)
     operation = partial(copy_context().run, call, *args, **kwargs)
-    return await asyncio.get_running_loop().run_in_executor(_READ_EXECUTOR, operation)
+    return await asyncio.get_running_loop().run_in_executor(executor, operation)
 
 
 @dataclass(frozen=True, repr=False)

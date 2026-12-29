@@ -62,6 +62,8 @@ class _InventoryQueries:
     principal on one space or project. It lives in ``cache``, created with this
     view and dropped with it: one read of one store version, never shared by
     two requests, so a grant or membership change is seen by the next request.
+    Single rows and tenant views are kept the same way (#4104): one principal on
+    N spaces otherwise reads its own row and its tenant N times.
     """
     def __init__(self, query, cache=None):
         self.query = query
@@ -71,7 +73,10 @@ class _InventoryQueries:
         return getattr(self.query, name)
 
     def scoped(self, tenant_id):
-        return type(self)(self.query.scoped(tenant_id), self.cache)
+        return type(self)(self._memo(('view', tenant_id), lambda: self.query.scoped(tenant_id)), self.cache)
+
+    def get(self, table, key):
+        return self._memo(('row', table, key), lambda: self.query.get(table, key))
 
     def _memo(self, key, compute):
         key = (key[0], self.query.scope, *key[1:])
@@ -297,12 +302,16 @@ def store_inventory(store, secret, now, *, issuer=None, audience=None, runtime=N
             return 'active' if instance.get('local_credentials', (user_id,)) else 'setup' if user_id in setups else None
         operator_ids = {grant['user_id'] for grant in instance.scan('operator_grants')
                         if grant['revoked_at'] is None} if operator else set()
+        # #2747: the account a retired one was merged into, which a correction must name.
+        owners = {row['agent_id']: row['owner_user_id'] for row in q.scan('agents')} if operator else {}
+        merged_into = {row['user_id']: owners[row['agent_id']] for row in q.scan('claude_agent_bindings')
+                       if owners[row['agent_id']] != row['user_id']} if operator else {}
         result['users'] = [dict(user_id=row['user_id'], display_email=row['email'], display_name=row['display_name'], status=row['status'],
             source='local' if instance.get('local_credentials', (row['user_id'],)) else 'oidc',
             effective_rights=rights('user', row['user_id']), directory_managed=False,
             sign_in={'local': local_state(row['user_id']),
                      'external': sum(b['status'] == 'active' and b['user_id'] == row['user_id'] for b in oidc)},
-            **(dict(email_revision=row['updated_at'],
+            **(dict(email_revision=row['updated_at'], merged_into_user_id=merged_into.get(row['user_id']),
                     display_name_revision=row['updated_at'], deployment_grant_id=operator_grant_id(row['user_id']) if row['user_id'] in operator_ids else None)
                if operator else {}))
             for row in q.scan('users') if operator or row['user_id'] == user['user_id']]

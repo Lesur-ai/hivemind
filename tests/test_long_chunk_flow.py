@@ -1428,3 +1428,32 @@ async def test_document_restore_preserves_valid_observation_record_only(journey)
     assert out["documents"] == len(calls) == 3
     assert all("documentary_notes: $documentary_notes" in c.args[1] for c in calls)
     assert [c.kwargs["documentary_notes"] for c in calls] == [valid, None, None]
+
+
+async def test_retrieval_and_ingestion_logs_carry_no_query_entity_or_passage_content(journey, monkeypatch, capfd):
+    """#2530: ordinary Graph logs hold counts and identifiers, never memory-derived content."""
+    planted_entity = "Quillon-Ardent-Entity"
+    answerer = Answerer()
+    monkeypatch.setattr(journey.server, "get_extractor", lambda: answerer)
+    context = SimpleNamespace(documents=[], relations=[], related_entities=[])
+
+    async def search_entities(*_args, **_kwargs):
+        return [{"name": planted_entity, "type": "Person"}]
+
+    async def get_entity_context(*_args, **_kwargs):
+        return context
+
+    monkeypatch.setattr(journey.world, "search_entities", search_entities, raising=False)
+    monkeypatch.setattr(journey.world, "get_entity_context", get_entity_context, raising=False)
+    # Every retrieved chunk is filtered out as well, so the below-threshold previews run too.
+    monkeypatch.setattr(journey.server, "settings", SimpleNamespace(rag_score_threshold=2.0, rag_chunk_limit=8))
+    await ingest(journey.world, journey.extractor)
+    assert (await journey.server.memory_query(memory_id=MEMORY, query="Mira adopted Pip", limit=5))["status"] == "ok"
+    monkeypatch.setattr(journey.server, "settings", SimpleNamespace(rag_score_threshold=None, rag_chunk_limit=8))
+    assert (await journey.server.question_answer(memory_id=MEMORY, question="What did Mira adopt?"))["status"] == "ok"
+    monkeypatch.setattr(journey.server, "settings", SimpleNamespace(rag_score_threshold=2.0, rag_chunk_limit=8))
+    await journey.server.question_answer(memory_id=MEMORY, question="What did Mira adopt?")
+    logs = capfd.readouterr().err
+    assert MEMORY in logs  # identifiers stay available to operators
+    for content in ("Mira", "adopt", planted_entity, "Session A", "Session B", "last week"):
+        assert content not in logs, content

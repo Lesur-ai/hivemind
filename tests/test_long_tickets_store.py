@@ -543,6 +543,178 @@ async def test_owned_agent_first_automatic_ingest_uses_native_store_tickets(capt
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('backend', ['fake', 'sqlite'], indirect=True)
+@pytest.mark.parametrize('case', ['unbound', 'bound', 'read-only', 'volatile-write', 'empty-bank',
+                                  'no-ontology-setup'])
+async def test_agent_long_push_projects_its_bank_through_native_store_tickets(capture, product, monkeypatch, case):
+    """#4408 (port of #4404): issued agent credential → public ``long_push`` gate → first bind → real admission/tickets.
+
+    The gap the sibling Ingest test leaves: it enters through ``long_ingest_async``, whose gate sets the
+    ingestion marker. ``long_push`` binds its own caller, so only this entry proves that the bank
+    projection of a Read + write agent creates the embedded binding of a new shared space (``unbound``),
+    and is admitted on a bound one (``bound``). This line has no ingestion mode, so main's ``setting-none`` case is absent.
+    Same real pieces as the sibling: no source, Core authorization, queue or construction is mocked.
+    """
+    import base64
+    from live_mem import server as core_server
+    from live_mem.auth.context import current_token_info, graph_caller
+    from live_mem.config import Settings
+    from live_mem.core import engines, graph_bridge, storage
+    from live_mem.core.auth_native import store_owned_agent, store_issue_credential
+    from live_mem.core.memory_id import derive_memory_id
+    from live_mem.core.ontology_setup import OntologySetup
+    from mcp_memory.auth.context import bind_mcp_auth
+    from mcp_memory.auth.native_reader import RemoteCommit
+    from mcp_memory.core.models import Memory
+    from tests.test_automatic_ontology_product import documents
+    from tests.fakes.inference_fakes import prime_graph_settings_consumers
+
+    c, core = capture, capture.core
+    user, session, owner_grant, agent, credential = (str(uuid4()) for _ in range(5))
+    end = '2026-11-03T21:00:00.000000Z'
+    def seed(tx):
+        tx.put('users', dict(origin='local', user_id=user, status='active', email='owner@example.org',
+            email_normalized='owner@example.org', created_at=AT, updated_at=AT))
+        q = tx.scoped(core.ids.tenant)
+        q.put('tenant_members', dict(tenant_id=core.ids.tenant, user_id=user, role='member'))
+        q.put('browser_sessions', dict(session_id=session, tenant_id=core.ids.tenant, user_id=user,
+            cookie_hash=hashed('owner'), csrf_hash=hashed('csrf'), auth_profile='local', connection_id=None,
+            subject=None, authentication_at=AT, issued_at=AT, expires_at=end, original_not_after=end,
+            updated_at=AT, revoked_at=None, parent_session_id=None))
+        q.put('grants', dict(grant_id=owner_grant, tenant_id=core.ids.tenant, subject_kind='user', subject_id=user,
+            scope_kind='space', scope_id='team', level='manage', created_by=user, revoked_at=None))
+    write(core.store, None, seed)
+    store_owned_agent(core.store, 'owner', 'csrf', core.clock(), str(uuid4()), agent, 'native-push',
+        ({'resource_kind': 'space', 'resource_id': 'team', 'actions': ['read', 'write']},))
+    issued = store_issue_credential(core.store, 'owner', 'csrf', core.clock(), str(uuid4()), agent, credential, end)
+    info = await core.runtime.token_info(issued['secret'])
+    assert core.runtime.managed_actions(info, 'team') == frozenset({'read', 'write'})
+    if case == 'read-only':
+        def reduce(q):
+            grant = next(row for row in q.scan('grants') if row['subject_kind'] == 'agent' and row['subject_id'] == agent)
+            q.put('grants', dict(grant) | {'level': 'read'})
+        write(core.store, core.ids.tenant, reduce)
+
+    meta = dict(space_id='team', created_at=AT, ontology_setup=OntologySetup(mode='automatic').model_dump())
+    if case == 'no-ontology-setup':
+        del meta['ontology_setup']
+    await c.storage.put_json('team/_meta.json', meta)
+    submitted = documents(2)
+    bank = {} if case == 'empty-bank' else {
+        'systemPatterns.md': base64.b64decode(submitted[0]['content_base64']).decode(),
+        'techContext.md': base64.b64decode(submitted[1]['content_base64']).decode(),
+        'activeContext.md': '# Current focus\nVolatile working notes.\n'}
+    for name, content in bank.items():
+        await c.storage.put('team/bank/' + name, content)
+    before = (await c.storage.read_exact_observation('team/_meta.json', max_bytes=1024 * 1024)).content
+    prime_graph_settings_consumers()
+    settings = Settings.model_construct(long_embedded_url='http://graph.test/mcp',
+                                        graph_push_volatile_files=['activeContext.md', 'progress.md'])
+    core.runtime._personal_long_url, core.runtime.mid.ready = settings.long_embedded_url, True
+    monkeypatch.setattr('live_mem.config.get_settings', lambda: settings)
+    monkeypatch.setattr(graph_bridge, 'get_settings', lambda: settings)
+    monkeypatch.setattr(storage, 'get_storage', lambda: c.storage)
+    monkeypatch.setattr(RemoteCommit, '_finished', lambda self: core.clock())
+    def installed_transport(*args, **kwargs):
+        assert not kwargs['generate']  # The managed writer never installs a machine secret.
+        return INTERNAL
+    monkeypatch.setattr(graph_bridge, 'resolve_embedded_token', installed_transport)
+    memories, rpc, ticket_ids = {}, [], []
+    async def create(**kwargs):
+        memory = Memory(id=kwargs.pop('memory_id'), **kwargs, created_at=product.backend.node['created_at'])
+        memories[memory.id] = memory
+        return memory
+    async def memory(memory_id):
+        found = memories.get(memory_id)
+        if found is not None:
+            found.ontology = product.backend.node['ontology']
+        return found
+    async def listing():
+        return [await memory(key) for key in memories]
+    product.graph.create_memory, product.graph.get_memory, product.graph.list_memories = create, memory, listing
+    original_open = RemoteCommit.open
+    async def opened(ticket):
+        result = await original_open(ticket)
+        ticket_ids.append(ticket.ticket_id)
+        return result
+    monkeypatch.setattr(RemoteCommit, 'open', opened)
+    bank_paths = {'__hivemind_bank__/systemPatterns.md', '__hivemind_bank__/techContext.md'}
+    async with graph_reader(core, monkeypatch) as reader:
+        class Transport:
+            async def call_tool(self, name, arguments):
+                bound = graph_caller()
+                rpc.append((name, dict(bound)))
+                raw = json.dumps(bound).encode()
+                auth = await reader.bridge(INTERNAL, raw)
+                context = SimpleNamespace(method='tools/call', params=dict(name=name, arguments=arguments),
+                    request=SimpleNamespace(scope=dict(auth=auth, auth17_bearer=INTERNAL, auth17_bridge=raw)))
+                async def dispatch(_):
+                    return await getattr(product.server, name)(**arguments)
+                return await bind_mcp_auth(context, dispatch)
+        bridge = graph_bridge.GraphBridgeService(client_factory=lambda *a, **kw: Transport(),
+            url_validator=lambda *a, **kw: None)
+        registry = engines.EngineRegistry(storage=c.storage, bridge=bridge)
+        monkeypatch.setattr(engines, 'get_engine_registry', lambda: registry)
+        monkeypatch.setattr(graph_bridge, 'get_graph_bridge', lambda: bridge)
+        tools = core_server.mcp._tool_manager._tools
+
+        async def as_agent(name, **arguments):
+            token = current_token_info.set(info)
+            try:
+                return await tools[name].fn(space_id='team', **arguments)
+            finally:
+                current_token_info.reset(token)
+
+        async def settle():
+            await asyncio.wait_for(asyncio.gather(*product.queue._workers.values()), timeout=15)
+
+        if case == 'bound':
+            # The binding and its memory exist, made by the path that already works for this agent.
+            first = await as_agent('long_ingest_async', documents=submitted, options={'ontology': 'auto'})
+            assert first['status'] == 'ok', first
+            await settle()
+            rpc.clear()
+        result = await as_agent('long_push', **({'include_volatile': True} if case == 'volatile-write' else {}))
+
+        if case in ('read-only', 'volatile-write', 'empty-bank', 'no-ontology-setup'):
+            if case == 'no-ontology-setup':
+                assert result['status'] == 'error' and result['code'] == 'ontology_setup_required', result
+            elif case == 'empty-bank':
+                assert result['status'] == 'ok' and result['pushed'] == 0 and result['message'] == 'No bank files to push'
+            else:
+                # Refused by the level at Core's gate (write for the push, manage for volatile files).
+                assert result['status'] == 'error' and result['message'] == "Access denied to space 'team'", result
+            assert not rpc and not ticket_ids and not memories and not product.queue._jobs and not product.graph_docs
+            assert (await c.storage.read_exact_observation('team/_meta.json', max_bytes=1024 * 1024)).content == before
+            assert core.store.verify_audit() and not unsettled(core)
+            return
+
+        assert result['status'] == 'queued', result
+        assert result['skipped_volatile'] == ['activeContext.md'] and result['errors'] == 0 and result['total'] == 2
+        await settle()
+        assert bank_paths <= {doc['source_path'] for doc in product.graph_docs.values()}
+        assert 'activeContext.md' not in ''.join(doc['source_path'] for doc in product.graph_docs.values())
+        # The same bank pushed again is admitted again and indexes nothing twice.
+        documents_before, tickets_before = dict(product.graph_docs), list(ticket_ids)
+        replay = await as_agent('long_push')
+        assert replay['status'] == 'queued' and replay['errors'] == 0, replay
+        await settle()
+        assert product.graph_docs == documents_before and ticket_ids == tickets_before
+        pushes = [(name, bound) for name, bound in rpc if name == 'memory_ingest_batch_async']
+        assert len(pushes) == 2 and all(bound['agent_id'] == agent and bound['credential_id'] == credential
+            and bound['level'] == 'write' and bound['ingest'] is True for _, bound in pushes), pushes
+        assert ('memory_create' in {name for name, _ in rpc}) == (case != 'bound')
+        assert ticket_ids and all(rows(core, ticket)[0]['actor_id'] == agent for ticket in ticket_ids)
+        assert all(rows(core, ticket)[1]['outcome'] == 'committed' and rows(core, ticket)[2] is None for ticket in ticket_ids)
+        assert all(json.loads(rows(core, ticket)[0]['detail'])['actions'] == 'read,write' for ticket in ticket_ids)
+    after = await c.storage.get_json('team/_meta.json')
+    assert {k: v for k, v in after.items() if k not in ('graph_memory', 'bank_mirror', 'last_graph_push')} == meta
+    assert after['graph_memory']['memory_id'] == derive_memory_id('team')
+    assert after['graph_memory']['binding'] == 'embedded'
+    assert core.store.verify_audit() and not unsettled(core)
+
+
+@pytest.mark.asyncio
 async def test_a_ticket_lifecycle_is_one_audited_append_per_transition(core):
     """#1777 acceptance 3: register → check → report, each one store append, audited; replay refused."""
     version, before = core.store.store_version, audit_count(core)

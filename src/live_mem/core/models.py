@@ -73,6 +73,11 @@ class GraphMemoryConfig(BaseModel):
         return value
 
 
+#: Valeur constante renvoyée à la place du token Graph Memory sur toute surface
+#: sortante : aucune partie du token n'est jamais exposée (#2788).
+GRAPH_TOKEN_MASK = "***"
+
+
 def mask_meta_secrets(meta: Optional[dict]) -> Optional[dict]:
     """
     LM2-03 fix : masque les secrets dans une copie d'un _meta.json.
@@ -85,8 +90,8 @@ def mask_meta_secrets(meta: Optional[dict]) -> Optional[dict]:
 
     Le token Graph Memory était auparavant masqué uniquement dans
     ``/api/space/{id}`` (VULN-12 partiel). Cette fonction généralise
-    le masquage à tous les chemins, transformant le token en
-    ``"<prefix>..."`` (8 premiers chars du token + ellipse).
+    le masquage à tous les chemins, transformant le token en la constante
+    ``GRAPH_TOKEN_MASK`` (aucun caractère du token n'est conservé, #2788).
 
     Args:
         meta: dict _meta.json brut (ou None si l'espace n'existe pas)
@@ -111,10 +116,9 @@ def mask_meta_secrets(meta: Optional[dict]) -> Optional[dict]:
 
     # Copie défensive (jamais muter le dict en place — pourrait corrompre
     # un singleton de cache ou une réponse parallèle).
-    masked_token = token[:8] + "..." if len(token) > 8 else "***"
     return {
         **meta,
-        "graph_memory": {**gm, "token": masked_token},
+        "graph_memory": {**gm, "token": GRAPH_TOKEN_MASK},
     }
 
 

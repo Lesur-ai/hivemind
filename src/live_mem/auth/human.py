@@ -187,11 +187,12 @@ class HumanRouter:
                     or headers.get(b'origin',('https://'+host).encode())!=('https://'+host).encode()):
                 raise ControlError('control_input')
             from ..core.auth_oidc_flows import store_flow_begin, store_flow_owned
+            from .browser import FLOW_COOKIE
             result = await store_flow_owned(runtime.native.human, store_flow_begin(runtime.native.human, value['connection_id']))
             await send({'type':'http.response.start','status':303,'headers':[
                 (b'location',result['redirect'].encode()),(b'cache-control',b'no-store'),
-                (b'set-cookie',('auth17_enrollment='+result['browser']+
-                    '; Secure; HttpOnly; SameSite='+('Lax' if form else 'Strict')+'; Path='+urlsplit(connection.client.redirect_uri).path+'; Max-Age=300').encode())]})
+                (b'set-cookie',(FLOW_COOKIE+'='+result['browser']+
+                    '; Secure; HttpOnly; SameSite='+('Lax' if form else 'Strict')+'; Path=/; Max-Age=300').encode())]})
             return await send({'type':'http.response.body','body':b''})
         except (ValueError,IdentityValidationError) as exc:
             return await fail(400,'auth_runtime_input',exc)
@@ -219,9 +220,10 @@ class HumanRouter:
                 raise ControlError('control_input')
             pairs=parse_qsl(query.decode('ascii'),keep_blank_values=True,strict_parsing=True,max_num_fields=32)
             values=dict(pairs)
+            from .browser import FLOW_COOKIE
             cookies=[v.decode('ascii') for k,v in scope.get('headers',[]) if k==b'cookie']
             browser=[item.strip().split('=',1)[1] for header in cookies for item in header.split(';')
-                     if item.strip().startswith('auth17_enrollment=')]
+                     if item.strip().startswith(FLOW_COOKIE+'=')]
             # Provider metadata is bounded and ignored, never identity or session
             # authority. A mixed error/success response or duplicate stays invalid.
             if (len(values)!=len(pairs) or not {'code','state'} <= values.keys()

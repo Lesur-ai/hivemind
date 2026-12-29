@@ -14,7 +14,7 @@ import time
 
 from hivemind_identity.strict_json import _decode_registry_document
 from ..core.control_errors import ControlError
-from .browser import COOKIE, CSRF, PREFIX as BROWSER, response
+from .browser import COOKIE, CSRF, FLOW_COOKIE, PREFIX as BROWSER, response
 from .browser_transport import cookie, header, origin
 
 PREFIX = '/api/auth17/cli'
@@ -148,10 +148,10 @@ class CliLoginRouter:
         # never fall through into a normal browser login. Core still verifies
         # the original nonce; no retained flow/Root format is changed.
         from .human import public_callback
-        framed_cookie = any(key == b'cookie' and b'auth17_enrollment=cli.' in value for key, value in scope.get('headers', ()))
+        framed_cookie = any(key == b'cookie' and FLOW_COOKIE.encode() + b'=cli.' in value for key, value in scope.get('headers', ()))
         if framed_cookie and public_callback(scope):
             try:
-                framed = cookie(scope, 'auth17_enrollment', required=False)
+                framed = cookie(scope, FLOW_COOKIE, required=False)
                 if framed and framed.startswith('cli.'):
                     match = re.fullmatch(r'cli\.('+ID+r')\.([A-Za-z0-9_-]{43})', framed)
                     if match is None:
@@ -164,7 +164,7 @@ class CliLoginRouter:
                             or not matches(nonce, item.oidc_hash)):
                         raise ControlError('control_authority')
                     forwarded = {**scope, 'headers': [(key,
-                        b'; '.join((b'auth17_enrollment='+nonce.encode()) if pair.strip().startswith(b'auth17_enrollment=')
+                        b'; '.join((FLOW_COOKIE.encode()+b'='+nonce.encode()) if pair.strip().startswith(FLOW_COOKIE.encode()+b'=')
                                    else pair.strip() for pair in value.split(b';')) if key == b'cookie' else value)
                         for key, value in scope.get('headers', ())]}
                     forwarded['_auth17_defer_post_response'] = True
@@ -320,13 +320,13 @@ class CliLoginRouter:
                         result = {}
                     # Only the native password/TOTP stage is safely replaceable.
                     item.local_enrollment = not isinstance(result,dict) or result.get('stage') != 'totp'
-                if name == 'auth17_enrollment' and token(credential):
+                if name == FLOW_COOKIE and token(credential):
                     item.oidc_hash = digest(credential)
                     framed = 'cli.'+identifier+'.'+credential
-                    headers[index] = (key, value.replace(('auth17_enrollment='+credential).encode(), ('auth17_enrollment='+framed).encode(), 1))
+                    headers[index] = (key, value.replace((FLOW_COOKIE+'='+credential).encode(), (FLOW_COOKIE+'='+framed).encode(), 1))
             # Only this verification's correlation/pending cookies may change.
             # Leave normal browser identity and any OAuth return state untouched.
-            start['headers'] = [(k,v) for k,v in headers if k != b'set-cookie' or v.split(b'=',1)[0] in (b'auth17_enrollment', b'__Host-hivemind_local', b'__Host-hivemind_local_csrf')]
+            start['headers'] = [(k,v) for k,v in headers if k != b'set-cookie' or v.split(b'=',1)[0] in (FLOW_COOKIE.encode(), b'__Host-hivemind_local', b'__Host-hivemind_local_csrf')]
             if set(found) == {'cookie','csrf'} and 200 <= start['status'] < 400:
                 item.delivery = found
                 item.local_hash, item.local_enrollment = '', False

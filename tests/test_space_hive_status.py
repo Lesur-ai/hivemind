@@ -435,7 +435,7 @@ async def test_graph_memory_token_absent_from_summary_and_export(patched_storage
 
     export = await space_module.SpaceService().export_space(SPACE)
     # export masque via mask_meta_secrets : le token BRUT n'apparaît jamais,
-    # mais la forme masquée "<prefix>..." (8 premiers chars + ellipse) si.
+    # ni aucun préfixe (#2788) : seul le masque constant "***" apparaît.
     import base64 as _b64
     import io as _io
     import tarfile as _tf
@@ -445,7 +445,8 @@ async def test_graph_memory_token_absent_from_summary_and_export(patched_storage
         member = tar.extractfile("_meta.json")
         meta_in_archive = member.read().decode("utf-8")
     assert GM_TOKEN not in meta_in_archive
-    assert (GM_TOKEN[:8] + "...") in meta_in_archive  # forme masquée présente
+    assert GM_TOKEN[:8] not in meta_in_archive  # aucun préfixe du token
+    assert '"token": "***"' in meta_in_archive  # masque constant présent
     assert export["hive_status_label"] == "local_only"
 
 

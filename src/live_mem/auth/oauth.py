@@ -3,7 +3,7 @@ consent page on the #707 browser session (AUTH-5b, #1264).
 
 Absent policy keeps every route absent.
 """
-from hivemind_authority.loader import offload_read
+from hivemind_authority.loader import offload_consent_read, offload_read
 import asyncio
 import html
 import json
@@ -418,6 +418,7 @@ async def store_authorize_page(scope, receive, send, oauth, runtime):
     from ..core.auth_browser import hashed, store_evidence_current, store_select_tenant
     from ..core.auth_oauth import OAuthError, CONSENT_AUTHENTICATION_SECONDS
     from ..core.auth_policy import RuntimeRefusal, store_admit, store_agent_actions, store_user_actions
+    from ..core.auth_portal import _InventoryQueries
     from ..core.control_errors import ControlError
     from hivemind_identity._directory_validation import utc
     from .browser import COOKIE, CSRF, local_sign_in_available, return_target, session_cookies
@@ -509,6 +510,7 @@ async def store_authorize_page(scope, receive, send, oauth, runtime):
         request = await oauth.authorization(params, tenant_id=identity.tenant_id)
         request['issuer'] = oauth.policy.issuer
         def inventory(q):
+            q = _InventoryQueries(q)  # #4104: each right is computed once per page, not once per agent and space
             live = store_admit(q, 'session', hashed(secret), now)
             if live != identity:
                 raise Refusal('session', 403)
@@ -529,7 +531,7 @@ async def store_authorize_page(scope, receive, send, oauth, runtime):
                 if rights:
                     agents.append((dict(agent), rights))
             return dict(user), spaces, agents
-        user, available, agents = (await offload_read(runtime.authority, runtime.authority.read, None, inventory))
+        user, available, agents = await offload_consent_read(runtime.authority, runtime.authority.read, None, inventory)
         allowed = dict(available)
         if method == 'POST':
             if values.get('decision') == 'deny':

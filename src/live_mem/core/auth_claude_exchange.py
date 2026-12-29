@@ -17,7 +17,7 @@ from .auth_claude_trust import current_claude_trust
 from .auth_email import CLAUDE_RECORDED_EMAIL_ORIGINS, normalized_email
 from .auth_oauth_values import SCOPES, scope_actions, scope_text
 from .auth_oidc_transport import FetchRefusal
-from .auth_policy import deny
+from .auth_policy import RuntimeRefusal, deny
 from .canonical_json import encode
 
 
@@ -48,6 +48,47 @@ def _verified_member(instance, q, user):
             or binding['status'] != 'active' or binding['user_id'] != user['user_id']):
         deny()
     return None
+
+
+def _merged_member(instance, q, tenant, user_id):
+    """#2747: whether the account a retired address was merged into can be admitted through it.
+
+    The operator's merge vouches for the address, so no verified-email evidence is asked. The account must
+    still be an active member that can sign in by itself: disabling its sign-in ends this path too.
+    """
+    user = q.get('users', (user_id,))
+    member = q.get('tenant_members', (tenant, user_id))
+    return (user is not None and user['status'] == 'active' and member is not None and member['revoked_at'] is None
+            and (user['origin'] in CLAUDE_RECORDED_EMAIL_ORIGINS
+                 or q.get('claude_provisioned_users', (user_id,)) is not None
+                 or instance.user_has_sign_in(user_id)))
+
+
+def _merged_access(instance, q, tenant, user_id, agent_id):
+    """#2747: whether one address merged into this account still admits its Claude access."""
+    if not _merged_member(instance, q, tenant, user_id):
+        return False
+    trust = q.get('claude_tenant_trust', (tenant,))
+    if trust is None or trust['issuer'] is None:
+        return False
+    for source in q.claude_merged_sources(agent_id):
+        provisioned = q.get('claude_provisioned_users', (source['user_id'],))
+        if (claude_domain_admitted(q, tenant, source['email_normalized'])
+                and (provisioned is None or trust['issuer'] == provisioned['issuer'])):
+            return True
+    return False
+
+
+def _merged_successor(instance, q, tenant, merged, identity):
+    """#2747: the account an operator merged this address into. A Claude subject bound to either stays required."""
+    user_id = merged['user_id']
+    source, own = (q.get('claude_provisioned_users', (key,)) for key in (merged['source_user_id'], user_id))
+    bound = [(row['issuer'], row['subject']) for row in (source, own) if row is not None]
+    if (not _merged_member(instance, q, tenant, user_id) or source is not None and bound[0] != identity
+            or identity not in bound and instance.claude_provisioned_subject(*identity)
+            or own is None and not q.claude_member_has_readable_space(user_id)):
+        deny()
+    return user_id
 
 
 def claude_scope(requested, signed):
@@ -122,6 +163,7 @@ def store_exchange_claude(store, proof, document, policy, actions, clock):
             # #2778: an address outside the tenant's Claude domains neither matches nor creates.
             if not claude_domain_admitted(q, tenant, email):
                 deny()
+            new_user = False
             matches = q.claude_members_by_email(email)
             if len(matches) > 1:
                 deny()
@@ -133,13 +175,15 @@ def store_exchange_claude(store, proof, document, policy, actions, clock):
                         or not same_email_key(provisioned['email_normalized'], user['email_normalized'])):
                     deny()
             else:
+                merged = q.claude_merged_account(email)
+                if merged is not None:
+                    user_id = _merged_successor(instance, q, tenant, merged, (proof.trust.issuer, proof.subject))
                 # A global email collision never imports an existing account into this tenant.
-                if instance.claude_user_by_email(normalized) is not None:
-                    deny()
-                if (proof.tenant_hint != tenant
+                elif (instance.claude_user_by_email(normalized) is not None or proof.tenant_hint != tenant
                         or instance.claude_provisioned_subject(proof.trust.issuer, proof.subject)):
                     deny()
-                user_id = new_user_id
+                else:
+                    user_id, new_user = new_user_id, True
                 provisioned = None
             agent_id = claude_agent_id(tenant, user_id)
             agent = q.get('agents', (agent_id,))
@@ -149,7 +193,7 @@ def store_exchange_claude(store, proof, document, policy, actions, clock):
                     or matches and provisioned is None and not q.claude_member_has_readable_space(user_id)):
                 deny()
             binding = q.get('claude_agent_bindings', (tenant, user_id))
-            return user_id, agent_id, agent, binding, not matches
+            return user_id, agent_id, agent, binding, new_user
 
         (user_id, agent_id, agent, binding, new_user), version = store.read(None, lambda q: (select(q), q.store_version))
         audit = Audit(str(uuid4()), now, 'agent', agent_id, 'credential', credential_id,
@@ -218,11 +262,17 @@ def claude_access_scope(instance, q, access, credential, agent, now, issuer, res
     user = q.get('users', (user_id,))
     if agent['agent_id'] != claude_agent_id(tenant, user_id) or user is None:
         deny()
-    provisioned = _verified_member(instance, q, user)
-    if provisioned is None:
-        matches = q.claude_members_by_email(user['email_normalized'].lower())
-        if len(matches) != 1 or matches[0]['user_id'] != user_id:
-            deny()
+    merged = False
+    try:
+        provisioned = _verified_member(instance, q, user)
+        if provisioned is None:
+            matches = q.claude_members_by_email(user['email_normalized'].lower())
+            if len(matches) != 1 or matches[0]['user_id'] != user_id:
+                deny()
+    except RuntimeRefusal:
+        if not _merged_access(instance, q, tenant, user_id, agent['agent_id']):
+            raise
+        provisioned, merged = None, True
     trust = q.get('claude_tenant_trust', (tenant,))
     binding = q.get('claude_agent_bindings', (tenant, user_id))
     client = q.get('oauth_clients', (access['client_id'],))
@@ -235,11 +285,12 @@ def claude_access_scope(instance, q, access, credential, agent, now, issuer, res
         store_authorization_ended(durable, 'authorization_revoked')
     # #2778: a member whose domain the tenant no longer admits is refused on every request.
     # An operator can add the domain back, so this is the generic, retryable refusal.
-    if not claude_domain_admitted(q, tenant, user['email_normalized']):
+    own = claude_domain_admitted(q, tenant, user['email_normalized']) and (
+        provisioned is None or trust['issuer'] == provisioned['issuer']
+        and same_email_key(user['email_normalized'], provisioned['email_normalized']))
+    if not merged and not own and not _merged_access(instance, q, tenant, user_id, agent['agent_id']):
         deny()
-    if (provisioned is not None and (trust['issuer'] != provisioned['issuer']
-                or not same_email_key(user['email_normalized'], provisioned['email_normalized']))
-            or client is None or client['protocol_client_id'] != CLAUDE_CLIENT or client['resource_uri'] != resource):
+    if (client is None or client['protocol_client_id'] != CLAUDE_CLIENT or client['resource_uri'] != resource):
         deny()
     try:
         return claude_scope(access['scope'], client['scope'])

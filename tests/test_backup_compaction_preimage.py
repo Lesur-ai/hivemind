@@ -368,3 +368,269 @@ async def test_backup_operation_id_rejects_malformed_values(operation_id: str) -
         await BackupService().create(
             "space-a", operation_id=operation_id, storage=storage
         )
+
+
+# ---------------------------------------------------------------------------
+# #2537 (AUDIT-12-R1): a legacy (timestamp-form) archive is bounded before any
+# content read, a transfer check never builds it, construction is admitted per
+# process and compression runs off the event loop.
+# ---------------------------------------------------------------------------
+
+LEGACY_ID = "team/2026-01-01T00-00-00"
+LEGACY_PREFIX = "_backups/" + LEGACY_ID + "/"
+
+
+class _LegacyArchiveStorage(WriteSinkFakeStorage):
+    """The shared fake plus the real list_and_get shape, recording every read."""
+
+    def __init__(self):
+        super().__init__()
+        self.reads = []
+        self.bounds = []
+
+    async def get(self, key):
+        self.reads.append(key)
+        return await super().get(key)
+
+    async def read_exact_bytes(self, key, *, max_bytes):
+        from live_mem.core.storage import ExactStorageIOError
+        self.reads.append(key)
+        self.bounds.append(max_bytes)
+        raw = self.objects.get(key)
+        if raw is None:
+            return None
+        data = raw.encode("utf-8")
+        if len(data) > max_bytes:
+            raise ExactStorageIOError("exact_io_limit")  # refused before retaining it
+        return data
+
+    async def list_and_get(self, prefix, exclude_keep=True, *, nested=None):
+        rows = []
+        for obj in await self.list_objects(prefix):
+            content = await self.get(obj["Key"])
+            if content is not None:
+                rows.append({"key": obj["Key"], "content": content, "size": obj["Size"]})
+        return rows
+
+
+def _legacy_snapshot(storage, files=3, size=10):
+    storage.objects[LEGACY_PREFIX + "_meta.json"] = json.dumps({"graph_memory": {"token": "synthetic-token-value"}})
+    for index in range(files):
+        storage.objects[f"{LEGACY_PREFIX}live/note-{index}.md"] = "x" * size
+
+
+@pytest.fixture
+def legacy_slots(monkeypatch):
+    import asyncio
+    slots = asyncio.Semaphore(1)
+    monkeypatch.setattr(backup_module, "_legacy_archive_slots", lambda: slots, raising=False)
+    return slots
+
+
+@pytest.mark.asyncio
+async def test_legacy_download_check_never_reads_or_builds_the_archive(legacy_slots) -> None:
+    from live_mem.core.complete_backup import TRANSFER
+
+    storage = _LegacyArchiveStorage()
+    _legacy_snapshot(storage)
+    token = TRANSFER.set({"check": True})
+    try:
+        # The transfer slots may all be busy: a check takes none.
+        await legacy_slots.acquire()
+        result = await BackupService().download(LEGACY_ID, storage=storage)
+    finally:
+        TRANSFER.reset(token)
+        legacy_slots.release()
+    assert result == {"status": "ok", "backup_id": LEGACY_ID}
+    assert storage.reads == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["objects", "bytes"])
+async def test_legacy_download_refuses_an_oversized_snapshot_before_reading(monkeypatch, legacy_slots, shape) -> None:
+    monkeypatch.setattr(backup_module, "LEGACY_ARCHIVE_MAX_OBJECTS", 3, raising=False)
+    monkeypatch.setattr(backup_module, "LEGACY_ARCHIVE_MAX_BYTES", 100, raising=False)
+    storage = _LegacyArchiveStorage()
+    _legacy_snapshot(storage, files=3 if shape == "objects" else 2, size=10 if shape == "objects" else 60)
+    result = await BackupService().download(LEGACY_ID, storage=storage)
+    assert result["status"] == "error" and result["code"] == "backup_archive_capacity"
+    assert "archive_base64" not in result and storage.reads == []
+
+
+@pytest.mark.asyncio
+async def test_legacy_download_counts_the_bytes_it_reads_not_only_the_listing(monkeypatch, legacy_slots) -> None:
+    monkeypatch.setattr(backup_module, "LEGACY_ARCHIVE_MAX_BYTES", 100, raising=False)
+    storage = _LegacyArchiveStorage()
+    _legacy_snapshot(storage, files=2, size=10)
+    listed = storage.list_objects
+
+    async def understated(prefix, max_keys=0):
+        return [dict(row, Size=0) for row in await listed(prefix, max_keys)]
+
+    monkeypatch.setattr(storage, "list_objects", understated)
+    storage.objects[f"{LEGACY_PREFIX}live/note-1.md"] = "y" * 200  # grew after the listing
+    result = await BackupService().download(LEGACY_ID, storage=storage)
+    assert result["status"] == "error" and result["code"] == "backup_archive_capacity"
+    assert "archive_base64" not in result
+    # Round 1 finding: every read is bounded by what is left of the budget,
+    # so the grown object is refused by the storage, never read whole.
+    assert storage.bounds and all(bound <= 100 for bound in storage.bounds)
+    assert storage.bounds == sorted(storage.bounds, reverse=True)
+
+
+@pytest.mark.asyncio
+async def test_legacy_download_is_admitted_per_process_without_a_queue(legacy_slots) -> None:
+    storage = _LegacyArchiveStorage()
+    _legacy_snapshot(storage)
+    import asyncio
+    await legacy_slots.acquire()  # another archive is being built (any route)
+    try:
+        # Refused at once: no waiting queue (a wait would time out here).
+        busy = await asyncio.wait_for(BackupService().download(LEGACY_ID, storage=storage), 5)
+    finally:
+        legacy_slots.release()
+    assert busy["status"] == "error" and busy["code"] == "backup_transfer_busy"
+    assert [key for key in storage.reads if key != LEGACY_PREFIX + "_meta.json"] == []
+
+
+@pytest.mark.asyncio
+async def test_legacy_download_compresses_off_the_event_loop_and_keeps_its_content(monkeypatch, legacy_slots) -> None:
+    import base64
+    import io
+    import tarfile
+    import threading
+
+    threads = []
+    real_open = tarfile.open
+
+    def recording_open(*args, **kwargs):
+        threads.append(threading.get_ident())
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(backup_module.tarfile, "open", recording_open)
+    storage = _LegacyArchiveStorage()
+    _legacy_snapshot(storage)
+    result = await BackupService().download(LEGACY_ID, storage=storage)
+    assert result["status"] == "ok" and result["files_count"] == 4
+    assert threads and all(ident != threading.get_ident() for ident in threads)
+    assert not legacy_slots.locked()  # the slot is returned
+    with real_open(fileobj=io.BytesIO(base64.b64decode(result["archive_base64"])), mode="r:gz") as tar:
+        assert tar.extractfile("live/note-0.md").read() == b"x" * 10
+        assert json.load(tar.extractfile("_meta.json"))["graph_memory"]["token"] != "synthetic-token-value"
+
+
+class _PersonalReader:
+    """The personal-space reader's shape: no listing, a bounded payload read."""
+
+    def __init__(self, storage):
+        self.storage, self.payload_reads, self.inventories = storage, 0, 0
+
+    async def inventory(self, prefix):
+        self.inventories += 1
+        return [{"key": key, "size": len(value)} for key, value in self.storage.objects.items()
+                if key.startswith(prefix)]
+
+    async def list_and_get(self, prefix, exclude_keep=False):
+        self.payload_reads += 1
+        return [{"key": key, "content": value.encode("utf-8")}
+                for key, value in self.storage.objects.items() if key.startswith(prefix)]
+
+    async def get_json(self, key):
+        raw = self.storage.objects.get(key)
+        return None if raw is None else json.loads(raw)
+
+
+@pytest.mark.asyncio
+async def test_personal_legacy_check_and_busy_read_no_payload(legacy_slots) -> None:
+    """Round 1 finding: the personal reader's payload is read only after
+    admission, and never for a transfer check."""
+    from live_mem.core.complete_backup import TRANSFER
+
+    inner = _LegacyArchiveStorage()
+    _legacy_snapshot(inner)
+    reader = _PersonalReader(inner)
+    await legacy_slots.acquire()
+    token = TRANSFER.set({"check": True})
+    try:
+        checked = await BackupService().download(LEGACY_ID, storage=reader)
+    finally:
+        TRANSFER.reset(token)
+    try:
+        import asyncio
+        busy = await asyncio.wait_for(BackupService().download(LEGACY_ID, storage=reader), 5)
+    finally:
+        legacy_slots.release()
+    assert checked == {"status": "ok", "backup_id": LEGACY_ID} and reader.inventories == 1
+    assert busy["code"] == "backup_transfer_busy"
+    assert reader.payload_reads == 0
+    built = await BackupService().download(LEGACY_ID, storage=reader)
+    assert built["status"] == "ok" and built["files_count"] == 4 and reader.payload_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_download_keeps_its_slot_until_compression_ends(monkeypatch, legacy_slots) -> None:
+    """Round 1 finding: cancelling the caller must not free the slot while
+    the compression thread still runs."""
+    import asyncio
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+    real = backup_module._legacy_archive
+
+    def slow(*args):
+        started.set()
+        release.wait(10)
+        return real(*args)
+
+    monkeypatch.setattr(backup_module, "_legacy_archive", slow)
+    storage = _LegacyArchiveStorage()
+    _legacy_snapshot(storage)
+    task = asyncio.create_task(BackupService().download(LEGACY_ID, storage=storage))
+    while not started.is_set():
+        await asyncio.sleep(0.01)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    task.cancel()  # a repeated cancellation still waits for the worker
+    await asyncio.sleep(0.05)
+    assert legacy_slots.locked() and not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not legacy_slots.locked()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader", ["listing", "personal"])
+async def test_cancelled_download_keeps_its_slot_until_a_blocked_read_ends(legacy_slots, reader) -> None:
+    """Round 2 finding: a storage read's worker outlives a cancelled await
+    (StorageService only shields it); the slot stays taken until it ends."""
+    import asyncio
+
+    loop = asyncio.get_running_loop()
+    worker = loop.create_future()  # the executor read, still running
+    entered = asyncio.Event()
+    storage = _LegacyArchiveStorage()
+    _legacy_snapshot(storage)
+
+    async def blocked(*args, **kwargs):
+        entered.set()
+        await asyncio.shield(worker)
+        return [] if reader == "personal" else None
+
+    target = storage
+    if reader == "personal":
+        target = _PersonalReader(storage)
+        target.list_and_get = blocked
+    else:
+        storage.read_exact_bytes = blocked
+    task = asyncio.create_task(BackupService().download(LEGACY_ID, storage=target))
+    await entered.wait()
+    task.cancel()
+    await asyncio.sleep(0.02)
+    task.cancel()
+    await asyncio.sleep(0.02)
+    assert legacy_slots.locked() and not task.done()
+    worker.set_result(None)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not legacy_slots.locked()

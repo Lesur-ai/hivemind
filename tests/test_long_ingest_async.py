@@ -1065,6 +1065,53 @@ async def test_run_ingest_pipeline_safe_replace_purge_warning_is_observable():
         assert "S3 DeleteObject timeout" in res["purge_errors"]
 
 
+@pytest.mark.parametrize("oversized", [True, False])
+@pytest.mark.asyncio
+async def test_run_ingest_pipeline_gates_text_size_before_indexing_the_source_off_the_loop(oversized, monkeypatch):
+    """#2533 (AUDIT-11-R1): no source index of a text over the extraction ceiling; the index is built off the loop."""
+    from mcp_memory.config import get_settings
+    from mcp_memory.core import temporal
+    from mcp_memory.core.ingest_pipeline import run_ingest_pipeline
+    from mcp_memory.core.models import ExtractionResult
+
+    monkeypatch.setattr(get_settings(), "extraction_max_text_length", 20)
+    built = []
+    real_source = temporal.ExtractionSource
+
+    def source(text, **kwargs):
+        try:
+            asyncio.get_running_loop()
+            built.append("event_loop")
+        except RuntimeError:
+            built.append("worker")
+        return real_source(text, **kwargs)
+
+    monkeypatch.setattr(temporal, "ExtractionSource", source)
+    mock_graph = MagicMock()
+    mock_graph.get_memory = AsyncMock(return_value=_legacy_memory())
+    mock_storage = MagicMock()
+    mock_storage.upload_document = AsyncMock(return_value={"uri": "s3://bucket/cand.md", "size_bytes": 10})
+    mock_storage.delete_document = AsyncMock(return_value=True)
+    mock_extractor = MagicMock()
+    mock_extractor.extract_with_ontology_chunked = AsyncMock(
+        return_value=ExtractionResult(entities=[], relations=[], summary="S", key_topics=[]))
+    text = "# h\nline\n" * (5 if oversized else 1)
+    with patch("mcp_memory.core.ingest_pipeline._graph", return_value=mock_graph), \
+         patch("mcp_memory.core.ingest_pipeline._storage", return_value=mock_storage), \
+         patch("mcp_memory.core.ingest_pipeline._extractor", return_value=mock_extractor), \
+         patch("mcp_memory.server._extract_text", return_value=text):
+        res = await run_ingest_pipeline(memory_id="test-mem", content=b"x", filename="doc.md", doc_hash="a" * 64)
+
+    if oversized:
+        assert res["status"] == "error" and "too large for extraction" in res["message"]
+        assert built == []
+        mock_extractor.extract_with_ontology_chunked.assert_not_called()
+        mock_storage.delete_document.assert_awaited_once_with("test-mem", "s3://bucket/cand.md")
+    else:
+        assert built == ["worker"]
+        mock_extractor.extract_with_ontology_chunked.assert_awaited_once()
+
+
 @pytest.mark.parametrize("fault_stage", ["llm", "embedding", "embedding_provider", "graph_write", "vector_store"])
 @pytest.mark.asyncio
 async def test_run_ingest_pipeline_safe_replace_fault_injections_preserve_old_document(fault_stage):

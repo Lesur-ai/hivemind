@@ -331,6 +331,39 @@ def test_temporal_structure_fallback_and_exact_unicode_context():
     assert len(plain.scopes) == 1  # blank lines/dates never invent sessions
 
 
+def _reference_scope_ends(source):
+    """The previous quadratic rule, kept as the oracle: next heading of the same or a higher level."""
+    marks = [scope.heading.quote.lstrip(" ") for scope in source.scopes[1:]]
+    headings = [(len(mark) - len(mark.lstrip("#")), scope.start)
+                for mark, scope in zip(marks, source.scopes[1:])]
+    return [next((h[1] for h in headings[i + 1:] if h[0] <= level), len(source.text))
+            for i, (level, _) in enumerate(headings)]
+
+
+def test_temporal_heading_scopes_close_at_the_next_same_or_higher_heading():
+    """#2533: the one-pass scope ends equal the previous rule on a mixed outline."""
+    import random
+    from mcp_memory.core.temporal import ExtractionSource
+    rng = random.Random(2533)
+    lines = []
+    for i in range(400):
+        lines.append("#" * rng.randint(1, 6) + f" h{i}")
+        lines.extend(["", f"body {i}", ""] if rng.random() < 0.5 else [])
+    source = ExtractionSource("\n".join(lines) + "\n", markdown=True)
+    assert len(source.scopes) == 401
+    assert [scope.end for scope in source.scopes[1:]] == _reference_scope_ends(source)
+
+
+def test_temporal_source_index_is_linear_in_heading_count():
+    """#2533 (AUDIT-11-R2): 100,000 headings index in well under a second, not n²/2 rescans (~15 s before)."""
+    import time
+    from mcp_memory.core.temporal import ExtractionSource
+    started = time.monotonic()
+    source = ExtractionSource("# h\n" * 100_000, markdown=True)
+    assert len(source.scopes) == 100_001
+    assert time.monotonic() - started < 5
+
+
 async def test_temporal_correction_restates_occurrence_contract(extractor):
     from mcp_memory.core.temporal import ExtractionSource
     from tests.test_automatic_ontology_state import YAML

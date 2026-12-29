@@ -171,10 +171,7 @@ class SemanticChunker:
         
         total_chars = sum(len(s.content) for s in sections)
         print(f"📐 [Chunker] PASS 1/3 — {len(sections)} sections detected in '{filename}' ({total_chars} chars)", file=sys.stderr)
-        sys.stderr.flush()
-        for i, s in enumerate(sections):
-            art = f" (Art. {s.article_number})" if s.article_number else ""
-            print(f"   📄 [{i+1}/{len(sections)}] {s.title[:70]}{art} — {len(s.content)} chars, level={s.level}", file=sys.stderr)
+        # #2530: no per-section line; section titles are document content.
         sys.stderr.flush()
         
         # === PASSE 2 : Découper chaque section en phrases ===

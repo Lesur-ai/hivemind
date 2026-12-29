@@ -63,7 +63,7 @@ dev = [
     "pyyaml>=6.0,<7",
     "qdrant-client==1.20.0",
     "neo4j==6.4.1",  # Exercise the Graph persistence boundary used by ontology activation.
-    "pypdf==6.21.4",  # Exercise the same PDF parser as the embedded runtime.
+    "pypdf==7.2.0",  # Exercise the same PDF parser as the embedded runtime.
 ]
 
 [tool.setuptools.packages.find]

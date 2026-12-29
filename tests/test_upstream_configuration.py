@@ -174,7 +174,7 @@ SecRequestBodyAccess On
 SecRequestBodyLimit 75000000
 SecRequestBodyNoFilesLimit 75000000
 SecRequestBodyLimitAction ProcessPartial
-SecRule REQUEST_URI "@beginsWith /api/tool" "id:900500,phase:1,pass,nolog,ctl:requestBodyAccess=Off"
+SecRule REQUEST_URI_RAW "@beginsWith /api/tool" "id:900500,phase:1,pass,nolog,ctl:requestBodyAccess=Off"
 '''}
     source['apps']['http']['servers']['srv0']['routes'][-1]['handle'][0]['routes'].insert(0, {'handle':[waf]})
     metrics = extract_routes(source, host='dev.example')['api']['metrics']
@@ -182,7 +182,7 @@ SecRule REQUEST_URI "@beginsWith /api/tool" "id:900500,phase:1,pass,nolog,ctl:re
     assert metrics['body_inspection'] is True and metrics['tool_body_inspection'] is False
     assert 'body_bytes' not in metrics
     qualified = waf['directives']
-    waf['directives'] += 'SecRule REQUEST_URI "@beginsWith /unknown" "ctl:requestBodyAccess=Off"\n'
+    waf['directives'] += 'SecRule REQUEST_URI_RAW "@beginsWith /unknown" "ctl:requestBodyAccess=Off"\n'
     with pytest.raises(ValueError, match='unqualified body exclusion'):
         extract_routes(source, host='dev.example')
 
@@ -194,6 +194,10 @@ SecRule REQUEST_URI "@beginsWith /api/tool" "id:900500,phase:1,pass,nolog,ctl:re
     with pytest.raises(ValueError, match='waf handler'):
         extract_routes(source, host='dev.example')
     waf['include'] = []
+    waf['tx_id_req_header'] = 'X-Request-Id'
+    with pytest.raises(ValueError, match='waf handler'):
+        extract_routes(source, host='dev.example')
+    waf['tx_id_req_header'] = ''
     waf['directives'] = qualified + 'Include @coraza.conf-recommended\n'
     with pytest.raises(ValueError, match='Include order'):
         extract_routes(source, host='dev.example')
@@ -220,7 +224,7 @@ SecRule REQUEST_URI "@beginsWith /api/tool" "id:900500,phase:1,pass,nolog,ctl:re
     "SecAction \"id:999993,phase:1,pass,ctl:'requestBodyAccess=Off'\"",
     'SecAction "id:999994,phase:1,pass,CTL:requestBodyAccess=Off"',
     # R4-A: a message lookalike must not cancel a real global body control.
-    'SecRule REQUEST_URI "@beginsWith /api/tool" "id:999995,phase:1,pass,msg:xctl:requestBodyAccess=Off"\n'
+    'SecRule REQUEST_URI_RAW "@beginsWith /api/tool" "id:999995,phase:1,pass,msg:xctl:requestBodyAccess=Off"\n'
     'SecAction "id:999996,phase:1,pass,ctl:requestBodyAccess=Off"',
     'SecRuleEngine "Off"',
     "SecRequestBodyAccess 'Off'",
@@ -240,6 +244,17 @@ SecRule REQUEST_URI "@beginsWith /api/tool" "id:900500,phase:1,pass,nolog,ctl:re
     '# note \\\nSecRequestBodyLimit 1',
     '# note \\\nSecAction "id:999998,phase:1,allow"',
     'SecAction "id:999998,phase:1,allow" \\',
+    # #4362: a limit above the qualified default.
+    'SecArgumentsLimit 100000',
+    # Coraza 3.9 decodes REQUEST_URI: only the exclusion on the raw URI is qualified.
+    'SecRule REQUEST_URI "@beginsWith /api/tool" "id:900500,phase:1,pass,nolog,ctl:requestBodyAccess=Off"',
+    # Coraza 3.9 continuations: an empty line ends the directive, "#" is text
+    # inside a SecRule operator, an indented line is joined with a blank.
+    'SecRule REQUEST_URI_RAW "@beginsWith /api/tool" \\\n\n'
+    '"id:900500,phase:1,pass,nolog,ctl:requestBodyAccess=Off"',
+    'SecRule REQUEST_URI_RAW "@beginsWith /api\\\n#x\\\n/tool" '
+    '"id:900500,phase:1,pass,nolog,ctl:requestBodyAccess=Off"',
+    'SecRule REQUEST_URI_RAW "@beginsWith /api/tool" "id:900500,phase:1,pass,nolog,ctl:requestBody\\\n Access=Off"',
 ])
 def test_inspection_diagnostic_rejects_disguised_disabling_directives(extra):
     source = config()
@@ -340,7 +355,7 @@ def test_repository_caddy_golden_mesh_on_off_and_body_exclusions():
     commented = deepcopy(golden['adapted'])
     changed(commented, lambda text: text.replace(
         'SecAction "id:900110,phase:1,pass,nolog,\\\n',
-        'SecAction "id:900110,phase:1,pass,nolog,\\\n# note \\\n\n'))
+        'SecAction "id:900110,phase:1,pass,nolog,\\\n# note \\\n'))
     assert extract_routes(commented, host='memory.example.com', listener_port=8080) == routes
     for comment in ('#' + 'x' * 65534, '#' + 'é' * 32767):
         altered = deepcopy(golden['adapted'])

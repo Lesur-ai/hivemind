@@ -59,6 +59,47 @@ def _native_core_runtime(monkeypatch, native):
     return runtime
 
 
+def _second_agent(runtime, deployment, bearer, *, grants=(), spaces=()):
+    """Another synthetic agent of the same tenant: only the given levels, never the first agent's rights."""
+    from hivemind_authority.protocol import Audit
+    from live_mem.core.auth_browser import hashed
+
+    agent = str(uuid4())
+
+    def add(tx):
+        q = tx.scoped(runtime.test_tenant)
+        for space in spaces:
+            q.put('spaces', dict(space_id=space, tenant_id=runtime.test_tenant, owner_user_id=None, kind='common',
+                created_at=STAMP, status_changed_at=STAMP, retired_at=None, status='active'))
+        q.put('agents', dict(agent_id=agent, tenant_id=runtime.test_tenant,
+            name='reader', kind='system', status='active', owner_user_id=None, revision=1))
+        q.put('credentials', dict(credential_id=str(uuid4()), tenant_id=runtime.test_tenant,
+            kind='agent', principal_kind='agent', principal_id=agent,
+            secret_hash=hashed(bearer), not_after=None, revoked_at=None))
+        for space, level in grants:
+            q.put('grants', dict(grant_id=str(uuid4()), tenant_id=runtime.test_tenant,
+                subject_kind='agent', subject_id=agent, scope_kind='space', scope_id=space,
+                level=level, created_by=None, revoked_at=None))
+
+    runtime.authority.transact(None, runtime.authority.store_version,
+        Audit(str(uuid4()), STAMP, 'system', deployment, 'system', deployment,
+              'fixture', 'deployment', deployment, 'success'), add)
+    return agent
+
+
+def _production_core(monkeypatch):
+    """Core's own factory and registrations behind the real auth middleware."""
+    from live_mem import server
+    from live_mem.auth.middleware import AuthMiddleware
+
+    monkeypatch.setattr(server.settings, "hivemind_mesh_enabled", "false")
+    monkeypatch.setattr(server.settings, "admin_bootstrap_key", KEY)
+    app = server.create_app()
+    while hasattr(app, "app"):
+        app = app.app
+    return AuthMiddleware(app)
+
+
 @pytest.fixture(params=["core", "graph"])
 def wire_app(request, monkeypatch, store_runtime):
     if request.param == "core":
@@ -130,11 +171,11 @@ def _rpc(client, method, params, *, size=None, headers=None):
     return client.post("/mcp", headers=headers, content=body)
 
 
-def _initialize(client, *, size=None):
+def _initialize(client, *, size=None, headers=None):
     return _rpc(client, "initialize", {
         "protocolVersion": "2025-11-25", "capabilities": {},
         "clientInfo": {"name": "wire-fixture", "version": "1"},
-    }, size=size)
+    }, size=size, headers=headers)
 
 
 @pytest.mark.parametrize('store_runtime', [pytest.param('sqlite', id=pytest.HIDDEN_PARAM)], indirect=True)
@@ -285,39 +326,14 @@ def _response_message(response):
 def test_production_core_discovery_binds_current_identity(monkeypatch, store_runtime):
     """Do not replace server.mcp: pin its actual registration and middleware.
 
-    A session opened by an owned agent must project the next agent's current rights,
-    and modern stateless discovery must use the same production wiring.
+    Each agent's own session projects that agent's current rights, and modern
+    stateless discovery must use the same production wiring.
     """
-    from live_mem import server
-    from live_mem.auth.middleware import AuthMiddleware
     from live_mem.tools.exposure import DISCOVERY_NAMES_BY_PERMISSION, registered_exposure_names
-    from live_mem.core.auth_browser import hashed
-    from hivemind_authority.protocol import Audit
 
     runtime = _native_core_runtime(monkeypatch, store_runtime)
-    reader_agent, reader_credential = str(uuid4()), str(uuid4())
-    deployment = store_runtime[2]
-
-    def reader(tx):
-        q = tx.scoped(runtime.test_tenant)
-        q.put('agents', dict(agent_id=reader_agent, tenant_id=runtime.test_tenant,
-            name='reader', kind='system', status='active', owner_user_id=None, revision=1))
-        q.put('credentials', dict(credential_id=reader_credential, tenant_id=runtime.test_tenant,
-            kind='agent', principal_kind='agent', principal_id=reader_agent,
-            secret_hash=hashed('reader-fixture'), not_after=None, revoked_at=None))
-        q.put('grants', dict(grant_id=str(uuid4()), tenant_id=runtime.test_tenant,
-            subject_kind='agent', subject_id=reader_agent, scope_kind='space', scope_id='team',
-            level='read', created_by=None, revoked_at=None))
-
-    runtime.authority.transact(None, runtime.authority.store_version,
-        Audit(str(uuid4()), STAMP, 'system', deployment, 'system', deployment,
-              'fixture', 'deployment', deployment, 'success'), reader)
-    monkeypatch.setattr(server.settings, "hivemind_mesh_enabled", "false")
-    monkeypatch.setattr(server.settings, "admin_bootstrap_key", KEY)
-    app = server.create_app()
-    while hasattr(app, "app"):
-        app = app.app
-    app = AuthMiddleware(app)
+    reader_agent = _second_agent(runtime, store_runtime[2], 'reader-fixture', grants=[('team', 'read')])
+    app = _production_core(monkeypatch)
     # Same exact native set as the real startup transport owner, with MID ready.
     # #2500: receipted SHORT tools are not offered on the 1.7 line.
     # #3621: long_push is admitted once the native route is ready, so it is listed.
@@ -328,18 +344,21 @@ def test_production_core_discovery_binds_current_identity(monkeypatch, store_run
         'publication_list', 'publication_review', 'publication_policy_get', 'publication_policy_set'}
     order = registered_exposure_names()
     with TestClient(app, base_url="http://localhost:8002") as client:
-        initialized = _initialize(client)
-        assert initialized.status_code == 200
-        session_headers = {**HEADERS,
-            "MCP-Session-Id": initialized.headers["mcp-session-id"],
-            "MCP-Protocol-Version": "2025-11-25"}
-        ready = client.post("/mcp", headers=session_headers,
-                            json={"jsonrpc": "2.0", "method": "notifications/initialized"})
-        assert ready.status_code == 202
+        sessions = {}
+        for token in (KEY, 'reader-fixture'):
+            bearer = {**HEADERS, "Authorization": f"Bearer {token}"}
+            initialized = _initialize(client, headers=bearer)
+            assert initialized.status_code == 200
+            sessions[token] = {**bearer,
+                "MCP-Session-Id": initialized.headers["mcp-session-id"],
+                "MCP-Protocol-Version": "2025-11-25"}
+            ready = client.post("/mcp", headers=sessions[token],
+                                json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+            assert ready.status_code == 202
         for modern in (False, True):
             for owned, token, agent in ((True, KEY, store_runtime[1].agent_id),
                                         (False, 'reader-fixture', reader_agent)):
-                headers = {**(HEADERS if modern else session_headers),
+                headers = {**(HEADERS if modern else sessions[token]),
                            "Authorization": f"Bearer {token}"}
                 params = {}
                 if modern:
@@ -362,6 +381,199 @@ def test_production_core_discovery_binds_current_identity(monkeypatch, store_run
                 about = json.loads(about['result']['content'][0]['text'])
                 assert about['capabilities']['short_write_receipts'] == {'version': 1, 'available': False}
                 assert {tool['name'] for tool in about['tools']} == expected
+
+
+OTHER = 'other-agent-fixture'
+
+
+def _session_headers(bearer, session=None, **extra):
+    headers = {**HEADERS, 'Authorization': f'Bearer {bearer}', **extra}
+    return headers if session is None else {
+        **headers, 'MCP-Session-Id': session, 'MCP-Protocol-Version': '2025-11-25'}
+
+
+async def _open_session(client, bearer):
+    opened = await client.post('/mcp', headers=_session_headers(bearer), json={
+        'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
+            'protocolVersion': '2025-11-25', 'capabilities': {}, 'clientInfo': {'name': 'owner', 'version': '1'}}})
+    assert opened.status_code == 200, opened.text
+    session = opened.headers['mcp-session-id']
+    ready = await client.post('/mcp', headers=_session_headers(bearer, session),
+                              json={'jsonrpc': '2.0', 'method': 'notifications/initialized'})
+    assert ready.status_code == 202
+    return session
+
+
+async def _call(client, bearer, session, request_id, name, arguments=None):
+    return await client.post('/mcp', headers=_session_headers(bearer, session), json={
+        'jsonrpc': '2.0', 'id': request_id, 'method': 'tools/call',
+        'params': {'name': name, 'arguments': arguments or {}}})
+
+
+def _answer(response, request_id):
+    assert response.status_code == 200, response.text
+    message, = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith('data: ')]
+    assert message['id'] == request_id
+    return json.loads(message['result']['content'][0]['text'])
+
+
+def _seen(response):
+    """Everything a client can compare between two refusals."""
+    return response.status_code, response.content, {k: v for k, v in response.headers.items() if k != 'date'}
+
+
+# Search before adding (rg "mcp-session-id|same_session|_session_owners" tests): the same-session cases follow one
+# credential (P10) or asserted that a second agent is served; none refuses another principal's session.
+@pytest.mark.parametrize('store_runtime', [pytest.param('sqlite', id=pytest.HIDDEN_PARAM)], indirect=True)
+async def test_session_is_unknown_to_another_agent_on_every_method(monkeypatch, store_runtime):
+    import httpx
+
+    runtime = _native_core_runtime(monkeypatch, store_runtime)
+    _second_agent(runtime, store_runtime[2], OTHER)
+    app = _production_core(monkeypatch)
+    async with _running_http(app) as url, httpx.AsyncClient(base_url=url, timeout=5) as client:
+        session = await _open_session(client, KEY)
+
+        async def attempt(target):
+            headers = _session_headers(OTHER, target)
+            initialize = {'jsonrpc': '2.0', 'id': 2, 'method': 'initialize', 'params': {
+                'protocolVersion': '2025-11-25', 'capabilities': {}, 'clientInfo': {'name': 'other', 'version': '1'}}}
+            requests = {
+                'call': client.post('/mcp', headers=headers, json={'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
+                    'params': {'name': 'system_whoami', 'arguments': {}}}),
+                'initialize': client.post('/mcp', headers=headers, json=initialize),
+                'cancel': client.post('/mcp', headers=headers, json={'jsonrpc': '2.0',
+                    'method': 'notifications/cancelled', 'params': {'requestId': 2}}),
+                'response': client.post('/mcp', headers=headers, json={'jsonrpc': '2.0', 'id': 1, 'result': {}}),
+                'invalid body': client.post('/mcp', headers=headers, content=b'{'),
+                'stream': client.get('/mcp', headers=headers),
+                'resume': client.get('/mcp', headers={**headers, 'Last-Event-ID': '1'}),
+                'delete': client.delete('/mcp', headers=headers),
+            }
+            return {name: _seen(await request) for name, request in requests.items()}
+
+        foreign, unknown = await attempt(session), await attempt(uuid4().hex)
+        assert {seen[0] for seen in unknown.values()} == {404}
+        assert foreign == unknown  # nothing tells an existing session from one that never existed
+        # The owner's session survived all of it.
+        whoami = _answer(await _call(client, KEY, session, 3, 'system_whoami'), 3)
+        assert whoami['client_name'] == store_runtime[1].agent_id
+        async with client.stream('GET', '/mcp', headers=_session_headers(KEY, session)) as stream:
+            assert stream.status_code == 200
+        assert (await client.delete('/mcp', headers=_session_headers(KEY, session))).status_code == 200
+        assert (await _call(client, KEY, session, 4, 'system_whoami')).status_code == 404
+
+
+# Additional oracle: the transport files pending replies by request id alone, so a second principal reusing an id
+# in flight received the first one's reply (or answered it) whatever its own rights.
+@pytest.mark.parametrize('store_runtime', [pytest.param('sqlite', id=pytest.HIDDEN_PARAM)], indirect=True)
+@pytest.mark.parametrize('first', ['owner', 'other'])
+async def test_reused_request_id_never_crosses_agents(monkeypatch, store_runtime, first):
+    import httpx
+    from live_mem.core import live
+
+    runtime = _native_core_runtime(monkeypatch, store_runtime)
+    _second_agent(runtime, store_runtime[2], OTHER, spaces=['other-room'], grants=[('other-room', 'read')])
+    app = _production_core(monkeypatch)
+    entered = {space: asyncio.Event() for space in ('team', 'other-room')}
+    release = {space: asyncio.Event() for space in entered}
+
+    class Notes:
+        async def read_notes(self, *, space_id, **_filters):
+            entered[space_id].set()
+            await release[space_id].wait()
+            return {'status': 'ok', 'notes': [{'content': f'only for {space_id}'}], 'total': 1}
+
+    monkeypatch.setattr(live, 'get_live_service', Notes)
+    async with _running_http(app) as url, httpx.AsyncClient(base_url=url, timeout=3) as client:
+        session = await _open_session(client, KEY)
+        spaces = {'owner': (KEY, 'team'), 'other': (OTHER, 'other-room')}
+        second = 'other' if first == 'owner' else 'owner'
+        calls = {}
+        for who in (first, second):
+            bearer, space = spaces[who]
+            calls[who] = asyncio.create_task(_call(client, bearer, session, 7, 'short_read', {'space_id': space}))
+            reached = asyncio.create_task(entered[space].wait())
+            await asyncio.wait({calls[who], reached}, timeout=2, return_when=asyncio.FIRST_COMPLETED)
+            reached.cancel()
+        # The first caller's reply is produced while the second one's request holds the same id.
+        release[spaces[first][1]].set()
+        await asyncio.wait({calls['other']}, timeout=1)
+        release[spaces[second][1]].set()
+        owner, other = await asyncio.gather(calls['owner'], calls['other'], return_exceptions=True)
+    assert not isinstance(other, Exception) and (other.status_code, 'only for' in other.text) == (404, False), other
+    assert not isinstance(owner, Exception), owner
+    assert _answer(owner, 7)['notes'] == [{'content': 'only for team'}]
+
+
+@pytest.mark.parametrize('store_runtime', [pytest.param('sqlite', id=pytest.HIDDEN_PARAM)], indirect=True)
+async def test_session_survives_the_rotation_of_its_agents_credential(monkeypatch, store_runtime):
+    """The principal is the agent: the product's own rotation revokes the old secret, not the session."""
+    import httpx
+    from hivemind_authority.protocol import Audit
+    from live_mem.core.auth_browser import hashed
+    from live_mem.core.auth_native import store_rotate_credential
+
+    runtime = _native_core_runtime(monkeypatch, store_runtime)
+    _, identity, deployment = store_runtime
+
+    def sign_in(tx):
+        q = tx.scoped(runtime.test_tenant)
+        row = dict(q.get('browser_sessions', (runtime.test_session,)))
+        q.put('browser_sessions', row | {'cookie_hash': hashed('cookie'), 'csrf_hash': hashed('csrf')})
+
+    runtime.authority.transact(None, runtime.authority.store_version,
+        Audit(str(uuid4()), STAMP, 'system', deployment, 'system', deployment,
+              'fixture', 'deployment', deployment, 'success'), sign_in)
+    app = _production_core(monkeypatch)
+    async with _running_http(app) as url, httpx.AsyncClient(base_url=url, timeout=5) as client:
+        session = await _open_session(client, KEY)
+        rotated = store_rotate_credential(runtime.authority, 'cookie', 'csrf', STAMP, str(uuid4()),
+                                          identity.credential_id, str(uuid4()))
+        assert rotated['agent_id'] == identity.agent_id and rotated['credential_id'] != identity.credential_id
+        assert (await _call(client, KEY, session, 2, 'system_whoami')).status_code == 401
+        whoami = _answer(await _call(client, rotated['secret'], session, 3, 'system_whoami'), 3)
+        assert whoami['client_name'] == identity.agent_id
+
+
+@pytest.mark.parametrize('info', [
+    {'type': 'auth17', 'tenant_id': 'tenant', 'agent_id': None}, {'type': 'auth17', 'agent_id': 'agent'},
+    {'type': 'token', 'client_name': 'same-name'}, {'client_name': 'untyped'}])
+async def test_caller_without_a_session_principal_never_reaches_mcp(monkeypatch, info):
+    """An unidentified caller would share the sessions the SDK leaves unbound."""
+    import httpx
+    from live_mem.auth.middleware import AuthMiddleware
+
+    reached = []
+
+    async def inner(scope, receive, send):
+        reached.append(scope['path'])
+
+    app = AuthMiddleware(inner)
+
+    async def validate(_token):
+        return {'permissions': [], 'allowed_resources': [], **info}
+
+    monkeypatch.setattr(app, '_validate_token', validate)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost') as client:
+        for method in ('POST', 'GET', 'DELETE'):
+            assert (await client.request(method, '/mcp', headers=HEADERS)).status_code == 401
+    assert reached == []
+
+
+def test_session_principals_are_distinct_and_carry_no_bearer():
+    from mcp.server.auth.middleware.bearer_auth import authorization_context
+    from live_mem.auth.context import mcp_session_user
+
+    agent = {'type': 'auth17', 'tenant_id': 't1', 'agent_id': 'a1', 'credential_id': 'c1', 'token_hash': 'h1'}
+    others = [agent | {'agent_id': 'a2'}, agent | {'tenant_id': 't2'}, {'type': 'bootstrap', 'token_hash': None},
+              {'type': 'token', 'client_name': 'same', 'token_hash': 'h1'},
+              {'type': 'token', 'client_name': 'same', 'token_hash': 'h2'}]
+    principal = authorization_context(mcp_session_user(agent))
+    assert authorization_context(mcp_session_user(agent | {'credential_id': 'c2', 'token_hash': 'h2'})) == principal
+    contexts = [principal, *(authorization_context(mcp_session_user(other)) for other in others)]
+    assert all(left != right for i, left in enumerate(contexts) for right in contexts[i + 1:])
+    assert mcp_session_user(agent).access_token.token == ''
 
 
 def test_production_graph_installs_request_identity_boundary(monkeypatch):

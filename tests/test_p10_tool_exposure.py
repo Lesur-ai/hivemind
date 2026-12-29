@@ -1049,3 +1049,83 @@ def test_generated_fixture_docs_and_console_mapping_match_registry() -> None:
     # #1874: compaction moved to Space Settings; the GC hint still gates the all-spaces backup.
     assert "toolCapabilityHint('bank_compact'" not in operator_js
     assert "toolCapabilityHint('admin_gc_notes'" in operator_js
+
+
+# #2476 (AUDIT-07-F1/F3, #3122): the /api/tool proxy validates every call with
+# the tool's own model, after the gate's refusal; gate state is not a parameter.
+
+_GATE_KEYS = ("__name", "__handler", "__space", "__operation")
+
+
+def test_gate_state_is_bound_in_a_closure_not_in_parameters(exposed_mcp: HivemindMCPServer) -> None:
+    for name, tool in exposed_mcp._tool_manager._tools.items():
+        layer = tool.fn
+        assert getattr(layer, "__gate_refusal__", None) is not None, name
+        while getattr(layer, "__managed_gate__", False):
+            code = layer.__code__
+            assert (code.co_argcount, code.co_kwonlyargcount) == (0, 0), (name, code.co_varnames)
+            layer = layer.__wrapped__
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", [*_GATE_KEYS, "undeclared"])
+async def test_api_tool_refuses_gate_keys_and_undeclared_arguments(
+    exposed_mcp: HivemindMCPServer, monkeypatch, key: str,
+) -> None:
+    read = AsyncMock(return_value={"status": "ok", "notes": [], "total": 0})
+    monkeypatch.setattr("live_mem.core.live.get_live_service",
+                        lambda: type("Live", (), {"read_notes": read})())
+    ambient = current_token_info.set(_identity("write"))
+    try:
+        payload = await call_tool_direct("short_read", {"space_id": "proj", key: "admin_configuration"})
+    finally:
+        current_token_info.reset(ambient)
+    assert payload == {"status": "error", "code": "invalid_arguments",
+                       "message": "Invalid tool arguments", "arguments": [key]}
+    read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("arguments", "named"), [
+    ({"space_id": "proj"}, ["space_id"]),        # #3122 step 1: unknown name
+    ({"space_ids": ["proj"]}, ["space_ids"]),    # #3122 step 2: wrong type
+])
+async def test_api_tool_answers_a_named_validation_error_without_running(
+    exposed_mcp: HivemindMCPServer, monkeypatch, caplog, arguments, named,
+) -> None:
+    ambient = current_token_info.set(_identity("manage"))
+    try:
+        with caplog.at_level("DEBUG"):
+            payload = await call_tool_direct("bank_consolidation_queues", arguments)
+    finally:
+        current_token_info.reset(ambient)
+    assert payload == {"status": "error", "code": "invalid_arguments",
+                       "message": "Invalid tool arguments", "arguments": named}
+    assert not any(record.exc_info for record in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["5", True, 2.5])
+async def test_api_tool_applies_the_model_strictly(exposed_mcp: HivemindMCPServer, limit) -> None:
+    ambient = current_token_info.set(_identity("write"))
+    try:
+        payload = await call_tool_direct("short_read", {"space_id": "proj", "limit": limit})
+    finally:
+        current_token_info.reset(ambient)
+    assert payload["code"] == "invalid_arguments" and payload["arguments"] == ["limit"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [{}, {"space_id": "proj", "__name": "space_list"}])
+async def test_api_tool_returns_the_gate_refusal_before_validation(
+    exposed_mcp: HivemindMCPServer, monkeypatch, arguments,
+) -> None:
+    refusal = {"status": "error", "code": "not_applicable_in_local_mode", "message": "refused"}
+    monkeypatch.setattr("live_mem.tools.exposure.local_refusal",
+                        lambda name: refusal if name == "long_connect" else None)
+    ambient = current_token_info.set(_identity("write"))
+    try:
+        payload = await call_tool_direct("long_connect", arguments)
+    finally:
+        current_token_info.reset(ambient)
+    assert payload == refusal

@@ -582,7 +582,7 @@ class GcStorage(MidStorage):
         observation = await self.gc._observe(key)
         if key in self.observations and self.observations[key] != observation:
             raise GcError('gc_reviewed_set_changed')
-        self.observations[key] = observation
+        self._remember_observation(key, observation, check=False)
         if observation is None and key == self.notice:
             return notice_content(self.context)
         return None if observation is None else observation.content.decode('utf8')
@@ -712,7 +712,7 @@ class GcStorage(MidStorage):
             if current is not None and current.etag != prior.etag:
                 raise GcError('gc_reviewed_set_changed') from None
             raise
-        self.observations[key] = None
+        self._remember_observation(key, None, check=False)
         if key == self.notice:
             self._notice_consumed = True
         if key in self.refs:

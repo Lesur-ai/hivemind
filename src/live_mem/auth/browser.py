@@ -97,6 +97,9 @@ RETIRED_COOKIES = ("__Host-hivemind_operator", "__Host-hivemind_operator_csrf")
 # Where a fresh login returns (#1264). Only the OAuth consent page may be named,
 # so the cookie is navigation state, never authority: that page re-validates all.
 RETURN = "__Host-hivemind_return"
+# #2469: the OIDC flow correlation cookie is host-only on every path, so a cookie
+# set for a parent domain or another path can never take its place at the callback.
+FLOW_COOKIE = "__Host-auth17_enrollment"
 RETURN_PREFIX = "/oauth/authorize?"
 # Browsers drop a cookie whose name and value exceed 4096 bytes (Chromium
 # net/cookies/parsed_cookie.h); a dropped return cookie would silently land
@@ -820,6 +823,12 @@ async def store_portal_action(runtime, scope, receive, send):
                 store_human_display_name(runtime.authority, secret, csrf, runtime.clock(), parent,
                     request['user_id'], request['display_name'], request['expected_revision'],
                     retry=(request_digest, '{"status":"committed"}'))
+            elif tag == 'user_merge' and set(request) == {'tag', 'user_id', 'into_user_id', 'expected_revision',
+                                                          'expected_into_user_id'}:
+                from ..core.auth_user import store_merge_user
+                store_merge_user(runtime.authority, secret, csrf, runtime.clock(), parent, request['user_id'],
+                                 request['into_user_id'], request['expected_revision'], request['expected_into_user_id'],
+                                 retry=(request_digest, '{"status":"committed"}'))
             elif tag == 'principal_reduce' and set(request) == {'tag', 'principal_kind', 'principal_id', 'terminal_status'}:
                 if request['terminal_status'] not in ('suspended', 'deleted'):
                     raise ControlError('control_input')
@@ -984,9 +993,8 @@ async def redirect_flow(send, result, selected, *, json_redirect=False, target=N
         body['flow_id'] = result['transaction_id']
     return await response(send, 200 if json_redirect else 303, body, [
         (b'location', result['redirect'].encode()),
-        (b'set-cookie', ('auth17_enrollment=' + result['browser']
-            + '; Secure; HttpOnly; SameSite=Lax; Path='
-            + urlsplit(selected.client.redirect_uri).path + '; Max-Age=300').encode()),
+        (b'set-cookie', (FLOW_COOKIE + '=' + result['browser']
+            + '; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=300').encode()),
         (b'set-cookie', (returned + '; Secure; HttpOnly; SameSite=Lax; Path=/').encode()),
     ])
 

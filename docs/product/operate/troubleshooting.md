@@ -33,6 +33,25 @@ a retry look clean.
   The full table is in the
   [OIDC guide](https://github.com/Lesur-ai/hivemind/blob/main/docs/AUTH17_OIDC_INSTALL.md#google-installation-refusals-and-diagnostics).
 
+### Every browser sign-in is refused after a host reboot
+
+- **Likely cause:** Docker gave the TLS proxy another address, which
+  `AUTH_BROWSER_TRUSTED_PROXIES` does not list. The sign-in page shows "Single
+  sign-on status unavailable" while `/health` answers.
+- **Check:** `/api/auth17/browser/providers` answers
+  `403 {"error":"browser_auth_refused"}`. On the Docker host, compare the
+  proxy's current address with `AUTH_BROWSER_TRUSTED_PROXIES` in `.env`:
+
+    ```sh
+    docker inspect -f '{{range $name, $net := .NetworkSettings.Networks}}{{$name}} {{$net.IPAddress}}{{println}}{{end}}' <proxy-container>
+    ```
+
+- **Next step:** give the proxy a fixed address, or list the subnet of a
+  network that holds only the proxy and Hivemind's own containers, as in
+  [Install in production](../install/production.md#prepare-the-host-and-configuration).
+  Then recreate Core, for example with `scripts/authority-compose.sh`; a plain
+  restart does not read the new value. Never list all private address ranges.
+
 ### An imported or pending user cannot complete a first OIDC sign-in
 
 - **Likely cause:** the user is not assigned to a connection, or the
@@ -203,7 +222,10 @@ a retry look clean.
     have passed, about two minutes after the stop at most, the worker reads
     each unconfirmed write back from storage before it runs any job. A write
     whose stored bytes match is recorded as committed; a missing or different
-    object is recorded as refused. The held job then leaves `running`. Confirm
+    object is recorded as refused. Until then `GET /health` can show
+    `services.jobs.recovering: true`, and the worker log shows
+    `Worker startup recovery started`, then `Worker startup recovery finished`.
+    The held job then leaves `running`. Confirm
     with `bank_consolidation_status(job_id)`; the job ends in one of three
     ways:
 

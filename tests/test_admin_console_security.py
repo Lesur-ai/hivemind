@@ -903,6 +903,58 @@ class TestG3SafeErrorApiSpaceInfo:
         )
 
 
+class TestApiSpaceInfoGraphTokenMask:
+    """#2788: _api_space_info must not return any part of the Graph token."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("token", ["lm_supersecretgraphtoken1234567890", "short"])
+    async def test_api_space_info_returns_constant_mask_not_token_prefix(self, token):
+        from live_mem.auth.middleware import StaticFilesMiddleware
+        from live_mem.auth.context import current_token_info
+
+        m = StaticFilesMiddleware(None)
+        send_fn, messages = _make_send()
+        tok = current_token_info.set(_admin_token())
+
+        async def _info(*a, **kw):
+            return {"status": "ok", "space_id": "myspace"}
+
+        async def _rules(*a, **kw):
+            return {"rules": "r"}
+
+        async def _get_json(*a, **kw):
+            return {
+                "total_notes_processed": 3,
+                "graph_memory": {
+                    "url": "https://graph.example/mcp",
+                    "token": token,
+                    "memory_id": "mem-1",
+                },
+            }
+
+        try:
+            with patch("live_mem.core.space.get_space_service") as mock_svc, patch(
+                "live_mem.core.storage.get_storage"
+            ) as mock_storage:
+                mock_service = MagicMock()
+                mock_service.get_info = _info
+                mock_service.get_rules = _rules
+                mock_svc.return_value = mock_service
+                mock_storage.return_value = MagicMock(get_json=_get_json)
+
+                await m._api_space_info(send_fn, "myspace")
+        finally:
+            current_token_info.reset(tok)
+
+        assert _response_status(messages) == 200
+        resp = _response_body(messages)
+        assert resp["graph_memory"]["token"] == "***"
+        assert resp["graph_memory"]["url"] == "https://graph.example/mcp"
+        raw = json.dumps(resp)
+        assert token[:3] not in resp["graph_memory"]["token"]
+        assert token not in raw
+
+
 class TestG3SafeErrorApiLiveNotes:
     """§6.3 item 5: _api_live_notes must mask exception details via safe_error()."""
 
@@ -1069,6 +1121,26 @@ class TestG3SafeErrorApiBankFile:
         )
 
 
+def _gated_tool_raising(detail):
+    """A registered tool whose gated callable raises (#2476: the proxy now
+    validates with the tool's own argument model and needs its gate)."""
+    from mcp.server.mcpserver import MCPServer
+
+    server = MCPServer("g3")
+
+    @server.tool()
+    async def boom_tool() -> dict:
+        return {}
+
+    async def _raise(**kwargs):
+        raise ValueError(detail)
+
+    _raise.__gate_refusal__ = lambda kwargs: None
+    tool = server._tool_manager._tools["boom_tool"]
+    tool.fn = _raise
+    return tool
+
+
 class TestG3SafeErrorCallToolDirect:
     """§6.3 item 1: call_tool_direct's except-Exception branch must route
     through safe_error(), while the two ADM-09-pinned early-return
@@ -1079,11 +1151,7 @@ class TestG3SafeErrorCallToolDirect:
         from live_mem import tools
         from live_mem.tools import call_tool_direct
 
-        async def _raise(**kwargs):
-            raise ValueError("SECRET-DETAIL")
-
-        fake_tool = MagicMock()
-        fake_tool.fn = _raise
+        fake_tool = _gated_tool_raising("SECRET-DETAIL")
 
         mock_mcp = MagicMock()
         mock_mcp._tool_manager._tools = {"boom_tool": fake_tool}
@@ -1112,11 +1180,7 @@ class TestG3SafeErrorCallToolDirect:
         from live_mem import tools
         from live_mem.tools import call_tool_direct
 
-        async def _raise(**kwargs):
-            raise ValueError("SECRET-DETAIL")
-
-        fake_tool = MagicMock()
-        fake_tool.fn = _raise
+        fake_tool = _gated_tool_raising("SECRET-DETAIL")
 
         mock_mcp = MagicMock()
         mock_mcp._tool_manager._tools = {"boom_tool": fake_tool}

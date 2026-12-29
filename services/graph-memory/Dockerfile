@@ -14,7 +14,7 @@
 # doit conserver un tag patch-level et un digest, puis repasser le build.
 # Same runtime base as Core since 2026-11-10: Debian trixie links SQLite 3.46.1,
 # whose integrity check does not misreport valid rows as bookworm's 3.40.1 did (#2214).
-FROM python:3.14.8-slim-trixie@sha256:fbecd461fc72d21b2143c6eaba25143738079154a6d0ea3da3aec724f50eed4a
+FROM python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
 
 # Public artifact identity; upstream provenance remains in THIRD_PARTY_NOTICES.md.
 LABEL org.opencontainers.image.title="Hivemind embedded long runtime"
@@ -35,6 +35,12 @@ WORKDIR /app
 # réseau flottant. Les images amd64/arm64 consomment uniquement des wheels.
 COPY services/graph-memory/requirements.txt services/graph-memory/requirements.lock ./
 RUN pip install --no-cache-dir --require-hashes -r requirements.lock
+
+# Nothing in the product runs Perl: only Debian installation tools do. The
+# interpreter is removed, and the build fails if one remains (#4393). dpkg has to
+# be forced because Debian marks the package as essential.
+RUN dpkg --purge --force-remove-essential perl-base \
+    && ! command -v perl
 
 # Créer un utilisateur non-root pour la sécurité
 RUN groupadd -r mcp && useradd -r -g mcp -d /app -s /sbin/nologin mcp \

@@ -72,7 +72,7 @@ Sources: [Fresh installation](https://github.com/Lesur-ai/hivemind/blob/main/doc
 | `AUTH_BROWSER_SESSION_ABSOLUTE_SECONDS` | Absolute lifetime of a Portal session, never extended by activity. Default 90 days; must not be shorter than the inactivity window. |
 | `AUTH_BROWSER_STEP_UP_SECONDS` | How long an identity confirmation for protected actions stays valid. Default 15 minutes, between 1 minute and 1 hour. |
 | `AUTH_BROWSER_SESSIONS_PER_USER`, `AUTH_BROWSER_SESSIONS_TOTAL` | Live Portal sessions per person (default 8) and per deployment (default 256). |
-| `AUTH_BROWSER_TRUSTED_PROXIES` | Proxies allowed to forward the client address and scheme, when a TLS proxy runs in front of Core. |
+| `AUTH_BROWSER_TRUSTED_PROXIES` | Proxies allowed to forward the client address and scheme, when a TLS proxy runs in front of Core. A listed container address must be fixed: Docker can assign another one after a reboot. |
 
 Without directory provisioning, session lifetimes also bound how long a person
 removed upstream keeps an open session; see

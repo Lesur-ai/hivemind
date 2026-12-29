@@ -363,6 +363,28 @@ def store_group_manageable(q, user_id, group_id):
     return True
 
 
+def store_group_delegable(instance, q, user_id, group_id, *, creating=False, reducing=False):
+    """Whether a non-operator resource manager may change a grant whose subject is this group (#2475).
+
+    Shared by every route that edits a group's resource grants. The group must be active and hold no user with
+    current deployment authority. A grant may never give a group its first exposure: `store_group_manageable`
+    derives membership authority from that exposure, so a manager who could expose an unexposed group alone
+    could then manage its membership and inherit whatever it is granted later. Adding a grant to an exposed
+    group only narrows who covers its exposure. A reduction must cover the group's whole exposure.
+    """
+    group = q.get('groups', (group_id,))
+    if group is None or group['status'] != 'active':
+        return False
+    if creating and not any(g['revoked_at'] is None and g['subject_kind'] == 'group' and g['subject_id'] == group_id
+                            for g in q.scan('grants')):
+        return False
+    if reducing and not store_group_manageable(q, user_id, group_id):
+        return False
+    return all((grant := instance.get('operator_grants', (row['member_id'],))) is None
+               or grant['revoked_at'] is not None
+               for row in q.scan('group_members') if row['group_id'] == group_id)
+
+
 def store_agent_actions(instance, tenant_id, agent_id, space_id, *, without_grant=None):
     """Resolve current agent rights in one coherent authority-store view."""
     memo = getattr(instance, 'memo_agent_actions', None)

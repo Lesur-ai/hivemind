@@ -52,7 +52,7 @@ PyYAML==6.0.3             # Parsing des ontologies YAML
 
 # === Document Processing ===
 python-docx==1.2.0        # Lecture fichiers .docx
-pypdf==6.21.4             # PDF parser; CVE-2026-119203 through CVE-2026-119209.
+pypdf==7.2.0             # PDF parser; CVE-2026-119203 through CVE-2026-119209, CVE-2026-150312.
 
 # === HTML Processing ===
 beautifulsoup4==4.15.0

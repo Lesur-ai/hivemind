@@ -324,7 +324,7 @@ function AgentSpaceAccess({ spaces, sharedSpaces, projects, values, change, disa
 // The user's own drawer content (#2228): profile, sign-in, deployment role and current rights, in the order of
 // the validated mock. Every action keeps the request and the availability rule of the former row menu; this
 // component only draws them. `edit`, `grant` and `reduce` open the dialogs that stay over the drawer.
-function ManagedUser({ row, self, groups, status, disabled, localAccounts, edit, grant, reduce }) {
+function ManagedUser({ row, self, groups, status, disabled, localAccounts, edit, grant, reduce, mergeable, mergedInto }) {
   const deleted = row.status === 'deleted';
   const localButtons = localActions(row, localAccounts, disabled, self);
   const operator = !!row.deployment_grant_id;
@@ -351,6 +351,14 @@ function ManagedUser({ row, self, groups, status, disabled, localAccounts, edit,
         <span className="hm-identity-muted">User ID</span>
         <AgentIdentifier id={row.user_id} label="user ID" />
       </div>
+      {/* #2747: offered on a deleted account too: its address stays reserved, and a wrong merge is corrected the same way. */}
+      {mergeable && <div className="hm-user-drawer-row">
+        <div>
+          <span className="hm-identity-muted">Duplicate account</span>
+          <p className="hm-identity-muted">{mergedInto ? `Claude connects this address as ${mergedInto}.` : 'Merging makes this address connect Claude as another account.'}</p>
+        </div>
+        <Button size="sm" disabled={disabled} onClick={() => edit('merge')}>Merge…</Button>
+      </div>}
     </section>
 
     <section aria-label="Sign-in" className="hm-identity-stack">
@@ -654,7 +662,7 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
         if (!alive.current || continuation) return;
         const resumable = !retrySame && payload.route === 'agents' && identity.step_up?.method === 'oidc'
           && identity.session_id && location.hash === '#/identity/agents';
-        const action = payload.request?.tag === 'user_display_name_set' ? 'user_display_name_set' : payload.route;
+        const action = ['user_display_name_set', 'user_merge'].includes(payload.request?.tag) ? payload.request.tag : payload.route;
         announceStepUp(action, resumable ? () => {
           if (alive.current && location.hash === '#/identity/agents') {
             void mutate(payload.route, payload.request, false, settled, payload);
@@ -684,6 +692,9 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
         // A replay conflict can point to an earlier committed receipt. Keep the request tracked in that case.
         const emailConflict = !retrySame && route === 'reductions' && value?.tag === 'user_email_set'
           && failure.code === 'control_conflict';
+        // #2747: a merge is checked and committed in one transaction, so a conflict on its first attempt changed nothing.
+        const mergeConflict = !retrySame && route === 'reductions' && value?.tag === 'user_merge'
+          && failure.code === 'control_conflict';
         const agentConflict = !retrySame && ['self.agents.rename', 'self.agents.delete', agentGrantRoute].includes(route)
           && failure.code === 'control_conflict';
         // #2196: an operator setting is refused as a conflict when the space changed since it was read (another value,
@@ -699,9 +710,11 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
           ? 'This space or access changed since the confirmation opened, or you can no longer change it. Nothing was changed.'
           : emailConflict
           ? 'Email change refused. Choose an unused address, or reopen the form if the account changed.'
+          : mergeConflict
+          ? 'These accounts cannot be merged as they stand now: one changed, they are already merged, or the account to retire belongs to another tenant. Nothing was changed.'
           : agentConflict ? `${route === agentGrantRoute ? 'The agent or its access' : 'This agent'} changed. Reopen the action using its current details.`
           : settingsConflict ? 'This space changed since it was read, or this setting cannot change on it now. Nothing was changed. The screen was refreshed: open the action again to act on the current value.' : failure.message;
-        if (failure.refused || emailConflict || agentConflict || settingsConflict) {
+        if (failure.refused || emailConflict || mergeConflict || agentConflict || settingsConflict) {
           // Refusing this attempt is not cancellation of earlier durable work.
           // Refresh the inventory before the user explicitly starts another.
           const parent = retry.current?.parent_request_id;
@@ -820,7 +833,7 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
   const groupDetail = openGroup ? detail : lastGroup.current?.detail ?? null;
   const groupMembers = lastGroup.current?.members ?? [];
   function closeGroup() { setManagedGroupId(null); setDetail(null); }
-  // A deleted user stays listed (state deleted), so its drawer stays open and shows no action.
+  // A deleted user stays listed (state deleted), so its drawer stays open; it only offers the merge (#2747).
   const managedUser = !account && operator && tab === 'users' ? view.users.find(row => row.user_id === managedUserId) : undefined;
   function closeUser() { setManagedUserId(null); setUserForm(null); setDetail(null); setConfirmation(null); localAccounts.cancel(); }
   const userBusy = busy || localAccounts.pending;
@@ -829,6 +842,7 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
   const shownUser = managedUser ?? lastUser.current;
   // Likewise for its edit and grant dialogs, which stay mounted and fade: the row of the form being closed, else the shown user.
   if (userForm) lastForm.current = userForm;
+  const mergeTargets = row => view.users.filter(user => user.status === 'active' && ![row.user_id, row.merged_into_user_id].includes(user.user_id));
   const formRow = (userForm ?? lastForm.current)?.row ?? shownUser;
   // Groups the user belongs to now: a membership being removed no longer gives access.
   const userGroups = user => view.memberships.filter(row => row.member_kind === 'user' && row.member_id === user.user_id && row.status === 'active')
@@ -1044,7 +1058,8 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
     {/* A refusal, a notice or an unconfirmed result shows here, with the drawer left open. */}
     {shownUser && <ManagedUser row={shownUser} self={shownUser.user_id === view.user_id} groups={userGroups(shownUser)} disabled={disabled}
       localAccounts={localAccounts} edit={mode => setUserForm({ mode, row: shownUser })} grant={() => setUserForm({ mode: 'grant', row: shownUser })}
-      reduce={reduce} status={userStatus} />}
+      reduce={reduce} status={userStatus} mergeable={!!shownUser.email_revision && shownUser.user_id !== view.user_id && mergeTargets(shownUser).length > 0}
+      mergedInto={view.users.find(user => user.user_id === shownUser.merged_into_user_id)?.display_email} />}
     {/* Edit and grant stay design-system dialogs over the drawer; a refusal shows in the dialog, the drawer stays open. Like the
         drawer they stay mounted and are driven by `open`, so they fade in and out (a dialog mounted already open does not). */}
     {formRow && <>
@@ -1066,6 +1081,15 @@ export function IdentityAccess({ scope, tab, onTab, summary, securityPanel, iden
         fields={[{ name: 'email', label: 'Email', type: 'email', maxLength: 254, default: formRow.display_email }]}
         onSubmit={(values, settled) => mutate('reductions', { tag: 'user_email_set', user_id: formRow.user_id,
           email: values.email.trim(), expected_revision: formRow.email_revision }, false, settled)} />
+      <ActionDialog open={userForm?.mode === 'merge'} busy={disabled} resetOnClose
+        onOpenChange={open => { if (!open) setUserForm(null); }}
+        title="Merge account" submit="Merge account"
+        description={`${formRow.status === 'deleted' ? `${formRow.display_email} stays deleted.` : `The account for ${formRow.display_email} is permanently deleted: its sign-in, sessions, grants and agent credentials stop.`} Claude Auto-connect with this address then connects as the account you choose. Personal-space notes are not moved.`}
+        fields={[{ name: 'into', label: 'Account to keep', options: mergeTargets(formRow).map(row => option(row.user_id, row.display_email)) },
+          { name: 'acknowledged', label: 'I checked that both accounts belong to the same person', checkbox: true }]}
+        canSubmit={values => !!values.into && values.acknowledged === true}
+        onSubmit={(values, settled) => mutate('reductions', { tag: 'user_merge', user_id: formRow.user_id,
+          into_user_id: values.into, expected_revision: formRow.email_revision, expected_into_user_id: formRow.merged_into_user_id ?? null }, false, settled)} />
       <ActionDialog open={userForm?.mode === 'grant'} busy={disabled} resetOnClose
         onOpenChange={open => { if (!open) setUserForm(null); }}
         title="Grant operator access" submit="Grant operator access"

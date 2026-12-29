@@ -248,6 +248,18 @@ MCP's small base64 compatibility calls retain their bounded JSON transport;
 large complete points use `/api/backups/archive` (`backup_binary_transfer_required`
 from `backup_download`), not unbounded base64 JSON.
 
+A legacy (timestamp-form) snapshot is still archived in memory, under bounds
+checked on its listing before any content is read: at most 20,000 objects and
+64 MiB of stored bytes, otherwise `backup_archive_capacity`. Each object is then
+read with a bound equal to what is left of that budget, so an object larger than
+listed is refused before its bytes are kept. Building one is admitted per Core process with the
+same `BACKUP_TRANSFER_CONCURRENCY` capacity, from any route (`/api/tool`, MCP or
+the archive route), and a saturated process answers `backup_transfer_busy` with
+no queue. Compression runs off Core's event loop and keeps its slot until it has really
+finished, even if the request is cancelled. An archive-route check
+(`X-Hivemind-Archive: check`) authorizes and lists the snapshot but never reads,
+compresses or encodes it; a personal space's check uses its reader's inventory.
+
 Only the exact archive route has the 30-minute transfer timeout, binary-body
 CRS exception and streaming-response exemption. Imports accept
 `application/gzip` or `application/octet-stream`. URI/header inspection, rate

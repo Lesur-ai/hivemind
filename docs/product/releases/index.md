@@ -2,18 +2,18 @@
 
 ## Documented product version
 
-This documentation describes **Hivemind 1.7.3**.
+This documentation describes **Hivemind 1.7.4**.
 
 | Item | Value |
 | --- | --- |
-| Documented version | 1.7.3 |
-| Previous release | [v1.7.2](https://github.com/Lesur-ai/hivemind/releases/tag/v1.7.2), published 5 December 2026 |
+| Documented version | 1.7.4 |
+| Previous release | [v1.7.3](https://github.com/Lesur-ai/hivemind/releases/tag/v1.7.3), published 16 December 2026 |
 | Source revision of this documentation | the 1.7 release line; the exact revision is recorded in the pull request that publishes this site |
 
 What 1.7 delivers, what changes on upgrade and its known limits:
 [Hivemind 1.7](1.7.md).
 
-1.7.1, 1.7.2 and 1.7.3 are maintenance releases of the 1.7 line. Their changes are listed in the
+1.7.1, 1.7.2, 1.7.3 and 1.7.4 are maintenance releases of the 1.7 line. Their changes are listed in the
 [changelog](https://github.com/Lesur-ai/hivemind/blob/main/CHANGELOG.md).
 
 The public 1.6.6 release notes and the guides shipped in that tag remain the

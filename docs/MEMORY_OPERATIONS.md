@@ -481,6 +481,13 @@ successful manual job, the same transaction queues a follow-up job with the
 same identity and selection, which starts after the last examined note
 (`follow_up_job_id` in the result). The chain ends when the backlog is drained.
 An automatic job takes one window; the threshold policy admits the next one.
+Each request reads the complete MID bank. Its files do not consume the 512
+auxiliary-observation slots. Bank contents and UTF-8 keys share the existing
+32 MiB non-SHORT observation budget with auxiliary reads. Each bank entry
+reserves another 1,024 bytes for its map entry and eventual ETag. Empty files
+and absent preimages have the same reservation. The SHORT window, individual
+object limits and model context checks still apply. An input refusal keeps its
+sources for retry and leaves the bank complete.
 `CONSOLIDATION_BATCH_SIZE` bounds each LLM request. A batch that exceeds the source capacity of the journal is split
 before inference. A source that cannot fit on its own is kept unchanged in
 SHORT and excluded from ordinary and automatic consolidation while that

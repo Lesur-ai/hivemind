@@ -17,7 +17,7 @@ session or transport; disabling it does not disable the default React shell.
 
 Local builds support Node 24.22.0 / npm 11.19.1; the pinned Docker build image
 uses Node 26.13.1. Both must reproduce the frozen Portal output exactly.
-The server remains on CPython 3.14.8 and contains no Node runtime.
+The server image runs CPython 3.14.11 and contains no Node runtime.
 From the repository root:
 
 ```sh

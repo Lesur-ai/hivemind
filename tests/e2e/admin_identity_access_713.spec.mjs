@@ -2138,7 +2138,8 @@ for (const viewport of views) for (const theme of ['light', 'dark']) test(`#2228
   // The person is drawn as elsewhere in the Portal (decorative DS Avatar beside the name), and the ID is copied with the icon button
   // of the group and agent drawers.
   await expect(region('Profile').locator('[data-slot="avatar"]')).toHaveCount(1);
-  await expect(region('Profile').getByRole('button')).toHaveCount(3);
+  await expect(region('Profile').getByRole('button')).toHaveCount(4);
+  await expect(drawer.getByRole('region', { name: 'Profile', exact: true }).getByRole('button', { name: 'Merge…', exact: true })).toBeVisible(); // #2747
   await expect(region('Profile').getByRole('button', { name: 'Edit name', exact: true })).toBeVisible();
   await expect(region('Profile').getByRole('button', { name: 'Edit email', exact: true })).toBeVisible();
   await expect(region('Profile').getByRole('button', { name: 'Copy user ID', exact: true })).toHaveAttribute('data-action', 'copy-value');
@@ -2268,7 +2269,7 @@ for (const viewport of views) for (const theme of ['light', 'dark']) test(`#2228
   expect(requests).toHaveLength(2);
   expect(requests[1].request).toEqual(requests[0].request);
   await expect(region('Profile')).toContainText('Deleted');
-  expect(await drawerActions(drawer)).toEqual([]);
+  expect(await drawerActions(drawer)).toEqual(['Merge…']); // #2747: a deleted account keeps only the merge of its address
   // The control that had focus (Delete user…) is gone: once the confirmation has faded, focus is on purpose inside the modal drawer
   // (its Close button), not on the page row behind it or on nothing.
   await expect(page.locator('[data-slot="dialog-popup"]')).toHaveCount(0);
@@ -2356,6 +2357,7 @@ for (const reducedMotion of ['no-preference', 'reduce']) test(`#2228 frame-sampl
     { name: 'edit-name', opener: 'Edit name', title: 'Edit name', complete: async dialog => { await dialog.getByRole('textbox', { name: 'Name' }).fill('Camille D.'); await dialog.getByRole('button', { name: 'Save', exact: true }).click(); }, parent: true },
     { name: 'edit-email', opener: 'Edit email', title: 'Edit user email', complete: async dialog => { await dialog.getByRole('button', { name: 'Save email', exact: true }).click(); }, parent: false },
     { name: 'grant-operator', opener: 'Grant operator access…', title: 'Grant operator access', complete: async dialog => { await dialog.getByRole('textbox', { name: 'Purpose' }).fill('Manage'); await dialog.getByRole('button', { name: 'Grant operator access', exact: true }).click(); }, parent: false },
+    { name: 'merge', opener: 'Merge…', title: 'Merge account', complete: async dialog => { await dialog.getByRole('combobox', { name: 'Account to keep' }).click(); await page.getByRole('option').first().click(); await dialog.getByRole('checkbox').check(); await dialog.getByRole('button', { name: 'Merge account', exact: true }).click(); }, parent: false },
     { name: 'delete-confirmation', opener: 'Delete user…', title: 'Delete user', complete: async dialog => { await dialog.getByRole('checkbox').check(); await dialog.getByRole('button', { name: 'Confirm change', exact: true }).click(); }, parent: true },
   ];
   for (const { name, opener, title, complete, parent } of dialogs) {

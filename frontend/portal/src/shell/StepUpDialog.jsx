@@ -10,7 +10,7 @@ import { readBrowserSession } from './session.js';
 // What the person was doing, in their words; the server names only a route, tool or Mesh path.
 const LABELS = {
   space_delete: 'Delete a space', space_create: 'Create a space', accounts: 'Change a local account',
-  reductions: 'Remove or revoke access', user_display_name_set: 'Edit a user display name', approvals: 'Approve agent access', memberships: 'Add an agent to a group',
+  reductions: 'Remove or revoke access', user_display_name_set: 'Edit a user display name', user_merge: 'Merge two accounts', approvals: 'Approve agent access', memberships: 'Add an agent to a group',
   agents: 'Create an agent', credentials: 'Issue an agent credential', providers: 'Configure an identity provider',
   groups: 'Create a group', projects: 'Create a project', members: 'Add a group member', grants: 'Grant access',
   'deployment-grants': 'Grant deployment operator rights', 'self.credentials': 'Issue a credential',

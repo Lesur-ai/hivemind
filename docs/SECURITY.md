@@ -52,6 +52,13 @@ Python MCP service. Two boundaries matter:
 The WAF protects Mesh (when enabled), `/api/*`, and the fallback. It **does not
 protect `/mcp`**. See §3.1.
 
+On the inspected routes, the WAF inspects at most 1000 arguments of each source:
+query string, form body or JSON body, where each JSON leaf counts as one
+argument. A request beyond that limit is refused with HTTP **400** (rules 200004
+and 200005 of Coraza's recommended configuration) instead of being forwarded
+with uninspected arguments. The bodies of `/mcp*`, `/mesh/v1*`, `/api/tool` and
+`/api/backups/archive` are not counted.
+
 Inside the Docker network, the WAF reaches the MCP service over **plain
 HTTP** (§3.2).
 
@@ -111,6 +118,14 @@ defense-in-depth in a public deployment.
   scales with the budget plus an incoming transport chunk and temporary
   conversion copies; JSON parsing and concurrent requests add further memory.
   This is a per-request bound, not an aggregate memory or concurrency quota.
+* **MCP sessions belong to an agent.** `/mcp` authenticates every request and
+  also binds each `Mcp-Session-Id` to the agent that opened it. Any other
+  caller gets the `404` of a session that does not exist, on `POST`, `GET` and
+  `DELETE`. Rotating a credential or refreshing an OAuth token keeps the
+  session, because the agent stays the same; two credentials of one agent share
+  its sessions. The session ID is not a credential: the application log and the
+  proxy's access log record it in clear. Under `HIVEMIND_AUTH=off` there is no
+  caller identity to bind.
 * **Deployer responsibility**:
   1. Treat `/mcp` as the actual attack surface. Anything that would be
      CRS-blocked on `/api/*` must be blocked or harmless when it reaches

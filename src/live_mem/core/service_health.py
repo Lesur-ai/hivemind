@@ -61,16 +61,20 @@ async def held_jobs(now=None):
     """Count running jobs whose lease ended long ago; ``None`` without an authority store.
 
     One read through the one-running-per-space index. The block carries a
-    count only: no space, job or tenant identifier.
+    count only: no space, job or tenant identifier. It adds ``recovering`` while
+    the live worker runs its startup recovery, before it dispatches any job (#4310).
     """
+    from ..config import get_settings
     from .auth_runtime import get_auth_runtime
+    from .job_recovery import announced_worker
 
     runtime = get_auth_runtime()
     store = getattr(runtime, "authority", None) if runtime is not None else None
     if store is None:
         return None
-    moment = (now or datetime.now(timezone.utc)) - timedelta(seconds=HELD_JOB_AFTER_SECONDS)
-    cutoff = moment.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    moment = now or datetime.now(timezone.utc)
+    current, cutoff = (at.isoformat(timespec="microseconds").replace("+00:00", "Z")
+                       for at in (moment, moment - timedelta(seconds=HELD_JOB_AFTER_SECONDS)))
     try:
         from hivemind_authority.loader import offload_read
 
@@ -78,12 +82,22 @@ async def held_jobs(now=None):
             offload_read(store, store.read, None, lambda q: q.running_jobs()), PROBE_TIMEOUT_SECONDS
         )
         held = sum(1 for row in rows if row["lease_until"] is not None and row["lease_until"] <= cutoff)
+        recovering = False
+        announced = await asyncio.to_thread(announced_worker, get_settings())
+        if announced is not None:
+            lease = await asyncio.wait_for(
+                offload_read(store, store.read, None, lambda q: q.get("worker_lease", (1,))), PROBE_TIMEOUT_SECONDS
+            )
+            # A worker that stopped during recovery leaves its marker, not a live lease of that term.
+            recovering = (lease is not None and lease["lease_until"] > current
+                          and (lease["worker_id"], lease["term"]) == announced)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         logger.warning("health: held job read failed (%s)", type(exc).__name__)
         return {"status": "error", "held_jobs": -1}
-    return {"status": "warning" if held else "ok", "held_jobs": held}
+    block = {"status": "warning" if held or recovering else "ok", "held_jobs": held}
+    return block | {"recovering": True} if recovering else block
 
 
 class ServiceHealthHeartbeat:

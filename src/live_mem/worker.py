@@ -3,6 +3,7 @@ import asyncio
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from contextvars import copy_context
 from datetime import datetime, timedelta
 from collections.abc import Awaitable, Callable, Mapping
@@ -115,7 +116,7 @@ class WorkerSupervisor:
         self.store_call = store_call or asyncio.to_thread
         self.halted = asyncio.Event()
 
-    async def run(self, serve, reconcile):
+    async def run(self, serve, reconcile, prepare=None):
         lease = await _drain_call(self.store_call(self.jobs.acquire_worker, self.owner, self.clock(),
                                         lease_seconds=self.lease_seconds,
                                         quarantine_seconds=self.quarantine_seconds))
@@ -139,6 +140,8 @@ class WorkerSupervisor:
             from .core.job_fence import CURRENT_WORKER_FENCE
             token = CURRENT_WORKER_FENCE.set((self.jobs, self.owner, term, self.clock, self.fail_stop))
             try:
+                if prepare is not None:
+                    await prepare()  # Reads only: they may run before the quarantine ends.
                 while self.clock() < lease['not_before']:
                     remaining = (datetime.fromisoformat(lease['not_before']) -
                                  datetime.fromisoformat(self.clock())).total_seconds()
@@ -612,9 +615,10 @@ async def _dispatch(worker, supervisor, stop, *, once):
 
 async def run_worker(runtime, *, owner, stop=None, once=False, handlers=None, store_call=None):
     """Run one deployment-scoped worker; caller owns runtime startup/shutdown."""
+    from .config import get_settings
     from .core.durable_queue import execute_consolidation, execute_compaction, execute_gc
     from .core.job_fence import CURRENT_WORKER_FENCE
-    from .core.job_recovery import recover_worker_effects
+    from .core.job_recovery import recover_worker_effects, startup_recovery
     jobs = JobRepository(runtime.authority, clock=lambda: runtime.clock())
     if handlers is None:
         async def consolidate(row):
@@ -639,15 +643,25 @@ async def run_worker(runtime, *, owner, stop=None, once=False, handlers=None, st
         worker = JobWorker(jobs, handlers, owner=owner, clock=runtime.clock, store_call=call,
                            diagnose=exception_diagnostic, storage=runtime.storage)
         supervisor = WorkerSupervisor(jobs, owner=owner, clock=runtime.clock, store_call=call)
-        async def recover():
-            _, holder, term, clock, _ = CURRENT_WORKER_FENCE.get()
-            await recover_worker_effects(jobs, runtime.storage, owner=holder, term=term, clock=clock,
-                                         store_call=worker._call)
+        results, counts, attempts = [], None, None
+        # Closed when recovery ends; a failure or a stop before that closes it as stopped.
+        with ExitStack() as reported:
+            async def prepare():
+                # #4310: read the audit trail once, under this worker's lease and before its quarantine ends.
+                nonlocal counts, attempts
+                _, holder, term, _, _ = CURRENT_WORKER_FENCE.get()
+                counts = reported.enter_context(startup_recovery(get_settings(), owner=holder, term=term))
+                attempts = await _drain_call(call(jobs.store.uncommitted_worker_attempts))
 
-        results = []
-        async def serve():
-            results.extend(await _dispatch(worker, supervisor, stop, once=once))
-        await supervisor.run(serve, recover)
+            async def recover():
+                _, holder, term, clock, _ = CURRENT_WORKER_FENCE.get()
+                await recover_worker_effects(jobs, runtime.storage, owner=holder, term=term, clock=clock,
+                                             store_call=worker._call, attempts=attempts, counts=counts)
+                reported.close()
+
+            async def serve():
+                results.extend(await _dispatch(worker, supervisor, stop, once=once))
+            await supervisor.run(serve, recover, prepare)
         return results
 
 

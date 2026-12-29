@@ -20,6 +20,107 @@ linked guides when installing or upgrading.
   coherent capture and guarded restore. Align roadmap references; no backup
   implementation, runtime qualification or release is delivered by this plan.
 
+## [1.7.4] — 2026-12-29
+
+Hivemind 1.7.4 is a maintenance release for the 1.7 line.
+**Release identity.** Hivemind now reports runtime version `1.7.4`.
+The Python package version is also `1.7.4`.
+
+**Upgrade.** From 1.7.3, keep a complete recovery point and switch to the
+Hivemind, embedded Graph Memory and WAF images built from the same source. The
+authority store stays at schema 7: there is no migration to run. A complete
+space archive is imported only by the product version that created it: import
+the archives you downloaded from 1.7.3 before the upgrade, and take new backups
+after it. Sign-ins through an identity provider that are in progress during the
+upgrade must be started again.
+
+If you keep a modified copy of `waf/Caddyfile`, carry over the change of the
+shipped file before you start the new firewall image: the three rules that
+exclude request bodies from inspection now match `REQUEST_URI_RAW` instead of
+`REQUEST_URI`. Without it, these exclusions cover more paths than intended and
+the network diagnostics report your copy as not qualified. The shipped file
+needs no action.
+
+**Changed behaviour.** An MCP session is refused to any agent other than the
+one that opened it. The Portal's tool route refuses undeclared arguments and
+wrong types. A space backup in the older format can no longer be downloaded
+above 20,000 objects or 64 MiB; backups in the current format are not affected.
+A space manager who is not an operator needs an operator to share a space with
+a group that never had access, or with a group that includes an operator. On
+the routes whose content it inspects, the bundled web application firewall
+answers HTTP 400 to a request with more than 1000 query, form or JSON arguments
+and to more malformed requests than before.
+
+**Return to 1.7.3.** The same store works with 1.7.3 as long as no account was
+merged. Once two accounts have been merged, the audit verification of 1.7.3
+fails on that store: going back means restoring the recovery point taken
+before the merge and loses what was written after it.
+
+From 1.7.2 or earlier, follow first the points listed under 1.7.3 and the
+versions below it.
+
+A 1.6 deployment still follows the
+[1.6 to 1.7 upgrade guide](docs/UPGRADE_1_6_TO_1_7.md).
+
+Hivemind OSS is strictly mono-tenant; the `space_id` allowlist is not a tenant
+boundary; the Portal extension seam is described in
+[`docs/EXTENSION_POINTS.md`](docs/EXTENSION_POINTS.md). Upgrading from
+separate Live Memory and Graph Memory services is covered by the
+[migration guide](docs/MIGRATION_LIVE_GRAPH_TO_HIVEMIND.md).
+
+### Changes
+
+- An MCP session can now only be used by the agent that opened it. Rotating a credential or refreshing a token keeps the
+  session; a client that switches to another agent must open a new one.
+
+- The page that connects an application to Hivemind opens quickly for a person with many agents and spaces. Opening it
+  several times no longer blocks sign-in and other requests.
+
+- Update pypdf to 7.2.0 in the embedded Graph Memory environment, addressing CVE-2026-150312: a crafted PDF could use an
+  excessive amount of memory.
+
+- Deployment operators can merge a duplicate account under **Users & Groups → Users → Merge…**. Claude Auto-connect
+  then recognizes the retired account's address as the account kept. Personal-space notes are not moved.
+
+- The Portal's tool route checks each call's arguments before running the tool and names the arguments it refuses. Note search results and description updates now follow the same limits as note reads and space creation.
+
+- Downloading an older-format space backup is now limited in size and in parallel downloads, and checking a download link no longer prepares the whole archive.
+
+- MID consolidation accepts more than 512 small bank files. Bank reads keep the existing 32 MiB
+  working-set budget and reserve 1,024 bytes per entry for its map entry and eventual ETag.
+  Existing conflict and recovery checks stay enforced. No upgrade action is needed.
+
+- A space can be backed up again after one of its documents was replaced or deleted. Spaces already affected need no
+  action.
+
+- After a restart, the worker resumes consolidations much sooner on an instance with a long history. Before, no consolidation ran for several minutes after each restart. `GET /health` shows `recovering` until the worker can run jobs again.
+
+- The production and troubleshooting guides explain why browser sign-in can stop working after a host reboot: Docker can
+  give the TLS proxy another address. Give the proxy a fixed address, or list the subnet of its network in
+  `AUTH_BROWSER_TRUSTED_PROXIES`.
+
+- Security fixes:
+  - Sign-in with an identity provider uses a stricter browser cookie. A sign-in in progress during the upgrade must be
+    started again.
+  - Repeated wrong passwords typed by someone else no longer stop a signed-in local user from confirming a sensitive
+    action.
+  - Long-term memory checks a document's size before indexing its text, and indexes heavily structured Markdown faster.
+  - Long-term memory logs no longer include the text of queries or extracts of stored content.
+  - Fixed a slow memory growth in the server caused by repeated credential renewals.
+  - Sharing a space with a group follows the same rules everywhere. A space manager who is not an operator now needs an
+    operator to share a space with a group that never had access, or with a group that includes an operator.
+  - The details, export and backup of a space connected to an external Graph Memory service no longer include the first
+    characters of the stored access token.
+  - The bundled web application firewall is updated to Coraza 3.9.0. It refuses with HTTP 400 a request with more than 1000 query, form or JSON arguments on the routes whose content it inspects. MCP calls are not affected.
+  - The bundled web application firewall image ships corrected versions of zlib, OpenSSL, BusyBox and Go libraries.
+  - The bundled web application firewall uses the OWASP CRS 4.25.3 rules, and the Hivemind and Graph Memory images use Python 3.14.11 with corrected Debian packages; both fix published vulnerabilities.
+  - The Hivemind and Graph Memory images no longer contain Perl, which they did not use.
+
+- An agent with Read + write on a shared space can now send its memory bank to long memory with
+  `long_push`, including the first time, which creates the long-memory binding. On a space created
+  before 1.7 that has no ontology setup, the agent's `long_push` is refused with the error code
+  `ontology_setup_required`; nothing is sent.
+
 ## [1.7.3] — 2026-12-16
 
 Hivemind 1.7.3 is a maintenance release for the 1.7 line.

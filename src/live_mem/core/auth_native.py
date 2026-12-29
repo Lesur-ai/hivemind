@@ -116,7 +116,7 @@ def _store_human_transaction(store, cookie, csrf, now, event_id, action, target_
 def store_space_grant(store, cookie, csrf, now, event_id, grant_id, subject_kind, subject_id, space_id, level,
                       *, operation='create', scope_kind='space', retry=None, space_incarnation=None):
     """Create or revoke a resource grant after rechecking the caller transactionally."""
-    from .auth_policy import deny, store_user_actions, store_project_actions
+    from .auth_policy import deny, store_group_delegable, store_user_actions, store_project_actions
     if (subject_kind not in ('user', 'agent', 'group') or level not in ('read', 'write', 'manage')
             or operation not in ('create', 'remove') or scope_kind not in ('space', 'project')):
         deny()
@@ -159,6 +159,10 @@ def store_space_grant(store, cookie, csrf, now, event_id, grant_id, subject_kind
         if (target is None or scope_kind == 'space' and (target['status'] != 'active' or target['retired_at'] is not None or target['kind'] == 'personal')
                 or subject_kind == 'group' and (subject_group is None or subject_group['status'] != 'active')
                 or not (is_operator or 'manage' in actions)
+                # #2475: the same group rules as change_space_access (operator members, first exposure, coverage).
+                or not is_operator and subject_kind == 'group' and not store_group_delegable(
+                    tx, q, current['user_id'], subject_id, creating=operation == 'create',
+                    reducing=operation == 'remove')
                 or not is_operator and target_operator is not None and target_operator['revoked_at'] is None
                 or operation == 'create' and existing is not None and (
                     existing['revoked_at'] is None or

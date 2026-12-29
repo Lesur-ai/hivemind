@@ -11,7 +11,7 @@ from uuid import UUID
 from .audit import AuditOperations, validate_audit, receipt_audit_tail, receipt_audit_count, fence_audit_clock, validate_memory_audit, validate_operator_settlement, validate_core_drain, AUDIT_FENCE
 from .repository import validate_put, validate_delete, validate_extensions, validate_memory_fence, validate_takeover_fence, operational_audit, next_job, dispatch_page, default_tenant_id, deployment, has_membership_history, set_default_tenant, consume_totp_step, auth_mode, auth_mode_epoch, set_auth_mode, instance_id, set_instance_id
 from .repository import maintenance_activity_jobs, personal_space_for_owner
-from .repository import active_claude_access, oauth_live_family_counts, claude_replay_clock, claude_trust_candidates, expired_claude_rows, expired_oauth_credentials, claude_members_by_email, claude_member_has_readable_space, claude_provisioned_subject, claude_user_by_email, agent_manage_spaces, agent_manage_projects
+from .repository import active_claude_access, oauth_live_family_counts, claude_replay_clock, claude_trust_candidates, expired_claude_rows, expired_oauth_credentials, claude_members_by_email, claude_member_has_readable_space, claude_provisioned_subject, claude_merged_account, claude_merged_sources, user_has_sign_in, claude_user_by_email, agent_manage_spaces, agent_manage_projects
 from .repository import publication_sort_key, publication_page, publication_open_count
 from .repository import operator_space_page, operator_project_page, operator_page_grants
 from .repository import claude_credentials_to_revoke
@@ -44,6 +44,9 @@ class _Queries:
     publication_open_count = publication_open_count
     claude_credentials_to_revoke = claude_credentials_to_revoke
     claude_provisioned_subject = claude_provisioned_subject
+    claude_merged_account = claude_merged_account
+    claude_merged_sources = claude_merged_sources
+    user_has_sign_in = user_has_sign_in
     agent_manage_spaces = agent_manage_spaces
     agent_manage_projects = agent_manage_projects
     claude_member_has_readable_space = claude_member_has_readable_space
@@ -496,6 +499,12 @@ class FakeAuthority:
                       if fence is not None else None, audit=audit)
         finally:
             AUDIT_FENCE.reset(token)
+
+    def uncommitted_worker_attempts(self):
+        def committed(q, row):
+            settled = q.audit_event(json.loads(row['detail']).get('settles_event_id'))
+            return settled is not None and settled['outcome'] == 'committed'
+        return self.read(None, lambda q: tuple(row for row in q.worker_attempts() if not committed(q, row)))
 
     def append_takeover_audit(self, audit, *, owner, term):
         if type(audit) is not Audit:
